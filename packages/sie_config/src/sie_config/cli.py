@@ -4,10 +4,10 @@ import sys
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-import orjson
 import typer
 import uvicorn
 
+from sie_config import json_codec
 from sie_config.types import AuditEntry
 
 app = typer.Typer(
@@ -38,7 +38,7 @@ class JSONFormatter(logging.Formatter):
 
         if record.exc_info:
             log_data["exception"] = self.formatException(record.exc_info)
-        return orjson.dumps(log_data, default=str).decode()
+        return json_codec.dumps(log_data, default=str).decode()
 
 
 def setup_logging(level: str, *, json_format: bool = False) -> None:

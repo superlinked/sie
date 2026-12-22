@@ -3,7 +3,7 @@
   "info": {
     "title": "SIE Server",
     "description": "Search Inference Engine - GPU inference server for search workloads",
-    "version": "0.11.3"
+    "version": "0.13.0"
   },
   "paths": {
     "/healthz": {
@@ -413,6 +413,16 @@
               }
             }
           },
+          "429": {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerateErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Generation failed",
             "content": {
@@ -788,6 +798,132 @@
         }
       }
     },
+    "/v1/audio/speech": {
+      "post": {
+        "tags": [
+          "openai-compat"
+        ],
+        "summary": "Create Speech",
+        "description": "Synthesize speech for one text through SIE's native extract path.",
+        "operationId": "create_speech_v1_audio_speech_post",
+        "parameters": [
+          {
+            "name": "X-SIE-MACHINE-PROFILE",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Sie-Machine-Profile"
+            }
+          },
+          {
+            "name": "X-SIE-Remote",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The only accepted value is `forbid`. It keeps the request off remote upstreams: local capacity serves or refuses it, and a model served only by an upstream answers 400. Any other value answers 400.",
+              "title": "X-Sie-Remote"
+            },
+            "description": "The only accepted value is `forbid`. It keeps the request off remote upstreams: local capacity serves or refuses it, and a model served only by an upstream answers 400. Any other value answers 400."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The speech audio: a WAV file, or raw 16-bit little-endian PCM samples",
+            "content": {
+              "audio/wav": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/pcm": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model",
+                  "input"
+                ],
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "description": "A text-to-speech model, such as hexgrad/Kokoro-82M"
+                  },
+                  "input": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The text to speak"
+                  },
+                  "voice": {
+                    "type": "string",
+                    "description": "A voice id of the model, such as af_heart; the model's default when omitted"
+                  },
+                  "response_format": {
+                    "type": "string",
+                    "enum": [
+                      "wav",
+                      "pcm"
+                    ],
+                    "default": "wav"
+                  },
+                  "speed": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 2.0,
+                    "default": 1.0
+                  },
+                  "stream_format": {
+                    "type": "string",
+                    "enum": [
+                      "audio"
+                    ],
+                    "default": "audio"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/embeddings": {
       "post": {
         "tags": [
@@ -982,6 +1118,16 @@
           "413": {
             "description": "Request body or prompt is too large"
           },
+          "429": {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIGenerationErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Generation failed",
             "content": {
@@ -1118,7 +1264,7 @@
           "openai-compat"
         ],
         "summary": "Decisions",
-        "description": "Answer ordered predicate, choice, and score questions with a text decision model.",
+        "description": "Answer ordered predicate, choice, and score questions with a text decision model.\n\nA fixed-question model reads text only and takes named predicate questions; message lists,\nchoice and score questions are for the other decision models.",
         "operationId": "decisions_v1_decisions_post",
         "parameters": [
           {
@@ -1162,19 +1308,138 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DecisionResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DecisionResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DecisionBatchResponse"
+                    }
+                  ],
+                  "title": "Response Decisions V1 Decisions Post"
                 }
               }
             }
           },
           "400": {
-            "description": "Invalid or unsupported input"
+            "description": "Invalid or unsupported input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Model not found"
+            "description": "Model not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "A fixed-question input's worker request was cancelled (cancelled)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "retry-after-ms": {
+                "description": "Suggested retry delay in milliseconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "Machine-readable error code for the refusal",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Invalid model result or a failed inference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Model load failed (MODEL_LOAD_FAILED)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
           },
           "503": {
-            "description": "Model loading or capacity exhausted"
+            "description": "Model loading, capacity exhausted, or a fixed-question request whose answers came from two checkpoint versions, or from versioned and unversioned weights, during a rollout (MODEL_VERSION_CONFLICT)",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "retry-after-ms": {
+                "description": "Suggested retry delay in milliseconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "Machine-readable error code for the refusal",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionError"
+                }
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -1192,6 +1457,114 @@
           "content": {
             "application/json": {
               "schema": {
+                "additionalProperties": false,
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "segment"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "input": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "input": {
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "input"
+                      ]
+                    },
+                    "then": {
+                      "required": [
+                        "questions"
+                      ]
+                    }
+                  },
+                  {
+                    "if": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "inputs"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "segment"
+                          ]
+                        }
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "questions": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "type": {
+                                "const": "predicate"
+                              },
+                              "name": {
+                                "maxLength": 1048576,
+                                "type": "string"
+                              },
+                              "instructions": {
+                                "maxLength": 1048576,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "name"
+                            ],
+                            "type": "object"
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "oneOf": [
+                  {
+                    "not": {
+                      "required": [
+                        "inputs"
+                      ]
+                    },
+                    "required": [
+                      "input"
+                    ]
+                  },
+                  {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "input"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "segment"
+                          ]
+                        }
+                      ]
+                    },
+                    "required": [
+                      "inputs"
+                    ]
+                  }
+                ],
                 "properties": {
                   "model": {
                     "description": "SIE decision model id, for example fastino/GLiNER2.5-Decide.",
@@ -1205,17 +1578,182 @@
                       },
                       {
                         "items": {
-                          "additionalProperties": true,
-                          "type": "object"
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "type": {
+                                  "const": "message"
+                                },
+                                "role": {
+                                  "enum": [
+                                    "user",
+                                    "developer",
+                                    "system"
+                                  ]
+                                },
+                                "phase": {
+                                  "enum": [
+                                    "commentary",
+                                    "final_answer",
+                                    null
+                                  ]
+                                },
+                                "content": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "items": {
+                                        "additionalProperties": false,
+                                        "properties": {
+                                          "type": {
+                                            "const": "input_text"
+                                          },
+                                          "text": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        "required": [
+                                          "type",
+                                          "text"
+                                        ],
+                                        "type": "object"
+                                      },
+                                      "minItems": 1,
+                                      "type": "array"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "role",
+                                "content"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "type": {
+                                  "const": "message"
+                                },
+                                "role": {
+                                  "enum": [
+                                    "assistant"
+                                  ]
+                                },
+                                "phase": {
+                                  "enum": [
+                                    "commentary",
+                                    "final_answer",
+                                    null
+                                  ]
+                                },
+                                "content": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "items": {
+                                        "oneOf": [
+                                          {
+                                            "additionalProperties": false,
+                                            "properties": {
+                                              "type": {
+                                                "const": "output_text"
+                                              },
+                                              "text": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "type",
+                                              "text"
+                                            ],
+                                            "type": "object"
+                                          },
+                                          {
+                                            "additionalProperties": false,
+                                            "properties": {
+                                              "type": {
+                                                "const": "refusal"
+                                              },
+                                              "refusal": {
+                                                "type": "string"
+                                              }
+                                            },
+                                            "required": [
+                                              "type",
+                                              "refusal"
+                                            ],
+                                            "type": "object"
+                                          }
+                                        ]
+                                      },
+                                      "minItems": 1,
+                                      "type": "array"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "role",
+                                "content"
+                              ],
+                              "type": "object"
+                            }
+                          ]
                         },
+                        "maxItems": 4096,
+                        "minItems": 1,
                         "type": "array"
                       }
                     ],
-                    "description": "Text or text-only messages, in conversation order.",
+                    "description": "Text or text-only messages, in conversation order; a fixed-question model reads text only. Exactly one of input and inputs.",
                     "title": "Input"
                   },
+                  "inputs": {
+                    "description": "Fixed-question models only: inputs scored in one request, each {\"input\": <text>, \"segment\"?: <kind of content>}, not with segment; the response has one entry per input in results. Inputs times questions is at most 16384; omitted questions count every label of the model, before any segment applies, and inputs times the JSON-encoded bytes of those question names is at most 4 MiB. On a standalone sie-server the inputs sent to the model count toward its queue: a queue that holds fewer refuses the batch with 400 naming its limit, and inputs answered INPUT_TOO_LONG before dispatch do not count. Through the gateway each input is queued as its own work item.",
+                    "items": {
+                      "additionalProperties": false,
+                      "description": "One entry of a fixed-question request's ``inputs``.",
+                      "properties": {
+                        "input": {
+                          "description": "The text to score.",
+                          "title": "Input",
+                          "type": "string"
+                        },
+                        "segment": {
+                          "description": "The kind of content of input, one of the model's segments.",
+                          "maxLength": 128,
+                          "minLength": 1,
+                          "title": "Segment",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "input"
+                      ],
+                      "title": "DecisionInput",
+                      "type": "object"
+                    },
+                    "maxItems": 512,
+                    "minItems": 1,
+                    "title": "Inputs",
+                    "type": "array"
+                  },
+                  "segment": {
+                    "description": "Fixed-question models only: the kind of content of input, one of the model's segments. Required by a model that defines segments; a question whose label does not apply is answered not_applicable.",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "title": "Segment",
+                    "type": "string"
+                  },
                   "questions": {
-                    "description": "Predicate, choice, or score questions, in answer order.",
+                    "description": "Predicate, choice, or score questions, in answer order. A model whose questions are fixed by its weights reads each question's name, which must be one of its labels, and does not read instructions, which are then optional; for such a model questions may be omitted, meaning every question that applies (a label outside an input's segment is then left out of its answers rather than answered not_applicable), and inputs times questions is at most 16384.",
                     "items": {
                       "additionalProperties": true,
                       "type": "object"
@@ -1275,9 +1813,7 @@
                   }
                 },
                 "required": [
-                  "model",
-                  "input",
-                  "questions"
+                  "model"
                 ],
                 "title": "DecisionRequest",
                 "type": "object"
@@ -1290,6 +1826,84 @@
   },
   "components": {
     "schemas": {
+      "ChoiceAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "choice",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "choice": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Choice"
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/ChoiceProbability"
+            },
+            "type": "array",
+            "title": "Probabilities"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "choice",
+          "probabilities",
+          "confidence"
+        ],
+        "title": "ChoiceAnswer"
+      },
+      "ChoiceProbability": {
+        "properties": {
+          "value": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Value"
+          },
+          "probability": {
+            "type": "number",
+            "title": "Probability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "value",
+          "probability"
+        ],
+        "title": "ChoiceProbability"
+      },
       "ClassificationModel": {
         "properties": {
           "label": {
@@ -1311,24 +1925,231 @@
         "title": "ClassificationModel",
         "description": "Classification result."
       },
+      "DecisionBatchResponse": {
+        "properties": {
+          "model": {
+            "type": "string",
+            "title": "Model"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "Models with a versioned scoring config: the weights' version id."
+          },
+          "results": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionInputAnswers"
+                },
+                {
+                  "$ref": "#/components/schemas/DecisionInputRefusal"
+                }
+              ]
+            },
+            "type": "array",
+            "maxItems": 512,
+            "minItems": 1,
+            "title": "Results",
+            "description": "One entry per input in request order: {\"answers\": [...]} or {\"error\": {\"message\", \"code\"}}."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/DecisionUsage"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "model",
+          "results",
+          "usage"
+        ],
+        "title": "DecisionBatchResponse"
+      },
+      "DecisionError": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionErrorDetail"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "DecisionError",
+        "description": "The OpenAI error envelope of every refused or failed decision request."
+      },
+      "DecisionErrorDetail": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "param": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Param"
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "message",
+          "type",
+          "param",
+          "code"
+        ],
+        "title": "DecisionErrorDetail"
+      },
+      "DecisionInputAnswers": {
+        "properties": {
+          "answers": {
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PredicateAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ChoiceAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ScoreAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/RefusalAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/NotApplicableAnswer"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "type",
+                "mapping": {
+                  "choice": "#/components/schemas/ChoiceAnswer",
+                  "not_applicable": "#/components/schemas/NotApplicableAnswer",
+                  "predicate": "#/components/schemas/PredicateAnswer",
+                  "refusal": "#/components/schemas/RefusalAnswer",
+                  "score": "#/components/schemas/ScoreAnswer"
+                }
+              }
+            },
+            "type": "array",
+            "title": "Answers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "answers"
+        ],
+        "title": "DecisionInputAnswers",
+        "description": "The answers to one of ``inputs``, in question order."
+      },
+      "DecisionInputError": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "message",
+          "code"
+        ],
+        "title": "DecisionInputError"
+      },
+      "DecisionInputRefusal": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionInputError"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "DecisionInputRefusal",
+        "description": "One of ``inputs`` that the model could not read."
+      },
       "DecisionResponse": {
         "properties": {
           "model": {
             "type": "string",
             "title": "Model"
           },
+          "version": {
+            "type": "string",
+            "title": "Version",
+            "description": "Models with a versioned scoring config: the weights' version id."
+          },
           "answers": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PredicateAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ChoiceAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/ScoreAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/RefusalAnswer"
+                },
+                {
+                  "$ref": "#/components/schemas/NotApplicableAnswer"
+                }
+              ],
+              "discriminator": {
+                "propertyName": "type",
+                "mapping": {
+                  "choice": "#/components/schemas/ChoiceAnswer",
+                  "not_applicable": "#/components/schemas/NotApplicableAnswer",
+                  "predicate": "#/components/schemas/PredicateAnswer",
+                  "refusal": "#/components/schemas/RefusalAnswer",
+                  "score": "#/components/schemas/ScoreAnswer"
+                }
+              }
             },
             "type": "array",
-            "title": "Answers"
+            "title": "Answers",
+            "description": "One answer per question, in question order. For a fixed-question model a requested label outside the input's segment is answered not_applicable; with questions omitted it is left out, so answers can be empty."
           },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "model",
@@ -1412,6 +2233,39 @@
         ],
         "title": "DenseVectorModel",
         "description": "Dense embedding vector."
+      },
+      "DetectedObjectModel": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label",
+            "description": "Object class label"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score",
+            "description": "Confidence score"
+          },
+          "bbox": {
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Bbox",
+            "description": "Bounding box [x, y, w, h] in pixels"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "score",
+          "bbox"
+        ],
+        "title": "DetectedObjectModel",
+        "description": "Detected object with a bounding box."
       },
       "EncodeResponseModel": {
         "properties": {
@@ -1568,16 +2422,19 @@
             "anyOf": [
               {
                 "items": {
-                  "type": "number"
+                  "type": "integer",
+                  "format": "int32"
                 },
-                "type": "array"
+                "type": "array",
+                "maxItems": 4,
+                "minItems": 4
               },
               {
                 "type": "null"
               }
             ],
             "title": "Bbox",
-            "description": "Bounding box for document entities"
+            "description": "Bounding box [x, y, w, h] in pixels for image regions"
           }
         },
         "type": "object",
@@ -1675,6 +2532,14 @@
             "type": "array",
             "title": "Classifications",
             "description": "Classification results"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/components/schemas/DetectedObjectModel"
+            },
+            "type": "array",
+            "title": "Objects",
+            "description": "Detected objects"
           },
           "data": {
             "additionalProperties": true,
@@ -2050,7 +2915,8 @@
           },
           "loaded": {
             "type": "boolean",
-            "title": "Loaded"
+            "title": "Loaded",
+            "description": "Whether the model is currently loaded on this worker. Backwards-compatible boolean; ``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on at least one healthy worker."
           },
           "state": {
             "type": "string",
@@ -2062,6 +2928,7 @@
               "failed"
             ],
             "title": "State",
+            "description": "Lifecycle state on this server: ``available`` (catalogued but not loaded \u2014 a first request served locally can start the load and answer 503 ``MODEL_LOADING`` with ``Retry-After``, or serve once the load completes (502 if it fails); with fallback routing and remote serving enabled, ``model_loading`` among its triggers, no ``X-SIE-Remote: forbid`` header and no explicit profile selection, the load still starts but the request may be served through the remote profile instead (a failed remote attempt before stream output re-surfaces this 503; a failure after the first stream event returns HTTP 200 with an in-band error instead); a remote model may wait for the load), ``loading`` / ``unloading`` (transition in progress), ``loaded`` (resident), or ``failed`` (the last load failed; see ``last_error``). The gateway collapses these to ``loaded`` / ``available``.",
             "default": "available"
           },
           "last_error": {
@@ -2342,6 +3209,33 @@
         ],
         "title": "MultiVectorModel",
         "description": "Multi-vector (token-level) embedding."
+      },
+      "NotApplicableAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "not_applicable",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name"
+        ],
+        "title": "NotApplicableAnswer"
       },
       "OpenAICompletionChoiceModel": {
         "properties": {
@@ -2797,6 +3691,38 @@
         "title": "OpenAIUsage",
         "description": "Token usage information."
       },
+      "PredicateAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "predicate",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "probability": {
+            "type": "number",
+            "title": "Probability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "probability"
+        ],
+        "title": "PredicateAnswer"
+      },
       "ProfileInfo": {
         "properties": {
           "is_default": {
@@ -2869,6 +3795,33 @@
         "title": "PromptTokensDetailsModel",
         "description": "Breakdown of the prompt tokens in one generation request."
       },
+      "RefusalAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "refusal",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name"
+        ],
+        "title": "RefusalAnswer"
+      },
       "RelationModel": {
         "properties": {
           "head": {
@@ -2901,6 +3854,51 @@
         ],
         "title": "RelationModel",
         "description": "Extracted relation between entities."
+      },
+      "ScoreAnswer": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "score",
+            "title": "Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score"
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/ScoreProbability"
+            },
+            "type": "array",
+            "title": "Probabilities"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "type",
+          "name",
+          "score",
+          "probabilities",
+          "confidence"
+        ],
+        "title": "ScoreAnswer"
       },
       "ScoreEntryModel": {
         "properties": {
@@ -2944,6 +3942,30 @@
         ],
         "title": "ScoreInputTokensDetailsModel",
         "description": "Breakdown of score input tokens."
+      },
+      "ScoreProbability": {
+        "properties": {
+          "value": {
+            "type": "integer",
+            "title": "Value"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "probability": {
+            "type": "number",
+            "title": "Probability"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "value",
+          "label",
+          "probability"
+        ],
+        "title": "ScoreProbability"
       },
       "ScoreResponseModel": {
         "properties": {
@@ -3400,7 +4422,9 @@
                   "float32",
                   "float16",
                   "int8",
-                  "binary"
+                  "uint8",
+                  "binary",
+                  "ubinary"
                 ],
                 "type": "string"
               },
@@ -3801,7 +4825,7 @@
               }
             ],
             "default": null,
-            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null for other terminal errors",
+            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and rate_limit_exceeded only; null for other terminal errors",
             "title": "Retry After S"
           },
           "reason": {
@@ -4411,6 +5435,20 @@
             "description": "Optional prompt-cache routing hint",
             "title": "Prompt Cache Key"
           },
+          "lora_adapter": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Served name of a LoRA adapter declared by the selected profile. Omission and null both select the base model. An empty string, a non-string or a name the profile does not declare rejects with 400 invalid_request and param lora_adapter.",
+            "title": "Lora Adapter"
+          },
           "safety_identifier": {
             "anyOf": [
               {
@@ -4678,6 +5716,20 @@
             "default": null,
             "description": "Optional scoring instruction",
             "title": "Instruction"
+          },
+          "options": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Runtime options",
+            "title": "Options"
           }
         },
         "required": [

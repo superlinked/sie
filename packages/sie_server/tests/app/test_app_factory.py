@@ -18,7 +18,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sie_server import main
-from sie_server.app.app_factory import AppFactory
+from sie_server.api import openai_local
+from sie_server.app.app_factory import AppFactory, _apply_python_switchinterval
 from sie_server.app.app_state_config import AppStateConfig
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core import readiness
@@ -35,6 +36,49 @@ def client() -> TestClient:
 @asynccontextmanager
 async def _async_value(value: Any = None) -> AsyncGenerator[Any, None]:
     yield value
+
+
+class TestPythonSwitchInterval:
+    """#1136: the serving process shortens the GIL switch interval so the
+    inference thread is not starved by event-loop completion work between
+    pre-formed batches.
+    """
+
+    def test_defaults_to_the_measured_half_millisecond(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SIE_SWITCHINTERVAL_MS", raising=False)
+        calls: list[float] = []
+        monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
+
+        _apply_python_switchinterval()
+
+        assert calls == [0.0005]
+
+    def test_env_override_and_opt_out(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[float] = []
+        monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
+
+        monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", "2")
+        _apply_python_switchinterval()
+        assert calls == [0.002]
+
+        monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", "0")
+        _apply_python_switchinterval()
+        assert calls == [0.002]  # unchanged: interpreter default kept
+
+        monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", "not-a-number")
+        _apply_python_switchinterval()
+        assert calls == [0.002]  # unchanged: unparsable value ignored
+
+    def test_rejects_nonfinite_and_underflowing_values(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[float] = []
+        monkeypatch.setattr("sie_server.app.app_factory.sys.setswitchinterval", calls.append)
+
+        # 1e300 ms is finite and positive, but its microsecond conversion
+        # overflows the setter's unsigned long: rejected by the bound.
+        for raw in ("nan", "inf", "-inf", "1e-321", "1e300"):
+            monkeypatch.setenv("SIE_SWITCHINTERVAL_MS", raw)
+            _apply_python_switchinterval()
+            assert calls == [], raw  # setter never reached
 
 
 class TestAppFactory:
@@ -86,6 +130,38 @@ class TestAppLifespanState:
             assert app.state.registry is registry
             assert app.state.ipc_server is ipc_server
             assert app.state.queue_runtime is ipc_server
+
+    @pytest.mark.asyncio
+    async def test_lifespan_closes_generation_proxy_client_after_drain_before_children_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[tuple[str, bool]] = []
+        proxy: list[Any] = []
+
+        @asynccontextmanager
+        async def _stage(name: str, value: Any = None) -> AsyncGenerator[Any, None]:
+            try:
+                yield value
+            finally:
+                events.append((name, proxy[0].is_closed))
+
+        monkeypatch.delenv("SIE_DISABLE_CUDNN_SDP", raising=False)
+        monkeypatch.setattr(AppFactory, "_configure_torch_threads", MagicMock())
+        monkeypatch.setattr(AppFactory, "_configure_cuda_defaults", MagicMock())
+        monkeypatch.setattr(AppFactory, "_configure_sdpa_backends", MagicMock())
+        monkeypatch.setattr(AppFactory, "_nvml", MagicMock(return_value=_async_value()))
+        monkeypatch.setattr(AppFactory, "_model_registry", MagicMock(return_value=_stage("registry", MagicMock())))
+        monkeypatch.setattr(AppFactory, "_ipc_server", MagicMock(return_value=_async_value(MagicMock())))
+        monkeypatch.setattr(AppFactory, "_graceful_shutdown", MagicMock(return_value=_stage("drain")))
+        monkeypatch.setattr(AppFactory, "_readiness_handling", MagicMock(return_value=_async_value()))
+
+        app = AppFactory.create_app(AppStateConfig())
+
+        async with app.router.lifespan_context(app):
+            proxy.append(openai_local._proxy_client(app))
+            assert openai_local._proxy_client(app) is proxy[0]
+
+        assert events == [("drain", False), ("registry", True)]
 
 
 class TestAllRoutersAlwaysMounted:

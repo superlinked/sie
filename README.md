@@ -29,6 +29,14 @@
 
 </div>
 
+## Measured, losses included
+
+- **A worker killed under load.** Behind SIE's queue, 0 of 38,440 requests were lost while one of two workers was killed three times. A round-robin with health checks failed 26. The queue cost about 8% of capacity, and the slowest request waited 30 s. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/kill_a_worker_under_load)
+- **Two SGLang models on one L4.** At SGLang's defaults the second server runs out of memory. SIE started both on the first try in an environment built from SIE's source, with memory sized from the model files. The published v0.11.1 SGLang image refuses the embedder in this setup, because SGLang embedders are in a bundle with no published image yet. Sharing the card, they kept 66% and 64% of their throughput alone, short of the 80% bar the recipe set. SGLang with memory set by hand kept 64% and 47% and did about the same work in total. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/share_one_gpu_between_two_sglang_models)
+- **More models than fit on one GPU.** With unloading set to start at half of a 24 GB card, ten small models shared it with no unloads, and requests to a loaded model answered in a median 17 ms. With sixteen, SIE unloaded about 1,740 models an hour, a request whose model had to load waited a median 10.5 s, 0.8% of requests failed, and the pinned model's slowest 1% went from 34 ms to 2.1 s. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/serve_more_models_than_fit)
+
+Each recipe starts its own servers and prints its own numbers. These ran on SIE v0.11.1 on 16/11/2026. [All comparisons](https://github.com/superlinked/cookbook/tree/main/why_sie), including the ones SIE loses.
+
 ## About
 
 SIE is an open-source inference engine that runs the models behind every agent task through one API: search and retrieval, document-to-markdown conversion, structured output, content safety, the agent loop itself, and the translation, transcription, and vision calls around it. It replaces the patchwork of a separate model server per task with one system that serves 100+ models, loading each on demand.
@@ -61,10 +69,13 @@ One SIE cluster runs the inference behind a whole agent. Each task is a handful 
 
 The quickstart uses the smallest model in each family so the first run is fast on a laptop. Swap in any model from the table above for production quality.
 
+If you would rather not run a server, [SIE Serverless](https://superlinked.com/serverless) is the hosted SIE API.
+
 **1. Start the server**
 
 ```bash
-# macOS (Apple Silicon) or Linux, native (requires Python 3.12)
+# macOS (Apple Silicon) or Linux, native (requires Python 3.12 or 3.13)
+# For the default Linux GPU bundle, use Python 3.12. On 3.13, use sie-server resolve-deps -b default --cpu.
 pip install "sie-server[local]" && sie-server serve
 
 # Linux, NVIDIA GPU
@@ -92,6 +103,17 @@ Docker images are bundle-specific so dependency-incompatible model families stay
 `sglang-vision-extract` image for LightOnOCR-3, LightOnOCR-2, GLM-OCR, and PaddleOCR-VL, or the `transformers5` image for
 the `:transformers` profiles of LightOnOCR-3, LightOnOCR-2, and GLM-OCR, the GLiNER2.5-Decide models, and the TopK-Embed-V1 models; the
 `default` image intentionally does not advertise them.
+
+A native `pip install` leaves out the model packages that a bundle lists by direct URL, such as the spaCy English
+model and the letter-to-sound snapshot that Kokoro-82M uses. The server fetches them on first load, which needs network
+access and a writable environment. To install them up front, for example for offline use, run:
+
+```bash
+sie-server resolve-deps -m hexgrad/Kokoro-82M --cpu > sie-model-requirements.txt
+pip install -r sie-model-requirements.txt
+```
+
+Pass a comma-separated list to `-m` for several models, or `-b <bundle>` for a whole bundle.
 
 ```bash
 # in a second terminal
@@ -247,7 +269,7 @@ helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster 
   -f https://raw.githubusercontent.com/superlinked/sie/main/deploy/helm/sie-cluster/values-gke.yaml
 ```
 
-See the [deployment guide](https://superlinked.com/docs/deployment/).
+See the [deployment guide](https://superlinked.com/docs/deployment/). To run one cluster per AWS region for region-local inference, see [multi-region deployment on AWS](docs/multi-region-aws.md).
 
 ### Telemetry
 

@@ -19,20 +19,18 @@ from packaging.version import Version
 from sie_sdk.bundle_utils import match_bundle_models
 from sie_server.adapters.parakeet import adapter as parakeet_adapter
 from sie_server.adapters.parakeet.adapter import (
+    _WINDOWS,
     SUPPORTED_LANGUAGES,
     ParakeetTDTAdapter,
-    _length_chunks,
-    _pause_windows,
     _segments_from_words,
     _Transcript,
-    _waveform,
     _words_from_tokens,
 )
 from sie_server.adapters.parakeet.decoding import TdtHypothesis, greedy_tdt_decode
 from sie_server.bundle_requirements import resolve_bundle_requirements
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.core.prepared import AudioPayload, PreparedItem
-from sie_server.core.preprocessor.audio import AudioPreprocessor
+from sie_server.core.preprocessor.audio import AudioPreprocessor, float_waveform, length_chunks
 from sie_server.types.inputs import Item
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
@@ -407,9 +405,9 @@ def test_transcribe_groups_rows_by_padded_length_budget() -> None:
 
 
 def test_length_chunks_never_returns_an_empty_chunk() -> None:
-    assert _length_chunks([], 10) == []
-    assert _length_chunks([5, 5, 5], 15) == [[0, 1, 2]]
-    assert _length_chunks([5, 20, 5], 15) == [[1], [0, 2]]
+    assert length_chunks([], 10) == []
+    assert length_chunks([5, 5, 5], 15) == [[0, 1, 2]]
+    assert length_chunks([5, 20, 5], 15) == [[1], [0, 2]]
 
 
 def test_empty_rows_are_redecoded_alone_with_end_then_both_sides_padding() -> None:
@@ -664,14 +662,14 @@ def test_pause_windows_keep_audio_of_at_most_thirty_seconds_whole(length: int) -
     waveform = np.ones(length, dtype=np.float32)
     waveform[25 * SAMPLE_RATE : 26 * SAMPLE_RATE] = 0.0
 
-    assert _pause_windows(waveform, SAMPLE_RATE) == [(0, length)]
+    assert _WINDOWS.split(waveform, SAMPLE_RATE) == [(0, length)]
 
 
 def test_pause_windows_split_audio_one_sample_over_thirty_seconds() -> None:
     waveform = np.ones(PIECE + 1, dtype=np.float32)
     waveform[250 * FRAME : 251 * FRAME] = 0.0
 
-    assert _pause_windows(waveform, SAMPLE_RATE) == [(0, _cut(250)), (_cut(250), PIECE + 1)]
+    assert _WINDOWS.split(waveform, SAMPLE_RATE) == [(0, _cut(250)), (_cut(250), PIECE + 1)]
 
 
 @pytest.mark.parametrize("quiet_frame", [220, 263, 299])
@@ -682,13 +680,13 @@ def test_pause_windows_cut_at_the_quietest_frame_in_the_last_eight_seconds(quiet
     waveform = _with_frames(40, 1.0, {219: 0.0, 300: 0.0, quiet_frame: 0.0, 240: 0.05})
     waveform[quiet_frame * FRAME + 10] = 0.5
 
-    assert _pause_windows(waveform, SAMPLE_RATE) == [(0, _cut(quiet_frame)), (_cut(quiet_frame), waveform.shape[0])]
+    assert _WINDOWS.split(waveform, SAMPLE_RATE) == [(0, _cut(quiet_frame)), (_cut(quiet_frame), waveform.shape[0])]
 
 
 def test_pause_windows_take_the_first_of_equally_quiet_frames() -> None:
     waveform = _with_frames(40, 1.0, {230: 0.0, 270: 0.0})
 
-    assert _pause_windows(waveform, SAMPLE_RATE)[0] == (0, _cut(230))
+    assert _WINDOWS.split(waveform, SAMPLE_RATE)[0] == (0, _cut(230))
 
 
 @pytest.mark.parametrize("quiet_frame", [470, 549])
@@ -699,7 +697,7 @@ def test_pause_windows_search_from_each_cut(quiet_frame: int) -> None:
     # would be if the search were the last 8 s before the 60 s mark.
     waveform = _with_frames(70, 1.0, {250: 0.0, 469: 0.0, quiet_frame: 0.1, 550: 0.0})
 
-    assert _pause_windows(waveform, SAMPLE_RATE) == [
+    assert _WINDOWS.split(waveform, SAMPLE_RATE) == [
         (0, _cut(250)),
         (_cut(250), _cut(quiet_frame)),
         (_cut(quiet_frame), 70 * SAMPLE_RATE),
@@ -714,7 +712,7 @@ def test_pause_windows_cut_again_only_if_more_than_thirty_seconds_remain(extra: 
     for frame in (250, 520):
         waveform[frame * FRAME : (frame + 1) * FRAME] = 0.0
 
-    assert _pause_windows(waveform, SAMPLE_RATE) == list(pairwise([0, *cuts, waveform.shape[0]]))
+    assert _WINDOWS.split(waveform, SAMPLE_RATE) == list(pairwise([0, *cuts, waveform.shape[0]]))
 
 
 def test_pause_windows_rank_frames_by_rms_at_int16_scale() -> None:
@@ -728,9 +726,9 @@ def test_pause_windows_rank_frames_by_rms_at_int16_scale() -> None:
     sums = [int(np.sum(np.square(samples[f * FRAME : (f + 1) * FRAME].astype(np.int64)))) for f in (230, 260)]
     assert sums == [6_551_883, 6_551_882]
 
-    waveform = _waveform(_samples_payload(samples))
+    waveform = float_waveform(_samples_payload(samples))
 
-    assert _pause_windows(waveform, SAMPLE_RATE) == [(0, _cut(260)), (_cut(260), samples.shape[0])]
+    assert _WINDOWS.split(waveform, SAMPLE_RATE) == [(0, _cut(260)), (_cut(260), samples.shape[0])]
 
 
 @pytest.mark.parametrize("seconds", [30.001, 61.0, 95.55, 720.0])
@@ -740,7 +738,7 @@ def test_pause_windows_cover_the_recording_with_contiguous_pieces_of_at_most_thi
     loudness = np.repeat(rng.random(length // FRAME + 1), FRAME)[:length]
     waveform = (rng.normal(0.0, 0.1, length) * loudness).astype(np.float32)
 
-    windows = _pause_windows(waveform, SAMPLE_RATE)
+    windows = _WINDOWS.split(waveform, SAMPLE_RATE)
 
     assert len(windows) > 1
     assert windows[0][0] == 0

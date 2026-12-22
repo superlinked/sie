@@ -314,8 +314,8 @@ impl HttpBody for ObservedBody {
 /// otherwise `None`. Every generation surface
 /// intentionally collapses to `generate`: the route spelling is bounded HTTP
 /// metadata, while the operational work and service-level objective are shared.
-/// The OpenAI audio transcription and System One decision surfaces similarly
-/// collapse to their native `extract` primitive.
+/// The OpenAI audio transcription and speech and the System One decision
+/// surfaces similarly collapse to their native `extract` primitive.
 /// Non-inference
 /// paths are intentionally excluded — see module-level docs.
 ///
@@ -342,7 +342,7 @@ fn classify_endpoint(path: &str) -> Option<&'static str> {
         Some("moderations")
     } else if matches!(
         path,
-        "/v1/audio/transcriptions" | "/v1/systemone" | "/v1/decisions"
+        "/v1/audio/transcriptions" | "/v1/audio/speech" | "/v1/systemone" | "/v1/decisions"
     ) {
         Some("extract")
     } else {
@@ -903,6 +903,8 @@ mod tests {
             classify_endpoint("/v1/audio/transcriptions"),
             Some("extract")
         );
+        assert_eq!(classify_endpoint("/v1/audio/speech"), Some("extract"));
+        assert_eq!(classify_endpoint("/v1/audio/speech/extra"), None);
         assert_eq!(classify_endpoint("/v1/systemone"), Some("extract"));
         assert_eq!(classify_endpoint("/v1/systemone/extra"), None);
         assert_eq!(classify_endpoint("/v1/decisions"), Some("extract"));

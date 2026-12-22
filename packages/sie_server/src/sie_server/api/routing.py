@@ -41,6 +41,8 @@ _ERROR_CODES = frozenset(code.value for code in ErrorCode)
 _OPENAI_ERROR_CODES = {
     "server_overloaded": ErrorCode.QUEUE_FULL.value,
     "invalid_request": ErrorCode.INVALID_INPUT.value,
+    "rate_limit_exceeded": ErrorCode.RESOURCE_EXHAUSTED.value,
+    "RATE_LIMIT": ErrorCode.RESOURCE_EXHAUSTED.value,
 }
 # A remote route whose capacity is still starting gave no answer.
 _UNANSWERED_ERROR_CODES = {"PROVISIONING": ErrorCode.QUEUE_FULL.value}
@@ -212,6 +214,11 @@ async def route_request(
     return ServingRoute(key=key)
 
 
+def check_remote_header(request: Request) -> None:
+    """Refuse an ``X-SIE-Remote`` value other than ``forbid`` for a request that routes nowhere."""
+    _remote_forbidden(request)
+
+
 def _remote_forbidden(request: Request) -> bool:
     values = request.headers.getlist(REMOTE_HEADER)
     if not values:
@@ -220,7 +227,10 @@ def _remote_forbidden(request: Request) -> bool:
         return True
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail={"code": ErrorCode.INVALID_INPUT.value, "message": f"{REMOTE_HEADER} accepts only '{_FORBID}'"},
+        detail={
+            "code": ErrorCode.INVALID_INPUT.value,
+            "message": f"{REMOTE_HEADER} accepts only one value: '{_FORBID}'",
+        },
     )
 
 

@@ -17,7 +17,7 @@ export const HTTP_GATEWAY_TIMEOUT = 504;
 // (matches the Python SDK's DEFAULT_READ_TIMEOUT_S).
 export const DEFAULT_TIMEOUT = 150_000; // 150 seconds
 // Floor for long-running POSTs (jobs.submit / files.upload / batches.create) so
-// a large upload / connector preflight / batch creation does not abort while the
+// a large upload / job preflight / batch creation does not abort while the
 // server keeps working. Matches the Python SDK's 120s floor.
 export const DEFAULT_LONG_RUNNING_TIMEOUT = 120_000; // 2 minutes
 export const DEFAULT_PROVISION_TIMEOUT = 900_000; // 15 minutes (900s matches the Python SDK's DEFAULT_PROVISION_TIMEOUT_S)
@@ -30,7 +30,7 @@ export const DEFAULT_JOB_WAIT_TIMEOUT = 600_000; // 10 minutes
 export const DEFAULT_JOB_WAIT_POLL = 2_000; // 2 seconds
 
 // LoRA loading retry settings
-export const LORA_LOADING_MAX_RETRIES = 10; // Max retries for LoRA loading
+export const LORA_LOADING_MAX_RETRIES = 60; // About a minute of 1 s Retry-After hints for a LoRA load
 export const LORA_LOADING_DEFAULT_DELAY = 1_000; // 1 second default retry delay
 export const LORA_LOADING_ERROR_CODE = "LORA_LOADING"; // Error code from server
 
@@ -83,6 +83,17 @@ export const KEY_STATE_UNAVAILABLE_ERROR_CODE = "KEY_STATE_UNAVAILABLE";
 export const RETRY_AFTER_GATED_503_ERROR_CODES: ReadonlySet<string> = new Set([
   QUEUE_UNAVAILABLE_ERROR_CODE,
   OPENAI_TRANSPORT_FAILURE_ERROR_CODE,
+  KEY_STATE_UNAVAILABLE_ERROR_CODE,
+]);
+// `jobs.submit` and `batches.create` start new work on every accepted POST, so
+// they retry fewer codes than the inference calls: only those that, with a
+// `Retry-After`, refuse the request before it is accepted. `QUEUE_FULL` can
+// also report a worker's answer to work already queued, `transport_failure`
+// also stands in for codes without an OpenAI equivalent, and
+// `BILLING_CAPACITY_UNAVAILABLE` does not by itself say that no job was created,
+// so a submit throws all three.
+export const SUBMIT_RETRY_503_ERROR_CODES: ReadonlySet<string> = new Set([
+  QUEUE_UNAVAILABLE_ERROR_CODE,
   KEY_STATE_UNAVAILABLE_ERROR_CODE,
 ]);
 

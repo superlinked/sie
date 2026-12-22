@@ -101,6 +101,43 @@ _CALLS: dict[str, tuple[str, tuple[Any, ...], dict[str, Any]]] = {
         {},
     ),
     "extract_document": ("extract", ("docling", {"document": {"data": _MEDIA["pdf"], "format": "pdf"}}), {}),
+    "decisions_free_questions": (
+        "decisions",
+        ("fastino/GLiNER2.5-Decide", "I was charged twice and need a refund."),
+        {
+            "questions": [
+                {"type": "predicate", "name": "refund", "instructions": "Is the customer asking for a refund?"},
+                {
+                    "type": "choice",
+                    "instructions": "Which department should respond?",
+                    "choices": [
+                        {"value": "billing", "description": "Payments and refunds"},
+                        {"value": "technical"},
+                    ],
+                },
+                {
+                    "type": "score",
+                    "name": "urgency",
+                    "instructions": "How urgent is this?",
+                    "levels": [{"label": "Low"}, {"label": "High"}],
+                },
+            ]
+        },
+    ),
+    "decisions_fixed_question_batch": (
+        "decisions",
+        ("acme/policy-classifier",),
+        {
+            "inputs": [
+                {"input": "Buy cheap watches now!", "segment": "comment"},
+                {"input": "You are awful.", "segment": "chat"},
+            ],
+            "questions": [{"type": "predicate", "name": "spam"}, {"type": "predicate", "name": "violence"}],
+            "lora_adapter": "policy-v2",
+            "safety_identifier": "safety-9",
+            "gpu": "eval-bench/l4",
+        },
+    ),
     "generate_basic": (
         "generate",
         ("Qwen/Qwen3-4B-Instruct-2507", "Write a haiku about the sea."),
@@ -226,6 +263,9 @@ def _success(path: str, accept: str, item_count: int) -> tuple[bytes, str]:
         return b"data: [DONE]\n\n", "text/event-stream"
     if path.startswith("/v1/generate/"):
         return json.dumps({"model": "m", "text": "ok", "finish_reason": "stop"}).encode(), "application/json"
+    if path == "/v1/decisions":
+        answers = {"results": [{"answers": []}] * item_count, "answers": []}
+        return json.dumps({"model": "m", **answers}).encode(), "application/json"
     if path == "/v1/responses":
         response = {"id": "resp-1", "object": "response", "model": "m", "status": "completed", "output": []}
         return json.dumps(response).encode(), "application/json"
@@ -257,7 +297,8 @@ class _RecordingServer:
                     body = json.loads(raw)
                 path = unquote(urlsplit(self.path).path)
                 recorder.requests.append({"method": self.command, "path": path, "headers": headers, "body": body})
-                item_count = len(body["items"]) if isinstance(body.get("items"), list) else 1
+                batch = body.get("items") or body.get("inputs")
+                item_count = len(batch) if isinstance(batch, list) else 1
                 payload, content_type = _success(path, headers.get("accept", ""), item_count)
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
@@ -362,3 +403,13 @@ async def test_async_client_sends_the_fixture_request(server: _RecordingServer, 
         else:
             await getattr(client, method)(*args, **kwargs)
     _assert_matches_fixture(case, server.requests)
+
+
+def test_generate_cases_send_exactly_the_accepted_fields() -> None:
+    # generate_request.json declares the fields the gateway and the server accept.
+    # Together the generate cases send each of them, and nothing they refuse.
+    declared = json.loads((Path(__file__).parents[3] / "wire-fixtures" / "generate_request.json").read_text())
+    sent = {
+        key for case in _CASES if case["request"]["path"].startswith("/v1/generate/") for key in case["request"]["body"]
+    }
+    assert sent == set(declared["fields"])

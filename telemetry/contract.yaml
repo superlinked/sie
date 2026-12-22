@@ -82,6 +82,10 @@ cardinality_budgets:
         metrics: [sie.worker.upstream.breaker.open]
         formula: lane_per_process * upstream_per_process
         limit: 17
+      eager_forwards:
+        metrics: [sie.worker.cuda_graph.eager_forwards]
+        formula: catalog_series_pairs
+        limit: 257
     applies_to:
       service: sie-worker
       runtime: python
@@ -1759,6 +1763,16 @@ metrics:
     attributes: gateway_queue_result_chunk_rejection
     prometheus_name: sie_gateway_queue_result_chunk_rejections_total
     export: [prometheus, otlp]
+  # Single-message results on the inbox that failed to decode. No attributes,
+  # so nothing a worker sent becomes a dimension.
+  - name: sie.gateway.queue.result.decode_failures
+    owner: gateway
+    facade_event: gateway.queue_result_decode_failed
+    type: counter
+    unit: "{result}"
+    attributes: none
+    prometheus_name: sie_gateway_queue_result_decode_failures_total
+    export: [prometheus, otlp]
   - name: sie.gateway.queue.result_chunk.transfers_completed
     owner: gateway
     facade_event: gateway.queue_result_chunk_event
@@ -2008,6 +2022,14 @@ metrics:
     unit: "{operation}"
     attributes: config_store
     prometheus_name: sie_config_store_writes_total
+    export: [prometheus, otlp]
+  - name: sie.config.export.nonfinite
+    owner: config
+    facade_event: config.export_non_finite_written
+    type: counter
+    unit: "{model}"
+    attributes: none
+    prometheus_name: sie_config_export_nonfinite_total
     export: [prometheus, otlp]
   - name: sie.config.messaging.ready
     owner: config
@@ -2481,6 +2503,14 @@ metrics:
     unit: "{model}"
     attributes: worker_eviction
     prometheus_name: sie_worker_model_evictions_total
+    export: [prometheus, otlp]
+  - name: sie.worker.cuda_graph.eager_forwards
+    owner: worker_python_engine
+    facade_event: worker.eager_forwards_run
+    type: counter
+    unit: "{forward}"
+    attributes: worker_model
+    prometheus_name: sie_worker_cuda_graph_eager_forwards_total
     export: [prometheus, otlp]
 
   # Generation is currently implemented by the Python engine. It remains in

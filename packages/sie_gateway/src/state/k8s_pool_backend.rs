@@ -29,14 +29,12 @@ const CAS_JITTER_FRACTION: f64 = 0.2;
 /// Optimistic concurrency is enforced via `resourceVersion` on updates.
 ///
 /// Also manages coordination.k8s.io/v1 Lease objects per pool for crash-safe TTL.
-#[allow(dead_code)]
 pub struct K8sPoolBackend {
     client: Client,
     namespace: String,
     holder_identity: String,
 }
 
-#[allow(dead_code)]
 impl K8sPoolBackend {
     /// Returns a reference to the K8s client.
     pub fn client(&self) -> &Client {
@@ -128,29 +126,6 @@ impl K8sPoolBackend {
 
         debug!(pool = %pool.spec.name, configmap = %cm_name, "saved pool to K8s");
         Ok(())
-    }
-
-    /// Load a pool from Kubernetes.
-    pub async fn load_pool(&self, name: &str) -> Result<Option<Pool>, String> {
-        let api = self.api();
-        let cm_name = Self::configmap_name(name);
-
-        match api.get(&cm_name).await {
-            Ok(cm) => {
-                let data = cm
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get(DATA_KEY))
-                    .ok_or_else(|| format!("ConfigMap {} has no pool data", cm_name))?;
-
-                let pool: Pool = serde_json::from_str(data)
-                    .map_err(|e| format!("parse pool from ConfigMap {}: {}", cm_name, e))?;
-
-                Ok(Some(pool))
-            }
-            Err(kube::Error::Api(err)) if err.code == 404 => Ok(None),
-            Err(e) => Err(format!("get ConfigMap {}: {}", cm_name, e)),
-        }
     }
 
     /// List all pools from Kubernetes.

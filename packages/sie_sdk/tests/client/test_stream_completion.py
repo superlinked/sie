@@ -209,8 +209,12 @@ async def test_error_metadata_survives_eof_guard(mode: str, surface: str, before
 async def test_actual_read_error_is_not_reclassified_or_retried(mode: str, surface: str) -> None:
     harness = _Harness(mode, [_frame(_delta(surface))], fail=True)
     try:
-        with pytest.raises(SIEConnectionError, match="controlled read failure"):
+        with pytest.raises(
+            SIEConnectionError, match=r"Connection lost during stream \((ReadError|ServerDisconnectedError)\)"
+        ) as raised:
             await harness.collect(surface, [])
+        assert "controlled read failure" in str(raised.value.__cause__)
+        assert "controlled read failure" not in str(raised.value)
         assert harness.calls == 1
         assert harness.body.closed
     finally:

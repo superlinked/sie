@@ -20,6 +20,31 @@ executable.
   `optional_settled_charge_fields` lists the settled fields a settled response
   may omit; `credits_charged_decimal` is the charge with up to six decimals as
   a string such as `"0.140000"`, next to the integer `credits_charged`.
+- `encode_request.json` — the encode request as the server accepts it at
+  runtime: the body fields, the required ones, the `params` fields and the
+  allowed values of `output_types` and `output_dtype`.
+- `generate_request.json` — the top-level fields of a native generation
+  request that the gateway and the server accept, the ones the server
+  `openapi.json` leaves out, and fields both refuse with
+  `400 unsupported_field`. The server test
+  `packages/sie_server/tests/api/test_generate_field_contract.py`, the gateway
+  test `generate_fields_match_the_shared_fixture` in `openapi.rs` and both SDK
+  request tests read it.
+- `score_request.json` and `extract_request.json` — the score and extract
+  requests as the server accepts them at runtime: the body fields, the
+  required ones and, for extract, the `params` fields.
+  `packages/sie_server/tests/test_score_extract_request_contract.py` checks
+  the runtime, both `openapi.json` documents and the matching cases of
+  `sdk_requests.json` against them.
+- `extract_response.json` — one extract result item as the server returns it
+  on the HTTP and queue paths: its fields, the required ones, and for each kind
+  of result row (entities, relations, classifications, objects) its fields,
+  required keys and integer-array fields (`bbox`, pixel `[x, y, w, h]`), and
+  `box`, the shape every integer-array field has in both documents (exactly
+  four `int32` items).
+  `packages/sie_server/tests/test_extract_response_contract.py` checks the
+  runtime `ExtractResult` TypedDicts, both `openapi.json` documents and the
+  Python SDK's required row keys against it.
 - `model_info.json` — the field set of one `/v1/models` entry, split into
   `typed` (an SDK `ModelInfo` MUST declare it) and `excluded` (an SDK MUST NOT
   declare it, with the reason recorded per key).
@@ -35,9 +60,10 @@ executable.
   and the local refusal that answers a failed remote attempt.
 - `retry_classification.json` — how the SDKs classify a non-2xx response to a
   buffered call: `retry` or `terminal` for the idempotent operations (encode,
-  score, extract) and for generation, keyed by status, error code, and whether
-  a usable `Retry-After` is present. It also pins how a `Retry-After` value is
-  parsed (delay seconds or an HTTP date; a past date means retry now).
+  score, extract), for generation and for a job or batch submit, keyed by
+  status, error code, and whether a usable `Retry-After` is present. It also
+  pins how a `Retry-After` value is parsed (delay seconds or an HTTP date; a
+  past date means retry now).
 - `sdk_requests.json` — the HTTP request each SDK sends for the same call to
   encode, score, extract, generate, the chat route and the Responses route:
   method, path, the headers that carry meaning, and the decoded body. Each
@@ -55,6 +81,21 @@ executable.
   remote upstream's failure on a generation error, the fixed message an
   `inference_error` of each class carries in place of the worker's own text,
   and the terminal error object a worker publishes for one of them.
+- `work_item.json` — the work item the gateway publishes on the work queue
+  and a worker reads, as the JSON form of its named msgpack map: `full` with
+  every field the gateway writes, in its order, and `minimal` with the fields
+  it leaves out when unset absent.
+- `work_result.json` — the result a worker publishes for one work item and
+  the gateway reads, with its `units`, as the JSON form of its named msgpack
+  map: `full` with every field the worker sidecar writes, in its order, and
+  `minimal`, the error result the sidecar writes when an item fails before it
+  runs. Every encoder of the result and of `UnitCounts` writes a named map, so
+  a reader binds each value by its key and field order does not matter on the
+  wire. That is why the gateway may declare the tail of `UnitCounts` in another
+  order than the engine and the sidecar, and may read `gpu_second`, which
+  neither writes: a field one side lacks is left out by the writer and read as
+  absent. A positional array would bind values by index, so no encoder may
+  write one.
 - `worker_status.json` — the worker heartbeat the sidecar publishes on
   `sie.health.<worker_id>`: the exact `fields` it sends, the
   `omitted_when_empty` fields it leaves out when empty, and a fully populated
@@ -92,6 +133,12 @@ fixture set. Current consumers:
   `packages/sie_sdk/tests/client/test_sdk_requests.py` issues every
   `sdk_requests.json` case through the sync and the async client against a
   local HTTP server and compares the request that arrived.
+  `packages/sie_sdk/tests/test_work_item_fixture.py` asserts that the keys of
+  the `WorkItem` TypedDict are those of `full` in `work_item.json`, and that
+  `minimal` carries every required key.
+  `packages/sie_sdk/tests/test_work_result_fixture.py` asserts the same for
+  the `WorkResult` TypedDict and `work_result.json`, less the keys it lists as
+  not declared or not written.
 - TypeScript SDK — `packages/sie_ts_sdk/tests/sdkRequests.test.ts` (issues every
   `sdk_requests.json` case through the client with a stubbed `fetch` and
   compares the request it sent; a case the SDK has no call for fails),
@@ -113,7 +160,12 @@ fixture set. Current consumers:
   `packages/sie_gateway/src/queue/streaming.rs` (the reasons it admits and
   their messages are `upstream_failure_reasons.json`, and it reads the reason
   of its worker terminal error).
-- Server — `packages/sie_server/tests/adapters/test_remote_fallback.py` (each
+- Server — `packages/sie_server/tests/test_encode_request_contract.py` (checks
+  `encode_request.json` against the server runtime, both `openapi.json`
+  documents, the Python SDK `types.py`, the TypeScript SDK `types.ts` and the
+  encode cases of `sdk_requests.json`. A surface that disagrees today is a
+  strict expected failure that names the disagreement),
+  `packages/sie_server/tests/adapters/test_remote_fallback.py` (each
   disclosure header the single server sends on a response served locally,
   remotely or through a bridge, and on the local refusal that answers a failed
   remote attempt, has a value or pattern `serving_disclosure.json` declares),
@@ -123,7 +175,32 @@ fixture set. Current consumers:
   `packages/sie_server/tests/api/test_remote_chat.py` (the reasons and messages
   the server sends are `upstream_failure_reasons.json`), and
   `packages/sie_server/tests/processors/test_remote_chat.py` (a worker whose
-  upstream answered 402 publishes its worker terminal error).
+  upstream answered 402 publishes its worker terminal error), and
+  `packages/sie_server/tests/test_work_result_fixture.py` (the engine's
+  `UnitCounts` has the fields of `units` in `work_result.json`, in order, and
+  its IPC encoder writes them as a named map), and
+  `packages/sie_server/tests/test_extract_response_contract.py` (checks
+  `extract_response.json` against the runtime extract result TypedDicts, both
+  `openapi.json` documents and the Python SDK's required row keys).
+- Gateway — `packages/sie_gateway/src/queue/publisher/tests/work_item_fixture.rs`
+  (the work item `WorkItemRef` encodes is `full` and `minimal` of
+  `work_item.json`, key for key and in order), and
+  `packages/sie_gateway/src/queue/publisher/tests/work_result_fixture.rs` (the
+  inbox decodes both cases of `work_result.json`, reads every field of them,
+  reads the fields its `NOT_WRITTEN` list names as absent, and binds `units`
+  by key in any order).
+- Gateway compositions — `packages/sie_gateway/tests/composition_contract/work_item.rs`
+  (the encoder that `sie_gateway::composition` exports writes a batch of `full`
+  and `minimal` of `work_item.json`, key for key and in order).
+- Worker sidecar — `packages/sie_server_sidecar/src/publisher/tests/work_result_fixture.rs`
+  (the work-queue encoder and the local-ingest answer encoder write `full` and
+  `minimal` of `work_result.json` as named maps, key for key and in order, and
+  the compact error that replaces an over-limit result keeps the fields of
+  `full`).
+- Worker sidecar — `packages/sie_server_sidecar/src/work_types/tests/work_item_fixture.rs`
+  (`WorkItem` decodes both cases of `work_item.json` and reads every field of
+  them but the ones its `NOT_READ` list names with a reason; a minimal item
+  reads the missing fields as their defaults).
 - Worker sidecar — `packages/sie_server_sidecar/src/health_publisher.rs`
   (the published key set equals `fields`, minus `omitted_when_empty` when those
   are empty) and gateway — `packages/sie_gateway/src/types/worker.rs` (the

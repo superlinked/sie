@@ -3,7 +3,7 @@
 Upstream issue https://github.com/sgl-project/sglang/issues/21380 describes the
 missing cleanup: CPU weights disappear, but the GPU pool keeps the old UID.
 Repeated load/unload cycles then exhaust the pool. The CUDA 13 bundle's
-SGLang 0.5.20 already implements this cleanup and keeps its native unload path.
+SGLang 1.0.0 already implements this cleanup and keeps its native unload path.
 Both pinned engines assume split attention adapters include q_proj and v_proj.
 Complete missing projections with zero factors before their normal packing.
 
@@ -25,7 +25,7 @@ from types import ModuleType
 from typing import Any
 
 _AFFECTED_VERSIONS = frozenset({"0.5.10", "0.5.10.post1"})
-_PARTIAL_QKV_VERSIONS = _AFFECTED_VERSIONS | {"0.5.20"}
+_PARTIAL_QKV_VERSIONS = _AFFECTED_VERSIONS | {"1.0.0"}
 _ADAPTER_MODULE = "sglang.srt.lora.lora"
 _MANAGER_MODULE = "sglang.srt.lora.lora_manager"
 _POOL_MODULE = "sglang.srt.lora.mem_pool"

@@ -1672,6 +1672,37 @@ describe("SIEClient.score() - reranking", () => {
     expect(result.usage).toEqual({ inputTokens: 91, images: 2 });
   });
 
+  it.each([
+    { headers: {}, usage: { inputTokens: 42, contentInputTokens: 21 } },
+    {
+      headers: { "x-sie-units-input-tokens": "50", "x-sie-units-content-input-tokens": "25" },
+      usage: { inputTokens: 50, contentInputTokens: 25 },
+    },
+    {
+      headers: { "x-sie-units-input-tokens": "0" },
+      usage: { inputTokens: 0 },
+    },
+  ])(
+    "uses the score body for request token counts only without meter headers (%#)",
+    async ({ headers, usage }) => {
+      mockFetch.mockResolvedValueOnce(
+        createMsgpackResponse(
+          {
+            model: "m",
+            scores: [{ item_id: "doc", score: 0.9, rank: 0 }],
+            usage: { input_tokens: 42, input_tokens_details: { content_tokens: 21 } },
+          },
+          200,
+          { "x-sie-request-id": "score-42", ...headers },
+        ),
+      );
+
+      const result = await client.score("m", { text: "query" }, [{ text: "doc" }]);
+
+      expect(result.request).toEqual({ id: "score-42", usage });
+    },
+  );
+
   it("should expose the content-token breakdown of score usage", async () => {
     mockFetch.mockResolvedValueOnce(
       createMsgpackResponse({
@@ -1804,6 +1835,34 @@ describe("SIEClient.extract() - NER", () => {
     expect(result.entities[0]?.label).toBe("organization");
     expect(result.entities[1]?.text).toBe("Steve Jobs");
     expect(result.entities[1]?.label).toBe("person");
+  });
+
+  it.each([
+    [{ model: "gliner" }, "items is not a list of objects"],
+    [
+      { model: "gliner", items: [{ entities: [{ text: "Apple", label: "org" }] }] },
+      "entity score is missing",
+    ],
+  ])("rejects a malformed response with header metadata only: %j", async (body, message) => {
+    // The body's usage block names a different charge and a rate book; only
+    // header metadata may reach the error, as for other malformed bodies.
+    mockFetch.mockResolvedValueOnce(
+      createMsgpackResponse(
+        { ...body, usage: { credits_charged: 9, rate_book_version: "book-from-body", pages: 4 } },
+        200,
+        { "x-sie-request-id": "req-bad-extract", "x-sie-credits-debited": "3" },
+      ),
+    );
+
+    const error = await client
+      .extract("gliner", { text: "Apple info" }, { labels: ["org"] })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(RequestError);
+    expect((error as RequestError).message).toBe(`Malformed extract response: ${message}`);
+    expect((error as RequestError).statusCode).toBe(200);
+    expect((error as RequestError).request).toEqual({ id: "req-bad-extract", creditsDebited: 3 });
+    expect((error as Error).cause).toBeUndefined();
   });
 
   it("should extract entities from batch items", async () => {

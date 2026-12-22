@@ -1,0 +1,199 @@
+{
+  "_comment": "Shared canonical JSON vectors for bundle_config_hash. `canonical` is the exact UTF-8 text that is hashed for `items`, and `sha256` is its digest. Asserted by the Python encoder (packages/sie_sdk/tests/test_canonical_json.py) and the gateway (packages/sie_gateway/src/canonical_json.rs). Floats are shortest round-trip, in decimal for 1e-5 <= |x| < 1e16 and otherwise as 1e+16 or 1e-7.",
+  "cases": [
+    {
+      "name": "plain",
+      "items": [
+        {
+          "sie_id": "org/model",
+          "revision": "r1",
+          "profiles": [
+            {
+              "name": "default",
+              "config": {
+                "adapter_path": "sie_server.adapters.flash:Adapter",
+                "max_batch_tokens": 16384,
+                "compute_precision": "float16",
+                "adapter_options": {
+                  "loadtime": {},
+                  "runtime": {
+                    "pooling": "mean",
+                    "normalize": true,
+                    "dims": null
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "canonical": "[{\"profiles\":[{\"config\":{\"adapter_options\":{\"loadtime\":{},\"runtime\":{\"dims\":null,\"normalize\":true,\"pooling\":\"mean\"}},\"adapter_path\":\"sie_server.adapters.flash:Adapter\",\"compute_precision\":\"float16\",\"max_batch_tokens\":16384},\"name\":\"default\"}],\"revision\":\"r1\",\"sie_id\":\"org/model\"}]",
+      "sha256": "96e61c0b0987a558fc0361b5966687e059d45d60cd8ee6dbb5d8dc2d98c469ff"
+    },
+    {
+      "name": "small_floats",
+      "items": [
+        {
+          "sie_id": "org/model",
+          "revision": "r1",
+          "profiles": [
+            {
+              "name": "default",
+              "config": {
+                "adapter_path": "sie_server.adapters.flash:Adapter",
+                "max_batch_tokens": 16384,
+                "compute_precision": "float16",
+                "adapter_options": {
+                  "loadtime": {},
+                  "runtime": {
+                    "values": [
+                      0.1,
+                      100.0,
+                      -0.0,
+                      0.0001,
+                      1e-05,
+                      2.5e-05,
+                      1e-06,
+                      1e-07,
+                      1.25e-10
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "canonical": "[{\"profiles\":[{\"config\":{\"adapter_options\":{\"loadtime\":{},\"runtime\":{\"values\":[0.1,100.0,-0.0,0.0001,0.00001,0.000025,1e-6,1e-7,1.25e-10]}},\"adapter_path\":\"sie_server.adapters.flash:Adapter\",\"compute_precision\":\"float16\",\"max_batch_tokens\":16384},\"name\":\"default\"}],\"revision\":\"r1\",\"sie_id\":\"org/model\"}]",
+      "sha256": "635e89838708fb37c94f826bd5f939171bea59f45f69cd71d671baf9b155e7ca"
+    },
+    {
+      "name": "large_floats",
+      "items": [
+        {
+          "sie_id": "org/model",
+          "revision": "r1",
+          "profiles": [
+            {
+              "name": "default",
+              "config": {
+                "adapter_path": "sie_server.adapters.flash:Adapter",
+                "max_batch_tokens": 16384,
+                "compute_precision": "float16",
+                "adapter_options": {
+                  "loadtime": {},
+                  "runtime": {
+                    "values": [
+                      1000000000000000.0,
+                      9999999999999998.0,
+                      1e+16,
+                      1.5e+17,
+                      -2.5e+20,
+                      1e+21,
+                      1.7976931348623157e+308
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "canonical": "[{\"profiles\":[{\"config\":{\"adapter_options\":{\"loadtime\":{},\"runtime\":{\"values\":[1000000000000000.0,9999999999999998.0,1e+16,1.5e+17,-2.5e+20,1e+21,1.7976931348623157e+308]}},\"adapter_path\":\"sie_server.adapters.flash:Adapter\",\"compute_precision\":\"float16\",\"max_batch_tokens\":16384},\"name\":\"default\"}],\"revision\":\"r1\",\"sie_id\":\"org/model\"}]",
+      "sha256": "d8a282547369baa1888c6e75c6b55821713eaba2911666aafad30cd333e791f7"
+    },
+    {
+      "name": "non_ascii",
+      "items": [
+        {
+          "sie_id": "org/mod\u00e8le",
+          "revision": "r1",
+          "profiles": [
+            {
+              "name": "default",
+              "config": {
+                "adapter_path": "sie_server.adapters.flash:Adapter",
+                "max_batch_tokens": 16384,
+                "compute_precision": "float16",
+                "adapter_options": {
+                  "loadtime": {},
+                  "runtime": {
+                    "label": "na\u00efve \u65e5\u672c \ud83c\udf89 \u2028\u2029",
+                    "controls": "tab\tnl\n\u0001\u001f\u007f",
+                    "quote": "\"\\/"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "canonical": "[{\"profiles\":[{\"config\":{\"adapter_options\":{\"loadtime\":{},\"runtime\":{\"controls\":\"tab\\tnl\\n\\u0001\\u001f\u007f\",\"label\":\"na\u00efve \u65e5\u672c \ud83c\udf89 \u2028\u2029\",\"quote\":\"\\\"\\\\/\"}},\"adapter_path\":\"sie_server.adapters.flash:Adapter\",\"compute_precision\":\"float16\",\"max_batch_tokens\":16384},\"name\":\"default\"}],\"revision\":\"r1\",\"sie_id\":\"org/mod\u00e8le\"}]",
+      "sha256": "24dc7e2db3d8f94f72a710784475afcc72c02432a09a70b5d1c631fde17e6e6c"
+    },
+    {
+      "name": "key_order",
+      "items": [
+        {
+          "revision": null,
+          "sie_id": "b/model",
+          "profiles": [
+            {
+              "config": {
+                "max_batch_tokens": 1,
+                "adapter_path": "m:A",
+                "adapter_options": {
+                  "runtime": {
+                    "\u65e5": 1,
+                    "\u00e9": 2,
+                    "Z": 3,
+                    "a": 4,
+                    "aa": 5,
+                    "B": 6
+                  },
+                  "loadtime": {}
+                },
+                "compute_precision": null
+              },
+              "name": "default"
+            }
+          ]
+        }
+      ],
+      "canonical": "[{\"profiles\":[{\"config\":{\"adapter_options\":{\"loadtime\":{},\"runtime\":{\"B\":6,\"Z\":3,\"a\":4,\"aa\":5,\"\u00e9\":2,\"\u65e5\":1}},\"adapter_path\":\"m:A\",\"compute_precision\":null,\"max_batch_tokens\":1},\"name\":\"default\"}],\"revision\":null,\"sie_id\":\"b/model\"}]",
+      "sha256": "cc186c5d5b9c853fcc8e263b5eb08687de484bfb5437c67e8b4f827808d7aff7"
+    },
+    {
+      "name": "large_ints",
+      "items": [
+        {
+          "sie_id": "org/model",
+          "revision": "r1",
+          "profiles": [
+            {
+              "name": "default",
+              "config": {
+                "adapter_path": "sie_server.adapters.flash:Adapter",
+                "max_batch_tokens": 16384,
+                "compute_precision": "float16",
+                "adapter_options": {
+                  "loadtime": {},
+                  "runtime": {
+                    "values": [
+                      9007199254740993,
+                      9223372036854775807,
+                      -9223372036854775808,
+                      18446744073709551615
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "canonical": "[{\"profiles\":[{\"config\":{\"adapter_options\":{\"loadtime\":{},\"runtime\":{\"values\":[9007199254740993,9223372036854775807,-9223372036854775808,18446744073709551615]}},\"adapter_path\":\"sie_server.adapters.flash:Adapter\",\"compute_precision\":\"float16\",\"max_batch_tokens\":16384},\"name\":\"default\"}],\"revision\":\"r1\",\"sie_id\":\"org/model\"}]",
+      "sha256": "471edeb009f015eb20bb82dc5e1c15a57d8a9150c91694975e099f5a72939d1b"
+    }
+  ]
+}

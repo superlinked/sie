@@ -15,6 +15,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Executor, Future
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from sie_sdk import SIEClient
 from sie_sdk._msgpack import packb, unpackb
 from sie_server.adapters.remote import _http as remote_http
 from sie_server.adapters.remote import sie as remote_sie
-from sie_server.adapters.remote._batching import MAX_REQUESTS_IN_FLIGHT
+from sie_server.adapters.remote._batching import MAX_REQUESTS_IN_FLIGHT, call_each
 from sie_server.config.model import ModelConfig
 from sie_server.config.upstreams import Upstream, install_upstreams
 from sie_server.core.loader import load_adapter
@@ -443,6 +444,34 @@ def test_after_a_failure_no_further_request_is_started(
         adapter.encode([Item(text="a"), Item(text="b"), Item(text="c")], ["dense"])
 
     assert len(recorder.bodies) == 1
+
+
+class _RunsOnSubmit(Executor):
+    """An executor whose worker runs each request as it is queued, before the caller can cancel any."""
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        future: Future[Any] = Future()
+        future.set_running_or_notify_cancel()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as error:  # noqa: BLE001 - a future carries whatever its call raised
+            future.set_exception(error)
+        return future
+
+
+def test_a_request_queued_behind_a_failure_is_not_started_by_the_worker() -> None:
+    started: list[str] = []
+
+    def call(request: str) -> str:
+        started.append(request)
+        if request == "b":
+            raise InvalidInputError("refused")
+        return request
+
+    with pytest.raises(InvalidInputError, match="refused"):
+        call_each(_RunsOnSubmit(), call, ["a", "b", "c", "d"])
+
+    assert started == ["a", "b"]
 
 
 def test_options_this_server_consumes_stay_here(adapter_over: Callable[..., remote_sie.SieUpstreamAdapter]) -> None:

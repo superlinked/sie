@@ -8,6 +8,8 @@ can integrate at that boundary later.
 import os
 from dataclasses import dataclass
 
+from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
+
 _DEFAULT_BASE_URL = "http://localhost:8080"
 _DEFAULT_MODEL = "docling"
 # answer_questions model ids: dense encoder and cross-encoder reranker.
@@ -76,15 +78,39 @@ DEFAULT_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 # rendered to images. Override via SIE_MCP_MAX_IMAGE_BYTES.
 DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
-# Provisional VL-OCR default for scanned and complex pages. Pin MinerU2.5-Pro
-# here as the demo default; deployments can override it through configuration.
-DEFAULT_VLOCR_MODEL = "opendatalab/MinerU2.5-Pro-2604-1.2B"
+# VL-OCR default for scanned and complex pages. SIE Serverless keeps GLM-OCR
+# loaded, so the first scanned page does not wait for a model to start. A
+# cluster that serves another VL-OCR model sets SIE_MCP_VLOCR_MODEL.
+DEFAULT_VLOCR_MODEL = "zai-org/GLM-OCR"
 
 # GLiNER models for extract_entities / redact_pii. Env-overridable (SIE_MCP_EXTRACT_MODEL
 # / SIE_MCP_PII_MODEL) for parity with the docling/generation model knobs, so a cluster
 # that advertises different GLiNER ids can be targeted without a code change.
 DEFAULT_EXTRACT_MODEL = "urchade/gliner_multi-v2.1"
 DEFAULT_PII_MODEL = "urchade/gliner_multi_pii-v1"
+
+
+def _resolve_base_url(sie_api_key: str | None) -> str:
+    """Resolve ``SIE_BASE_URL``, defaulting to SIE Serverless only when it is absent.
+
+    An absent ``SIE_BASE_URL`` with an API key targets SIE Serverless, as the SDK does,
+    and without a key the local cluster. A set but blank value usually comes from a
+    template that passes an empty variable through (``docker run -e SIE_BASE_URL=...``,
+    a blank Helm value), so with a key it is an error rather than a reason to send
+    that key to SIE Serverless.
+    """
+    raw = os.getenv("SIE_BASE_URL")
+    if raw is not None and raw.strip():
+        return raw.strip()
+    if raw is not None and sie_api_key:
+        msg = (
+            "SIE_BASE_URL is set but blank while SIE_API_KEY is set. Set SIE_BASE_URL to the SIE "
+            "gateway URL, or remove it to use SIE Serverless."
+        )
+        raise ValueError(msg)
+    if raw is None and sie_api_key:
+        return SIE_SERVERLESS_BASE_URL
+    return _DEFAULT_BASE_URL
 
 
 def _parse_connector_secrets(raw: str) -> dict[str, str]:
@@ -222,28 +248,32 @@ class MCPConfig:
         # to it, so a single-knob setup keeps working while a multi-lane cluster can
         # route each tool to its own lane (docling on l4, generation on rtx6000, ...).
         gpu = os.getenv("SIE_MCP_GPU") or None
+        # A whitespace-only key is no key.
+        sie_api_key = (os.getenv("SIE_API_KEY") or "").strip() or None
         return cls(
-            sie_base_url=os.getenv("SIE_BASE_URL", _DEFAULT_BASE_URL),
-            sie_api_key=os.getenv("SIE_API_KEY") or None,
+            sie_base_url=_resolve_base_url(sie_api_key),
+            sie_api_key=sie_api_key,
             connector_secrets=secrets,
             # Fail closed: anonymous access is opt-in only. A missing/misnamed secret
             # env var must not silently expose the server-side cluster credential.
             allow_anonymous=_env_flag("SIE_MCP_ALLOW_ANONYMOUS", default=False),
             # Host header allow-list for DNS-rebinding protection; empty disables it
-            # (remote edge behind TLS ingress + connector-secret auth). See server.py.
+            # (remote edge behind TLS ingress + connector-secret auth), except that an
+            # anonymous edge then admits loopback only. See server.py and auth.py.
             allowed_hosts=_parse_csv(os.getenv("SIE_MCP_ALLOWED_HOSTS", "")),
             max_document_bytes=_env_int("SIE_MCP_MAX_DOCUMENT_BYTES", default=DEFAULT_MAX_DOCUMENT_BYTES),
             max_image_bytes=_env_int("SIE_MCP_MAX_IMAGE_BYTES", default=DEFAULT_MAX_IMAGE_BYTES),
-            docling_model=os.getenv("SIE_MCP_DOCLING_MODEL", _DEFAULT_MODEL),
-            generate_model=os.getenv("SIE_MCP_GENERATE_MODEL", _DEFAULT_GENERATE_MODEL),
+            # Treat an empty/whitespace override as unset so a real model id always stands.
+            docling_model=(os.getenv("SIE_MCP_DOCLING_MODEL") or "").strip() or _DEFAULT_MODEL,
+            generate_model=(os.getenv("SIE_MCP_GENERATE_MODEL") or "").strip() or _DEFAULT_GENERATE_MODEL,
             extract_model=(os.getenv("SIE_MCP_EXTRACT_MODEL") or "").strip() or DEFAULT_EXTRACT_MODEL,
             pii_model=(os.getenv("SIE_MCP_PII_MODEL") or "").strip() or DEFAULT_PII_MODEL,
             max_output_tokens=_env_int("SIE_MCP_MAX_OUTPUT_TOKENS", default=_DEFAULT_MAX_OUTPUT_TOKENS),
             # Treat an empty/whitespace override as unset so OCR routing keeps a real model id.
             vlocr_model=(os.getenv("SIE_MCP_VLOCR_MODEL") or "").strip() or DEFAULT_VLOCR_MODEL,
-            encode_model=os.getenv("SIE_MCP_ENCODE_MODEL", _DEFAULT_ENCODE_MODEL),
-            rerank_model=os.getenv("SIE_MCP_RERANK_MODEL", _DEFAULT_RERANK_MODEL),
             # Treat an empty/whitespace override as unset so a real model id always stands.
+            encode_model=(os.getenv("SIE_MCP_ENCODE_MODEL") or "").strip() or _DEFAULT_ENCODE_MODEL,
+            rerank_model=(os.getenv("SIE_MCP_RERANK_MODEL") or "").strip() or _DEFAULT_RERANK_MODEL,
             caption_model=(os.getenv("SIE_MCP_CAPTION_MODEL") or "").strip() or _DEFAULT_CAPTION_MODEL,
             embed_model=(os.getenv("SIE_MCP_EMBED_MODEL") or "").strip() or _DEFAULT_EMBED_MODEL,
             image_labels=_parse_labels(os.getenv("SIE_MCP_IMAGE_LABELS", ""), default=_DEFAULT_IMAGE_LABELS),

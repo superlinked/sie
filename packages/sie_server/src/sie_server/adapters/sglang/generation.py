@@ -33,12 +33,12 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import httpx
-import orjson
+import meteorjson
 
 from sie_server.adapters._generation_base import (
     REASONING_CONTROL_TOKENS,
@@ -189,6 +189,8 @@ def _resolve_profile_startup_timeout(declared: float | None, *, tensor_parallel_
 
 
 _JSON_NUMBER_MAX_DIGITS_ENV = "SIE_SGLANG_JSON_NUMBER_MAX_DIGITS"
+# SGLang reads its admin API key from this variable when no flag sets one.
+_ADMIN_API_KEY_ENV = "SGLANG_ADMIN_API_KEY"
 
 
 def _validate_json_number_max_digits(value: Any, grammar_backend: str | None) -> int | None:
@@ -496,6 +498,11 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
 
     # Spellings and defaults of the engine pinned by the ``sglang`` bundle.
     # Adapters routed to a bundle that pins a newer engine override them.
+    _CUDA_GRAPH_OFF_FLAGS: tuple[str, ...] = ("--disable-cuda-graph",)
+    _LORA_ROUTES_NEED_ADMIN_KEY = False
+    # Child environment defaults for the engine this adapter's bundle pins; a
+    # profile's ``extra_env`` overrides them.
+    _ENGINE_ENV: ClassVar[Mapping[str, str]] = {}
     _PREFILL_GRAPH_OFF_FLAG = "--disable-piecewise-cuda-graph"
     _MAMBA_STRATEGY_FLAG = "--mamba-scheduler-strategy"
     _PREFILL_GRAPH_OFF_AT_EVERY_WIDTH = False
@@ -926,13 +933,23 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             raise
 
     def warmup(self) -> None:
-        self._check_loaded()
-        url = f"{self._server_url}/generate"
+        # A raise here fails the load, and the registry calls unload() on a
+        # failed load only before an out-of-memory retry, so the adapter
+        # releases what load() acquired. unload() is idempotent.
         try:
-            response = httpx.post(url, json=_SAMPLING_WARMUP_BODY, timeout=self._startup_timeout_s)
-            response.raise_for_status()
-        except httpx.HTTPError as exc:
-            logger.warning("SGLang sampling warmup failed for %s: %s", self._served_model_name, exc)
+            self._check_loaded()
+            url = f"{self._server_url}/generate"
+            try:
+                response = httpx.post(url, json=_SAMPLING_WARMUP_BODY, timeout=self._startup_timeout_s)
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                # The engine may have exited during the request; an exited
+                # engine fails the load, a live one keeps it.
+                self._check_loaded()
+                logger.warning("SGLang sampling warmup failed for %s: %s", self._served_model_name, exc)
+        except BaseException:
+            self.unload()
+            raise
 
     def _start_server(self, *, port: int, device_indices: list[int], server_url: str) -> None:
         """Launch the SGLang child and block until it serves the model.
@@ -979,8 +996,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         if self._revision is not None:
             cmd.extend(["--revision", self._revision])
         if self._disable_cuda_graph:
-            cmd.append("--disable-cuda-graph")
-        # Distinct from --disable-cuda-graph, which turns off graph replay
+            cmd.extend(self._CUDA_GRAPH_OFF_FLAGS)
+        # Distinct from turning every graph off, which stops graph replay
         # entirely. This disables only the prefill capture path, so width
         # above one keeps decode graph replay and its throughput.
         if self._disable_piecewise_cuda_graph and not self._disable_cuda_graph:
@@ -1018,7 +1035,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # required as a pair. Empirically validated 2026-05-18 on L4 +
         # A100-40GB. Set unconditionally when speculative is on — the env var
         # is a no-op when sglang doesn't see speculative args.
-        extra_env: dict[str, str] = dict(self._extra_env)
+        extra_env: dict[str, str] = {**self._ENGINE_ENV, **self._extra_env}
         if self._lora.deferred:
             extra_env["SIE_SGLANG_LORA_COMPAT"] = "1"
         if self._speculative and self._speculative.get("enabled"):
@@ -1053,13 +1070,16 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         extra_env["SIE_SGLANG_CHAT_TOOLS_AS_SENT"] = "1"
         if self._json_number_max_digits is not None:
             extra_env[_JSON_NUMBER_MAX_DIGITS_ENV] = str(self._json_number_max_digits)
+        admin_key = self._lora.issue_admin_key(required=self._LORA_ROUTES_NEED_ADMIN_KEY)
+        if admin_key is not None:
+            extra_env[_ADMIN_API_KEY_ENV] = admin_key
         logger.warning(
             "Resolved SGLang generation command: %s",
             " ".join(shlex.quote(str(arg)) for arg in cmd),
         )
         logger.warning(
             "Resolved SGLang generation extra_env: %s",
-            {key: extra_env[key] for key in sorted(extra_env)},
+            {key: "<redacted>" if key == _ADMIN_API_KEY_ENV else extra_env[key] for key in sorted(extra_env)},
         )
         self._process = _server.launch_sglang_server(
             cmd,
@@ -1309,6 +1329,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             await client.post(
                 f"{server_url}/abort_request",
                 json={"rid": rid},
+                headers=self._lora.admin_headers(),
                 timeout=_ABORT_REQUEST_TIMEOUT_S,
             )
 
@@ -1630,9 +1651,10 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             "temperature": temperature,
             "top_p": top_p,
         }
-        if self._reasoning_parser in ("gemma4", "muse"):
+        if self._reasoning_parser in ("gemma4", "muse", "qwen4"):
             # Gemma 4's and Muse Glimmer's private reasoning boundaries use
-            # special channel tokens. SGLang's default detokenization drops
+            # special channel tokens, and Qwen4 marks ``<think>``/``</think>``
+            # and ``<tool_call>`` as special. SGLang's default detokenization drops
             # those tokens from the native /generate text while leaving the
             # ordinary labels and reasoning body visible, so SIE's family-aware
             # privacy filter can no longer identify the block. Preserve the
@@ -1732,7 +1754,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             elif grammar.kind == "structural_tag":
                 # Built by the worker for ``strict`` function tools and only on
                 # an XGrammar backend, which compiles SGLang's ``structural_tag``.
-                sampling_params["structural_tag"] = orjson.dumps(grammar.value).decode()
+                sampling_params["structural_tag"] = meteorjson.dumps(grammar.value).decode()
 
         thinking_budget = self._thinking_budget_spec(prompt) if require_reasoning else None
         if thinking_budget is not None:

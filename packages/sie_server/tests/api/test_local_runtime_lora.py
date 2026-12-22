@@ -19,6 +19,7 @@ from sie_server.api import generate, openai_local
 from sie_server.api.lora import LeasedStreamingResponse
 from sie_server.config.model import ModelConfig
 from sie_server.core.registry import ModelRegistry
+from sie_server.core.worker.types import LoraLoadFailedError
 from starlette.requests import ClientDisconnect
 
 
@@ -151,6 +152,20 @@ def test_cold_request_retries_then_forwards_selected_alias(local_lora, kind, str
 
 
 @pytest.mark.parametrize("kind", ["native", "chat"])
+def test_a_permanently_broken_adapter_is_a_terminal_refusal(local_lora, kind):
+    client, registry, _, calls = local_lora
+    registry.ensure_lora_loaded_async.side_effect = LoraLoadFailedError(
+        "support", model="test/model", reason="bad field"
+    )
+    url, body = request_for(kind)
+    response = client.post(url, json={**body, "lora_adapter": "support"})
+    assert response.status_code == 400, response.text
+    assert "retry-after" not in response.headers
+    assert "LoRA 'support' failed to load on model 'test/model': bad field" in response.text
+    assert not calls
+
+
+@pytest.mark.parametrize("kind", ["native", "chat"])
 @pytest.mark.parametrize("selector", ["", True, {}, "org/undeclared", "unknown", "--help"])
 def test_undeclared_or_malformed_selection_never_starts_loading(local_lora, kind, selector):
     client, registry, _, calls = local_lora
@@ -162,6 +177,42 @@ def test_undeclared_or_malformed_selection_never_starts_loading(local_lora, kind
     registry.ensure_lora_loaded_async.assert_not_called()
     registry.get.assert_not_called()
     assert not calls
+
+
+_UNDECLARED = {
+    "code": "invalid_request",
+    "message": "The selected profile does not declare this LoRA adapter",
+    "param": "lora_adapter",
+}
+
+
+@pytest.mark.parametrize(
+    ("fields", "answer"),
+    [
+        pytest.param({}, "base", id="absent"),
+        pytest.param({"lora_adapter": None}, "base", id="null"),
+        pytest.param({"lora_adapter": "support"}, "support", id="valid"),
+        pytest.param({"lora_adapter": ""}, _UNDECLARED, id="empty"),
+        pytest.param({"lora_adapter": 7}, _UNDECLARED, id="number"),
+        pytest.param({"lora_adapter": False}, _UNDECLARED, id="boolean"),
+        pytest.param({"lora_adapter": ["support"]}, _UNDECLARED, id="array"),
+        pytest.param({"lora_adapter": {"name": "support"}}, _UNDECLARED, id="object"),
+    ],
+)
+def test_native_generation_answers_each_lora_adapter_value(local_lora, fields, answer):
+    client, registry, adapter, _ = local_lora
+    registry.ensure_lora_loaded_async.return_value = (True, False)
+    adapter._lora._loaded.add("org/a")
+    url, body = request_for("native")
+
+    response = client.post(url, json={**body, **fields})
+
+    if isinstance(answer, str):
+        assert response.status_code == 200, response.text
+        assert response.json()["text"] == answer
+    else:
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"] == answer
 
 
 @pytest.mark.parametrize("kind", ["native", "chat"])
@@ -251,7 +302,7 @@ async def test_stream_lifetime_closes_on_asgi_error_or_cancellation(cancel):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_chat_closes_acquired_child_before_releasing_lease_on_early_disconnect(local_lora, monkeypatch, cancel):
+async def test_chat_closes_child_response_before_releasing_lease_on_early_disconnect(local_lora, monkeypatch, cancel):
     client, registry, adapter, _ = local_lora
     registry.ensure_lora_loaded_async.return_value = (True, False)
     adapter._lora._loaded.add("org/a")
@@ -271,14 +322,6 @@ async def test_chat_closes_acquired_child_before_releasing_lease_on_early_discon
             lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=UnstartedStream())
         )
     )
-    close_client = child.aclose
-
-    async def tracked_close():
-        assert adapter._lora._leases["org/a"] == 1
-        closed.append("client")
-        await close_client()
-
-    monkeypatch.setattr(child, "aclose", tracked_close)
     monkeypatch.setattr(openai_local, "_new_proxy_client", lambda: child)
     _, body = request_for("chat", stream=True)
     body["lora_adapter"] = "support"
@@ -303,9 +346,11 @@ async def test_chat_closes_acquired_child_before_releasing_lease_on_early_discon
         task.cancel()
     with pytest.raises(asyncio.CancelledError if cancel else ClientDisconnect):
         await task
-    assert closed == ["upstream", "client"]
-    assert child.is_closed
+    assert closed == ["upstream"]
+    # The pooled client outlives the request; only its response is released.
+    assert not child.is_closed
     assert not adapter._lora._leases.get("org/a", 0)
+    await child.aclose()
 
 
 @pytest.mark.asyncio

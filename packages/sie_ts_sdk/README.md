@@ -40,10 +40,7 @@ An omitted `apiKey` selects `SIE_API_KEY` only for a base URL with the same
 origin as `SIE_BASE_URL`, or as SIE Serverless while `SIE_BASE_URL` is unset;
 a client for any other URL, such as `http://localhost:8080`, does not pick it
 up. An explicit value always wins; `apiKey: ""` sends no credential and does
-not select SIE Serverless. The `connections` namespace reuses the client's key
-on requests to an explicitly configured `controlPlaneUrl`, so a client whose
-`controlPlaneUrl` is on another origin must pass `apiKey` explicitly rather
-than rely on `SIE_API_KEY`.
+not select SIE Serverless.
 
 > **Warning:** only pass `apiKey` in server-side code. Shipping it in a
 > browser bundle exposes the bearer key to anyone who loads the page.
@@ -133,6 +130,72 @@ Images are bytes (`Uint8Array`, `ArrayBuffer`, `Blob`) or a base64 or `data:`
 URL string. A string is never read as a file path, unlike in the Python SDK;
 read the file and pass its bytes.
 
+## Decisions
+
+`client.decisions` calls `POST /v1/decisions`. A free-question model reads each
+question's `instructions`; a model whose questions are fixed by its weights
+answers its own labels and takes many texts in one request.
+
+```typescript
+const result = await client.decisions({
+  model: "fastino/GLiNER2.5-Decide",
+  input: "I was charged twice and need a refund.",
+  questions: [
+    { type: "predicate", name: "refund", instructions: "Is the customer asking for a refund?" },
+  ],
+});
+console.log(result.answers[0]);
+
+const batch = await client.decisions({
+  model: "acme/policy-classifier",
+  inputs: [{ input: "Buy cheap watches now!" }, { input: "See you at noon." }],
+  questions: [{ type: "predicate", name: "spam" }],
+});
+for (const entry of batch.results) {
+  // An input the model could not read has an error; the others are still answered.
+  console.log(entry.error?.code ?? entry.answers?.[0]);
+}
+```
+
+`batch.version` names the weights that answered, when the model has a versioned
+scoring config. Retries follow `extract`. A reply that mixes two versions during
+a rollout throws `ServerError` with code `MODEL_VERSION_CONFLICT`; send the
+request again.
+
+### Two-stage decisions
+
+`cascadeDecisions` scores every input with a cheap fixed-question model and asks
+a second model, which reads `instructions`, only about the inputs the first is
+unsure of. Both stages are `/v1/decisions` calls; nothing is configured on the
+server.
+
+```typescript
+import { cascadeDecisions } from "@superlinked/sie-sdk";
+
+const { results, second } = await cascadeDecisions(client, {
+  inputs: [{ input: "Buy cheap watches now!" }, { input: "See you at noon." }],
+  questions: {
+    spam: { band: [0.2, 0.8], instructions: "Is the message unsolicited advertising?" },
+  },
+  firstModel: "acme/policy-classifier",
+  secondModel: "acme/rule-reader",
+});
+for (const result of results) {
+  const spam = result.get("spam");
+  console.log(spam?.stage, spam?.answer);
+}
+console.log(second.calls, second.inputTokens);
+```
+
+A first-stage probability inside `band`, both ends included, goes to the second
+model, and so does an input the first model finds too long or declines. Choose
+the band from first-stage scores of your own labelled data: it holds only for
+the weights it was measured on, which `first.versions` names. A question without
+`instructions` is never sent on. `stage` is `"none"`, with an `error`, when
+neither model could answer. The second model gets one request per uncertain
+input, up to `maxConcurrency` at once. Any other failure rejects and no partial
+result is returned.
+
 ## Generation
 
 Text-only `generate` and `streamGenerate` prompts are raw continuation input:
@@ -179,8 +242,13 @@ dimension in prompt text does not change it. Valid thresholded verdicts are
 `Yes` (unsafe) and `No` (safe); missing or invalid verdicts fail with
 `invalid_guard_verdict`. Never interpret an error or empty output as safe.
 Reasoning remains private. A budget exhausted during reasoning returns an empty
-answer whose finish reason is `"length"`; a model that stops without usable output
-fails with `empty_model_output`.
+answer whose finish reason is `"length"`, and chat usage reports the reasoning
+share of `completion_tokens` as `completion_tokens_details.reasoning_tokens`
+when the server knows it; a model that stops without usable output
+fails with `empty_model_output`. Stop sequences apply to the answer, never to
+the private reasoning: the answer ends before the first match with finish reason
+`"stop"`, and usage counts every token the model generated. With `tool_choice`
+`"none"` the model is not shown the tools.
 
 ```typescript
 // Aggregated result
@@ -270,6 +338,16 @@ credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the TypeScript and Python SDKs
 both test against it.
+
+`jobs.submit` and `batches.create` start new work each time the server
+accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or
+`503 KEY_STATE_UNAVAILABLE` that carries `Retry-After`: the gateway sends
+that before it accepts anything. Retries start within one submit
+timeout (`timeoutMs`, at least 120000 ms) of the first attempt, or within
+`provisionTimeout` when that is shorter; then the refusal is thrown as a
+`ServerError`. Any other error, including a `429`, a timeout and a lost
+connection, is thrown at once. After a timeout or a lost connection, look for
+the work with `jobs.list()` or `batches.list()` before submitting again.
 
 SIE Cloud answers `403` when it will not serve a request through SIE
 Relay, its partner capacity. The SDK throws `RelayUnavailableError`, a

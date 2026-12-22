@@ -22,7 +22,12 @@ terminal usage. Single-node and queued `/v1/chat/completions` serving also forwa
 SIE upstream's chat endpoint. OpenAI profiles require the corresponding
 `chat` or `completions` endpoint declaration. Both generation modes require
 exact final usage and bounded responses; streaming cancellation closes the
-upstream call. Queued remote-backed chat uses the upstream chat endpoint without
+upstream call. A single-node streamed chat answer sends an SSE comment line,
+`: keepalive`, whenever it has written nothing for 15 seconds after its first
+event, as the gateway's streams do, so a proxy with an idle timeout keeps a
+stream open while the upstream model works silently. The comments stop at
+`data: [DONE]` and leave events and usage unchanged, and the upstream read
+timeout still ends a stream whose upstream stops sending. Queued remote-backed chat uses the upstream chat endpoint without
 loading a local tokenizer. Single-node and queued onboarded models prefer their
 local chat template and tool parser through native SIE generation or declared
 OpenAI raw completions. Strict JSON Schema requests, strict tool schemas,
@@ -160,9 +165,25 @@ Queued generation for a model with local weights, served by an `openai`
 upstream, is counted as if it had run locally. The worker renders the model's
 chat template and counts the prompt with the model's tokenizer. It counts the
 completion from every text the upstream returned, private reasoning included,
-with the same tokenizer. The terminal chunk reports that count without cached
-tokens, and carries the upstream's own counts in `usage.upstream_usage`. The
-gateway decodes that field for consumers of its stream outcome and never
+with the same tokenizer. The terminal chunk reports that count, and carries the
+upstream's own counts in `usage.upstream_usage`. When the upstream reports
+cached prompt tokens, the usage reports them as
+`usage.prompt_tokens_details.cached_tokens`, on a stream's final usage chunk
+and on a buffered response; when it reports none, the field is absent. That
+figure is the upstream's own count in its own tokens, while `prompt_tokens`
+stays the worker's count, so a cached count above the worker's prompt count is
+clamped to it and `0 <= cached_tokens <= prompt_tokens` always holds. The
+reasoning the upstream returned is counted with the same tokenizer and reported
+as `usage.completion_tokens_details.reasoning_tokens`, clamped to the counted
+completion; the worker's count replaces any reasoning count the upstream
+reports, because the completion it belongs to is the worker's count. When the
+upstream returned no reasoning text but reported a count, the field is `0`:
+reasoning the upstream kept to itself is not in the counted completion either.
+When it did neither, the field is absent, unless the model's configuration
+enables reasoning (`enable_thinking: true`): the worker then counts the
+reasoning it separates from the answer text itself, as described below, and
+reports `0` when there is none. The
+gateway decodes `usage.upstream_usage` for consumers of its stream outcome and never
 returns it to a caller. A request whose messages the local template cannot
 render, or whose counted prompt exceeds the context length, fails before it is
 sent. For a request with images, the image part of the count is the
@@ -175,6 +196,17 @@ token fails before it is sent. When the local tokenizer does not load, or has no
 chat request, the upstream's counts are reported instead. An `sie` upstream
 serves the same model and counts with its tokenizer, so its counts are reported
 as they are. Single-node serving reports the upstream's counts.
+
+Where the upstream's counts are reported, an OpenAI-compatible upstream's
+`usage.completion_tokens_details.reasoning_tokens` is reported as it is,
+clamped to `completion_tokens`, and is absent when the upstream reports none or
+a malformed value. Where the worker separates the reasoning itself, for a model
+whose configuration declares a reasoning channel, it counts the separated
+reasoning with the tokenizer behind `completion_tokens` and adds it to any count
+already on the terminal. When that configuration disables reasoning, the field
+is reported only if some reasoning was separated or already counted. The count is reported whether or not the request set
+`include_reasoning`: it discloses no reasoning text. It is part of
+`completion_tokens`, so `completion_tokens` and `total_tokens` are unchanged.
 
 The `remote` bundle installs transformers 5, so the worker can load tokenizer
 configs in the transformers-5 format (`tokenizer_class: TokenizersBackend`),
@@ -207,6 +239,17 @@ choice per call. Set `max_choices: 1` on such an upstream (it takes 1 to 128). A
 completion request asking for more choices than `max_choices` is then refused
 with `400 unsupported_field` (param `n`) before anything is sent upstream.
 Without `max_choices`, the server sets no limit.
+
+Chat `logprobs` from an upstream's chat endpoint never include reasoning
+tokens. A non-streaming answer carries one list for every generated token,
+reasoning included, which cannot be aligned with the visible answer. So for a
+model that declares `chat_template_kwargs.enable_thinking: true`, a
+non-streaming chat request with `logprobs: true` answered by a `kind: openai`
+upstream's chat endpoint is refused with `400 unsupported_field` (param
+`logprobs`) before anything is sent upstream, with or without
+`include_reasoning`. A streamed answer carries log-probabilities per delta, so
+`stream: true` returns them for the answer's deltas and omits them for
+reasoning deltas.
 
 ## Context window of a remote profile
 
@@ -281,7 +324,8 @@ upstream kind.
 for example `RESOURCE_EXHAUSTED` from a capped or breaker-open generation
 upstream, or `QUEUE_FULL` and `MODEL_LOADING` from an encode or extraction
 upstream that cannot serve now. The OpenAI codes `server_overloaded` and
-`invalid_request` become `QUEUE_FULL` and `INVALID_INPUT`. A remote attempt
+`invalid_request` become `QUEUE_FULL` and `INVALID_INPUT`, and a rate-limited
+attempt (`rate_limit_exceeded` or `RATE_LIMIT`) is `RESOURCE_EXHAUSTED`. A remote attempt
 refused with `PROVISIONING`, because the remote capacity is still starting,
 received no answer, so it is `QUEUE_FULL`. Any other failure is
 `INFERENCE_ERROR` for a server error and `INVALID_INPUT` for a client error.
@@ -307,8 +351,9 @@ The caller's error names the class of a remote generation failure in a
 `reason` field, next to `code` and `message`: in the response's `error`
 object, or in `detail` for native generation on a single node, and in the
 error event of a stream that has already started. A cluster gateway forwards a
-worker's `reason` only on an `inference_error`, `RESOURCE_EXHAUSTED` or
-`MODEL_LOADING` error, and only when it is one of these values:
+worker's `reason` only on an `inference_error`, `RESOURCE_EXHAUSTED`,
+`rate_limit_exceeded` or `MODEL_LOADING` error, and only when it is one of
+these values:
 
 | `reason` | Cause |
 | --- | --- |
@@ -333,9 +378,10 @@ When it is not `upstream_unavailable`, `upstream_busy` or `upstream_not_ready`,
 the failure is final here too. A terminal error event of an SIE upstream with
 the code `inference_error` carries the class that event names, or
 `upstream_unavailable` when it names none. One with `RESOURCE_EXHAUSTED` or
-`MODEL_LOADING` carries `upstream_busy` or `upstream_not_ready`, and one with
-any other code, which describes the request or the model's output, carries no
-`reason`.
+`rate_limit_exceeded` carries `upstream_busy`, one with `MODEL_LOADING`
+carries `upstream_not_ready`, and one with any other code, which describes
+the request or the model's output, carries no `reason`. Before any output,
+either of the first two is a busy upstream and a retryable `503`.
 
 On a single node, the expiry of a remote profile's `first_chunk_timeout_s` or
 `overall_timeout_s` keeps its `504` and code and carries
@@ -350,7 +396,8 @@ The status and `code` do not change. A failure that a retry would not fix is
 native generation, completions, responses and a cluster, and its message is
 fixed text for the reason, for example
 `the upstream account cannot pay for the request`. A retryable failure stays
-a `503` with `Retry-After` and its message. An upstream's refusal of the
+a `503` with `Retry-After` and its message, except a reached rate or
+concurrency cap, which is a `429` as described below. An upstream's refusal of the
 caller's input stays `400` and carries no `reason`. The `reason` and message
 never contain the upstream's name, URL, model id, answer or account; the
 `WARNING` line above keeps that detail for the operator, and `X-SIE-Upstream`
@@ -362,11 +409,24 @@ worker replicas increases the aggregate permitted traffic. Background identity
 refreshes never consume the inference rate cap; they have a smaller budget of
 their own, described under
 [Admitting SIE identity fallback](#admitting-sie-identity-fallback). Under
-`remote_only`, unavailable upstreams, open breakers and reached caps return
-retryable `503` responses with `Retry-After`. In a cluster the remote worker
+`remote_only`, unavailable upstreams and open breakers return retryable `503`
+responses with `Retry-After`. A generation request (native generation,
+completions, chat, Responses or Messages) refused because the upstream's rate
+cap or concurrency cap is reached returns `429` with `Retry-After`, the
+limiter's wait: a reached limit is not an unavailable service. Its error has
+the code `rate_limit_exceeded`, the OpenAI type `rate_limit_error` on the
+OpenAI-compatible routes and the `reason` `upstream_busy`; a cluster gateway
+also sets `X-SIE-Error-Code: RATE_LIMIT`. Both SDKs retry it within their
+admission budget, honouring `Retry-After`, because the server sent the
+upstream nothing. Encode, score and extraction still answer a reached cap
+with `503` `QUEUE_FULL`. An upstream's own `429`, or a busy code it answers
+with, stays a `503`: that limit is the upstream's, often shared by every
+caller of this server, and an upstream also answers `429` when it is
+overloaded. In a cluster the remote worker
 answers such a request at once instead of redelivering it, and the gateway
 returns the worker's code and wait. Under single-node `fallback`, an upstream failure
-returns the original local refusal with its retry delay. A client error is
+returns the original local refusal with its retry delay, and a cap refusal
+still does so, with `X-SIE-Fallback-Error: RESOURCE_EXHAUSTED`. A client error is
 never retried remotely, and fallback cannot replay work after local acceptance
 or after output reaches the caller.
 

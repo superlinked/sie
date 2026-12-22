@@ -146,7 +146,8 @@ impl StreamMachine {
         if let Some(error) = chunk.get("error").filter(|error| error.is_object()) {
             let code = error.get("code").cloned().unwrap_or(Value::Null);
             let message = error.get("message").cloned().unwrap_or(Value::Null);
-            self.fail(&mut events, code, message);
+            let sie_code = error.get("sie_code").cloned();
+            self.fail_with(&mut events, code, message, sie_code);
             return events;
         }
         if let Some(choice) = chunk
@@ -239,13 +240,25 @@ impl StreamMachine {
     }
 
     fn fail(&mut self, events: &mut Vec<Event>, code: Value, message: Value) {
-        let response = self.shell.object(
-            "failed",
-            Value::Null,
-            json!({"code": code, "message": message}),
-            &self.output,
-            Value::Null,
-        );
+        self.fail_with(events, code, message, None);
+    }
+
+    /// Fail the response. A chat error's `sie_code`, the SIE code its OpenAI
+    /// code replaced, is kept on the error.
+    fn fail_with(
+        &mut self,
+        events: &mut Vec<Event>,
+        code: Value,
+        message: Value,
+        sie_code: Option<Value>,
+    ) {
+        let mut error = json!({"code": code, "message": message});
+        if let Some(sie_code) = sie_code {
+            error["sie_code"] = sie_code;
+        }
+        let response = self
+            .shell
+            .object("failed", Value::Null, error, &self.output, Value::Null);
         let event = self.event(FAILED, json!({"response": response}));
         events.push(event);
         self.done = true;

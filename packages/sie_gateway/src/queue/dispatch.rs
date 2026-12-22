@@ -7,7 +7,7 @@
 //! than the concrete NATS-backed publisher. NATS stays the default OSS
 //! implementation; lifecycle methods (inbox subscription, backpressure
 //! monitor, cleanup, drain) deliberately stay on the concrete type
-//! owned by `main.rs`.
+//! owned by `run.rs`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -60,7 +60,6 @@ impl DispatchDurability {
         }
     }
 
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub fn accepted() -> Self {
         Self::from_result(Ok(()))
     }
@@ -215,7 +214,6 @@ pub trait WorkDispatcher: Send + Sync {
 
     /// Request readiness without inference. Only transports whose worker
     /// settlement supports no-result load items may implement this operation.
-    #[allow(dead_code)] // Called by the subsequent cluster fallback routing delivery.
     async fn publish_model_load(
         &self,
         _target: PublishTarget,
@@ -331,6 +329,13 @@ pub trait WorkDispatcher: Send + Sync {
     /// first-chunk timeout.
     fn supports_first_chunk_pool_republish(&self) -> bool {
         false
+    }
+
+    /// Reserve one generation for that republish, before its current attempt is
+    /// cancelled. False when republishing it could run it twice; the driver
+    /// then keeps the current attempt until the overall deadline.
+    fn claim_first_chunk_pool_republish(&self, _request_id: &str) -> bool {
+        true
     }
 
     fn drop_pending_stream(&self, request_id: &str);
@@ -544,6 +549,10 @@ impl WorkDispatcher for WorkPublisher {
 
     fn supports_first_chunk_pool_republish(&self) -> bool {
         nats_supports_first_chunk_pool_republish()
+    }
+
+    fn claim_first_chunk_pool_republish(&self, request_id: &str) -> bool {
+        WorkPublisher::claim_first_chunk_pool_republish(self, request_id)
     }
 
     fn drop_pending_stream(&self, request_id: &str) {

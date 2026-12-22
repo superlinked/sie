@@ -12,18 +12,18 @@ import numpy as np
 import pytest
 import torch
 from sie_sdk.bundle_utils import match_bundle_models
+from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.granite_speech import adapter as granite_adapter
 from sie_server.adapters.granite_speech.adapter import (
+    _WINDOWS,
     DEFAULT_PROMPT,
     GraniteSpeechAdapter,
-    _length_chunks,
-    _pause_windows,
     log_mel_features,
     mel_filterbank,
 )
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.core.prepared import AudioPayload, PreparedItem
-from sie_server.core.preprocessor.audio import AudioPreprocessor
+from sie_server.core.preprocessor.audio import AudioPreprocessor, length_chunks
 from sie_server.types.inputs import Item
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
@@ -290,6 +290,21 @@ def test_positive_temperature_samples() -> None:
     assert model.generate_calls[0]["temperature"] == 0.4
 
 
+@pytest.mark.parametrize(("options", "held"), [({"temperature": 0.4}, True), ({}, False)])
+def test_only_sampling_holds_graph_recordings_off(options: dict[str, Any], held: bool) -> None:
+    adapter, model, _ = _loaded()
+    seen: list[bool] = []
+    generate = model._generate
+    model.language_model.generate.side_effect = lambda **kwargs: (
+        seen.append(RECORDING_LOCK.locked()) or generate(**kwargs)
+    )
+
+    adapter.extract([Item()], options=options, prepared_items=_prepared(_payload(_speech(1.0))))
+
+    assert seen == [held]
+    assert not RECORDING_LOCK.locked()
+
+
 def test_audio_embeddings_replace_the_placeholder_and_rows_are_left_padded() -> None:
     adapter, model, _ = _loaded(prompt="ab")
     short, long = _speech(1.0, seed=1), _speech(3.0, seed=2)
@@ -336,8 +351,8 @@ def test_decoding_groups_rows_by_padded_length_budget() -> None:
 
 
 def test_length_chunks_never_returns_an_empty_chunk() -> None:
-    assert _length_chunks([], 10) == []
-    assert _length_chunks([20, 5, 5], 10) == [[0], [1, 2]]
+    assert length_chunks([], 10) == []
+    assert length_chunks([20, 5, 5], 10) == [[0], [1, 2]]
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +362,7 @@ def test_length_chunks_never_returns_an_empty_chunk() -> None:
 
 @pytest.mark.parametrize("length", [1, PIECE - 1, PIECE])
 def test_pause_windows_keep_audio_of_at_most_two_minutes_whole(length: int) -> None:
-    assert _pause_windows(np.ones(length, dtype=np.float32), SAMPLE_RATE) == [(0, length)]
+    assert _WINDOWS.split(np.ones(length, dtype=np.float32), SAMPLE_RATE) == [(0, length)]
 
 
 def test_pause_windows_cut_at_the_quietest_frame_in_the_last_twenty_seconds() -> None:
@@ -357,7 +372,7 @@ def test_pause_windows_cut_at_the_quietest_frame_in_the_last_twenty_seconds() ->
     # A quieter frame before the search window is ignored.
     waveform[SAMPLE_RATE : SAMPLE_RATE + FRAME] = 0.0
 
-    windows = _pause_windows(waveform, SAMPLE_RATE)
+    windows = _WINDOWS.split(waveform, SAMPLE_RATE)
 
     assert windows == [(0, quiet + FRAME // 2), (quiet + FRAME // 2, waveform.shape[0])]
 
@@ -366,7 +381,7 @@ def test_pause_windows_cut_at_the_quietest_frame_in_the_last_twenty_seconds() ->
 def test_pause_windows_cover_the_recording_with_contiguous_pieces_of_at_most_two_minutes(seconds: float) -> None:
     waveform = np.random.default_rng(0).standard_normal(round(seconds * SAMPLE_RATE)).astype(np.float32)
 
-    windows = _pause_windows(waveform, SAMPLE_RATE)
+    windows = _WINDOWS.split(waveform, SAMPLE_RATE)
 
     assert windows[0][0] == 0
     assert windows[-1][1] == waveform.shape[0]

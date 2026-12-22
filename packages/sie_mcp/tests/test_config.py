@@ -1,6 +1,11 @@
 import pytest
 from sie_mcp.config import (
+    _DEFAULT_BASE_URL,
+    _DEFAULT_ENCODE_MODEL,
+    _DEFAULT_GENERATE_MODEL,
     _DEFAULT_IMAGE_TOP_K,
+    _DEFAULT_MODEL,
+    _DEFAULT_RERANK_MODEL,
     DEFAULT_EXTRACT_MODEL,
     DEFAULT_MAX_DOCUMENT_BYTES,
     DEFAULT_MAX_IMAGE_BYTES,
@@ -13,6 +18,25 @@ from sie_mcp.config import (
 def test_vlocr_model_defaults_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SIE_MCP_VLOCR_MODEL", raising=False)
     assert MCPConfig.from_env().vlocr_model == DEFAULT_VLOCR_MODEL
+
+
+# The defaults a first call on SIE Serverless meets. Each is a model SIE Serverless
+# keeps loaded, so changing one needs the same check, not only a green test.
+_KEPT_LOADED_DEFAULTS = {
+    "SIE_MCP_VLOCR_MODEL": ("vlocr_model", "zai-org/GLM-OCR"),
+    "SIE_MCP_ENCODE_MODEL": ("encode_model", "BAAI/bge-m3"),
+    "SIE_MCP_RERANK_MODEL": ("rerank_model", "Qwen/Qwen3-Reranker-0.6B"),
+    "SIE_MCP_GENERATE_MODEL": ("generate_model", "Qwen/Qwen3.5-4B"),
+}
+
+
+def test_defaults_are_models_kept_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_var in _KEPT_LOADED_DEFAULTS:
+        monkeypatch.delenv(env_var, raising=False)
+    cfg = MCPConfig.from_env()
+    assert {env_var: getattr(cfg, field) for env_var, (field, _) in _KEPT_LOADED_DEFAULTS.items()} == {
+        env_var: model for env_var, (_, model) in _KEPT_LOADED_DEFAULTS.items()
+    }
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
@@ -106,6 +130,71 @@ def test_blank_gliner_models_fall_back(monkeypatch: pytest.MonkeyPatch, blank: s
     cfg = MCPConfig.from_env()
     assert cfg.extract_model == DEFAULT_EXTRACT_MODEL
     assert cfg.pii_model == DEFAULT_PII_MODEL
+
+
+_BLANK_FALLBACK_FIELDS = (
+    ("SIE_BASE_URL", "sie_base_url", _DEFAULT_BASE_URL),
+    ("SIE_MCP_DOCLING_MODEL", "docling_model", _DEFAULT_MODEL),
+    ("SIE_MCP_GENERATE_MODEL", "generate_model", _DEFAULT_GENERATE_MODEL),
+    ("SIE_MCP_ENCODE_MODEL", "encode_model", _DEFAULT_ENCODE_MODEL),
+    ("SIE_MCP_RERANK_MODEL", "rerank_model", _DEFAULT_RERANK_MODEL),
+)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+@pytest.mark.parametrize(("env_var", "field", "default"), _BLANK_FALLBACK_FIELDS)
+def test_blank_model_and_base_url_fall_back(
+    monkeypatch: pytest.MonkeyPatch, blank: str, env_var: str, field: str, default: str
+) -> None:
+    # An empty value (e.g. ``SIE_MCP_ENCODE_MODEL=`` in a .env file) must not
+    # replace the default with "" and send an empty model id to the cluster.
+    monkeypatch.delenv("SIE_API_KEY", raising=False)
+    monkeypatch.setenv(env_var, blank)
+    assert getattr(MCPConfig.from_env(), field) == default
+
+
+def test_api_key_without_base_url_targets_sie_serverless(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    assert MCPConfig.from_env().sie_base_url == "https://api.superlinked.com"
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_blank_base_url_with_an_api_key_is_a_startup_error(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    # ``docker run -e SIE_BASE_URL="$SIE_BASE_URL"`` passes an empty value when the
+    # shell variable is unset. That must not send the key to SIE Serverless.
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.setenv("SIE_BASE_URL", blank)
+    with pytest.raises(ValueError, match="SIE_BASE_URL"):
+        MCPConfig.from_env()
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_whitespace_api_key_is_no_key(monkeypatch: pytest.MonkeyPatch, blank: str) -> None:
+    monkeypatch.setenv("SIE_API_KEY", blank)
+    monkeypatch.delenv("SIE_BASE_URL", raising=False)
+    cfg = MCPConfig.from_env()
+    assert cfg.sie_api_key is None
+    assert cfg.sie_base_url == "http://localhost:8080"
+
+
+def test_api_key_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "  placeholder\n")
+    assert MCPConfig.from_env().sie_api_key == "placeholder"
+
+
+def test_explicit_base_url_wins_over_the_api_key_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", "placeholder")
+    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.example.com")
+    assert MCPConfig.from_env().sie_base_url == "https://gateway.example.com"
+
+
+@pytest.mark.parametrize(("env_var", "field", "_default"), _BLANK_FALLBACK_FIELDS)
+def test_explicit_model_and_base_url_are_honored(
+    monkeypatch: pytest.MonkeyPatch, env_var: str, field: str, _default: str
+) -> None:
+    monkeypatch.setenv(env_var, "custom-value")
+    assert getattr(MCPConfig.from_env(), field) == "custom-value"
 
 
 _PER_TOOL_GPU_VARS = (

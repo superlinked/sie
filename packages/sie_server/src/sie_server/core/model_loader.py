@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -11,13 +12,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from sie_server.adapters._cuda_graphs import recordings_held_off
+from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.base import ModelAdapter
 from sie_server.adapters.lora import LoraRuntimeConfig
-from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, lora_entry_ref
+from sie_server.config.model import ModelConfig, ProfileAdaptiveBatching, is_immutable_revision, lora_entry_ref
 from sie_server.config.serving_artifacts import (
     VerifiedServingArtifact,
     verify_and_materialize_serving_artifact,
 )
+from sie_server.core import gc_heap
 from sie_server.core.inference import AttentionBackend, ComputePrecision
 from sie_server.core.load_errors import ModelLoadTimeoutError
 from sie_server.core.loader import load_adapter, serves_remotely
@@ -88,10 +92,14 @@ class LoadedLora:
 
 @dataclass
 class LoraLoadFailure:
-    """A declared LoRA whose last load failed, held back until ``retry_at`` (``time.monotonic``)."""
+    """A declared LoRA whose last load failed, held back until ``retry_at`` (``time.monotonic``).
+
+    ``permanent_reason`` is caller-safe text, set when a retry does not fix the failure.
+    """
 
     attempts: int
     retry_at: float
+    permanent_reason: str | None = None
 
 
 @dataclass
@@ -274,7 +282,13 @@ class ModelLoader:
             GatedModelError: If model is gated and authentication fails.
             RuntimeError: If model not cached and HF fallback disabled.
         """
-        from sie_sdk.cache import ensure_model_cached, get_cache_config
+        from sie_sdk.cache import (
+            HF_TOKENIZER_ASSET_PATTERNS,
+            bind_default_ref,
+            ensure_model_cached,
+            get_cache_config,
+        )
+        from sie_sdk.exceptions import GatedModelError
 
         if serves_remotely(config):
             return
@@ -333,7 +347,9 @@ class ModelLoader:
                         evicted,
                     )
 
-            cached_path = ensure_model_cached(model_id, cache_config, revision=config.hf_revision)
+            cached_path = ensure_model_cached(
+                model_id, cache_config, revision=config.hf_revision, ignore_patterns=config.hf_ignore_patterns
+            )
             if self._disk_cache is not None:
                 self._touch_disk_locked(model_id)
             logger.debug("Model %s available at %s", model_id, cached_path)
@@ -359,6 +375,48 @@ class ModelLoader:
                 revision or "default",
                 draft_path,
             )
+
+        # Libraries read tokenizer/config assets of these repositories at load
+        # time; the model's own repository is already cached in full above.
+        for dependency, revision in config.hf_tokenizer_dependencies.items():
+            if dependency == model_id:
+                continue
+            # No eviction pass runs for these few megabytes: under disk
+            # pressure it would evict the model restored above, which is the
+            # least recently used entry once every older one is gone.
+            #
+            # The loading library may still fetch these assets itself, so a
+            # dependency no cache tier holds does not decide the load here.
+            try:
+                dependency_path = ensure_model_cached(
+                    dependency,
+                    cache_config,
+                    revision=revision,
+                    allow_patterns=HF_TOKENIZER_ASSET_PATTERNS,
+                )
+            except GatedModelError:
+                raise
+            except Exception as error:  # noqa: BLE001 -- any other cache-tier failure leaves the load to the library
+                logger.warning(
+                    "Tokenizer dependency %s@%s of model '%s' was not restored: %s",
+                    dependency,
+                    revision,
+                    config.sie_id,
+                    error,
+                )
+                continue
+            if is_immutable_revision(revision):
+                bind_default_ref(dependency, revision, cache_config)
+            if self._disk_cache is not None:
+                self._touch_disk_locked(dependency)
+            logger.debug("Tokenizer dependency %s@%s available at %s", dependency, revision, dependency_path)
+
+        # ``adapter.load()`` attaches these under the post-download timeout, which must not cover their download.
+        loadtime = config.resolve_profile("default").loadtime
+        revisions = config.lora_revisions()
+        for served_name in loadtime.get("preload_loras") or ():
+            source, _ = lora_entry_ref(loadtime["lora_paths"][served_name])
+            resolve_lora_source(source, revisions.get(source))
 
     def _ensure_disk_space_locked(self, model_id: str) -> list[str]:
         assert self._disk_cache is not None
@@ -719,6 +777,7 @@ class ModelLoader:
             max_queue_size=self._max_queue_size or WorkerConfig().max_queue_size,
             instrumentation=self._instrumentation,
             adaptive_batching=adaptive_params,
+            adaptive_batching_profile=resolved.adaptive_batching,
             bounded_batch_progress=resolved.bounded_batch_progress,
             oom_recovery=self._oom_recovery,
         )
@@ -943,11 +1002,18 @@ def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> Non
     time separately. They are emitted unconditionally — adapters whose ``warmup()``
     is a no-op still produce both warmup markers so the parser can attribute
     consistently across adapters (the resulting ``warmup_s`` is just ~0).
+
+    No model records CUDA graphs while ``adapter.load()`` runs, because a load
+    may draw random numbers on the GPU to initialize weights. An adapter
+    records its own graphs in ``warmup()`` or later. An engine that loads in
+    its own process holds nothing off.
     """
+    in_own_process = getattr(adapter, "manages_own_load_timeout", False) is True
     logger.info("Model deserialize start: '%s' on %s", name, device)
     started = time.monotonic()
     try:
-        adapter.load(device)
+        with contextlib.nullcontext() if in_own_process else recordings_held_off():
+            adapter.load(device)
     except RuntimeError as exc:
         _raise_if_adapter_startup_timeout(name, started, exc)
         raise
@@ -955,6 +1021,7 @@ def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> Non
     logger.info("Model warmup start: '%s' on %s", name, device)
     adapter.warmup()
     logger.info("Model warmup end: '%s' on %s", name, device)
+    gc_heap.freeze()
 
 
 def _raise_if_adapter_startup_timeout(name: str, started: float, exc: RuntimeError) -> None:

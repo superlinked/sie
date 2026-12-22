@@ -1,6 +1,6 @@
 [package]
 name = "sie-gateway"
-version = "0.11.3"
+version = "0.13.0"
 edition = "2021"
 publish = false
 
@@ -139,11 +139,9 @@ cloud-storage = [
 # benchmark. It installs a synchronous in-memory reader, so the timed path
 # exercises the real facade without exporter network or background work.
 telemetry-benchmarks = ["opentelemetry_sdk/experimental_metrics_custom_reader"]
-# Compile-in the raw-routing-key field on `RoutingKeyResolved` and the
-# `SIE_ROUTING_LOG_RAW` env-var read paths. Without this feature, raw
-# routing keys CANNOT appear in logs regardless of the env var — the
-# fields and code paths simply don't exist in the binary. Off by default
-# so production release builds are privacy-safe at compile time.
+# Compile-in the `SIE_ROUTING_LOG_RAW` env-var read path, the opt-in for raw
+# routing keys in logs. No code path logs a raw key today. Off by default so
+# production release builds are privacy-safe at compile time.
 raw-routing-logs = []
 
 [dev-dependencies]

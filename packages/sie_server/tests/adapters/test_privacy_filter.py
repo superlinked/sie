@@ -6,6 +6,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from sie_sdk._msgpack import packb, unpackb
+from sie_sdk.client._shared import parse_extract_results
 from sie_server.adapters.privacy_filter import adapter as privacy_module
 from sie_server.adapters.privacy_filter.adapter import PRIVACY_LABELS, PrivacyFilterAdapter, _StrictDecoder
 from sie_server.api.extract import _build_response
@@ -251,6 +253,11 @@ def test_original_unicode_spans_and_unscored_wire_contract(native_modules):
     )
     assert [entity["score"] for entity in wire["items"][0]["entities"]] == [1.0, 1.0]
     assert wire["items"][0]["data"]["confidence_scores_available"] is False
+    queue_item = unpackb(
+        packb({**ExtractHandler.format_output(output)[0], "id": "unicode"}, use_bin_type=True), numeric_arrays=True
+    )
+    [parsed] = parse_extract_results([queue_item])
+    assert [entity["score"] for entity in parsed["entities"]] == [1.0, 1.0]
 
 
 def test_subset_filters_after_same_native_prediction(native_modules):

@@ -5,7 +5,9 @@ repeats the method behind the benchmark numbers published on the SIE website,
 six quality records and six fixed-rate performance records. And it measures a
 model you are adding the same way, against an official number it looks up in
 the public results repository or one you supply, before you open a pull
-request: see [Test a new model](#test-a-new-model). It also times one request
+request: see [Test a new model](#test-a-new-model). It scores a model on your
+own queries and documents, read from a local folder, and compares several
+models on them in one table: see [Your own data](#your-own-data). It also times one request
 at a time against your own server, beside a per-request time the website
 shows: see [Check a time on the website](#check-a-time-on-the-website).
 
@@ -605,6 +607,189 @@ number for such a pair, so the verdict is `MEASUREMENT` unless you pass
 `--baseline`. `score.py` recomputes the metrics from the predictions file as for
 any other key.
 
+## Your own data
+
+`run.py quality` also takes a local folder as the task key, in the BEIR layout
+that the MTEB retrieval datasets use:
+
+```text
+my-data/
+  corpus.jsonl       one document per line: {"_id": "d1", "title": "...", "text": "..."}
+  queries.jsonl      one query per line: {"_id": "q1", "text": "..."}
+  qrels/test.tsv     query-id, corpus-id and an integer score per line, tab-separated
+```
+
+`title` is optional. The first line of `test.tsv` may be the header, starting
+with `query-id`. A score above 0 marks the document relevant to the
+query, and a higher score more relevant. Queries with no line in `test.tsv` are
+dropped, as for every task.
+
+```sh
+uv run python run.py quality \
+  --model your-org/your-model \
+  --task ./my-data \
+  --output dense \
+  --items-per-request 32
+```
+
+The method is the one in [What is fixed by the method](#what-is-fixed-by-the-method),
+and `main_score` is `ndcg_at_10`. A key that names a task in the table above
+reads that task, so write `./mteb/SciFact` for a folder of that name. The
+folder takes `limit` and the two-stage parameters like any encode task.
+`run.py performance` does not read a folder.
+
+The result records the folder as `task_key` and `dataset.name`, and the SHA-256
+over its three files as `dataset.revision`. `score.py` reads the folder again,
+from the directory you run it in, and stops when the files no longer hash to
+that revision. The results repository has no number for your data, so the
+lookup is skipped and the verdict is `MEASUREMENT` unless you pass
+`--baseline`.
+
+The documents and queries leave your machine only as the text of the encode
+requests. The example uploads no file and creates no dataset or job on the
+endpoint.
+
+### Compare models on your data
+
+`run.py compare` runs several models on one task and prints one table:
+
+```sh
+uv run python run.py compare --task ./my-data --model your-org/your-model
+```
+
+```text
+model                ndcg_at_10  p50 ms  credits
+<fast pick>             <score>    <ms>  <count>
+<best pick>             <score>    <ms>  <count>
+your-org/your-model     <score>    <ms>  <count>
+```
+
+It needs `SIE_API_KEY` for the default endpoint, as a quality run does, and
+every model in the table spends credits.
+
+The models are the recommended shortlist followed by each `--model`, a model
+named twice running once. The shortlist comes from
+[model recommendations](https://superlinked.com/docs/cloud/recommend), the
+`fast` and `best` picks for the `search` task. A pick joins only when the
+endpoint's model description says `loaded` at the start and lists the
+`--output` (default `dense`), so the default comparison waits for no cold
+start unless a model unloads during the run. Each pick
+left out gets a `recommend:` line with the reason. Name it with `--model` to
+include it: its readiness request then waits up to 300 s for it to load. An
+endpoint that does not answer the recommendation, such as your own server,
+prints `recommend: none` and compares the models you name.
+
+`--task` is a folder as above or an encode task key. A score task and a
+two-stage key are refused. Documents go in requests of `--items-per-request`
+(default 32), and queries one per request. The columns:
+
+- the task's main score, scored as in a `run.py quality` run.
+- `p50 ms`, the nearest-rank median of the query requests, timed around the
+  SDK call on your machine, so it includes the network path to the endpoint.
+- `credits`, the sum of `credits_debited` that the SDK reads from each
+  response of the model's run, the readiness request included. A `-` means no
+  response reported a charge, as on your own server.
+
+Each model writes its result and predictions under `results/` as a quality run
+does. The result's `run.command` repeats its quality numbers with
+`run.py quality`, which batches the queries like the documents. A model whose
+run fails keeps its row with `-` and its reasons on stderr. The command exits
+1 when no model wrote predictions.
+
+### Classify your texts
+
+`run.py compare` also takes a folder of labelled texts: a folder with
+`test.jsonl` and no `corpus.jsonl`, one text per line:
+
+```text
+my-labels/
+  test.jsonl         {"text": "Where is my parcel", "label": "shipping"}
+```
+
+```sh
+uv run python run.py compare --task ./my-labels --model your-org/your-classifier
+```
+
+The labels are the distinct `label` values of the file, at least two. The
+shortlist is the recommendation for the `classify` task, with the same rule
+for `loaded` and no output check. Each text goes in its own `extract` request
+with every label of the sample, and the top-scored label returned is the
+prediction. A text with no label returned counts as wrong. A zero-shot model
+reads the labels from the request. A fine-tuned classifier answers with its
+own classes, so name it when its class names are the labels of the file: it
+then sits in the same table as the zero-shot picks.
+
+The table shows `accuracy`. `p50 ms` is over every request but the first,
+which waits up to 300 s for the model to load, and `credits` counts every
+request. `--output` and `--items-per-request` do not apply, and the folder
+takes no task parameters. `run.py quality` does not read such a folder.
+
+Each model writes `results/<model>-<task>-<utc>.json` with `kind`
+`own-data-classification`: the folder and the SHA-256 of `test.jsonl`, the
+labels, the prediction for every text, `accuracy` and `f1_macro` (the mean F1
+over the labels), the p50 and the credits. `score.py` recomputes both metrics
+from those predictions, with no key and no network.
+
+### Find entities in your texts
+
+A folder with `entities.jsonl` and neither `corpus.jsonl` nor `test.jsonl`
+holds texts with their entities, as character offsets into the text:
+
+```text
+my-entities/
+  entities.jsonl     {"text": "Paris is in France.", "entities": [{"start": 0, "end": 5, "label": "location"}]}
+```
+
+```sh
+uv run python run.py compare --task ./my-entities
+```
+
+Every entity needs `start` below `end`, both inside the text, and a label. A
+text may list no entity, and the file at least one. The labels are the
+distinct entity labels of the file. The shortlist is the recommendation for
+the `named-entities` task, and each text goes in its own `extract` request with
+every label, at the model's own threshold. A returned entity counts when its
+start, end and label all equal those of an entity of the text. An entity with
+no offsets never counts.
+
+The table shows `f1`, the micro F1 over all the entities of the sample. The
+result has `kind` `own-data-extraction`, the expected and returned spans of
+every text, `precision`, `recall` and `f1`, and `score.py` recomputes them.
+Latency, credits and the other rules are those of
+[Classify your texts](#classify-your-texts).
+
+### Read your images
+
+A folder with `ocr.jsonl` and none of the files above holds images with the
+text a reader should find on them. Each line names a PNG or JPEG file in the
+folder:
+
+```text
+my-images/
+  ocr.jsonl          {"image": "receipt-01.png", "text": "TOTAL 12.50 EUR"}
+  receipt-01.png
+```
+
+```sh
+uv run python run.py compare --task ./my-images
+```
+
+The folder's SHA-256 covers `ocr.jsonl` and every image it names. An image
+outside the folder, a missing one or one whose bytes are not of the type its
+name says is refused before any request. The shortlist is the recommendation
+for the `ocr` task, and each image goes in its own `extract` request with no
+labels. The text read is the `data.text` of a document parser or the text of
+the returned entities, one per line.
+
+The table shows `word_recall`: of the words of the reference texts, the share
+the outputs hold exactly, each word counted once, the rule of
+[`ocr-receipts-handwriting`](../../ocr-receipts-handwriting/). Markdown and
+HTML around the words do not count against them, and case does. The result
+has `kind` `own-data-ocr`, the reference and the text read for every image,
+`word_recall` and `word_precision` (the share of the words read that are in
+the reference), and `score.py` recomputes them. Latency, credits and the other
+rules are those of [Classify your texts](#classify-your-texts).
+
 ## Check a number on the website
 
 A row on a model page maps to the flags below. Start every command with
@@ -855,7 +1040,8 @@ uv run --frozen ruff check .
 uv run --frozen ruff format --check .
 ```
 
-The tests use a fake client, in-memory datasets and the committed
+The tests use a fake client, in-memory datasets, the folders `tests/beir-tiny/`,
+`tests/classify-tiny/`, `tests/entities-tiny/` and `tests/ocr-tiny/`, and the committed
 `validation/` files; they need no key and no network.
 
 ## Not in this example
@@ -865,9 +1051,10 @@ The tests use a fake client, in-memory datasets and the committed
 - no `mteb` dependency, no nAUC or cv_recall metrics, and no match of the
   scorer's implementation digest;
 - no multi-process client, load ladder, Poisson arrivals or clock calibration;
-- no cost, price or accounting fields;
+- no cost, price or accounting fields beyond the credits `run.py compare`
+  reads from each response;
 - no recorded-evidence download beyond what `run.py latency` reads: the
-  quality and performance inputs are the six reference files and the pinned
-  public datasets, and `run.py latency` reads the per-request time studies'
+  quality and performance inputs are the six reference files, the pinned
+  public datasets and a local folder you name, and `run.py latency` reads the per-request time studies'
   inputs and published results at pinned revisions;
 - no PyPI distribution, and the flags are not a compatibility surface.

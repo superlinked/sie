@@ -3,9 +3,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::handlers::model_suggestions::shown_model;
+use crate::handlers::proxy::{
+    alias_lora_is_declared, parse_model_spec, served_alias_lora, split_alias_target,
+    ResolvedModelSpec,
+};
 use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
 use crate::types::model::{ModelEntry, ModelInfoExtras};
@@ -200,7 +205,7 @@ pub async fn get_model(
             Json(json!({
                 "detail": {
                     "code": "MODEL_NOT_FOUND",
-                    "message": format!("Model '{}' not found", model),
+                    "message": format!("Model '{}' not found", shown_model(&model)),
                 }
             })),
         )
@@ -220,7 +225,7 @@ pub async fn get_model(
             Json(json!({
                 "detail": {
                     "code": "MODEL_NOT_FOUND",
-                    "message": format!("Model '{}' not found", model),
+                    "message": format!("Model '{}' not found", shown_model(&model)),
                 }
             })),
         )
@@ -263,7 +268,7 @@ pub async fn get_model(
 ///
 /// Built per request rather than per model — the map is small and the listing
 /// walks hundreds of entries. Only [`Config::published_model_aliases`] members
-/// appear, so the compiled-in `code`/`sql`/`guard` routing defaults stay
+/// and control-plane aliases appear, so the compiled-in `code`/`sql`/`guard` routing defaults stay
 /// private (#2843); publishing them would name a model absent from the managed
 /// catalog and freeze an internal default into public contract.
 ///
@@ -271,30 +276,57 @@ pub async fn get_model(
 /// that already survived the `#1841` org filter, so an alias pointing at a
 /// model this caller cannot see is never emitted — there is no listing in
 /// which to emit it. That ordering is the whole guard; keep it.
-fn published_aliases_by_target(state: &AppState) -> HashMap<String, Vec<String>> {
-    let mut by_target: HashMap<String, Vec<String>> = HashMap::new();
-    for (alias, target) in &state.config.model_aliases {
-        if !state.config.published_model_aliases.contains(alias) {
+fn published_aliases_by_target(state: &AppState) -> PublishedAliases {
+    let mut by_target = PublishedAliases::new();
+    for (alias, target) in state.model_aliases().iter() {
+        if !state.publishes_model_alias(alias) {
             continue;
         }
-        by_target
-            .entry(target.clone())
-            .or_default()
-            .push(alias.clone());
-    }
-    for aliases in by_target.values_mut() {
-        aliases.sort();
+        // Keyed by the model the target resolves to, as a request through
+        // the alias would, so a `bundle:/model` or `model:profile` target
+        // lands on the listed model.
+        let (spec, lora) = split_alias_target(target);
+        let (bundle, model) = parse_model_spec(spec);
+        let resolved = ResolvedModelSpec {
+            bundle,
+            model: state
+                .model_registry
+                .resolve_canonical_model_name(&model)
+                .unwrap_or(model),
+            lora: lora.map(str::to_string),
+        };
+        // A request through an alias whose LoRA the model lacks is not found.
+        if alias_lora_is_declared(state, &resolved) {
+            let lora = served_alias_lora(state, &resolved);
+            by_target
+                .entry(resolved.model)
+                .or_default()
+                .insert(alias.clone(), lora);
+        }
     }
     by_target
 }
 
-fn attach_model_aliases(body: &mut Value, by_target: &HashMap<String, Vec<String>>, model: &str) {
+/// Canonical target -> its published aliases, in order, each with the LoRA it pins.
+type PublishedAliases = HashMap<String, BTreeMap<String, Option<String>>>;
+
+fn attach_model_aliases(body: &mut Value, by_target: &PublishedAliases, model: &str) {
     // Always emit the key, even when empty: a consumer distinguishing "no
     // aliases" from "this gateway predates the field" needs the difference to
     // be in the payload, not in its absence.
     let aliases = by_target.get(model).cloned().unwrap_or_default();
     if let Some(map) = body.as_object_mut() {
-        map.insert("aliases".to_string(), json!(aliases));
+        map.insert(
+            "aliases".to_string(),
+            json!(aliases.keys().collect::<Vec<_>>()),
+        );
+        let loras: BTreeMap<_, _> = aliases
+            .iter()
+            .filter_map(|(alias, lora)| Some((alias, lora.as_ref()?)))
+            .collect();
+        if !loras.is_empty() {
+            map.insert("alias_loras".to_string(), json!(loras));
+        }
     }
 }
 
@@ -678,25 +710,27 @@ mod route_tests {
         seed_model(&state, "test/model");
 
         use crate::handlers::proxy::resolve_model_and_bundle;
+        let resolve = |spec: &str| {
+            resolve_model_and_bundle(&state, spec, &axum::http::Extensions::new())
+                .ok()
+                .map(|(resolved, bundle)| (resolved.model, bundle))
+        };
         // sql -> BF16 bundle; code -> FP8 bundle (same base model, different precision).
         assert_eq!(
-            resolve_model_and_bundle(&state, "sql", &axum::http::Extensions::new()).unwrap(),
+            resolve("sql").unwrap(),
             ("test/model".to_string(), "bf16-pytorch".to_string()),
         );
         assert_eq!(
-            resolve_model_and_bundle(&state, "code", &axum::http::Extensions::new()).unwrap(),
+            resolve("code").unwrap(),
             ("test/model".to_string(), "fp8-pytorch".to_string()),
         );
         // An explicit caller bundle overrides the alias's bundle.
         assert_eq!(
-            resolve_model_and_bundle(&state, "fp8-pytorch:/sql", &axum::http::Extensions::new())
-                .unwrap(),
+            resolve("fp8-pytorch:/sql").unwrap(),
             ("test/model".to_string(), "fp8-pytorch".to_string()),
         );
         // Alias -> a bundle the model isn't registered under: hard 409, no fallback.
-        assert!(
-            resolve_model_and_bundle(&state, "broken", &axum::http::Extensions::new()).is_err()
-        );
+        assert!(resolve("broken").is_none());
     }
 
     /// Seed a multi-profile model whose profiles declare disjoint LoRA
@@ -855,6 +889,35 @@ mod route_tests {
         let body = body_json(response).await;
         let models = body["models"].as_array().unwrap();
         assert_eq!(models[0]["aliases"], serde_json::json!(["rerank-fast"]));
+    }
+
+    #[tokio::test]
+    async fn test_list_models_lists_bundle_and_profile_targets_on_their_model() {
+        // A request through `bf16-sql` or `fast-bge` reaches `BAAI/bge-m3`, so
+        // the listing names both aliases on that model.
+        let mut aliases = HashMap::new();
+        aliases.insert("bf16-sql".to_string(), "default:/BAAI/bge-m3".to_string());
+        aliases.insert("fast-bge".to_string(), "baai/BGE-M3".to_string());
+        let (app, state, _bundles_dir, _models_dir) =
+            build_router_with_aliases(aliases, vec!["bf16-sql", "fast-bge"]).await;
+        seed_model(&state, "BAAI/bge-m3");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let body = body_json(response).await;
+        let models = body["models"].as_array().unwrap();
+        assert_eq!(
+            models[0]["aliases"],
+            serde_json::json!(["bf16-sql", "fast-bge"])
+        );
     }
 
     #[tokio::test]

@@ -8,7 +8,8 @@ short document's score.
 from __future__ import annotations
 
 import torch
-from sie_server.adapters._multivector import maxsim_scores, maxsim_scores_batched
+from sie_server.adapters._multivector import maxsim_scores, maxsim_scores_batched, muvera_on_device
+from sie_server.core.postprocessor import MuveraPostprocessor
 
 
 def _naive(query: torch.Tensor, docs: list[torch.Tensor]) -> list[float]:
@@ -75,3 +76,14 @@ def test_mixed_empty_and_nonempty_doc() -> None:
     assert pair[0] == float("-inf")
     assert batched[0] == float("-inf")
     assert abs(pair[1] - batched[1]) < 1e-4
+
+
+def test_muvera_on_device_needs_float64_and_the_option() -> None:
+    muvera = MuveraPostprocessor(16)
+    assert muvera_on_device(muvera, "cpu", {"muvera": {}}) is muvera
+    assert muvera_on_device(muvera, "cuda:0", {"muvera": {}}) is muvera
+    assert muvera_on_device(muvera, "mps", {"muvera": {}}) is None
+    assert muvera_on_device(muvera, "cpu", {"muvera": None}) is None
+    assert muvera_on_device(muvera, "cpu", None) is None
+    assert muvera_on_device(None, "cpu", {"muvera": {}}) is None
+    assert muvera_on_device(muvera, None, {"muvera": {}}) is None

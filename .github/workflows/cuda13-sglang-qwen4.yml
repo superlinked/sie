@@ -1,0 +1,44 @@
+name: CUDA 13 SGLang Qwen4 image compatibility
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cuda13-sglang-qwen4.yml
+      - .github/workflows/cuda13-bundle-image.yml
+      - tools/ci/bundle_lock.py
+      - tools/ci/cuda13_image_smoke.py
+      - tools/ci/engine_launch_contract.py
+      - tools/ci/engine_launch_probe.py
+      - conformance/engine-flags/**
+      - Cargo.toml
+      - Cargo.lock
+      - uv.lock
+      - packages/sie_audio_prep/**
+      - packages/sie_gateway/**
+      - packages/sie_server_sidecar/**
+      - packages/sie_telemetry/**
+      - packages/sie_sdk/pyproject.toml
+      - packages/sie_sdk/src/**
+      - packages/sie_server/Dockerfile.cuda13
+      - packages/sie_server/src/**
+      - packages/sie_server/bundle-locks/**
+      - packages/sie_server/bundles/**
+      - packages/sie_server/models/**
+      - packages/sie_server/bundles/sglang-qwen4.yaml
+      - packages/sie_server/models/Qwen__Qwen4-*.yaml
+      - packages/sie_server/src/sie_server/adapters/sglang/**
+      - packages/sie_server/pyproject.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cuda13-sglang-qwen4-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compatibility:
+    uses: ./.github/workflows/cuda13-bundle-image.yml
+    with:
+      bundle: sglang-qwen4
+      image-tag: sie-cuda13-sglang-qwen4:pr

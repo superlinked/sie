@@ -119,9 +119,10 @@ Each `--flag` above has a matching `SIE_*` environment variable (see next sectio
 | `SIE_GATEWAY_CONFIGURED_GPUS` | | CSV of canonical machine profiles used for validation and default pool display |
 | `SIE_GATEWAY_CONFIGURED_PHYSICAL_LANES` | `[]` | JSON array of exact queue/KEDA lanes, for example `[{"pool":"default","machineProfile":"cpu","bundle":"default"}]`. Queue routing fails closed when its resolved tuple is absent. Helm and the managed Modal gateway derive this catalog from their deployment manifests; standalone queue deployments must set it explicitly |
 | `SIE_GATEWAY_GPU_ALIASES` | | JSON map of request aliases to canonical machine profiles |
+| `SIE_GATEWAY_MODEL_ALIASES` | | JSON map of model aliases to model specs (`Org/Model`, `Org/Model:profile` or `bundle:/Org/Model`, each optionally followed by `?lora=<name>`), read at startup and added to the built-in aliases. Aliases written to `sie-config` (`PUT /v1/configs/aliases/{alias}`) replace a same-named entry and apply without a restart; see [Publish a model version and roll it back](../../docs/model-version-rollout.md) |
 | `SIE_BUNDLES_DIR` | `bundles` | Optional bundle filesystem seed. Unset in default Helm deploys: the gateway pulls bundles from `sie-config` via `GET /v1/configs/bundles{,/{id}}` at startup and the registry's filesystem reload is a no-op. Only set by the `gateway.embeddedConfigs` / `gateway.configMap` overlays which mount a ConfigMap at `/configs/bundles`. |
 | `SIE_MODELS_DIR` | `models` | Optional model filesystem seed. Same semantics as `SIE_BUNDLES_DIR`: unset in default deploys, runtime model writes always go to `sie-config` and the gateway replays them via `GET /v1/configs/export`. |
-| `SIE_PAYLOAD_STORE_URL` | unset | Shared payload offload store path. When unset, large-payload offload is disabled. Queue deployments should use `s3://`, `gs://`, `abfs://`, `abfss://`, or `oss://`; local filesystem paths only work when gateway and workers share the same path |
+| `SIE_PAYLOAD_STORE_URL` | unset | Shared payload offload store path. When unset, large-payload offload is disabled. Queue deployments should use `s3://`, `gs://`, `abfs://`, `abfss://`, or `oss://`; local filesystem paths only work when gateway and workers share the same path. Queue mode requires a bucket lifecycle rule on the payload prefix; see [Payload store](../../deploy/helm/sie-cluster/README.md#payload-store) |
 | `SIE_OSS_REGION` | unset | Required explicit Alibaba region for `oss://`; OSS V4 is region-scoped |
 | `SIE_OSS_USE_INTERNAL_ENDPOINT` | `false` | Derive the Alibaba VPC-internal HTTPS endpoint for `oss://`; arbitrary endpoint overrides are not accepted |
 
@@ -158,6 +159,8 @@ Generation is a supported fourth primitive. Strict allow-list parsing on the Ope
 | POST | `/v1/responses` | OpenAI Responses API, translated onto chat completions (streaming + non-streaming, function and custom tools, `text.format`, `reasoning.effort`; stateless: `previous_response_id`, `store: true` and hosted tools are refused) |
 | POST | `/v1/generate/{*model}` | SIE-native generate (full `GenerateParams` envelope, streaming + non-streaming) |
 
+A streamed chat, completions or generate response (`stream: true`) sends an SSE comment line, `: keepalive`, whenever it has written nothing for 15 seconds, for example while a reasoning model works before its first visible token with reasoning hidden. Proxies and clients that close idle connections see traffic; SSE parsers, including the SIE SDKs and OpenAI-compatible clients, ignore comment lines. The comments stop at `data: [DONE]`, change no event, usage or token count, and do not count as worker output: the first-chunk and inter-chunk timeouts still end a stream whose worker stops sending chunks. Non-streaming responses are unchanged.
+
 Common headers:
 
 - `X-SIE-MACHINE-PROFILE`
@@ -171,7 +174,7 @@ Common behaviors:
 - `503` + `Retry-After` for no-consumer or backpressure publish failures
 - `504` + `X-SIE-Error-Code: GATEWAY_TIMEOUT` + `Retry-After: 5` on non-generation queue routes when a queued request was published but no worker result reached the gateway before `SIE_GATEWAY_REQUEST_TIMEOUT`. Generation routes use their own streaming/direct-dispatch timeout contract. Worker-emitted `MODEL_LOADING` remains a separate retryable `503 MODEL_LOADING` signal.
 - `X-SIE-Served-By` (`local` or `remote`) on every successful response and every `5xx`, once the request has resolved to a model and profile, and `X-SIE-Upstream` with the upstream's name when that profile is remote. The value comes from the dispatched profile's configuration, as on the single server: a profile whose adapter is a remote adapter is served remotely. Client errors carry neither header. The OpenAI-compatible routes forward both from the native route they wrap.
-- When every item in a batch fails with the same retryable code (`RESOURCE_EXHAUSTED`, `MODEL_LOADING`, `LORA_LOADING`, or `QUEUE_FULL`), the gateway returns `503` with `X-SIE-Error-Code: <retryable code>` and `Retry-After`. For `RESOURCE_EXHAUSTED`, `QUEUE_FULL` and `MODEL_LOADING`, it uses the longest worker hint that is an integer in `1..=60` seconds; other hints are ignored. If none qualify, or the code is `LORA_LOADING` even when a worker provides a hint, it uses a five-second default compiled into the gateway. The SDK auto-retries with bounded exponential backoff. Mixed batches keep returning `500 all_items_failed` with per-item `code` fields in the response body so callers can see which items hit which failure mode.
+- When every item in a batch fails with the same retryable code (`RESOURCE_EXHAUSTED`, `MODEL_LOADING`, `LORA_LOADING`, or `QUEUE_FULL`), the gateway returns `503` with `X-SIE-Error-Code: <retryable code>` and `Retry-After`. It uses the longest worker hint that is an integer in `1..=60` seconds; other hints are ignored. If none qualify, it uses a five-second default compiled into the gateway. The SDK auto-retries with bounded exponential backoff. Mixed batches keep returning `500 all_items_failed` with per-item `code` fields in the response body so callers can see which items hit which failure mode.
 
 The same gateway-owned OpenAPI contract is available at runtime via `GET /openapi.json` and as a committed static artifact at `packages/sie_gateway/openapi.json`. Regenerate it with `mise run openapi` before committing API-surface changes.
 
@@ -245,10 +248,10 @@ the current dependency graph.
 
 ```text
 src/
-  main.rs                CLI parsing and async runtime startup
+  main.rs                Async runtime; calls run.rs in the library
+  run.rs                 CLI parsing, startup and shutdown
   server.rs              Axum routes and AppState
   config.rs              Config loading from env/CLI
-  error.rs               AppError -> HTTP status mapping
   metrics.rs             Compatibility aliases for canonical telemetry types
   observability/metrics.rs  Canonical OpenTelemetry metric facade
   handlers/

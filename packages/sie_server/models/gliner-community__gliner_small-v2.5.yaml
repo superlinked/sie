@@ -1,6 +1,9 @@
 sie_id: gliner-community/gliner_small-v2.5
 hf_id: gliner-community/gliner_small-v2.5
 hf_revision: f227d3cd637bd4e6757ae143935316d062393341
+hf_tokenizer_dependencies:
+  gliner-community/gliner_small-v2.5: f227d3cd637bd4e6757ae143935316d062393341
+  microsoft/deberta-v3-small: a36c739020e01763fe789b4b85e2df55d6180012
 inputs:
   text: true
   image: false

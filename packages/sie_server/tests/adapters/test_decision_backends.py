@@ -89,7 +89,7 @@ def test_sglang_rejects_missing_duplicate_or_nonfinite_selected_labels(entries):
     adapter._session.post.return_value.json.return_value = [
         {"meta_info": {"prompt_tokens": 1, "output_token_ids_logprobs": [entries]}}
     ]
-    with pytest.raises(ValueError, match=r"selected label|nonfinite"):
+    with pytest.raises(RuntimeError, match=r"selected label|nonfinite"):
         adapter._forward([row])
 
 

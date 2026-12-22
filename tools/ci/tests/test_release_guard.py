@@ -98,6 +98,19 @@ def test_actual_writer_guard_rejects_untrusted_context(key, value, message):
         guard.trusted_context({**context(), key: value}, SHA, event=published())
 
 
+@pytest.mark.parametrize(
+    ("value", "accepted"),
+    [("true", True), ("automatic", True), ("Automatic", True), ("false", False), ("", False), (None, False)],
+)
+def test_publication_latch_accepts_only_its_two_enabled_values(value, accepted):
+    environment = {**context(), "PUBLIC_RELEASE_PUBLISHING_ENABLED": value}
+    if accepted:
+        guard.trusted_context(environment, SHA, event=published())
+    else:
+        with pytest.raises(ValueError, match="requires activated"):
+            guard.trusted_context(environment, SHA, event=published())
+
+
 @pytest.mark.parametrize(("key", "value"), [("draft", True), ("prerelease", True), ("tag_name", "v0.7.5")])
 def test_publisher_rejects_unstable_or_wrong_release_event(key, value):
     event = published()
@@ -106,7 +119,7 @@ def test_publisher_rejects_unstable_or_wrong_release_event(key, value):
         guard.trusted_context(context(), SHA, event=event)
 
 
-def test_source_a_release_created_during_push_b_publishes_only_from_event_a(monkeypatch):
+def test_source_a_release_created_during_push_b_publishes_only_from_event_a(monkeypatch, tmp_path):
     main_sha = "b" * 40
     calls = []
     monkeypatch.setattr(guard, "stable_release", lambda version, source_sha=None: source_sha or "c" * 40)
@@ -117,6 +130,12 @@ def test_source_a_release_created_during_push_b_publishes_only_from_event_a(monk
         return SHA if args == ("git", "rev-parse", "HEAD") else ""
 
     monkeypatch.setattr(guard, "command", command)
+    monkeypatch.chdir(tmp_path)
+    manifest = tmp_path / ".release-please-manifest.json"
+    manifest.write_text('{".": "0.7.3"}')
+    with pytest.raises(ValueError, match="differs from the release manifest"):
+        guard.prepare_release(context(), published())
+    manifest.write_text('{".": "0.7.4"}')
     identity = guard.prepare_release(context(), published())
     assert identity == {"sha": SHA, "tag_name": "v0.7.4", "version": "0.7.4"}
     assert ("git", "merge-base", "--is-ancestor", SHA, "FETCH_HEAD") in calls
@@ -365,10 +384,11 @@ def test_retry_selector_only_reruns_failed_original_jobs():
         {"id": 1, "name": "python-publish", "conclusion": "failure"},
         {"id": 2, "name": "npm-publish", "conclusion": "success"},
         {"id": 3, "name": "docker / push-server", "conclusion": "failure"},
+        {"id": 4, "name": "docker / push-index", "conclusion": "failure"},
     ]
     assert recovery.selected_jobs(jobs, "python") == [1]
-    assert recovery.selected_jobs(jobs, "docker") == [3]
-    assert recovery.selected_jobs(jobs, "all") == [1, 3]
+    assert recovery.selected_jobs(jobs, "docker") == [3, 4]
+    assert recovery.selected_jobs(jobs, "all") == [1, 3, 4]
     message = "no failed original family jobs to rerun; skipped-only publication requires operator diagnosis"
     with pytest.raises(ValueError, match=rf"^{re.escape(message)}$"):
         recovery.selected_jobs(jobs, "npm")
@@ -389,8 +409,10 @@ def test_archive_recovery_uses_the_original_releases_matrix(monkeypatch, include
 
     monkeypatch.setattr(recovery, "command", command)
     images = recovery.artifact_names("docker", "0.7.4", source_sha=source_sha)
-    assert len(images) == (17 if include_embedding else 16)
+    assert len(images) == (22 if include_embedding else 21)
     assert ("docker-server-cuda12-sglang-embedding-0.7.4" in images) is include_embedding
+    assert {"docker-server-cpu-default-amd64-0.7.4", "docker-server-cpu-default-arm64-0.7.4"} <= images
+    assert "docker-server-cpu-default-0.7.4" not in images
     assert calls == [("git", "show", f"{source_sha}:.github/release-matrix.json")]
     archives = [
         {**artifact(), "name": name, "workflow_run": {"id": 123, "head_sha": source_sha, "head_branch": "v0.7.4"}}
@@ -404,6 +426,15 @@ def test_archive_recovery_uses_the_original_releases_matrix(monkeypatch, include
             ValueError, match="missing or ambiguous original archive: docker-server-cuda12-sglang-embedding"
         ):
             recovery.validate_artifacts(archives, images, **kwargs)
+
+
+def test_archive_recovery_keeps_single_architecture_names_of_an_older_release(monkeypatch):
+    matrix = json.loads((Path(__file__).resolve().parents[3] / ".github/release-matrix.json").read_text())
+    del matrix["architectures"]
+    monkeypatch.setattr(recovery, "command", lambda *_args: json.dumps(matrix))
+    images = recovery.artifact_names("docker", "0.7.4", source_sha=SHA)
+    assert len(images) == 18
+    assert "docker-server-cpu-default-0.7.4" in images
 
 
 @pytest.mark.parametrize("family", ["python", "npm", "helm", "audio", "native"])
@@ -431,6 +462,9 @@ def test_docker_recovery_rejects_unpinned_source_before_reading_git(monkeypatch,
         {"platforms": ["cuda12"], "bundles": ["../escape"]},
         {"platforms": [None], "bundles": ["default"]},
         {"platforms": ["cuda12"], "bundles": ["default"], "exclude": []},
+        {"platforms": ["cpu"], "bundles": ["default"], "architectures": ["arm64"]},
+        {"platforms": ["cpu"], "bundles": ["default"], "architectures": {"cpu": []}},
+        {"platforms": ["cpu"], "bundles": ["default"], "architectures": {"cpu": ["../arm64"]}},
         {"platforms": ["cuda12"], "bundles": ["default"], "include": [{}]},
         {
             "platforms": ["cuda12"],

@@ -1,14 +1,16 @@
 [project]
 name = "sie-sdk"
-version = "0.11.3"
+version = "0.13.0"
 description = "Search Inference Engine - Python SDK"
-requires-python = ">=3.12"
+requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = [
     # HTTP client (async)
     "aiohttp>=3.9,<4",
     # HTTP client (sync + shared helpers)
     "httpx>=0.28,<1",
+    # URL encoding of the async transport, used to compare origins as it sends them
+    "yarl>=1.0,<2",
 
     # WebSocket client
     "websockets>=14,<16",
@@ -23,6 +25,9 @@ dependencies = [
 
     # Config parsing (bundle utilities)
     "pyyaml>=6,<7",
+
+    # Typing names added to the standard library after Python 3.10
+    "typing-extensions>=4.12,<5",
 ]
 
 [project.optional-dependencies]

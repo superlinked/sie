@@ -62,6 +62,14 @@ export interface SIERerankerParams {
 }
 
 /**
+ * Return a reply score when it is a finite number. Nothing is coerced: a
+ * boolean, string or other value, NaN or an infinity is refused.
+ */
+function finiteScore(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/**
  * LangChain document compressor using SIE's reranking.
  *
  * Wraps SIEClient.score() to implement BaseDocumentCompressor.
@@ -158,11 +166,14 @@ export class SIEReranker extends BaseDocumentCompressor {
     for (const entry of result.scores) {
       const idx = positions.get(entry.itemId);
       positions.delete(entry.itemId);
-      const doc = idx === undefined ? undefined : documents[idx];
+      // An entry whose score is not a finite number is skipped. It still uses
+      // up its itemId, so the first entry for an id decides.
+      const score = finiteScore(entry.score);
+      const doc = idx === undefined || score === undefined ? undefined : documents[idx];
       if (doc) {
         reranked.push({
           pageContent: doc.pageContent,
-          metadata: { ...doc.metadata, relevance_score: entry.score },
+          metadata: { ...doc.metadata, relevance_score: score },
           id: doc.id,
         });
       }

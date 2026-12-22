@@ -14,7 +14,6 @@ Usage:
 
 from __future__ import annotations
 
-import gc
 import hashlib
 import logging
 import re
@@ -22,7 +21,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from safetensors import safe_open
 
-from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.adapters._lora_source import read_lora_config, resolve_lora_source
+from sie_server.adapters.lora import LoraUnavailableError
+from sie_server.core import gc_heap
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -312,6 +313,9 @@ class PEFTLoRAMixin:
             self._loaded_loras = set()
         if not hasattr(self, "_lora_adapter_names"):
             self._lora_adapter_names = {}
+        if not hasattr(self, "_lora_fetched"):
+            # Per LoRA, the revision and directory fetch_lora last validated; a load attaches only that one.
+            self._lora_fetched: dict[str, tuple[str | None, str]] = {}
 
     @staticmethod
     def _peft_adapter_name(lora_name: str) -> str:
@@ -366,6 +370,7 @@ class PEFTLoRAMixin:
         except ImportError as e:
             msg = "PEFT is required for LoRA support. Install with: pip install peft"
             raise RuntimeError(msg) from e
+        read_lora_config(directory)
         self._check_lora_config(lora_path, PeftConfig.from_pretrained(str(directory), local_files_only=True))
         weights = directory / _ADAPTER_WEIGHTS_FILE
         if not weights.is_file():
@@ -380,6 +385,8 @@ class PEFTLoRAMixin:
                 f"{foreign[0]!r}; loading them would overwrite the base model every request shares."
             )
             raise ValueError(msg)
+        self._ensure_lora_tracking()
+        self._lora_fetched[lora_path] = (revision, str(directory))
         return str(directory)
 
     def load_lora(self, lora_path: str, revision: str | None = None, *, source: str | None = None) -> int:
@@ -431,7 +438,10 @@ class PEFTLoRAMixin:
 
         if source is None:
             source = self.fetch_lora(lora_path, revision)
-        self._check_lora_config(lora_path, PeftConfig.from_pretrained(source))
+        elif self._lora_fetched.get(lora_path) != (revision, source):
+            msg = f"LoRA '{lora_path}' source must be the directory fetch_lora returned for this LoRA and revision."
+            raise LoraUnavailableError(msg)
+        self._check_lora_config(lora_path, PeftConfig.from_pretrained(source, local_files_only=True))
 
         peft_adapter_name = self._peft_adapter_name(lora_path)
 
@@ -443,12 +453,13 @@ class PEFTLoRAMixin:
                     base_model,
                     source,
                     adapter_name=peft_adapter_name,
+                    local_files_only=True,
                 )
             else:
                 # Additional LoRA - add to existing PeftModel
                 logger.debug("Adding adapter to existing PeftModel")
                 peft_model = self._peft_model
-                peft_model.load_adapter(source, adapter_name=peft_adapter_name)
+                peft_model.load_adapter(source, adapter_name=peft_adapter_name, local_files_only=True)
             validate_lora_has_effect(lora_path, peft_model, peft_adapter_name, self.lora_called_module_names)
         except Exception:
             self._detach_failed_lora(base_model, peft_adapter_name)
@@ -581,7 +592,7 @@ class PEFTLoRAMixin:
             self._model = base_model
             del self._peft_model
             self._peft_model = None
-            gc.collect()
+            gc_heap.collect()
 
     def set_active_lora(self, lora_name: str | None) -> None:
         """Set the active LoRA for the next inference call.

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from sie_server.config.model import lora_entry_ref
-from sie_server.types.inputs import InvalidInputError
+from sie_server.types.inputs import InvalidInputError, LoraSelectionError
 from sie_server.types.lora import (
     LORA_SELECTION_FIELDS,
     InvalidLoraSelectionError,
@@ -77,11 +77,11 @@ def check_overflow_policy(options: dict[str, Any]) -> None:
         )
 
 
-class UndeclaredLoraError(InvalidInputError):
+class UndeclaredLoraError(LoraSelectionError):
     """A request selector names a LoRA the model's configuration does not declare."""
 
 
-class InvalidLoraOptionError(InvalidInputError):
+class InvalidLoraOptionError(LoraSelectionError):
     """A request's LoRA aliases have invalid or conflicting values."""
 
 
@@ -116,7 +116,7 @@ def _check_declared_lora(
         if not isinstance(value, str) or value not in declared:
             raise UndeclaredLoraError(
                 f"'options.{key}' must name a LoRA adapter that profile '{profile_name}' of model "
-                f"'{config.sie_id}' declares; {value!r} is not one of them."
+                f"'{config.sie_id}' declares."
             )
 
 

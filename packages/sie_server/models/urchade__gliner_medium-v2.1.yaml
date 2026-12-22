@@ -1,6 +1,8 @@
 sie_id: urchade/gliner_medium-v2.1
 hf_id: urchade/gliner_medium-v2.1
 hf_revision: 40ec419335d09393f298636f471328b722c6da9e
+hf_tokenizer_dependencies:
+  microsoft/deberta-v3-base: 8ccc9b6f36199bec6961081d44eb72fb3f7353f3
 inputs:
   text: true
   image: false

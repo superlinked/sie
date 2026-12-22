@@ -81,6 +81,62 @@ def test_entities_to_markdown_skips_blank_and_handles_missing() -> None:
     assert ocr_routing.entities_to_markdown("not a dict") == ""
 
 
+# --- docling_text_items ------------------------------------------------------
+
+
+def _docling_text(text: str, label: str, *pages: int) -> dict[str, Any]:
+    """A text item as Docling's ``export_to_dict()`` writes it."""
+    bbox = {"l": 0.0, "t": 0.0, "r": 10.0, "b": 10.0, "coord_origin": "TOPLEFT"}
+    return {
+        "self_ref": "#/texts/0",
+        "parent": {"$ref": "#/body"},
+        "children": [],
+        "content_layer": "body",
+        "label": label,
+        "prov": [{"page_no": page, "bbox": bbox, "charspan": [0, len(text)]} for page in pages],
+        "orig": text,
+        "text": text,
+    }
+
+
+def test_docling_text_items_returns_each_text_with_its_page() -> None:
+    document = {
+        "texts": [
+            _docling_text("Master Services Agreement", "section_header", 1),
+            _docling_text("Term: 24 months", "text", 2),
+            _docling_text("continues across the break", "text", 3, 4),
+            _docling_text("provenance out of page order", "text", 4, 3),
+            _docling_text("from a DOCX", "text"),
+            {"label": "text"},  # no text: skipped
+        ],
+        "pages": {"1": {"page_no": 1}, "2": {"page_no": 2}, "3": {"page_no": 3}, "4": {"page_no": 4}},
+    }
+
+    assert ocr_routing.docling_text_items(document) == [
+        ocr_routing.DoclingTextItem(text="Master Services Agreement", label="section_header", page=1),
+        ocr_routing.DoclingTextItem(text="Term: 24 months", label="text", page=2),
+        ocr_routing.DoclingTextItem(text="continues across the break", label="text", page=3),
+        ocr_routing.DoclingTextItem(text="provenance out of page order", label="text", page=4),
+        ocr_routing.DoclingTextItem(text="from a DOCX", label="text", page=None),
+    ]
+
+
+@pytest.mark.parametrize("document", [None, {}, {"texts": None}, "not a dict"])
+def test_docling_text_items_handles_a_missing_document(document: Any) -> None:
+    assert ocr_routing.docling_text_items(document) == []
+
+
+async def test_docling_text_items_reads_the_document_the_docling_path_returns() -> None:
+    document = {"texts": [_docling_text("Signed on page two", "text", 2)]}
+    client = _RoutingFakeClient(docling={"markdown": "# Digital contract with a text layer", "document": document})
+
+    result = await _route(client, engine="docling")
+
+    assert ocr_routing.docling_text_items(result.document) == [
+        ocr_routing.DoclingTextItem(text="Signed on page two", label="text", page=2)
+    ]
+
+
 # --- renderability detection + rendering ------------------------------------
 
 
@@ -160,6 +216,13 @@ async def test_engine_vl_ocr_stitches_pages_in_order() -> None:
     assert result.engine == "vl-ocr"
     assert result.pages == 3
     assert result.markdown == "PAGE ONE\n\nPAGE TWO\n\nPAGE THREE"
+    assert [(page.number, page.markdown, page.start) for page in result.ocr_pages] == [
+        (1, "PAGE ONE", 0),
+        (2, "PAGE TWO", 10),
+        (3, "PAGE THREE", 20),
+    ]
+    for page in result.ocr_pages:
+        assert result.markdown[page.start : page.start + len(page.markdown)] == page.markdown
     # Single batched VL-OCR call, one image item per page, routed to the VL-OCR model.
     assert len(client.calls) == 1
     assert client.calls[0]["model"] == "mineru"
@@ -195,6 +258,7 @@ async def test_auto_keeps_docling_for_born_digital() -> None:
 
     assert result.engine == "docling"
     assert result.markdown.startswith("# Real digital page")
+    assert result.ocr_pages == ()
     assert len(client.calls) == 1  # Docling only; no fallback
 
 
@@ -206,7 +270,28 @@ async def test_auto_falls_back_to_vl_ocr_for_scanned_pdf() -> None:
     assert result.engine == "vl-ocr"
     assert result.markdown == "OCR p1\n\nOCR p2"
     assert result.pages == 2
+    assert [(page.number, page.start) for page in result.ocr_pages] == [(1, 0), (2, 8)]
     assert len(client.calls) == 2  # Docling first, then VL-OCR
+
+
+async def test_auto_fallback_after_docling_error_keeps_pages() -> None:
+    client = _RoutingFakeClient(docling={"error": "no text layer"}, vl_pages=[_page("A"), _page("B")])
+
+    result = await _route(client, engine="auto", render=_fake_render(2))
+
+    assert [(page.number, page.markdown, page.start) for page in result.ocr_pages] == [(1, "A", 0), (2, "B", 3)]
+
+
+def test_stitch_pages_keeps_a_blank_page_in_place() -> None:
+    markdown, pages = ocr_routing.stitch_pages(["first", "", "third"])
+
+    assert markdown == "first\n\n\n\nthird"
+    assert [(page.number, page.markdown, page.start) for page in pages] == [
+        (1, "first", 0),
+        (2, "", 7),
+        (3, "third", 9),
+    ]
+    assert markdown[pages[2].start :] == "third"
 
 
 async def test_auto_falls_back_when_docling_errors() -> None:

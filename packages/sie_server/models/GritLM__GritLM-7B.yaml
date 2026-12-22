@@ -19,7 +19,7 @@ profiles:
   default:
     max_batch_tokens: 8192
     compute_precision: null
-    adapter_path: sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter
+    adapter_path: sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter
     adapter_options:
       loadtime:
         uses_legacy_transformers_cache: true

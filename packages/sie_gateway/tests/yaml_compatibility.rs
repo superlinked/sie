@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 use serde_saphyr as yaml;
-use sie_gateway::state::model_registry::ModelRegistry;
-use sie_gateway::types::model::{ModelConfig, ModelEntry};
+use sie_gateway::composition::state::ModelRegistry;
+use sie_gateway::composition::types::{ModelConfig, ModelEntry};
 
 fn yaml_files(directory: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = std::fs::read_dir(directory)

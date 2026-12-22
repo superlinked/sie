@@ -115,15 +115,6 @@ class Qwen2FlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
         self._dense_dim: int | None = None
         self._dense_projection: torch.nn.Linear | None = None
 
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype (defaults to bfloat16 for Qwen2)."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
-
     def load(self, device: str) -> None:
         """Load the model onto the specified device.
 

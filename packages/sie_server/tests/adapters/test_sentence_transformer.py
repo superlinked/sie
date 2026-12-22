@@ -50,15 +50,19 @@ class TestSentenceTransformerDenseAdapter:
         dims = adapter.dims
         assert dims.dense is None
 
+    @pytest.mark.parametrize("offline", [False, True])
     @patch("sie_server.adapters.sentence_transformer.SentenceTransformer")
     def test_load(
         self,
         mock_st_class: MagicMock,
         adapter: SentenceTransformerDenseAdapter,
         mock_st_model: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        offline: bool,
     ) -> None:
         """Load initializes the model."""
         mock_st_class.return_value = mock_st_model
+        monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", offline)
 
         adapter.load("cpu")
 
@@ -67,6 +71,7 @@ class TestSentenceTransformerDenseAdapter:
             device="cpu",
             trust_remote_code=True,
             config_kwargs=None,
+            **({"local_files_only": True} if offline else {}),
         )
         assert adapter.dims.dense == 384
 

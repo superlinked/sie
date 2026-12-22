@@ -45,13 +45,14 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         crate::handlers::pools::renew_pool,
         crate::handlers::config_api::get_model_configs,
         crate::handlers::config_api::get_model_config_or_status,
-        get_model_config_status_doc,
+        crate::handlers::config_api::model_status_response,
         crate::handlers::config_api::get_bundle_configs,
         crate::handlers::config_api::get_bundle_config,
         crate::handlers::config_api::resolve_config,
         crate::handlers::proxy::proxy_encode,
         crate::handlers::proxy::proxy_openai_embeddings,
         crate::handlers::audio::proxy_openai_transcription,
+        crate::handlers::speech::proxy_openai_speech,
         crate::handlers::proxy::proxy_rerank,
         crate::handlers::proxy::proxy_rerank_v2,
         crate::handlers::systemone::proxy_systemone,
@@ -63,7 +64,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         crate::handlers::proxy::proxy_completions,
         crate::handlers::responses::proxy_responses,
         crate::handlers::messages::proxy_messages,
-        crate::handlers::proxy::proxy_moderations,
+        crate::handlers::moderations::proxy_moderations,
         docs_ui
     ),
     components(schemas(
@@ -97,6 +98,8 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         EncodeRequest,
         EncodeResponse,
         EncodeResult,
+        Classification,
+        DetectedObject,
         Entity,
         ExtractItemError,
         ExtractParams,
@@ -127,6 +130,13 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         OpenAIEmbeddingUsage,
         OpenAIEmbeddingVector,
         OpenAIEmbeddingsListResponse,
+        OpenAIModerationInput,
+        OpenAIModerationRequest,
+        OpenAIModerationResponse,
+        OpenAIModerationResult,
+        OpenAISpeechAudio,
+        OpenAISpeechRequest,
+        OpenAISpeechResponseFormat,
         OpenAITranscriptionRequest,
         OpenAITranscriptionResponse,
         OpenAITranscriptionResponseFormat,
@@ -139,6 +149,7 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         UpstreamFailureReason,
         GenerateUsage,
         PromptTokensDetails,
+        CompletionTokensDetails,
         ChatCompletionRequest,
         ChatCompletionMessage,
         ChatTemplateKwargs,
@@ -181,6 +192,23 @@ static OPENAPI_JSON: LazyLock<String> = LazyLock::new(|| {
         SystemOneUsage,
         DecisionRequest,
         DecisionResponse,
+        DecisionAnswer,
+        DecisionPredicateAnswer,
+        DecisionChoiceAnswer,
+        DecisionScoreAnswer,
+        DecisionRefusalAnswer,
+        DecisionNotApplicableAnswer,
+        DecisionChoiceValue,
+        DecisionChoiceProbability,
+        DecisionScoreProbability,
+        DecisionBatchResponse,
+        DecisionInput,
+        DecisionInputValue,
+        DecisionInputAnswers,
+        DecisionInputError,
+        DecisionInputRefusal,
+        DecisionInputResult,
+        DecisionResponses,
         DecisionUsage,
         ScoreUsage,
         ScoreEntry,
@@ -279,6 +307,51 @@ fn openapi_document() -> utoipa::openapi::OpenApi {
     OPENAPI_DOC.clone()
 }
 
+/// Exactly one of `input` and `inputs`; `segment` goes with `input` only.
+fn decision_input_shapes() -> Value {
+    json!([
+        {"required": ["input"], "not": {"required": ["inputs"]}},
+        {"required": ["inputs"], "not": {"anyOf": [{"required": ["input"]}, {"required": ["segment"]}]}}
+    ])
+}
+
+/// A text message of a decision `input`, as the handler accepts it: user,
+/// developer and system parts are `input_text`; assistant parts are
+/// `output_text` or `refusal`. sie-server publishes the same shape.
+fn decision_message_schema() -> Value {
+    fn part(kind: &str, field: &str) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", field],
+            "properties": {"type": {"const": kind}, field: {"type": "string"}}
+        })
+    }
+    fn message(roles: &[&str], part: Value) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "content"],
+            "properties": {
+                "type": {"const": "message"},
+                "role": {"enum": roles},
+                "phase": {"enum": ["commentary", "final_answer", null]},
+                "content": {"anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "minItems": 1, "items": part}
+                ]}
+            }
+        })
+    }
+    json!({"oneOf": [
+        message(&["user", "developer", "system"], part("input_text", "text")),
+        message(
+            &["assistant"],
+            json!({"oneOf": [part("output_text", "text"), part("refusal", "refusal")]})
+        )
+    ]})
+}
+
 fn apply_gateway_openapi_overrides(value: &mut Value) {
     value["info"]["license"] = json!({
         "name": "Apache-2.0",
@@ -306,6 +379,49 @@ fn apply_gateway_openapi_overrides(value: &mut Value) {
         }
     });
 
+    if let Some(request) = value
+        .get_mut("components")
+        .and_then(|components| components.get_mut("schemas"))
+        .and_then(|schemas| schemas.get_mut("DecisionRequest"))
+    {
+        request["oneOf"] = decision_input_shapes();
+        // A segment belongs to a fixed-question model, which reads text only; a
+        // message list belongs to a model that reads explicit questions.
+        request["allOf"] = json!([
+            {"if": {"required": ["segment"]}, "then": {"properties": {"input": {"type": "string"}}}},
+            {
+                "if": {"required": ["input"], "properties": {"input": {"type": "array"}}},
+                "then": {"required": ["questions"]}
+            },
+            {
+                "if": {"anyOf": [{"required": ["inputs"]}, {"required": ["segment"]}]},
+                "then": {"properties": {"questions": {"items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["type", "name"],
+                    "properties": {
+                        "type": {"const": "predicate"},
+                        "name": {"type": "string", "maxLength": 1_048_576},
+                        "instructions": {"type": "string", "maxLength": 1_048_576}
+                    }
+                }}}}
+            }
+        ]);
+    }
+    if let Some(shapes) = value
+        .get_mut("components")
+        .and_then(|components| components.get_mut("schemas"))
+        .and_then(|schemas| schemas.get_mut("DecisionInputValue"))
+        .and_then(|input| input.get_mut("oneOf"))
+        .and_then(Value::as_array_mut)
+    {
+        // The message form of `input` holds 1 to 4096 messages, as the handler checks.
+        for shape in shapes.iter_mut().filter(|shape| shape["type"] == "array") {
+            shape["minItems"] = json!(1);
+            shape["maxItems"] = json!(4096);
+            shape["items"] = decision_message_schema();
+        }
+    }
     if let Some(chunk) = value
         .get_mut("components")
         .and_then(|components| components.get_mut("schemas"))
@@ -472,6 +588,19 @@ fn patch_queue_request_batch_limits(value: &mut Value) {
         for variant in variants {
             if variant.get("type").and_then(Value::as_str) == Some("array") {
                 variant["maxItems"] = json!(crate::handlers::proxy::MAX_EMBEDDING_INPUTS);
+            }
+        }
+    }
+
+    if let Some(variants) = schemas
+        .get_mut("OpenAIModerationInput")
+        .and_then(|schema| schema.get_mut("oneOf"))
+        .and_then(Value::as_array_mut)
+    {
+        for variant in variants {
+            if variant.get("type").and_then(Value::as_str) == Some("array") {
+                variant["minItems"] = json!(1);
+                variant["maxItems"] = queue_maximum.clone();
             }
         }
     }
@@ -1231,7 +1360,9 @@ fn inject_remote_control_header(paths: &mut serde_json::Map<String, Value>) {
         "/v1/responses",
         "/v1/decisions",
         "/v1/messages",
+        "/v1/moderations",
         "/v1/audio/transcriptions",
+        "/v1/audio/speech",
     ] {
         let Some(operation) = paths
             .get_mut(path)
@@ -1293,6 +1424,7 @@ fn inject_inference_response_headers(paths: &mut serde_json::Map<String, Value>)
         "/v1/extract/{model}",
         "/v1/generate/{model}",
         "/v1/audio/transcriptions",
+        "/v1/audio/speech",
     ] {
         let Some(responses) = paths
             .get_mut(path)
@@ -1353,6 +1485,12 @@ fn inject_inference_response_headers(paths: &mut serde_json::Map<String, Value>)
         }
         if let Some(response) = responses.get_mut("503") {
             merge_headers(response, &retryable_error_headers);
+        }
+        // A worker rate limit on a fixed-question input is retried after Retry-After.
+        if path == "/v1/decisions" {
+            if let Some(response) = responses.get_mut("429") {
+                merge_headers(response, &retryable_error_headers);
+            }
         }
     }
 }
@@ -1595,20 +1733,6 @@ pub fn write_openapi_json(path: Option<&Path>) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-#[utoipa::path(
-    get,
-    path = "/v1/configs/models/{id}/status",
-    operation_id = "get_model_config_status",
-    tag = "config",
-    params(("id" = String, Path, description = "Model id; percent-encode slashes when using OpenAPI-generated clients")),
-    responses(
-        (status = 200, description = "Per-replica worker acknowledgement status", body = ModelConfigStatusResponse),
-        (status = 404, description = "Model not found", body = StandardApiError)
-    )
-)]
-#[allow(dead_code)]
-pub fn get_model_config_status_doc() {}
-
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ErrorDetailCore {
     pub code: String,
@@ -1731,6 +1855,49 @@ pub struct OpenAIEmbeddingsListResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAIModerationRequest {
+    /// A guard model that scores each of its labels. Required: there is no default.
+    pub model: String,
+    /// Text: one string, or 1 to 4,096 strings. Image and multimodal input is
+    /// refused with 400.
+    pub input: OpenAIModerationInput,
+}
+
+// Its own schema, because the array takes the queue's item limit, not the
+// embeddings route's (`patch_queue_request_batch_limits`).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum OpenAIModerationInput {
+    String(String),
+    Strings(Vec<String>),
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAIModerationResult {
+    /// Whether the guard model gave the text its policy-violation label. This
+    /// is the field a client must read.
+    pub flagged: bool,
+    /// The guard model's policy-violation label, such as `unsafe`, equal to
+    /// `flagged`. OpenAI's own categories are absent, so a check of one of
+    /// them, such as `violence`, never fires.
+    pub categories: std::collections::HashMap<String, bool>,
+    /// The probability of that label, between 0 and 1.
+    pub category_scores: std::collections::HashMap<String, f64>,
+    pub category_applied_input_types: std::collections::HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAIModerationResponse {
+    pub id: String,
+    pub model: String,
+    pub results: Vec<OpenAIModerationResult>,
+    /// SIE extension. Omitted when the serving path could not count.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenAITranscriptionResponseFormat {
     Json,
@@ -1771,6 +1938,44 @@ pub struct OpenAITranscriptionRequest {
     #[schema(max_items = 2)]
     pub timestamp_granularities: Option<Vec<OpenAITranscriptionTimestampGranularity>>,
 }
+
+/// Audio formats of `POST /v1/audio/speech`: a WAV file, or raw 24 kHz
+/// 16-bit little-endian mono samples.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAISpeechResponseFormat {
+    Wav,
+    Pcm,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct OpenAISpeechRequest {
+    /// A text-to-speech model, such as `hexgrad/Kokoro-82M`.
+    pub model: String,
+    /// The text to speak. The model bounds its length.
+    #[schema(min_length = 1)]
+    pub input: String,
+    /// A voice id of the model, such as `af_heart`; the model's default when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// Defaults to `wav`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<OpenAISpeechResponseFormat>,
+    /// Defaults to 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 0.5, maximum = 2.0)]
+    pub speed: Option<f64>,
+    /// Only `audio`: the whole audio in one response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(pattern = "^audio$")]
+    pub stream_format: Option<String>,
+}
+
+/// The binary audio body of `POST /v1/audio/speech`. Documentation only.
+#[derive(ToSchema)]
+#[schema(value_type = String, format = Binary)]
+#[allow(dead_code)]
+pub struct OpenAISpeechAudio(Vec<u8>);
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct OpenAITranscriptionUsage {
@@ -1900,6 +2105,15 @@ pub struct PromptTokensDetails {
     pub cached_tokens: u32,
 }
 
+/// Breakdown of the completion tokens in one generation request.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CompletionTokensDetails {
+    /// Completion tokens the model spent on reasoning, whether or not the
+    /// request asked for the reasoning text. Included in `completion_tokens`
+    /// and never exceeds it.
+    pub reasoning_tokens: u32,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct GenerateUsage {
     pub prompt_tokens: u32,
@@ -1912,6 +2126,10 @@ pub struct GenerateUsage {
     /// Omitted when the serving engine does not report prefix-cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Omitted when the server does not know how many completion tokens went
+    /// to reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -1935,8 +2153,8 @@ pub struct GenerateChunkError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
-    /// Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null
-    /// for other terminal errors.
+    /// Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and
+    /// rate_limit_exceeded only; null for other terminal errors.
     #[schema(minimum = 1, maximum = 60)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u16>,
@@ -2309,6 +2527,10 @@ pub struct ChatCompletionUsage {
     /// Omitted when the serving engine does not report prefix-cache hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Omitted when the server does not know how many completion tokens went
+    /// to reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -2528,7 +2750,40 @@ pub struct ModelInfoWire {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     pub dims: std::collections::HashMap<String, i64>,
+    /// Whether the model is currently loaded on at least one healthy worker.
+    /// Residency only, not an inference-readiness guarantee: an id a healthy
+    /// worker reports but this gateway's catalog does not know can read
+    /// `loaded: true` while inference returns 404 `MODEL_NOT_FOUND`
+    /// (`error.code` `model_not_found` for `generate` and `chat`).
+    /// `false` means catalogued but not resident: the first request may
+    /// wait while capacity starts (see `state`).
     pub loaded: bool,
+    /// Availability as seen by this gateway: `"loaded"` when resident on a healthy
+    /// worker, otherwise `"available"` — catalogued, but not loaded yet. The
+    /// first request to an `"available"` model can wait while capacity
+    /// starts: with no healthy worker in the resolved lane it is answered
+    /// with a retryable 503 `PROVISIONING` and `Retry-After` until a worker
+    /// is ready (for `generate` and `chat` the body's `error.code` is
+    /// `provisioning` and `x-sie-error-code` carries `PROVISIONING`); when a remote-fallback bridge is planned and a healthy
+    /// local worker in the lane has not loaded the model, the bridge's
+    /// original refusal is 503 `MODEL_LOADING` with `Retry-After: 5` (a
+    /// worker-emitted `MODEL_LOADING` may carry the worker's own hint
+    /// instead). Remote fallback may serve the request through the remote
+    /// profile instead — only for a bare (no `:` selector) default-profile
+    /// model whose routing permits the refusal's trigger
+    /// (`provisioning`/`model_loading`, or `saturated`/`unhealthy` behind a
+    /// `PROVISIONING` refusal on the cold path, or on the spill path a
+    /// `QUEUE_UNAVAILABLE` refusal (`error.code` `transport_failure` for
+    /// `generate` and `chat`), when the request neither forbids remote
+    /// (`X-SIE-Remote: forbid`) nor pins a profile, bundle, machine profile,
+    /// pool or engine, and only if the remote attempt succeeds (a failed
+    /// attempt before stream output re-surfaces the original 503; a failure
+    /// after the first stream event returns HTTP 200 with an in-band error
+    /// instead); it does not mean the model is broken or slow once loaded.
+    /// `loaded` is a residency indicator, not a readiness guarantee; `state`
+    /// is the wire-compatible string form (sie-server distinguishes
+    /// loading/unloading/failed natively; the gateway reports only these
+    /// two values).
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<serde_json::Value>,
@@ -2582,6 +2837,10 @@ pub struct ModelInfoWire {
     // documentation type — nothing deserializes it — so requiring the field
     // cannot break parsing of an older payload.
     pub aliases: Vec<String>,
+    /// The LoRA adapter that each alias in ``aliases`` selects, by alias.
+    /// Omitted when none of them selects one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_loras: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Routing summary on a ``GET /v1/models`` entry.
@@ -2782,6 +3041,9 @@ pub struct ResolveConfigResponse {
     pub resolved_bundle: String,
     pub compatible_bundles: Vec<String>,
     pub profiles: Vec<String>,
+    /// The LoRA adapter the requested alias selects. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora: Option<String>,
 }
 
 // Native media bytes (`ImageInput` / `AudioInput` / `VideoInput` /
@@ -2867,7 +3129,7 @@ pub struct EncodeParams {
     #[serde(default)]
     pub instruction: Option<String>,
     #[serde(default)]
-    pub output_dtype: Option<OutputDtype>,
+    pub output_dtype: Option<EncodeOutputDtype>,
     #[serde(default)]
     pub options: Option<Value>,
 }
@@ -2888,6 +3150,20 @@ pub enum OutputDtype {
     Int8,
     Uint8,
     Binary,
+}
+
+// Response vectors keep `OutputDtype`: a response reports the stored dtype.
+/// The `output_dtype` values an encode request may ask for. `ubinary` gives
+/// the same packed bits as `binary`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EncodeOutputDtype {
+    Float32,
+    Float16,
+    Int8,
+    Uint8,
+    Binary,
+    Ubinary,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -2973,16 +3249,59 @@ pub struct DecisionRequest {
     /// A text string or 1 to 4096 text-only messages. Roles: user, developer,
     /// system, assistant. User/developer/system parts use input_text; assistant
     /// parts use output_text or refusal. Images, tools, and cache fields fail.
-    pub input: Value,
-    /// Ordered predicate, choice, or score questions with required instructions
-    /// and optional name. Choices contain 2 to 255 unique string/boolean values;
+    /// A fixed-question model reads text only. Exactly one of `input` and
+    /// `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub input: Option<DecisionInputValue>,
+    /// Ordered predicate, choice, or score questions with instructions and an
+    /// optional name. Choices contain 2 to 255 unique string/boolean values;
     /// score levels contain 1 to 10 labels. Both accept optional descriptions.
-    #[schema(min_items = 1, max_items = 200)]
-    pub questions: Vec<Value>,
+    /// A model whose questions are fixed by its weights reads each question's
+    /// name, which must be one of its labels, and does not read instructions,
+    /// which are then optional; for such a model `questions` may be omitted,
+    /// meaning every question that applies, and inputs times questions is at
+    /// most 16384.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, min_items = 1, max_items = 200)]
+    pub questions: Option<Vec<Value>>,
+    /// Fixed-question models only: 1 to 512 inputs scored in one request,
+    /// each `{"input": <text>, "segment"?: <kind of content>}`; not with
+    /// `segment`. Through the gateway each input is queued as its own work
+    /// item; on a standalone sie-server the inputs sent to the model count
+    /// toward its queue, and a queue that holds fewer refuses the batch with
+    /// 400 naming its limit.
+    /// The response then has one entry per input in `results`. Inputs times
+    /// questions is at most 16384; omitted `questions` count every label of
+    /// the model, before any segment applies; and inputs times the JSON-encoded
+    /// bytes of those question names is at most 4 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, min_items = 1, max_items = 512)]
+    pub inputs: Option<Vec<DecisionInput>>,
+    /// Fixed-question models only: the kind of content of `input`, one of the
+    /// model's segments. Required by a model that defines segments; a question
+    /// whose label does not apply in the segment is answered `not_applicable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, min_length = 1, max_length = 128)]
+    pub segment: Option<String>,
     /// Caller-provided identifier; never used as authenticated identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 128)]
     pub safety_identifier: Option<String>,
+    /// SIE extension: declared LoRA name or source; null selects base,
+    /// omission keeps the profile default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub lora_adapter: Option<String>,
+    /// Compatibility alias for lora_adapter; supplied aliases must agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub lora: Option<String>,
+    /// Compatibility alias restricted to a declared source id; supplied
+    /// aliases must agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = true)]
+    pub lora_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -2997,14 +3316,433 @@ pub struct DecisionUsage {
     pub total_tokens: u64,
 }
 
+use utoipa::openapi::schema::{
+    AdditionalProperties, ArrayBuilder, ArrayItems, KnownFormat, ObjectBuilder, OneOfBuilder, Ref,
+    Schema, SchemaFormat, SchemaType, Type,
+};
+use utoipa::openapi::RefOr;
+use utoipa::PartialSchema;
+
+fn closed_object_schema(
+    properties: Vec<(&str, RefOr<Schema>)>,
+    required: &[&str],
+) -> RefOr<Schema> {
+    let mut builder = ObjectBuilder::new()
+        .schema_type(Type::Object)
+        .additional_properties(Some(AdditionalProperties::FreeForm(false)));
+    for (name, schema) in properties {
+        builder = builder.property(name, schema);
+    }
+    for field in required {
+        builder = builder.required(*field);
+    }
+    builder.into()
+}
+
+fn answer_name_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(SchemaType::Array(vec![Type::String, Type::Null]))
+        .description(Some(
+            "The question's name, or null for an unnamed question.",
+        ))
+        .into()
+}
+
+fn answer_type_schema(tag: &'static str) -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .enum_values(Some([tag]))
+        .into()
+}
+
+fn f64_schema() -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::Number)
+        .format(Some(SchemaFormat::KnownFormat(KnownFormat::Double)))
+        .into()
+}
+
+fn ref_array_schema(name: &str) -> RefOr<Schema> {
+    ArrayBuilder::new()
+        .items(ArrayItems::RefOrSchema(Box::new(RefOr::<Schema>::Ref(
+            Ref::from_schema_name(name),
+        ))))
+        .into()
+}
+
+/// One answer to a decision question (#1143): the `type` discriminator
+/// selects the closed shape. Schema-only — runtime answers pass through as
+/// `Value` and are published under this shape via `value_type`. Each variant
+/// is a closed object (`additionalProperties: false`) and always carries
+/// `name` (null for unnamed questions).
+// Maintainer note: never constructed, so it has no variants. The answer types
+// below hand-build their schemas via PartialSchema so every one stays closed
+// with a uniform required-but-nullable `name`.
+pub enum DecisionAnswer {}
+
+impl PartialSchema for DecisionAnswer {
+    fn schema() -> RefOr<Schema> {
+        fn variant_ref(name: &str) -> RefOr<Schema> {
+            RefOr::<Schema>::Ref(Ref::from_schema_name(name))
+        }
+        OneOfBuilder::new()
+            .description(Some(
+                "One answer to a decision question (#1143): the `type` discriminator \
+                 selects the closed shape. Schema-only — runtime answers pass through as \
+                 `Value` and are published under this shape via `value_type`. Each variant \
+                 is a closed object (`additionalProperties: false`) and always carries \
+                 `name` (null for unnamed questions).",
+            ))
+            .item(variant_ref("DecisionPredicateAnswer"))
+            .item(variant_ref("DecisionChoiceAnswer"))
+            .item(variant_ref("DecisionScoreAnswer"))
+            .item(variant_ref("DecisionRefusalAnswer"))
+            .item(variant_ref("DecisionNotApplicableAnswer"))
+            .into()
+    }
+}
+
+impl ToSchema for DecisionAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionAnswer")
+    }
+}
+
+/// A `predicate` answer: one label's probability.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionPredicateAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+    pub probability: f64,
+}
+
+impl PartialSchema for DecisionPredicateAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("predicate")),
+                ("name", answer_name_schema()),
+                ("probability", f64_schema()),
+            ],
+            &["type", "name", "probability"],
+        )
+    }
+}
+
+impl ToSchema for DecisionPredicateAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionPredicateAnswer")
+    }
+}
+
+/// A `choice` answer: the chosen option and every option's probability.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionChoiceAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+    /// The chosen option's value (boolean or string).
+    pub choice: DecisionChoiceValue,
+    pub probabilities: Vec<DecisionChoiceProbability>,
+    pub confidence: f64,
+}
+
+impl PartialSchema for DecisionChoiceAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("choice")),
+                ("name", answer_name_schema()),
+                (
+                    "choice",
+                    RefOr::<Schema>::Ref(Ref::from_schema_name("DecisionChoiceValue")),
+                ),
+                (
+                    "probabilities",
+                    ref_array_schema("DecisionChoiceProbability"),
+                ),
+                ("confidence", f64_schema()),
+            ],
+            &["type", "name", "choice", "probabilities", "confidence"],
+        )
+    }
+}
+
+impl ToSchema for DecisionChoiceAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionChoiceAnswer")
+    }
+}
+
+/// A `score` answer: the expected level and every level's probability.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionScoreAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+    pub score: f64,
+    pub probabilities: Vec<DecisionScoreProbability>,
+    pub confidence: f64,
+}
+
+impl PartialSchema for DecisionScoreAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("score")),
+                ("name", answer_name_schema()),
+                ("score", f64_schema()),
+                (
+                    "probabilities",
+                    ref_array_schema("DecisionScoreProbability"),
+                ),
+                ("confidence", f64_schema()),
+            ],
+            &["type", "name", "score", "probabilities", "confidence"],
+        )
+    }
+}
+
+impl ToSchema for DecisionScoreAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionScoreAnswer")
+    }
+}
+
+/// A `refusal` answer: the model would not answer this question.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRefusalAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+}
+
+impl PartialSchema for DecisionRefusalAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("refusal")),
+                ("name", answer_name_schema()),
+            ],
+            &["type", "name"],
+        )
+    }
+}
+
+impl ToSchema for DecisionRefusalAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionRefusalAnswer")
+    }
+}
+
+/// A `not_applicable` answer: the label does not apply (outside the segment).
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionNotApplicableAnswer {
+    #[serde(rename = "type")]
+    pub type_: String,
+    /// The question's name, or null for an unnamed question.
+    pub name: Option<String>,
+}
+
+impl PartialSchema for DecisionNotApplicableAnswer {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                ("type", answer_type_schema("not_applicable")),
+                ("name", answer_name_schema()),
+            ],
+            &["type", "name"],
+        )
+    }
+}
+
+impl ToSchema for DecisionNotApplicableAnswer {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionNotApplicableAnswer")
+    }
+}
+
+/// A choice identity: boolean or string (schema-only; runtime stays `Value`).
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionChoiceValue {
+    Bool(bool),
+    Text(String),
+}
+
+/// One option's probability in a `choice` answer.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionChoiceProbability {
+    /// The option's value (boolean or string).
+    pub value: DecisionChoiceValue,
+    pub probability: f64,
+}
+
+impl PartialSchema for DecisionChoiceProbability {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                (
+                    "value",
+                    RefOr::<Schema>::Ref(Ref::from_schema_name("DecisionChoiceValue")),
+                ),
+                ("probability", f64_schema()),
+            ],
+            &["value", "probability"],
+        )
+    }
+}
+
+impl ToSchema for DecisionChoiceProbability {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionChoiceProbability")
+    }
+}
+
+/// One level's probability in a `score` answer.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionScoreProbability {
+    pub value: u64,
+    pub label: String,
+    pub probability: f64,
+}
+
+impl PartialSchema for DecisionScoreProbability {
+    fn schema() -> RefOr<Schema> {
+        closed_object_schema(
+            vec![
+                (
+                    "value",
+                    ObjectBuilder::new()
+                        .schema_type(Type::Integer)
+                        .minimum(Some(0))
+                        .into(),
+                ),
+                (
+                    "label",
+                    ObjectBuilder::new().schema_type(Type::String).into(),
+                ),
+                ("probability", f64_schema()),
+            ],
+            &["value", "label", "probability"],
+        )
+    }
+}
+
+impl ToSchema for DecisionScoreProbability {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("DecisionScoreProbability")
+    }
+}
+
 /// Ordered OpenAI-style answers retaining boolean/string choice identities.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionResponse {
     pub model: String,
-    /// One predicate, choice, score, or refusal answer per question. Names are
-    /// echoed, including null for unnamed questions and repeated names.
+    /// Models with a versioned scoring config: the version id of the weights
+    /// that answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub version: Option<String>,
+    /// One predicate, choice, score, refusal, or `not_applicable` answer per
+    /// question. Names are echoed, including null for unnamed questions and
+    /// repeated names. For a fixed-question model, a requested label outside the
+    /// input's segment is answered `not_applicable`; with `questions` omitted it
+    /// is left out, so `answers` can be empty.
+    #[schema(value_type = Vec<DecisionAnswer>)]
     pub answers: Vec<Value>,
     pub usage: DecisionUsage,
+}
+
+/// Answers to a fixed-question model's `inputs`, one entry per input.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionBatchResponse {
+    pub model: String,
+    /// The version id of the weights that answered, when the model has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub version: Option<String>,
+    /// One entry per input in request order: `{"answers": [...]}`, or
+    /// `{"error": {"message", "code"}}` for an input the model could not read.
+    /// Answer counts can differ per input when `questions` is omitted: a
+    /// label outside an input's segment is left out of that input's answers
+    /// rather than answered `not_applicable`.
+    #[schema(min_items = 1, max_items = 512)]
+    pub results: Vec<DecisionInputResult>,
+    pub usage: DecisionUsage,
+}
+
+/// A text, or text-only messages for the decision models that read them.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionInputValue {
+    Text(String),
+    Messages(Vec<Value>),
+}
+
+/// One entry of a fixed-question request's `inputs`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInput {
+    /// The text to score.
+    pub input: String,
+    /// The kind of content of `input`, one of the model's segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false, min_length = 1, max_length = 128)]
+    pub segment: Option<String>,
+}
+
+/// The answers to one of `inputs`, in question order.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInputAnswers {
+    /// One answer per question, as in a single-input response.
+    #[schema(value_type = Vec<DecisionAnswer>)]
+    pub answers: Vec<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInputError {
+    pub message: String,
+    pub code: String,
+}
+
+/// One of `inputs` that the model could not read.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionInputRefusal {
+    pub error: DecisionInputError,
+}
+
+/// The outcome for one of `inputs`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionInputResult {
+    Answers(DecisionInputAnswers),
+    Refused(DecisionInputRefusal),
+}
+
+/// The answers to `input`, or to each of `inputs`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum DecisionResponses {
+    Single(DecisionResponse),
+    Batch(DecisionBatchResponse),
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3180,8 +3918,10 @@ pub struct Entity {
     pub start: Option<usize>,
     #[serde(default)]
     pub end: Option<usize>,
+    /// Bounding box `[x, y, w, h]` in pixels for image regions.
     #[serde(default)]
-    pub bbox: Option<Vec<f64>>,
+    #[schema(min_items = 4, max_items = 4)]
+    pub bbox: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3190,6 +3930,21 @@ pub struct Relation {
     pub tail: String,
     pub relation: String,
     pub score: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Classification {
+    pub label: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct DetectedObject {
+    pub label: String,
+    pub score: f64,
+    /// Bounding box `[x, y, w, h]` in pixels.
+    #[schema(min_items = 4, max_items = 4)]
+    pub bbox: Vec<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -3206,7 +3961,9 @@ pub struct ExtractResult {
     #[serde(default)]
     pub relations: Vec<Relation>,
     #[serde(default)]
-    pub classifications: Vec<Value>,
+    pub classifications: Vec<Classification>,
+    #[serde(default)]
+    pub objects: Vec<DetectedObject>,
     #[serde(default)]
     pub data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3542,6 +4299,107 @@ mod tests {
         );
     }
 
+    /// The `(METHOD, path)` pairs `create_router_core` registers, read from
+    /// `server.rs`, with each `{*name}` wildcard written as `{name}`, and
+    /// whether the route ends in a wildcard.
+    fn registered_routes() -> Vec<(String, String, bool)> {
+        let source = include_str!("server.rs");
+        let start = source.find("pub fn create_router_core(").unwrap();
+        let end = start + source[start..].find("let allow_probe").unwrap();
+        let mut routes = Vec::new();
+        let mut rest = &source[start..end];
+        while let Some(at) = rest.find(".route(") {
+            rest = rest[at + ".route(".len()..].trim_start();
+            let path_end = rest[1..].find('"').unwrap() + 1;
+            let path = &rest[1..path_end];
+            let after = rest[path_end + 1..]
+                .trim_start()
+                .strip_prefix(',')
+                .unwrap()
+                .trim_start();
+            let method = &after[..after.find('(').unwrap()];
+            let wildcard = path.contains("{*");
+            routes.push((
+                method.to_ascii_uppercase(),
+                path.replace("{*", "{"),
+                wildcard,
+            ));
+            rest = after;
+        }
+        routes
+    }
+
+    /// `routes.json` publishes the routes the gateway serves. It must list
+    /// exactly the routes the router registers, and the published document
+    /// must describe each of them unless the table names it as undocumented.
+    #[test]
+    fn served_routes_match_the_route_table() {
+        let table: Value = serde_json::from_str(include_str!("../routes.json")).unwrap();
+        let listed: std::collections::BTreeSet<(String, String)> = table["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| {
+                (
+                    route["method"].as_str().unwrap().to_string(),
+                    route["path"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let registered = registered_routes();
+        let served: std::collections::BTreeSet<(String, String)> = registered
+            .iter()
+            .map(|(method, path, _)| (method.clone(), path.clone()))
+            .collect();
+        assert_eq!(
+            registered.len(),
+            served.len(),
+            "a route is registered twice"
+        );
+        assert_eq!(listed, served, "routes.json differs from the router");
+
+        let spec: Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
+        let undocumented = table["undocumented"].as_object().unwrap();
+        for (method, path) in &served {
+            let key = format!("{method} {path}");
+            let documented = spec["paths"][path.as_str()][method.to_ascii_lowercase()].is_object();
+            if undocumented.contains_key(&key) {
+                assert!(
+                    !documented,
+                    "{key} is documented, so drop it from undocumented"
+                );
+            } else {
+                assert!(documented, "{key} is served but missing from openapi.json");
+            }
+        }
+        for key in undocumented.keys() {
+            let (method, path) = key.split_once(' ').unwrap();
+            assert!(
+                served.contains(&(method.to_string(), path.to_string())),
+                "{key} is not served"
+            );
+        }
+
+        // Every documented operation is served, directly or below a wildcard route.
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            for method in operations.as_object().unwrap().keys() {
+                let method = method.to_ascii_uppercase();
+                let served_here =
+                    registered
+                        .iter()
+                        .any(|(served_method, served_path, wildcard)| {
+                            *served_method == method
+                                && (served_path == path
+                                    || (*wildcard
+                                        && path.starts_with(
+                                            &served_path[..served_path.rfind('{').unwrap()],
+                                        )))
+                        });
+                assert!(served_here, "{method} {path} is documented but not served");
+            }
+        }
+    }
+
     #[test]
     fn openapi_json_documents_generate_contract() {
         let spec: serde_json::Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
@@ -3688,6 +4546,50 @@ mod tests {
         );
     }
 
+    /// `wire-fixtures/generate_request.json` declares the generation request
+    /// fields. The server checks its accept-list and its document against the
+    /// same file, so the accept-list here, this document and the server agree.
+    #[test]
+    fn generate_fields_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../wire-fixtures/generate_request.json"))
+                .unwrap();
+        let declared = |key: &str| -> std::collections::BTreeSet<String> {
+            fixture[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let fields = declared("fields");
+
+        let accepted: std::collections::BTreeSet<String> =
+            crate::handlers::proxy::GENERATE_ACCEPTED_FIELDS
+                .iter()
+                .map(|field| field.to_string())
+                .collect();
+        assert_eq!(accepted, fields);
+
+        let spec: serde_json::Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
+        let documented: std::collections::BTreeSet<String> = spec["components"]["schemas"]
+            ["GenerateRequest"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(documented, fields);
+
+        for vector in fixture["reject"].as_array().unwrap() {
+            let field = vector["field"].as_str().unwrap();
+            assert!(
+                !crate::handlers::proxy::GENERATE_ACCEPTED_FIELDS.contains(&field),
+                "{field} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn openapi_json_documents_streaming_model_capability() {
         let spec: serde_json::Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
@@ -3780,6 +4682,7 @@ mod tests {
             "/v1/configs/models",
             "/v1/configs/models/{id}/status",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/rerank",
             "/v2/rerank",
             "/v1/embeddings",
@@ -3814,6 +4717,7 @@ mod tests {
             ("/v1/configs/bundles/{id}", &["get"][..]),
             ("/v1/configs/resolve", &["post"][..]),
             ("/v1/audio/transcriptions", &["post"][..]),
+            ("/v1/audio/speech", &["post"][..]),
             ("/v1/embeddings", &["post"][..]),
             ("/v1/chat/completions", &["post"][..]),
             ("/v1/completions", &["post"][..]),
@@ -3856,6 +4760,11 @@ mod tests {
         );
         let request = &spec["components"]["schemas"]["DecisionRequest"];
         assert_eq!(request["additionalProperties"], false);
+        let exported: Value = serde_json::from_str(&OPENAPI_JSON).unwrap();
+        assert_eq!(
+            exported["components"]["schemas"]["DecisionRequest"]["oneOf"],
+            decision_input_shapes()
+        );
         assert_eq!(request["properties"]["questions"]["minItems"], 1);
         assert_eq!(request["properties"]["questions"]["maxItems"], 200);
         assert_eq!(request["properties"]["safety_identifier"]["maxLength"], 128);
@@ -3881,6 +4790,72 @@ mod tests {
         assert!(operation["responses"]["503"]["headers"]
             .get("Retry-After")
             .is_some());
+        let schemas = &exported["components"]["schemas"];
+        assert_eq!(
+            schemas["DecisionRequest"]["properties"]["inputs"]["items"]["$ref"],
+            "#/components/schemas/DecisionInput"
+        );
+        assert_eq!(schemas["DecisionInput"]["required"], json!(["input"]));
+        let messages = schemas["DecisionInputValue"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shape| shape["type"] == "array")
+            .unwrap();
+        assert_eq!(
+            (messages["minItems"].clone(), messages["maxItems"].clone()),
+            (json!(1), json!(4096))
+        );
+        let server: Value =
+            serde_json::from_str(include_str!("../../sie_server/openapi.json")).unwrap();
+        let server_messages = server["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["properties"]["input"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shape| shape["type"] == "array")
+            .unwrap()
+            .clone();
+        assert_eq!(messages["items"], server_messages["items"]);
+        let server_request = &server["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"];
+        assert!(server_request["allOf"].is_array());
+        assert_eq!(schemas["DecisionRequest"]["allOf"], server_request["allOf"]);
+        let mut fields: Vec<&String> = schemas["DecisionRequest"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        let mut server_fields: Vec<&String> = server_request["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        fields.sort();
+        server_fields.sort();
+        assert_eq!(fields, server_fields);
+        assert_eq!(
+            schemas["DecisionBatchResponse"]["properties"]["results"]["minItems"],
+            json!(1)
+        );
+        for shape in ["DecisionResponse", "DecisionBatchResponse"] {
+            assert_eq!(
+                schemas[shape]["additionalProperties"],
+                json!(false),
+                "{shape}"
+            );
+        }
+        assert_eq!(
+            schemas["DecisionBatchResponse"]["properties"]["results"]["items"]["$ref"],
+            "#/components/schemas/DecisionInputResult"
+        );
+        assert_eq!(
+            schemas["DecisionInputResult"]["oneOf"],
+            json!([
+                {"$ref": "#/components/schemas/DecisionInputAnswers"},
+                {"$ref": "#/components/schemas/DecisionInputRefusal"},
+            ])
+        );
     }
 
     #[test]
@@ -3891,6 +4866,7 @@ mod tests {
             "/v1/score/{model}",
             "/v1/extract/{model}",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/embeddings",
         ] {
             let parameters = spec["paths"][path]["post"]["parameters"]
@@ -4039,7 +5015,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen, 8);
+        assert_eq!(seen, 9);
         assert_eq!(schema("/v1/models/{model}", "get", "404"), openai);
         for (path, method) in [
             ("/v1/encode/{model}", "post"),
@@ -4137,6 +5113,7 @@ mod tests {
             "/v1/extract/{model}",
             "/v1/generate/{model}",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/embeddings",
             "/v1/chat/completions",
             "/v1/completions",
@@ -4313,6 +5290,22 @@ mod tests {
             embedding_array["maxItems"],
             json!(crate::handlers::proxy::MAX_EMBEDDING_INPUTS),
         );
+        let moderation_request = &spec["components"]["schemas"]["OpenAIModerationRequest"];
+        assert_eq!(
+            moderation_request["properties"]["input"]["$ref"],
+            "#/components/schemas/OpenAIModerationInput"
+        );
+        let moderation_array = spec["components"]["schemas"]["OpenAIModerationInput"]["oneOf"]
+            .as_array()
+            .expect("moderation input must be a union")
+            .iter()
+            .find(|variant| variant["type"] == "array")
+            .expect("moderation input must document the string-array form");
+        assert_eq!(moderation_array["minItems"], json!(1));
+        assert_eq!(
+            moderation_array["maxItems"],
+            json!(crate::queue::publisher::MAX_QUEUE_REQUEST_ITEMS),
+        );
 
         for path in ["/v1/encode/{model}", "/v1/score/{model}"] {
             assert!(spec["paths"][path]["post"]["description"]
@@ -4323,7 +5316,7 @@ mod tests {
         assert!(spec["paths"]["/v1/embeddings"]["post"]["description"]
             .as_str()
             .unwrap()
-            .contains("partial or truncated internal encode success"));
+            .contains("never a partial 200"));
 
         let headers = &spec["paths"]["/v1/embeddings"]["post"]["responses"]["502"]["headers"];
         assert!(headers.get("X-SIE-Error-Code").is_some());

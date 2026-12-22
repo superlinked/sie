@@ -56,6 +56,8 @@ pub const QUEUE_RESULT_CHUNK_BYTES_RECEIVED_METRIC_NAME: &str =
     "sie.gateway.queue.result_chunk.bytes_received";
 pub const QUEUE_RESULT_CHUNK_REJECTIONS_METRIC_NAME: &str =
     "sie.gateway.queue.result_chunk.rejections";
+pub const QUEUE_RESULT_DECODE_FAILURES_METRIC_NAME: &str =
+    "sie.gateway.queue.result.decode_failures";
 pub const QUEUE_RESULT_CHUNK_TRANSFERS_COMPLETED_METRIC_NAME: &str =
     "sie.gateway.queue.result_chunk.transfers_completed";
 pub const QUEUE_RESULT_CHUNK_DUPLICATES_METRIC_NAME: &str =
@@ -110,7 +112,6 @@ pub const SETTLEMENT_CONFIRM_DURATION_BUCKETS: [f64; 16] = [
 ];
 
 /// Runtime catalog allowlist for the bounded managed `lane` dimension.
-#[allow(dead_code)] // Managed composition API; the standalone binary duplicates this module tree.
 const LANE_APP_MAP_ENV: &str = "SIE_LANE_APP_MAP";
 
 type LaneKey = (String, String, String);
@@ -169,7 +170,6 @@ impl MetricLabelsSlot {
 
 /// Bounded admission result carried from policy middleware to the one outer
 /// request-completion event.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionOutcome {
     Admitted,
@@ -219,7 +219,6 @@ impl AdmissionOutcome {
 pub struct AdmissionOutcomeSlot(Arc<OnceLock<AdmissionOutcome>>);
 
 impl AdmissionOutcomeSlot {
-    #[allow(dead_code)]
     pub fn set(&self, outcome: AdmissionOutcome) {
         let _ = self.0.set(outcome);
     }
@@ -244,14 +243,12 @@ impl RequestTraceContext {
 }
 
 /// Final transport selected for one managed gateway dispatch.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DispatchPath {
     I6pn,
     Modal,
 }
 
-#[allow(dead_code)]
 impl DispatchPath {
     fn as_str(self) -> &'static str {
         match self {
@@ -262,7 +259,6 @@ impl DispatchPath {
 }
 
 /// Final bounded outcome of one managed gateway dispatch.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DispatchOutcome {
     Success,
@@ -271,7 +267,6 @@ pub enum DispatchOutcome {
     Cancelled,
 }
 
-#[allow(dead_code)]
 impl DispatchOutcome {
     fn as_str(self) -> &'static str {
         match self {
@@ -287,7 +282,6 @@ impl DispatchOutcome {
 ///
 /// Raw transport errors deliberately have no representation here. Every
 /// variant maps to a finite contract value before it reaches an OTel label.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FallbackReason {
     None,
@@ -301,7 +295,6 @@ pub enum FallbackReason {
     TransportFailure,
 }
 
-#[allow(dead_code)]
 impl FallbackReason {
     fn as_str(self) -> &'static str {
         match self {
@@ -321,7 +314,6 @@ impl FallbackReason {
 /// One final-path dispatch event. Only bounded semantic routing values are
 /// accepted; request, tenant, key, job, worker, and container identifiers have
 /// no field and therefore cannot accidentally become dimensions.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 #[derive(Clone, Copy, Debug)]
 pub struct DispatchObservation<'a> {
     pub operation: &'a str,
@@ -607,7 +599,6 @@ impl ProvisioningSurface {
 ///   wasted-fetch case, and it is deliberately distinguishable from `Installed`
 ///   rather than folded into one "200" bucket.
 /// - `Error` — the tick failed and the previous snapshot is still being served.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeySnapshotPollOutcome {
     NotModified,
@@ -616,7 +607,6 @@ pub enum KeySnapshotPollOutcome {
     Error,
 }
 
-#[allow(dead_code)]
 impl KeySnapshotPollOutcome {
     fn as_str(self) -> &'static str {
         match self {
@@ -635,7 +625,6 @@ impl KeySnapshotPollOutcome {
 /// a control-plane call. It is counted but contributes no duration observation,
 /// so the duration histogram stays a clean measure of what the response
 /// actually waited for.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettlementConfirmOutcome {
     Success,
@@ -643,7 +632,6 @@ pub enum SettlementConfirmOutcome {
     Skipped,
 }
 
-#[allow(dead_code)]
 impl SettlementConfirmOutcome {
     fn as_str(self) -> &'static str {
         match self {
@@ -850,9 +838,7 @@ struct GatewayTelemetry {
     requests: Counter<u64>,
     request_duration: Histogram<f64>,
     admission_decisions: Counter<u64>,
-    #[allow(dead_code)] // Managed composition API.
     dispatches: Counter<u64>,
-    #[allow(dead_code)] // Managed composition API.
     dispatch_duration: Histogram<f64>,
     remote_fallbacks: Counter<u64>,
     remote_serving_duration: Gauge<f64>,
@@ -881,6 +867,7 @@ struct GatewayTelemetry {
     queue_result_chunks_received: Counter<u64>,
     queue_result_chunk_bytes_received: Counter<u64>,
     queue_result_chunk_rejections: Counter<u64>,
+    queue_result_decode_failures: Counter<u64>,
     queue_result_chunk_transfers_completed: Counter<u64>,
     queue_result_chunk_duplicates: Counter<u64>,
     queue_result_chunk_retry_replacements: Counter<u64>,
@@ -897,11 +884,8 @@ struct GatewayTelemetry {
     generation_ttft: Histogram<f64>,
     generation_tpot: Histogram<f64>,
     generation_tokens: Counter<u64>,
-    #[allow(dead_code)] // Managed composition API.
     key_snapshot_polls: Counter<u64>,
-    #[allow(dead_code)] // Managed composition API.
     settlement_confirms: Counter<u64>,
-    #[allow(dead_code)] // Managed composition API.
     settlement_confirm_duration: Histogram<f64>,
     capacity_snapshot_lock: Mutex<()>,
     previous_pending_lanes: Mutex<HashSet<LaneKey>>,
@@ -1111,6 +1095,13 @@ impl GatewayTelemetry {
                 )
                 .with_unit("{rejection}")
                 .build(),
+            queue_result_decode_failures: meter
+                .u64_counter(QUEUE_RESULT_DECODE_FAILURES_METRIC_NAME)
+                .with_description(
+                    "Single-message WorkResults on the gateway inbox that failed to decode.",
+                )
+                .with_unit("{result}")
+                .build(),
             queue_result_chunk_transfers_completed: meter
                 .u64_counter(QUEUE_RESULT_CHUNK_TRANSFERS_COMPLETED_METRIC_NAME)
                 .with_description(
@@ -1267,12 +1258,10 @@ impl GatewayTelemetry {
         );
     }
 
-    #[allow(dead_code)] // Managed composition API.
     fn dispatch_completed(&self, observation: &DispatchObservation<'_>) {
         self.dispatch_completed_with_lanes(observation, manifest_lanes());
     }
 
-    #[allow(dead_code)] // Also provides deterministic contract-test injection.
     fn dispatch_completed_with_lanes(
         &self,
         observation: &DispatchObservation<'_>,
@@ -1308,13 +1297,11 @@ impl GatewayTelemetry {
         );
     }
 
-    #[allow(dead_code)] // Managed composition API.
     fn record_key_snapshot_poll(&self, outcome: KeySnapshotPollOutcome) {
         self.key_snapshot_polls
             .add(1, &[KeyValue::new("outcome", outcome.as_str())]);
     }
 
-    #[allow(dead_code)] // Managed composition API.
     fn record_settlement_confirm(&self, outcome: SettlementConfirmOutcome, duration: Duration) {
         let attributes = [KeyValue::new("outcome", outcome.as_str())];
         self.settlement_confirms.add(1, &attributes);
@@ -1367,6 +1354,10 @@ impl GatewayTelemetry {
     fn record_queue_result_chunk_rejection(&self, reason: QueueResultChunkRejectionReason) {
         self.queue_result_chunk_rejections
             .add(1, &[KeyValue::new("reason", reason.as_str())]);
+    }
+
+    fn record_queue_result_decode_failure(&self) {
+        self.queue_result_decode_failures.add(1, &[]);
     }
 
     fn record_queue_result_chunk_event(&self, event: QueueResultChunkEvent) {
@@ -1783,7 +1774,6 @@ fn bounded_operation(operation: &str) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // Managed composition API.
 fn parse_manifest_lanes(raw: Option<&str>) -> BTreeSet<String> {
     raw.and_then(|value| {
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).ok()
@@ -1792,7 +1782,6 @@ fn parse_manifest_lanes(raw: Option<&str>) -> BTreeSet<String> {
     .unwrap_or_default()
 }
 
-#[allow(dead_code)] // Managed composition API.
 fn manifest_lanes() -> &'static BTreeSet<String> {
     static LANES: OnceLock<BTreeSet<String>> = OnceLock::new();
     LANES.get_or_init(|| parse_manifest_lanes(std::env::var(LANE_APP_MAP_ENV).ok().as_deref()))
@@ -1802,7 +1791,6 @@ fn manifest_lanes() -> &'static BTreeSet<String> {
 /// names a per-model logical lane; when that exact lane is not deployed, both
 /// i6pn and Modal remap it to the catalog's shared `default` lane. All other
 /// values collapse instead of exposing caller-derived strings.
-#[allow(dead_code)] // Managed composition API.
 fn bounded_lane(lane: &str, allowed: &BTreeSet<String>) -> String {
     if allowed.contains(lane) {
         return lane.to_string();
@@ -1818,7 +1806,6 @@ fn bounded_lane(lane: &str, allowed: &BTreeSet<String>) -> String {
     "other".to_string()
 }
 
-#[allow(dead_code)] // Managed composition API.
 fn dispatch_attributes_with_lanes(
     observation: &DispatchObservation<'_>,
     allowed_lanes: &BTreeSet<String>,
@@ -2005,7 +1992,6 @@ pub fn record_request_completed(
     record_request_completed_to(telemetry(), span_context, observation);
 }
 
-#[allow(dead_code)] // Managed composition API plus disabled-path benchmark seam.
 fn record_dispatch_to(
     target: Option<&GatewayTelemetry>,
     observation: &DispatchObservation<'_>,
@@ -2019,7 +2005,6 @@ fn record_dispatch_to(
 
 /// Record one final-path dispatch event on the canonical counter and duration
 /// histogram. The exporter-disabled path returns before allocating attributes.
-#[allow(dead_code)] // Managed composition API; unused by the standalone gateway binary.
 pub fn record_dispatch(observation: DispatchObservation<'_>) {
     let _ = record_dispatch_to(telemetry(), &observation);
 }
@@ -2058,7 +2043,6 @@ pub fn set_messaging_client_ready(ready: bool) {
     }
 }
 
-#[allow(dead_code)] // Managed composition API.
 fn record_key_snapshot_poll_to(
     target: Option<&GatewayTelemetry>,
     outcome: KeySnapshotPollOutcome,
@@ -2076,12 +2060,10 @@ fn record_key_snapshot_poll_to(
 /// `installed`/`discarded` split is the conditional-GET hit rate for this
 /// replica; `discarded` additionally isolates full snapshot bodies that were
 /// fetched and then dropped because the version had not advanced.
-#[allow(dead_code)] // Managed composition API.
 pub fn record_key_snapshot_poll(outcome: KeySnapshotPollOutcome) {
     let _ = record_key_snapshot_poll_to(telemetry(), outcome);
 }
 
-#[allow(dead_code)] // Managed composition API.
 fn record_settlement_confirm_to(
     target: Option<&GatewayTelemetry>,
     outcome: SettlementConfirmOutcome,
@@ -2100,7 +2082,6 @@ fn record_settlement_confirm_to(
 /// control plane, and is recorded only for the two outcomes that actually
 /// awaited it. Divide against `sie.gateway.request.duration` on the same
 /// process to read the confirm's share of buffered response latency.
-#[allow(dead_code)] // Managed composition API.
 pub fn record_settlement_confirm(outcome: SettlementConfirmOutcome, duration: Duration) {
     let _ = record_settlement_confirm_to(telemetry(), outcome, duration);
 }
@@ -2194,6 +2175,21 @@ fn record_queue_result_chunk_rejection_to(
 /// Count one rejected result-chunk transfer with a finite typed reason.
 pub fn record_queue_result_chunk_rejection(reason: QueueResultChunkRejectionReason) {
     let _ = record_queue_result_chunk_rejection_to(telemetry(), reason);
+}
+
+fn record_queue_result_decode_failure_to(target: Option<&GatewayTelemetry>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    target.record_queue_result_decode_failure();
+    true
+}
+
+/// Count one single-message result on the inbox that failed to decode. The
+/// counter carries no attributes, so nothing the worker sent becomes a metric
+/// dimension.
+pub fn record_queue_result_decode_failure() {
+    let _ = record_queue_result_decode_failure_to(telemetry());
 }
 
 fn record_queue_result_chunk_event_to(
@@ -2765,6 +2761,31 @@ mod tests {
         let points: Vec<_> = sum.data_points().collect();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].value(), 2);
+        assert_eq!(points[0].attributes().count(), 0);
+    }
+
+    #[test]
+    fn result_decode_failures_export_one_attribute_free_counter() {
+        assert!(!record_queue_result_decode_failure_to(None));
+
+        let (telemetry, exporter, provider) = metric_points();
+        assert!(record_queue_result_decode_failure_to(Some(&telemetry)));
+
+        provider.force_flush().expect("force_flush");
+        let resource_metrics = exporter.get_finished_metrics().expect("finished metrics");
+        let metric = resource_metrics
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == QUEUE_RESULT_DECODE_FAILURES_METRIC_NAME)
+            .expect("decode failure counter exported");
+        assert_eq!(metric.unit(), "{result}");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("decode failure counter must be a u64 sum");
+        };
+        let points: Vec<_> = sum.data_points().collect();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].value(), 1);
         assert_eq!(points[0].attributes().count(), 0);
     }
 

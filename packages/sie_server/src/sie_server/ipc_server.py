@@ -26,6 +26,7 @@ from sie_server.config.model import ModelConfig
 from sie_server.core.gpu_health import gpu_is_healthy_async
 from sie_server.core.grammar_routing import resolve_grammar_serving_model
 from sie_server.core.numerical_snapshot import numerical_profile_snapshot
+from sie_server.core.profile_identity import runtime_instance_id
 from sie_server.core.readiness import is_ready
 from sie_server.core.server_auth import acl_allows_access
 from sie_server.ipc_types import (
@@ -111,6 +112,13 @@ _IPC_RESPONSE_CHUNK_PAYLOAD_BYTES = 4 * 1024 * 1024
 _MAX_CHUNKED_IPC_RESPONSE_BYTES = 128 * 1024 * 1024
 _MAX_IPC_RESPONSE_CHUNKS = 64
 
+# One encoder for every response/event/error frame (#1137). Encoding the
+# five-key envelope dict with the body Struct inside produces byte-identical
+# frames to the former ``msgspec.to_builtins(body)`` + ``msgpack.packb``
+# double encode, at a fraction of the cost on the sidecar hot path. Frames
+# are written from the server's event-loop tasks, so reuse is serial there.
+_RESPONSE_ENCODER = msgspec.msgpack.Encoder()
+
 _GENERATE_SINK: contextvars.ContextVar[_IpcGenerateSink | None] = contextvars.ContextVar(
     "sie_generate_ipc_sink",
     default=None,
@@ -148,9 +156,9 @@ class _IpcGenerateSink:
             version=IPC_VERSION,
             request_id=self._request_id,
             ok=True,
-            body=_to_builtins(event),
+            body=event,
         )
-        payload = msgpack.packb(_envelope_to_dict(envelope), use_bin_type=True)
+        payload = _encode_envelope(envelope)
         async with self._lock:
             await self._server._write_frame(self._writer, payload)
 
@@ -626,7 +634,7 @@ class IpcServer:
             version=IPC_VERSION,
             request_id=request_id,
             ok=True,
-            body=_to_builtins(resp_body),
+            body=resp_body,
         )
         await self._write_response_envelope(
             writer,
@@ -647,7 +655,7 @@ class IpcServer:
         response, the chunk payloads are slices of the exact bytes that would
         otherwise have formed that single legacy frame.
         """
-        payload = msgpack.packb(_envelope_to_dict(envelope), use_bin_type=True)
+        payload = _encode_envelope(envelope)
         if len(payload) <= _MAX_FRAME_BYTES:
             await self._write_frame(writer, payload)
             return
@@ -697,6 +705,13 @@ class IpcServer:
     # -- Handlers ----------------------------------------------------------
 
     async def _handle_ping(self, req: PingRequest) -> PingResponse:
+        if req.identity_only:
+            return PingResponse(
+                timestamp_ms=req.timestamp_ms,
+                worker_id=self._worker_id,
+                ready=False,
+                runtime_instance_id=runtime_instance_id(),
+            )
         self._last_ping_monotonic = time.monotonic()
         ready = False
         try:
@@ -726,25 +741,30 @@ class IpcServer:
             bundle_config_hash=bundle_config_hash,
             loaded_models=loaded_models,
             loading_models=loading_models,
+            runtime_instance_id=runtime_instance_id(),
         )
 
     async def _handle_ensure_ready(self, req: EnsureModelReadyRequest) -> EnsureModelReadyResponse:
         state = await self._executor.ensure_model_ready(req.model_id)
-        # Only populate batch_budget, descriptor and max_batch_tokens on the
-        # "ready" path — the worker isn't guaranteed to exist in other states
-        # and the Rust side will re-query after the NAK delay anyway.
+        # Only populate batch_budget, descriptor, max_batch_tokens and the
+        # profile adaptive-batching overrides (#1135) on the "ready" path —
+        # the worker isn't guaranteed to exist in other states and the Rust
+        # side will re-query after the NAK delay anyway.
         batch_budget: int | None = None
         descriptor = None
         max_batch_tokens: int | None = None
+        adaptive_batching = None
         if state == "ready":
             batch_budget = self._executor.get_batch_budget(req.model_id)
             descriptor = self._executor.get_model_descriptor(req.model_id)
             max_batch_tokens = self._executor.get_max_batch_tokens(req.model_id)
+            adaptive_batching = self._executor.get_adaptive_batching(req.model_id)
         return EnsureModelReadyResponse(
             state=state,
             batch_budget=batch_budget,
             descriptor=descriptor,
             max_batch_tokens=max_batch_tokens,
+            adaptive_batching=adaptive_batching,
         )
 
     async def _handle_process_encode(self, req: ProcessEncodeBatchRequest) -> BatchOutcome:
@@ -1173,16 +1193,25 @@ class IpcServer:
             body=None,
             error=message,
         )
-        await self._write_frame(writer, msgpack.packb(_envelope_to_dict(envelope), use_bin_type=True))
+        await self._write_frame(writer, _encode_envelope(envelope))
 
 
 # ---------------------------------------------------------------------------
-# msgspec → plain dict helpers for msgpack wire format
+# msgspec → msgpack helpers for the wire format
 # ---------------------------------------------------------------------------
 #
-# We don't use ``msgspec.msgpack.encode`` directly because the Rust side
-# expects unadorned msgpack (no ``msgspec`` tag field on nested structs), so
-# we convert via ``msgspec.to_builtins`` first.
+# Response envelopes encode through one ``msgspec.msgpack.Encoder`` over the
+# five-key envelope dict with the body Struct inside (#1137). No response
+# body struct carries a msgspec tag (only ``ResponseEnvelope`` itself does,
+# and it is never encoded as a struct), so the encoder emits the same
+# unadorned msgpack the Rust side expects, byte-identical to the former
+# ``msgspec.to_builtins(body)`` + ``msgpack.packb`` double encode. Response
+# chunk frames still convert via ``msgspec.to_builtins`` first, because
+# their payload is a borrowed ``memoryview`` slice (see ``_to_builtins``).
+
+
+def _encode_envelope(envelope: ResponseEnvelope) -> bytes:
+    return _RESPONSE_ENCODER.encode(_envelope_to_dict(envelope))
 
 
 def _to_builtins(obj: Any) -> Any:

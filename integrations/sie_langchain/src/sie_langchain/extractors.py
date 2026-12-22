@@ -5,6 +5,9 @@ Provides entity, relation, classification, and object extraction using SIE's ext
 
 from __future__ import annotations
 
+import contextlib
+import math
+import numbers
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +27,28 @@ def _raise_for_item_error(result: Any) -> None:
     if isinstance(error, Mapping):
         msg = f"Extraction failed: {error.get('message')}"
         raise RequestError(msg, code=error.get("code"), request=result.get("request"))
+
+
+def _offset(value: Any, name: str) -> int:
+    """An entity's character offset, 0 when it has none; any other non-integer is a malformed reply."""
+    if value is None:
+        return 0
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+    msg = f"Malformed extract response: entity {name} is not an integer"
+    raise RequestError(msg)
+
+
+def _score(value: Any, kind: str) -> float:
+    """A result's score; one that is not a finite number is a malformed reply."""
+    score = math.nan
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+    if not math.isfinite(score):
+        msg = f"Malformed extract response: {kind} score is not a finite number"
+        raise RequestError(msg)
+    return score
 
 
 class SIEExtractor(BaseTool):
@@ -178,7 +203,9 @@ class SIEExtractor(BaseTool):
             Dict with entities, relations, classifications, and objects.
 
         Raises:
-            RequestError: If SIE reports that extraction failed for the text.
+            RequestError: If SIE reports that extraction failed for the text, or the
+                reply has an entity offset that is not an integer or a score that is
+                not a finite number.
         """
         _raise_for_item_error(result)
 
@@ -194,9 +221,9 @@ class SIEExtractor(BaseTool):
                     {
                         "text": e.get("text", ""),
                         "label": e.get("label", ""),
-                        "score": float(e.get("score", 0.0)),
-                        "start": int(e.get("start", 0)),
-                        "end": int(e.get("end", 0)),
+                        "score": _score(e.get("score", 0.0), "entity"),
+                        "start": _offset(e.get("start"), "start"),
+                        "end": _offset(e.get("end"), "end"),
                     }
                 )
             else:
@@ -204,9 +231,9 @@ class SIEExtractor(BaseTool):
                     {
                         "text": getattr(e, "text", ""),
                         "label": getattr(e, "label", ""),
-                        "score": float(getattr(e, "score", 0.0)),
-                        "start": int(getattr(e, "start", 0)),
-                        "end": int(getattr(e, "end", 0)),
+                        "score": _score(getattr(e, "score", 0.0), "entity"),
+                        "start": _offset(getattr(e, "start", None), "start"),
+                        "end": _offset(getattr(e, "end", None), "end"),
                     }
                 )
 
@@ -218,7 +245,7 @@ class SIEExtractor(BaseTool):
                         "head": r.get("head", ""),
                         "tail": r.get("tail", ""),
                         "relation": r.get("relation", ""),
-                        "score": float(r.get("score", 0.0)),
+                        "score": _score(r.get("score", 0.0), "relation"),
                     }
                 )
             else:
@@ -227,28 +254,36 @@ class SIEExtractor(BaseTool):
                         "head": getattr(r, "head", ""),
                         "tail": getattr(r, "tail", ""),
                         "relation": getattr(r, "relation", ""),
-                        "score": float(getattr(r, "score", 0.0)),
+                        "score": _score(getattr(r, "score", 0.0), "relation"),
                     }
                 )
 
         classifications = []
         for c in _get("classifications"):
             if isinstance(c, dict):
-                classifications.append({"label": c.get("label", ""), "score": float(c.get("score", 0.0))})
+                classifications.append(
+                    {"label": c.get("label", ""), "score": _score(c.get("score", 0.0), "classification")}
+                )
             else:
-                classifications.append({"label": getattr(c, "label", ""), "score": float(getattr(c, "score", 0.0))})
+                classifications.append(
+                    {"label": getattr(c, "label", ""), "score": _score(getattr(c, "score", 0.0), "classification")}
+                )
 
         objects = []
         for o in _get("objects"):
             if isinstance(o, dict):
                 objects.append(
-                    {"label": o.get("label", ""), "score": float(o.get("score", 0.0)), "bbox": o.get("bbox", [])}
+                    {
+                        "label": o.get("label", ""),
+                        "score": _score(o.get("score", 0.0), "object"),
+                        "bbox": o.get("bbox", []),
+                    }
                 )
             else:
                 objects.append(
                     {
                         "label": getattr(o, "label", ""),
-                        "score": float(getattr(o, "score", 0.0)),
+                        "score": _score(getattr(o, "score", 0.0), "object"),
                         "bbox": getattr(o, "bbox", []),
                     }
                 )

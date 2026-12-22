@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sie_server.config.equivalence import remote_profile_contract_digest
 from sie_server.config.model import ModelConfig, RoutingPolicy, is_remote_adapter_path
 from sie_server.config.upstreams import installed_upstreams
-from sie_server.core.model_suggestions import suggestion_suffix
+from sie_server.core.model_suggestions import model_not_found_message
 from sie_server.core.profile_identity import local_profile_identity, runtime_instance_id, serving_code_digest
 from sie_server.types.responses import ErrorCode
 
@@ -120,11 +120,31 @@ class ModelInfo(BaseModel):
     inputs: list[str]
     outputs: list[str]
     dims: dict[str, int]
-    loaded: bool
-    """Backwards-compatible boolean. Prefer ``state`` for full lifecycle."""
+    loaded: bool = Field(
+        description=(
+            "Whether the model is currently loaded on this worker. Backwards-compatible boolean; "
+            "``state`` carries the full lifecycle. On the gateway, ``loaded`` means resident on "
+            "at least one healthy worker."
+        )
+    )
 
-    state: ModelStateStr = "available"
-    """Lifecycle state including the terminal ``failed`` branch."""
+    state: ModelStateStr = Field(
+        default="available",
+        description=(
+            "Lifecycle state on this server: ``available`` (catalogued but not loaded — a first "
+            "request served locally can start the load and answer 503 ``MODEL_LOADING`` with "
+            "``Retry-After``, or serve once the load completes (502 if it fails); with fallback "
+            "routing and remote serving enabled, ``model_loading`` among its triggers, no "
+            "``X-SIE-Remote: forbid`` header and no explicit profile selection, the load still "
+            "starts but the request may be served through the remote profile instead (a failed "
+            "remote attempt before stream output re-surfaces this 503; a failure after the first "
+            "stream event returns HTTP 200 with an in-band error instead); a remote model may "
+            "wait for the load), "
+            "``loading`` / ``unloading`` (transition "
+            "in progress), ``loaded`` (resident), or ``failed`` (the last load failed; "
+            "see ``last_error``). The gateway collapses these to ``loaded`` / ``available``."
+        ),
+    )
 
     last_error: ModelLoadError | None = None
     """Recorded load failure (when ``state == 'failed'``), else ``None``."""
@@ -351,7 +371,7 @@ async def get_model(model: str, http_request: Request) -> ModelInfo:
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
                 "code": ErrorCode.MODEL_NOT_FOUND.value,
-                "message": f"Model '{model}' not found{suggestion_suffix(model, registry.model_names)}",
+                "message": model_not_found_message(model, registry.model_names),
             },
         )
 

@@ -14,7 +14,14 @@ from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.gliner2.adapter import GLiNER2Adapter
 from sie_server.adapters.laya.adapter import LayaAdapter
-from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
+from sie_server.config.model import (
+    EmbeddingDim,
+    EncodeTask,
+    ModelConfig,
+    ProfileAdaptiveBatching,
+    ProfileConfig,
+    Tasks,
+)
 from sie_server.core.batcher import BatchConfig
 from sie_server.core.extract_cost import MAX_EXTRACT_LABELS
 from sie_server.core.inference_output import ExtractOutput, ScoreOutput
@@ -567,6 +574,63 @@ class TestGetMaxBatchTokens:
         assert ex.get_max_batch_tokens("test/model") is None
 
 
+class TestGetAdaptiveBatching:
+    """Per-model profile adaptive-batching overrides advertised to the
+    worker-sidecar via EnsureModelReadyResponse (#1135).
+    """
+
+    def test_returns_only_the_fields_the_profile_sets(self) -> None:
+        reg = _make_registry()
+        worker = MagicMock()
+        worker.config = WorkerConfig(
+            adaptive_batching_profile=ProfileAdaptiveBatching(target_p50_ms=123.0, min_wait_ms=7.0)
+        )
+        reg.get_worker.return_value = worker
+        ex = QueueExecutor(reg)
+
+        overrides = ex.get_adaptive_batching("test/model")
+
+        assert overrides is not None
+        assert overrides.target_p50_ms == 123.0
+        assert overrides.min_wait_ms == 7.0
+        assert overrides.enabled is None
+        assert overrides.max_wait_ms is None
+        assert overrides.gain is None
+
+    def test_returns_none_when_profile_sets_nothing(self) -> None:
+        reg = _make_registry()
+        worker = MagicMock()
+        worker.config = WorkerConfig()
+        reg.get_worker.return_value = worker
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+    def test_returns_none_when_profile_block_is_all_none(self) -> None:
+        reg = _make_registry()
+        worker = MagicMock()
+        worker.config = WorkerConfig(adaptive_batching_profile=ProfileAdaptiveBatching())
+        reg.get_worker.return_value = worker
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+    def test_returns_none_when_worker_config_carries_no_profile_block(self) -> None:
+        # A worker whose config is not a WorkerConfig must not put arbitrary
+        # objects into the EnsureModelReady response, which the IPC encoder rejects.
+        reg = _make_registry()
+        reg.get_worker.return_value = MagicMock()
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+    def test_returns_none_when_worker_missing_or_registry_raises(self) -> None:
+        reg = _make_registry()
+        reg.get_worker.return_value = None
+        ex = QueueExecutor(reg)
+        assert ex.get_adaptive_batching("test/model") is None
+
+        reg.get_worker.side_effect = KeyError("test/model")
+        assert ex.get_adaptive_batching("test/model") is None
+
+
 # -----------------------------------------------------------------------------
 # process_encode_batch
 # -----------------------------------------------------------------------------
@@ -1075,7 +1139,7 @@ class TestProcessEncodeBatch:
 
     @pytest.mark.parametrize("key", ["lora_adapter", "lora", "lora_id"])
     @pytest.mark.asyncio
-    async def test_an_undeclared_lora_is_invalid_input(self, key: str) -> None:
+    async def test_an_undeclared_lora_is_an_invalid_request(self, key: str) -> None:
         reg = _make_registry()
         outcome = await QueueExecutor(reg).process_encode_batch(
             ProcessEncodeBatchRequest(
@@ -1085,7 +1149,7 @@ class TestProcessEncodeBatch:
         )
 
         assert outcome.outcomes[0].disposition == "publish_error_and_ack"
-        assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+        assert outcome.outcomes[0].error_code == "invalid_request"
         reg.ensure_lora_loaded_async.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1332,6 +1396,7 @@ class TestProcessScoreBatch:
         reg.get_config.return_value = ModelConfig.model_validate(config_data)
         adapter = MagicMock()
         adapter.supports_lora.return_value = supports_lora
+        adapter.lora_capability.return_value = adapter if supports_lora else None
         adapter.max_concurrent_dispatch.return_value = 4
         active: list[str | None] = [None]
 
@@ -1375,14 +1440,14 @@ class TestProcessScoreBatch:
                 assert by_id[wiid].disposition == "publish_and_ack"
                 assert by_id[wiid].raw_output.score.scores == [expected]
             else:
-                assert by_id[wiid].error_code == "INVALID_INPUT"
+                assert by_id[wiid].error_code == "invalid_request"
                 assert "does not support LoRA scoring" in by_id[wiid].error
         for wiid in ("base.0", "reset.0"):
             assert by_id[wiid].disposition == "publish_and_ack"
             assert by_id[wiid].raw_output.score.scores == [0.0]
-        assert by_id["undeclared.0"].error_code == "INVALID_INPUT"
+        assert by_id["undeclared.0"].error_code == "invalid_request"
         assert "declares" in by_id["undeclared.0"].error
-        assert by_id["conflicting.0"].error_code == "INVALID_INPUT"
+        assert by_id["conflicting.0"].error_code == "invalid_request"
         assert "agree" in by_id["conflicting.0"].error
         selections = [call.args[0] for call in adapter.set_active_lora.call_args_list]
         assert "untrusted" not in selections
@@ -1637,6 +1702,77 @@ class TestProcessScoreBatch:
 
 
 class TestProcessExtractBatch:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("width", "overlap"), [(2, 2), (1, 1)])
+    async def test_lora_groups_run_side_by_side_only_on_a_wide_worker(self, width: int, overlap: int) -> None:
+        reg = _make_registry()
+        reg.get_config.return_value = _runtime_profile_config()
+        worker = AsyncMock()
+        worker.dispatch_width = width
+        active: list[str | None] = []
+        peak = 0
+
+        async def submit(requests, *, lora):
+            nonlocal peak
+            active.append(lora)
+            peak = max(peak, len(active))
+            await asyncio.sleep(0.02)
+            active.remove(lora)
+            future: asyncio.Future[WorkerResult] = asyncio.Future()
+            future.set_result(WorkerResult(output=ExtractOutput(entities=[[]]), timing=RequestTiming()))
+            return [future for _ in requests]
+
+        worker.submit_extract_preformed_batch = AsyncMock(side_effect=submit)
+        reg.start_worker = AsyncMock(return_value=worker)
+        reg.get_worker.return_value = worker
+        outcome = await QueueExecutor(reg).process_extract_batch(
+            ProcessExtractBatchRequest(
+                model_id="test/model",
+                items=[
+                    _extract_item(wiid="a.0", options={"profile": "tuned", "lora": "request-lora"}),
+                    _extract_item(wiid="b.0", options={"profile": "tuned", "lora": "profile-lora"}),
+                ],
+            )
+        )
+
+        assert [item.disposition for item in outcome.outcomes] == ["publish_and_ack", "publish_and_ack"]
+        assert {call.kwargs["lora"] for call in worker.submit_extract_preformed_batch.await_args_list} == {
+            "request-lora",
+            "profile-lora",
+        }
+        assert peak == overlap
+
+    @pytest.mark.asyncio
+    async def test_an_adapter_answering_mixed_loras_in_one_call_gets_the_batch_whole(self) -> None:
+        reg = _make_registry()
+        reg.get_config.return_value = _runtime_profile_config()
+        reg.get.return_value.extract_groups_share_one_call.return_value = True
+        worker = AsyncMock()
+        worker.dispatch_width = 64
+
+        async def submit(requests, *, lora):
+            future: asyncio.Future[WorkerResult] = asyncio.Future()
+            future.set_result(WorkerResult(output=ExtractOutput(entities=[[]]), timing=RequestTiming()))
+            return [future for _ in requests]
+
+        worker.submit_extract_preformed_batch = AsyncMock(side_effect=submit)
+        reg.start_worker = AsyncMock(return_value=worker)
+        reg.get_worker.return_value = worker
+        outcome = await QueueExecutor(reg).process_extract_batch(
+            ProcessExtractBatchRequest(
+                model_id="test/model",
+                items=[
+                    _extract_item(wiid="a.0", options={"profile": "tuned", "lora": "request-lora"}),
+                    _extract_item(wiid="b.0", options={"profile": "tuned", "lora": "profile-lora"}),
+                ],
+            )
+        )
+
+        assert [item.disposition for item in outcome.outcomes] == ["publish_and_ack", "publish_and_ack"]
+        (call,) = worker.submit_extract_preformed_batch.await_args_list
+        assert call.kwargs["lora"] is None
+        assert [request.options["lora"] for request in call.args[0]] == ["request-lora", "profile-lora"]
+
     @pytest.mark.asyncio
     async def test_gliner2_invalid_request_does_not_fail_valid_sibling(self) -> None:
         adapter = GLiNER2Adapter("test-model")
@@ -1904,7 +2040,7 @@ class TestProcessExtractBatch:
         assert by_id["invalid.0"].disposition == "publish_error_and_ack"
         assert by_id["invalid.0"].error_code == "INVALID_INPUT"
         assert by_id["undeclared.0"].disposition == "publish_error_and_ack"
-        assert by_id["undeclared.0"].error_code == "INVALID_INPUT"
+        assert by_id["undeclared.0"].error_code == "invalid_request"
 
         assert len(calls) == 2
         by_lora = dict(calls)
@@ -2284,7 +2420,7 @@ async def test_invalid_lora_aliases_are_caller_errors_before_queue_forward(kind:
         )
     assert len(outcome.outcomes) == 1
     assert outcome.outcomes[0].disposition == "publish_error_and_ack"
-    assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+    assert outcome.outcomes[0].error_code == "invalid_request"
     encode.assert_not_called()
     worker.submit_score_preformed_batch.assert_not_called()
     worker.submit_extract_preformed_batch.assert_not_called()
@@ -2313,7 +2449,7 @@ async def test_profile_selection_does_not_authorize_sibling_source_before_queue_
             request_type(model_id="test/model", items=[item(options=options)])
         )
     assert len(outcome.outcomes) == 1
-    assert outcome.outcomes[0].error_code == "INVALID_INPUT"
+    assert outcome.outcomes[0].error_code == "invalid_request"
     assert "declar" in outcome.outcomes[0].error
     encode.assert_not_called()
     worker.submit_score_preformed_batch.assert_not_called()

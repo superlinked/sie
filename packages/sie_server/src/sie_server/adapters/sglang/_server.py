@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -39,7 +40,7 @@ from sie_server.config.device_groups import (
     resolve_device_group,
     validate_tensor_parallel_size,
 )
-from sie_server.core.load_errors import EngineExitedError, EngineStartupError
+from sie_server.core.load_errors import EngineExitedError, EngineStartupError, ModelConfigurationError
 from sie_server.core.oom import is_oom_error
 
 __all__ = [
@@ -90,6 +91,11 @@ ERR_SERVER_STARTUP = "SGLang server failed to start within timeout"
 ERR_SERVER_CRASH = "SGLang server process exited during startup"
 STARTUP_LOG_TAIL_CHARS = 5000
 LOAD_HEADROOM_BYTES = 1024**3
+ENGINE_OUTPUT_POLL_INTERVAL_S = 0.2
+ENGINE_OUTPUT_READ_BYTES = 64 * 1024
+ENGINE_OUTPUT_MAX_LINE_BYTES = 16 * 1024
+
+engine_output_logger = logger.getChild("engine")
 
 _KERNEL_CACHE_LAYOUT_VERSION = "v1"
 _JIT_ABI_PACKAGES = (
@@ -572,7 +578,8 @@ def launch_sglang_server(
             single-element sequence is the ordinary one-GPU case. The order is
             preserved, because rank N binds the Nth entry of the mask.
         output_file: Temp file open for write — subprocess stdout/stderr is
-            redirected here for debugging.
+            redirected here, and each line is also forwarded to the server log
+            by :func:`follow_engine_output`.
         extra_env: Additional environment variables to set on the subprocess.
             Used by callers that need to set sglang-specific env knobs (e.g.
             ``SGLANG_ENABLE_SPEC_V2=1`` for NEXTN-on-hybrid-architecture
@@ -600,13 +607,93 @@ def launch_sglang_server(
     for name, value in _kernel_cache_env(env, device_indices=device_indices).items():
         env.setdefault(name, value)
     logger.info("SGLang subprocess output will be logged to: %s", output_file.name)
-    return subprocess.Popen(  # noqa: S603 — intentional subprocess call
+    process = subprocess.Popen(  # noqa: S603 — intentional subprocess call
         cmd,
         env=env,
         stdout=output_file,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
+    follow_engine_output(process, output_file.name)
+    return process
+
+
+def follow_engine_output(process: subprocess.Popen[bytes], log_path: str) -> threading.Thread:
+    """Forward each line the engine writes to ``log_path`` into the server log.
+
+    The engine keeps writing to a regular file, so a slow log handler can never
+    block it. The reader follows the file from its own descriptor and ends once
+    the process has exited and its output is drained, or once the file has been
+    deleted.
+    """
+    reader = threading.Thread(
+        target=_forward_engine_output,
+        args=(process, log_path),
+        name=f"sglang-engine-output-{process.pid}",
+        daemon=True,
+    )
+    reader.start()
+    return reader
+
+
+def _forward_engine_output(process: subprocess.Popen[bytes], log_path: str) -> None:
+    try:
+        log = Path(log_path).open("rb")
+    except OSError as exc:
+        logger.warning("Cannot forward SGLang engine output from %s: %s", log_path, exc)
+        return
+    pid = process.pid
+    pending = b""
+    with log:
+        while True:
+            exited = process.poll() is not None
+            chunk = log.read(ENGINE_OUTPUT_READ_BYTES)
+            if chunk:
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    _log_engine_line(pid, line)
+                # Strictly longer, so the byte after the cut is known and the
+                # cut never separates a character from bytes not yet read.
+                while len(pending) > ENGINE_OUTPUT_MAX_LINE_BYTES:
+                    cut = _utf8_boundary(pending, ENGINE_OUTPUT_MAX_LINE_BYTES)
+                    _log_engine_line(pid, pending[:cut])
+                    pending = pending[cut:]
+                continue
+            if exited or os.fstat(log.fileno()).st_nlink == 0:
+                break
+            time.sleep(ENGINE_OUTPUT_POLL_INTERVAL_S)
+    _log_engine_line(pid, pending)
+
+
+def _log_engine_line(pid: int, line: bytes) -> None:
+    """Log ``line`` as records whose text is at most ``ENGINE_OUTPUT_MAX_LINE_BYTES`` in UTF-8.
+
+    The cap applies after decoding: a replacement character takes three bytes,
+    so a run of invalid bytes grows threefold and is split again.
+    """
+    data = line.decode("utf-8", errors="replace").encode()
+    start = 0
+    while start < len(data):
+        end = _utf8_boundary(data, start + ENGINE_OUTPUT_MAX_LINE_BYTES)
+        text = data[start:end].decode().rstrip("\r")
+        if text:
+            engine_output_logger.info("SGLang engine pid=%s: %s", pid, text)
+        start = end
+
+
+def _utf8_boundary(data: bytes, limit: int) -> int:
+    """Return the last offset at or before ``limit`` that does not split a UTF-8 character.
+
+    Each record is decoded on its own, so a cut inside a character would turn it
+    into replacement characters. A UTF-8 character has at most three
+    continuation bytes; a longer run is invalid input and is cut at ``limit``.
+    """
+    if limit >= len(data):
+        return len(data)
+    cut = limit
+    while cut > limit - 3 and data[cut] & 0xC0 == 0x80:
+        cut -= 1
+    return cut if data[cut] & 0xC0 != 0x80 else limit
 
 
 def wait_for_server(
@@ -694,6 +781,13 @@ def raise_if_engine_exited(process: subprocess.Popen[bytes] | None, served_name:
     raise EngineExitedError(msg)
 
 
+# SGLang checks every startup LoRA against the engine's LoRA target modules and
+# exits with a ValueError when one cannot be applied. Relaunching gives the same
+# answer, so the load must fail as a configuration error rather than be retried.
+_LORA_REFUSAL = re.compile(r"^.*?ValueError: (.*(?:LoRA|--lora-).*)$", re.MULTILINE)
+_LORA_REFUSAL_CHARS = 600
+
+
 def startup_failure_error(
     output_file: tempfile._TemporaryFileWrapper | None,
     crash_exit_code: int | None = None,
@@ -714,6 +808,9 @@ def startup_failure_error(
     output = read_subprocess_output_tail(output_file).strip()
     if output and is_oom_error(RuntimeError(output)):
         return error_type(f"{prefix}: out of memory detected in startup log")
+    refusals = _LORA_REFUSAL.findall(output) if crash_exit_code is not None else []
+    if refusals:
+        return ModelConfigurationError(f"{prefix}: {refusals[-1].strip()[:_LORA_REFUSAL_CHARS]}")
     return error_type(prefix)
 
 

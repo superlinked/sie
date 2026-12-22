@@ -12,7 +12,7 @@
 //!    source of truth.
 //! 2. `GET /v1/configs/export` (admin-auth) — fetches every persisted model
 //!    config. Both halves are then installed as ONE snapshot via
-//!    `ModelRegistry::replace_authoritative_surface`, which validates each
+//!    `ModelRegistry::replace_authoritative_surface_if_current`, which validates each
 //!    model's adapters against the bundles it was exported with and replaces
 //!    the served view, including removals.
 //!
@@ -80,7 +80,7 @@ use crate::observability::metrics::{self as telemetry, ConfigOperation, ConfigOu
 use crate::state::bundle_config_hashes_hash::BundleConfigHashesHash;
 use crate::state::bundles_hash::BundlesHash;
 use crate::state::config_epoch::ConfigEpoch;
-use crate::state::model_registry::{AuthoritativeHashes, ModelRegistry};
+use crate::state::model_registry::{AdapterSurfaces, AuthoritativeHashes, ModelRegistry};
 use crate::types::bundle::{BundleInfo, DEFAULT_ENGINE, KNOWN_ENGINES};
 use crate::types::model::ModelConfig;
 
@@ -98,6 +98,10 @@ struct ExportSnapshot {
     bundle_pool_config_hashes: HashMap<String, HashMap<String, String>>,
     #[serde(default)]
     models: Vec<ExportedModel>,
+    /// Model aliases (alias -> target spec). Absent from older control planes,
+    /// which therefore distribute none.
+    #[serde(default)]
+    model_aliases: HashMap<String, String>,
 }
 
 /// `GET /v1/configs/epoch` carries independent drift signals:
@@ -125,6 +129,10 @@ struct EpochResponse {
     bundles_hash: String,
     #[serde(default)]
     bundle_config_hashes_hash: String,
+    #[serde(default)]
+    model_aliases_hash: String,
+    #[serde(default)]
+    adapter_surfaces_hash: String,
 }
 
 /// What `fetch_epoch` returns to the caller. Public so the poller can pass
@@ -135,6 +143,12 @@ pub struct EpochSnapshot {
     pub epoch: u64,
     pub bundles_hash: String,
     pub bundle_config_hashes_hash: String,
+    /// Fingerprint of `sie-config`'s model aliases; empty from a control
+    /// plane that predates aliases or whose registry is unavailable.
+    pub model_aliases_hash: String,
+    /// Fingerprint of `sie-config`'s adapter surfaces manifest; empty from a
+    /// control plane that predates it or has no manifest.
+    pub adapter_surfaces_hash: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +162,11 @@ struct ExportedModel {
     raw_yaml: Option<String>,
     #[serde(default)]
     model_config: Option<serde_json::Value>,
+    /// Question surfaces of the adapter classes this model's profiles name.
+    /// Absent or `null` from a control plane that predates them or has no
+    /// manifest: the compiled-in manifest then answers for this model.
+    #[serde(default)]
+    surfaces: Option<AdapterSurfaces>,
 }
 
 /// Shape of `GET /v1/configs/bundles`. Only `bundle_id` is consumed — the
@@ -414,13 +433,15 @@ impl BootstrapClient {
             epoch: payload.epoch,
             bundles_hash: payload.bundles_hash,
             bundle_config_hashes_hash: payload.bundle_config_hashes_hash,
+            model_aliases_hash: payload.model_aliases_hash,
+            adapter_surfaces_hash: payload.adapter_surfaces_hash,
         })
     }
 
     /// Fetch the bundle/adapter surface from `sie-config` via
     /// `GET /v1/configs/bundles` followed by per-bundle
     /// `GET /v1/configs/bundles/{id}`. Returns the parsed `BundleInfo` list
-    /// ready for `ModelRegistry::install_bundles`.
+    /// ready for `ModelRegistry::replace_authoritative_surface_if_current`.
     ///
     /// We do two HTTP calls per bundle (one list + one YAML each) instead of
     /// extending `/v1/configs/export` because the existing list/get endpoints
@@ -541,9 +562,16 @@ impl BootstrapClient {
 
         let mut failed = 0usize;
         let mut configs = Vec::new();
+        let mut adapter_surfaces = AdapterSurfaces::new();
         for model in snapshot.models {
             match parse_exported_model(&model) {
-                Ok(Some(config)) => configs.push(config),
+                Ok(Some(config)) => {
+                    adapter_surfaces.extend(ModelRegistry::model_adapter_surfaces(
+                        &config,
+                        model.surfaces.as_ref(),
+                    ));
+                    configs.push(config);
+                }
                 Ok(None) => {
                     tracing::debug!(
                         model = %model.model_id,
@@ -597,7 +625,10 @@ impl BootstrapClient {
                 AuthoritativeHashes {
                     bundle: snapshot.bundle_config_hashes,
                     pool: snapshot.bundle_pool_config_hashes,
+                    adapter_surfaces: pre_bootstrap.adapter_surfaces_hash,
                 },
+                snapshot.model_aliases,
+                adapter_surfaces,
             ) {
                 Ok(count) => {
                     applied = count;
@@ -978,6 +1009,406 @@ mod tests {
             .await;
     }
 
+    const CLASSIFIER_V1: &str = "sie_id: acme/classifier-v1\nhf_id: acme/classifier-v1\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 4096\n";
+    const CLASSIFIER_V2: &str = "sie_id: acme/classifier-v2\nhf_id: acme/classifier-v2\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 4096\n";
+
+    /// Serve a control plane whose export holds both classifier versions and
+    /// points the alias `acme/classifier` at `target`.
+    async fn mount_versioned_control_plane(server: &MockServer, target: &str) {
+        mount_control_plane(
+            server,
+            "sie_server.adapters.bert_flash",
+            &[
+                ("acme/classifier-v1", CLASSIFIER_V1),
+                ("acme/classifier-v2", CLASSIFIER_V2),
+            ],
+            target,
+            shipped_stamps(),
+        )
+        .await;
+    }
+
+    /// What a control plane says about adapter surfaces: the manifest hash on
+    /// `/v1/configs/epoch` and the `surfaces` of every export row. `None` is a
+    /// `sie-config` that predates them.
+    type Stamps = Option<(&'static str, serde_json::Value)>;
+
+    /// The shipped manifest's entries on every row. `sie-config` stamps only
+    /// the classes a model names, which selects the same answer for it.
+    fn shipped_stamps() -> Stamps {
+        let manifest: serde_json::Value =
+            serde_json::from_str(crate::handlers::test_support::ADAPTER_SURFACES).unwrap();
+        Some(("shipped", manifest["adapters"].clone()))
+    }
+
+    /// Serve a control plane whose default bundle holds `adapter`, whose export
+    /// holds `models`, whose alias `acme/classifier` has the target `target`,
+    /// and which publishes `stamps`.
+    async fn mount_control_plane(
+        server: &MockServer,
+        adapter: &str,
+        models: &[(&str, &str)],
+        target: &str,
+        stamps: Stamps,
+    ) {
+        server.reset().await;
+        let mut epoch = serde_json::json!({"epoch": 0});
+        if let Some((hash, _)) = &stamps {
+            epoch["adapter_surfaces_hash"] = serde_json::json!(hash);
+        }
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/epoch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(epoch))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/bundles"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "bundles": [{"bundle_id": "default"}, {"bundle_id": "remote"}],
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/bundles/default"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "name: default\npriority: 10\nadapters:\n  - {adapter}\n"
+            )))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/bundles/remote"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "name: remote\npriority: 1\nadapters:\n  - sie_server.adapters.remote.sie\n",
+            ))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/export"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "snapshot_version": 1,
+                "epoch": 0,
+                "models": models
+                    .iter()
+                    .map(|(id, yaml)| {
+                        let mut row = serde_json::json!({"model_id": id, "raw_yaml": yaml});
+                        if let Some((_, surfaces)) = &stamps {
+                            row["surfaces"] = surfaces.clone();
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>(),
+                "model_aliases": {"acme/classifier": target},
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// Publish and roll back a model version the way an operator does: both
+    /// versions stay in the catalog and the control plane moves the public
+    /// name between them. Requests keep arriving throughout; none fails, each
+    /// one is dispatched to one of the two versions, and once an export is
+    /// installed the next request goes to the version it names, with no
+    /// gateway restart.
+    #[tokio::test]
+    async fn exported_alias_switch_moves_requests_between_versions_without_failures() {
+        use crate::handlers::proxy::proxy_request;
+        use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+        use axum::body::Body;
+        use axum::extract::{Request, State};
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn encode_request() -> Request {
+            Request::builder()
+                .uri("/v1/encode/acme/classifier")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"items":[{"text":"hello"}]}"#))
+                .unwrap()
+        }
+
+        let gateway = TestGateway::new(&[CLASSIFIER_V1, CLASSIFIER_V2]).await;
+        gateway
+            .add_verified_worker(
+                "local-1",
+                LOCAL_LANE,
+                &["acme/classifier-v1", "acme/classifier-v2"],
+            )
+            .await;
+        let server = MockServer::start().await;
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        let state = Arc::clone(&gateway.state);
+        let install = |target: &'static str| {
+            let server = &server;
+            let client = &client;
+            let state = Arc::clone(&state);
+            async move {
+                mount_versioned_control_plane(server, target).await;
+                bootstrap_once(
+                    client,
+                    &state.model_registry,
+                    &state.config_epoch,
+                    &BundlesHash::new(),
+                    &BundleConfigHashesHash::new(),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        install("acme/classifier-v1").await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let load: Vec<_> = (0..4)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    let mut statuses = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let response =
+                            proxy_request(State(Arc::clone(&state)), encode_request(), "encode")
+                                .await;
+                        statuses.push(response.status());
+                        tokio::task::yield_now().await;
+                    }
+                    statuses
+                })
+            })
+            .collect();
+
+        for target in [
+            "acme/classifier-v1",
+            "acme/classifier-v2",
+            "acme/classifier-v1",
+        ] {
+            install(target).await;
+            let probe = proxy_request(State(Arc::clone(&state)), encode_request(), "encode").await;
+            assert_eq!(probe.status(), StatusCode::OK);
+            let dispatched = gateway.dispatcher.dispatched();
+            assert_eq!(dispatched.last().unwrap().model, target);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut served = 0;
+        for task in load {
+            for status in task.await.unwrap() {
+                assert_eq!(status, StatusCode::OK);
+                served += 1;
+            }
+        }
+        assert!(served > 0, "the steady load sent no request");
+        let dispatched = gateway.dispatcher.dispatched();
+        assert!(dispatched
+            .iter()
+            .all(|work| work.model == "acme/classifier-v1" || work.model == "acme/classifier-v2"));
+        assert!(dispatched
+            .iter()
+            .any(|work| work.model == "acme/classifier-v2"));
+    }
+
+    const POLICY: &str = "sie_id: acme/policy\nhf_id: acme/policy\ntasks:\n  extract: {}\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        prompt_template: \"{text}\"\n        labels: {spam: \" A\"}\n        lora_paths: {v7: acme/policy-v7, v8: acme/policy-v8}\n";
+
+    /// Publish a version that is a LoRA of one loaded model and roll it back.
+    /// The model is dispatched to throughout, every `/v1/decisions` answer
+    /// carries one of the two versions, and once an export is installed the
+    /// next answer carries the version it names.
+    #[tokio::test]
+    async fn exported_alias_switch_moves_requests_between_loras_of_one_model() {
+        use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+        use crate::server::create_router;
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+
+        async fn version(state: Arc<crate::server::AppState>) -> String {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"acme/classifier","inputs":[{"input":"a"},{"input":"b"}]}"#,
+                ))
+                .unwrap();
+            let config = Arc::clone(&state.config);
+            let response = create_router(state, config).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["version"].as_str().unwrap().to_string()
+        }
+
+        let gateway = TestGateway::new(&[POLICY]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.answer_lora_versions();
+        let server = MockServer::start().await;
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        let state = Arc::clone(&gateway.state);
+        let install = |target: &'static str| {
+            let (server, client, state) = (&server, &client, Arc::clone(&state));
+            async move {
+                mount_control_plane(
+                    server,
+                    "sie_server.adapters.decision.qwen_label_token",
+                    &[("acme/policy", POLICY)],
+                    target,
+                    shipped_stamps(),
+                )
+                .await;
+                bootstrap_once(
+                    client,
+                    &state.model_registry,
+                    &state.config_epoch,
+                    &BundlesHash::new(),
+                    &BundleConfigHashesHash::new(),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        install("acme/policy?lora=v7").await;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let load: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut versions = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        versions.push(version(Arc::clone(&state)).await);
+                        tokio::task::yield_now().await;
+                    }
+                    versions
+                })
+            })
+            .collect();
+
+        for (target, expected) in [
+            ("acme/policy?lora=v7", "v7"),
+            ("acme/policy?lora=v8", "v8"),
+            ("acme/policy?lora=v7", "v7"),
+        ] {
+            install(target).await;
+            assert_eq!(version(Arc::clone(&state)).await, expected);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut versions = std::collections::BTreeSet::new();
+        for task in load {
+            versions.extend(task.await.unwrap());
+        }
+        assert_eq!(Vec::from_iter(versions), ["v7", "v8"]);
+        assert!(gateway
+            .dispatcher
+            .dispatched()
+            .iter()
+            .all(|work| work.model == "acme/policy"));
+    }
+
+    /// A gateway that started against a `sie-config` predating `surfaces`
+    /// answers from its compiled-in manifest. When `sie-config` is upgraded,
+    /// and again when only its manifest changes, the epoch poller alone
+    /// re-reads the export on the new `adapter_surfaces_hash`, with the epoch
+    /// and bundles unchanged, and `sie-config`'s stamps win. No restart.
+    #[tokio::test]
+    async fn the_poller_installs_new_adapter_surfaces_without_a_restart() {
+        use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+        use crate::server::create_router;
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        async fn decide(state: &Arc<crate::server::AppState>) -> StatusCode {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/decisions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"acme/policy","input":"a","questions":[{"type":"predicate","name":"spam","instructions":"Is it spam?"}]}"#,
+                ))
+                .unwrap();
+            let config = Arc::clone(&state.config);
+            let response = create_router(Arc::clone(state), config)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let _ = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            status
+        }
+        async fn until(state: &Arc<crate::server::AppState>, expected: StatusCode) {
+            for _ in 0..200 {
+                if decide(state).await == expected {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("/v1/decisions never answered {expected}");
+        }
+
+        let gateway = TestGateway::new(&[POLICY]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/policy"])
+            .await;
+        gateway.dispatcher.answer_lora_versions();
+        let state = Arc::clone(&gateway.state);
+        let server = MockServer::start().await;
+        let mount = |stamps: Stamps| {
+            let server = &server;
+            async move {
+                mount_control_plane(
+                    server,
+                    "sie_server.adapters.decision.qwen_label_token",
+                    &[("acme/policy", POLICY)],
+                    "acme/policy?lora=v7",
+                    stamps,
+                )
+                .await
+            }
+        };
+
+        // Startup against an older sie-config: no hash, no stamps.
+        mount(None).await;
+        let (bundles_hash, config_hashes_hash) =
+            (BundlesHash::new(), BundleConfigHashesHash::new());
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        bootstrap_once(
+            &client,
+            &state.model_registry,
+            &state.config_epoch,
+            &bundles_hash,
+            &config_hashes_hash,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decide(&state).await, StatusCode::OK);
+        let poller = crate::state::config_poller::spawn(
+            Some(&server.uri()),
+            None,
+            None,
+            Arc::clone(&state.model_registry),
+            state.config_epoch.clone(),
+            bundles_hash,
+            config_hashes_hash,
+            std::time::Duration::from_millis(20),
+        )
+        .unwrap();
+
+        // An upgraded sie-config whose manifest no longer lists the class.
+        mount(Some(("first", serde_json::json!({})))).await;
+        until(&state, StatusCode::BAD_REQUEST).await;
+        // A redeploy that changes only the manifest.
+        mount(shipped_stamps()).await;
+        until(&state, StatusCode::OK).await;
+        assert_eq!(state.model_registry.adapter_surfaces_hash(), "shipped");
+        poller.abort();
+    }
+
     #[tokio::test]
     async fn bootstrap_applies_models_from_snapshot() {
         let server = MockServer::start().await;
@@ -1135,7 +1566,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/v1/configs/bundles/default"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.pytorch_embedding\n",
+                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.pytorch_embedding.adapter\n",
             ))
             .mount(&server)
             .await;
@@ -1671,6 +2102,24 @@ mod tests {
         );
     }
 
+    /// A row from a `sie-config` that predates `surfaces`, or has no
+    /// manifest, carries none: absent or `null`. Only a present map is its
+    /// answer, even an empty one.
+    #[test]
+    fn exported_surfaces_are_missing_when_absent_or_null() {
+        for (row, surfaces) in [
+            (serde_json::json!({"model_id": "m"}), None),
+            (serde_json::json!({"model_id": "m", "surfaces": null}), None),
+            (
+                serde_json::json!({"model_id": "m", "surfaces": {}}),
+                Some(AdapterSurfaces::new()),
+            ),
+        ] {
+            let model: ExportedModel = serde_json::from_value(row).unwrap();
+            assert_eq!(model.surfaces, surfaces);
+        }
+    }
+
     #[test]
     fn parse_exported_model_preserves_pool_from_json_fallback() {
         let model = ExportedModel {
@@ -1685,12 +2134,228 @@ mod tests {
                     }
                 }
             })),
+            surfaces: None,
         };
 
         let config = parse_exported_model(&model).unwrap().unwrap();
         assert_eq!(config.pool, Some("customer-a".to_string()));
         let yaml = serde_saphyr::to_string(&config).unwrap();
         assert!(yaml.contains("pool: customer-a"));
+    }
+
+    /// The deepest model config `sie-config` accepts: its root mapping is
+    /// level 1, and a mapping or list below level 64 is refused at intake.
+    const SIE_CONFIG_MAX_DEPTH: usize = 64;
+
+    fn nested_lists(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    /// A model config nested `depth` levels, as YAML and as JSON. The root,
+    /// `profiles`, `default`, `adapter_options` and `runtime` are levels 1 to
+    /// 5, and `runtime.x` holds lists down to level `depth`.
+    fn config_nested_to(depth: usize) -> (String, serde_json::Value) {
+        let lists = depth - 5;
+        let yaml = format!(
+            "sie_id: deep/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        x: {}\n",
+            nested_lists(lists)
+        );
+        let json = serde_json::json!({
+            "sie_id": "deep/model",
+            "profiles": {
+                "default": {
+                    "adapter_path": "sie_server.adapters.sentence_transformer:Adapter",
+                    "adapter_options": {
+                        "runtime": {"x": serde_json::from_str::<serde_json::Value>(&nested_lists(lists)).unwrap()}
+                    },
+                }
+            },
+        });
+        (yaml, json)
+    }
+
+    #[test]
+    fn serde_json_and_serde_saphyr_nesting_limits() {
+        // The export is read with serde_json's default recursion limit, and
+        // each raw_yaml (and each NATS model delta) with serde_saphyr's
+        // default budget. Both count the outermost array as level 1.
+        assert!(serde_json::from_str::<serde_json::Value>(&nested_lists(127)).is_ok());
+        assert!(serde_json::from_str::<serde_json::Value>(&nested_lists(128)).is_err());
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&nested_lists(64)).is_ok());
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&nested_lists(65)).is_err());
+    }
+
+    #[test]
+    fn parse_exported_model_reads_a_config_nested_to_the_sie_config_cap() {
+        let (yaml, json) = config_nested_to(SIE_CONFIG_MAX_DEPTH);
+        for model in [
+            ExportedModel {
+                model_id: "deep/model".to_string(),
+                raw_yaml: Some(yaml),
+                model_config: None,
+                surfaces: None,
+            },
+            ExportedModel {
+                model_id: "deep/model".to_string(),
+                raw_yaml: None,
+                model_config: Some(json),
+                surfaces: None,
+            },
+        ] {
+            let config = parse_exported_model(&model).unwrap().unwrap();
+            assert_eq!(config.name, "deep/model");
+        }
+
+        // One level more is past serde_saphyr's default budget.
+        let (yaml, _) = config_nested_to(SIE_CONFIG_MAX_DEPTH + 1);
+        let model = ExportedModel {
+            model_id: "deep/model".to_string(),
+            raw_yaml: Some(yaml),
+            model_config: None,
+            surfaces: None,
+        };
+        assert!(parse_exported_model(&model).is_err());
+    }
+
+    #[test]
+    fn serde_saphyr_counts_block_nested_sequences_as_it_counts_flow_ones() {
+        // sie-config writes raw_yaml in block style, where lists nested in
+        // lists are `- - - []`. serde_saphyr counts their depth as it counts
+        // `[[[]]]`, so the intake depth cap holds for the stored form too.
+        let block = |depth: usize| {
+            let lists = depth - 5;
+            format!(
+                "sie_id: deep/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        x:\n        {}[]\n",
+                "- ".repeat(lists - 1)
+            )
+        };
+        assert!(serde_saphyr::from_str::<ModelConfig>(&block(SIE_CONFIG_MAX_DEPTH)).is_ok());
+        assert!(serde_saphyr::from_str::<ModelConfig>(&block(SIE_CONFIG_MAX_DEPTH + 1)).is_err());
+    }
+
+    /// The most YAML nodes (mappings, lists and scalars, keys included) a
+    /// model config `sie-config` stores may hold, 1,000 under serde_saphyr's
+    /// default `max_nodes`. sie-config writes raw_yaml without anchors or
+    /// aliases, so each node is written, and read, once.
+    const SIE_CONFIG_MAX_NODES: usize = 249_000;
+    const SERDE_SAPHYR_MAX_NODES: usize = 250_000;
+
+    /// A model config of `nodes` YAML nodes as sie-config writes it: 15 nodes
+    /// down to the list `runtime.x`, which holds `nodes - 15` copies of `item`.
+    fn config_of_nodes(nodes: usize, item: &str) -> String {
+        let mut yaml = String::from(
+            "sie_id: big/model\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        x:\n",
+        );
+        for _ in 0..nodes - 15 {
+            yaml.push_str("        - ");
+            yaml.push_str(item);
+            yaml.push('\n');
+        }
+        yaml
+    }
+
+    #[test]
+    fn parse_exported_model_reads_the_largest_config_sie_config_accepts() {
+        // A list of empty lists writes two events per node, the most events
+        // per node a config without aliases has: about 500,000 here, half of
+        // serde_saphyr's default max_events.
+        for item in ["0", "[]"] {
+            for nodes in [SIE_CONFIG_MAX_NODES, SERDE_SAPHYR_MAX_NODES] {
+                let model = ExportedModel {
+                    model_id: "big/model".to_string(),
+                    raw_yaml: Some(config_of_nodes(nodes, item)),
+                    model_config: None,
+                    surfaces: None,
+                };
+                let config = parse_exported_model(&model).unwrap().unwrap();
+                assert_eq!(config.name, "big/model");
+            }
+
+            let model = ExportedModel {
+                model_id: "big/model".to_string(),
+                raw_yaml: Some(config_of_nodes(SERDE_SAPHYR_MAX_NODES + 1, item)),
+                model_config: None,
+                surfaces: None,
+            };
+            let error = parse_exported_model(&model).unwrap_err();
+            assert!(error.contains("Nodes { nodes: 250001 }"), "{error}");
+        }
+    }
+
+    #[test]
+    fn serde_saphyr_refuses_the_aliases_pyyaml_writes_for_a_shared_value() {
+        // PyYAML writes a value shared through YAML aliases with an anchor
+        // and an alias per use. 100 or more aliases of one anchor pass
+        // serde_saphyr's default alias/anchor ratio of 10, so sie-config
+        // writes raw_yaml without them.
+        let shared = |uses: usize| {
+            format!(
+                "sie_id: m\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    adapter_options:\n      runtime:\n        a: &id001\n        - 1\n        b:\n{}",
+                "        - *id001\n".repeat(uses - 1)
+            )
+        };
+        assert!(serde_saphyr::from_str::<ModelConfig>(&shared(10)).is_ok());
+        let error = serde_saphyr::from_str::<ModelConfig>(&shared(151))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("AliasAnchorRatio { aliases: 150, anchors: 1 }"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn serde_saphyr_reads_a_long_escaped_key_only_in_explicit_form() {
+        // PyYAML writes a key of fewer than 128 characters as a simple key,
+        // escaping in double quotes a character it does not print as up to
+        // ten. serde_saphyr reads a simple key of at most 1,024 characters,
+        // so sie-config writes a key of more than 100 characters in the
+        // explicit `? key` form.
+        let key = |chars: usize| format!("\"{}\"", "\\U0010FFFF".repeat(chars));
+        let simple = |chars: usize| format!("{}: 1\n", key(chars));
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&simple(100)).is_ok());
+        assert!(serde_saphyr::from_str::<serde_json::Value>(&simple(121)).is_err());
+        let explicit = format!("? {}\n: 1\n", key(127));
+        let value = serde_saphyr::from_str::<serde_json::Value>(&explicit).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_installs_an_export_holding_a_config_nested_to_the_sie_config_cap() {
+        let server = MockServer::start().await;
+        let (registry, _tmp) = make_registry();
+        mount_default_bundles(&server).await;
+        mount_default_epoch(&server, 0, "deadbeef").await;
+
+        // sie-config exports each config as `models[i].model_config`, three
+        // levels below the snapshot root, beside the same config as raw_yaml.
+        let (yaml, json) = config_nested_to(SIE_CONFIG_MAX_DEPTH);
+        let body = serde_json::json!({
+            "snapshot_version": 1,
+            "epoch": 3,
+            "generated_at": "2026-04-17T00:00:00Z",
+            "models": [{
+                "model_id": "deep/model",
+                "raw_yaml": yaml,
+                "model_config": json,
+                "affected_bundles": ["default"],
+            }],
+        });
+        Mock::given(method("GET"))
+            .and(path("/v1/configs/export"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let client = BootstrapClient::new(server.uri(), None).unwrap();
+        let outcome = client.bootstrap(registry.as_ref()).await.unwrap();
+        assert_eq!(outcome.epoch, 3);
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.failed, 0);
+        assert_eq!(
+            registry.get_model_profile_names("deep/model"),
+            vec!["default".to_string()]
+        );
     }
 
     #[tokio::test]

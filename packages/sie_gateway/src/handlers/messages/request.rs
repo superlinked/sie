@@ -12,12 +12,21 @@ use serde_json::{json, Map, Value};
 use super::error::MessagesError;
 use crate::handlers::grammar::validate_tool_parameters;
 
-pub(crate) const SUPPORTED_ANTHROPIC_VERSION: &str = "2023-06-01";
+/// `2026-10-21` changes only what a request may carry, and every other change
+/// it makes is a refusal this route already gives on `2023-06-01`. An unknown
+/// later version is refused, because a version can also change the answer.
+pub(crate) const SUPPORTED_ANTHROPIC_VERSIONS: [&str; 2] = ["2023-06-01", "2026-10-21"];
+/// The version that removed the sampling parameters.
+const NO_SAMPLING_VERSION: &str = "2026-10-21";
+const SAMPLING_PARAMETERS: [&str; 3] = ["temperature", "top_p", "top_k"];
 pub(crate) const MAX_TOOLS: usize = 64;
 const MAX_TOOL_NAME_LEN: usize = 64;
 const MAX_USER_ID_CHARS: usize = 512;
 const MIN_THINKING_BUDGET: u64 = 1024;
 const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "image/webp"];
+/// The most characters of a caller's field name, type or tool name that a
+/// refusal repeats. The caller chooses their length.
+const MAX_ECHO_CHARS: usize = 64;
 
 pub(crate) const SYSTEM_TURN_REFUSAL: &str =
     "role \"system\" is not supported in messages; use the top-level system parameter";
@@ -38,6 +47,11 @@ fn invalid(message: impl Into<String>) -> MessagesError {
     MessagesError::invalid(message)
 }
 
+/// `text` as a refusal repeats it: its first [`MAX_ECHO_CHARS`] characters.
+fn shown(text: &str) -> String {
+    text.chars().take(MAX_ECHO_CHARS).collect()
+}
+
 fn extra(path: &str) -> MessagesError {
     invalid(format!("{path}: Extra inputs are not permitted"))
 }
@@ -54,7 +68,7 @@ fn object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>, Me
 
 fn only_keys(map: &Map<String, Value>, allowed: &[&str], path: &str) -> Result<(), MessagesError> {
     match map.keys().find(|key| !allowed.contains(&key.as_str())) {
-        Some(key) => Err(extra(&format!("{path}.{key}"))),
+        Some(key) => Err(extra(&format!("{path}.{}", shown(key)))),
         None => Ok(()),
     }
 }
@@ -153,15 +167,16 @@ impl Parts {
 
 /// Translate an Anthropic Messages body into a chat completions body.
 ///
-/// `anthropic_version` is the `anthropic-version` header, absent or
-/// `2023-06-01`.
+/// `anthropic_version` is the `anthropic-version` header, absent or one of
+/// [`SUPPORTED_ANTHROPIC_VERSIONS`].
 pub(crate) fn messages_to_chat(
     body: &Value,
     anthropic_version: Option<&str>,
 ) -> Result<ChatTranslation, MessagesError> {
-    if anthropic_version.is_some_and(|version| version != SUPPORTED_ANTHROPIC_VERSION) {
+    if anthropic_version.is_some_and(|version| !SUPPORTED_ANTHROPIC_VERSIONS.contains(&version)) {
         return Err(invalid(format!(
-            "anthropic-version: only {SUPPORTED_ANTHROPIC_VERSION} is supported"
+            "anthropic-version: only {} are supported",
+            SUPPORTED_ANTHROPIC_VERSIONS.join(" and ")
         )));
     }
     let Some(body) = body.as_object() else {
@@ -175,7 +190,17 @@ pub(crate) fn messages_to_chat(
             | "cache_control" => {}
             "output_config" => effort = output_config(body.get(key).unwrap_or(&Value::Null))?,
             "context_management" => return Err(invalid(CONTEXT_MANAGEMENT_REFUSAL)),
-            other => return Err(extra(other)),
+            other => return Err(extra(&shown(other))),
+        }
+    }
+    if anthropic_version == Some(NO_SAMPLING_VERSION) {
+        if let Some(key) = SAMPLING_PARAMETERS
+            .iter()
+            .find(|key| present(body, key).is_some())
+        {
+            return Err(invalid(format!(
+                "{key}: Extra inputs are not permitted (removed in anthropic-version {NO_SAMPLING_VERSION}, still accepted on 2023-06-01)"
+            )));
         }
     }
 
@@ -313,7 +338,7 @@ fn output_config(value: &Value) -> Result<Option<String>, MessagesError> {
     }
     let config = object(value, "output_config")?;
     if let Some(key) = config.keys().find(|key| key.as_str() != "effort") {
-        return Err(extra(&format!("output_config.{key}")));
+        return Err(extra(&format!("output_config.{}", shown(key))));
     }
     match config.get("effort") {
         None | Some(Value::Null) => Ok(None),
@@ -508,7 +533,8 @@ fn tools(body: &Map<String, Value>) -> Result<(Option<Vec<Value>>, Vec<String>),
             Some(Value::String(kind)) if kind == "custom" => {}
             Some(Value::String(kind)) => {
                 return Err(invalid(format!(
-                    "{path}.type: tool type '{kind}' is not supported; only custom tools with an input_schema are"
+                    "{path}.type: tool type '{}' is not supported; only custom tools with an input_schema are",
+                    shown(kind)
                 )))
             }
             Some(_) => return Err(invalid(format!("{path}.type: Input should be a valid string"))),
@@ -620,7 +646,8 @@ fn tool_choice(
             let name = string(choice, "name", &path)?;
             if !tool_names.iter().any(|declared| declared == name) {
                 return Err(invalid(format!(
-                    "{path}.name: tool '{name}' is not declared in tools"
+                    "{path}.name: tool '{}' is not declared in tools",
+                    shown(name)
                 )));
             }
             json!({"type": "function", "function": {"name": name}})
@@ -721,7 +748,8 @@ fn unsupported_block(path: &str, kind: &str) -> MessagesError {
             "{path}.{kind}: content blocks of type '{kind}' are not supported here"
         )),
         _ => invalid(format!(
-            "{path}.type: Input tag '{kind}' found using 'type' does not match any of the expected tags"
+            "{path}.type: Input tag '{}' found using 'type' does not match any of the expected tags",
+            shown(kind)
         )),
     }
 }

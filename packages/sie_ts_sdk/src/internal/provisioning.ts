@@ -46,6 +46,7 @@ import {
   RESOURCE_EXHAUSTED_ERROR_CODE,
   RESOURCE_EXHAUSTED_MAX_RETRIES,
   RETRY_AFTER_GATED_503_ERROR_CODES,
+  SUBMIT_RETRY_503_ERROR_CODES,
 } from "./constants.js";
 import {
   getErrorCode,
@@ -97,7 +98,7 @@ function sleep(ms: number): Promise<void> {
 /**
  * Budget check + backoff for one `503 RESOURCE_EXHAUSTED` retry.
  *
- * Mirrors the Python SDK's `_handle_oom_retry`: throws
+ * Mirrors the Python SDK's `next_oom_retry_delay`: throws
  * {@link ResourceExhaustedError} when the retry budget is exhausted
  * (`oomRetries >= maxOomRetries`), the provision budget has elapsed, or
  * the next backoff would consume the remaining budget without leaving
@@ -239,6 +240,29 @@ export async function admissionRetryDelay(
   }
 
   return undefined;
+}
+
+/**
+ * Delay (ms) before sending a refused job or batch submit again, or
+ * `undefined`.
+ *
+ * A submit is not idempotent. Only a 503 with a code in
+ * {@link SUBMIT_RETRY_503_ERROR_CODES} and a usable `Retry-After` is retried,
+ * because the gateway sends that before it accepts anything. The wait and the
+ * give-up are those of {@link admissionRetryDelay}: once the next wait does not
+ * fit in the budget, the response is thrown as it is. Mirrors the Python SDK's
+ * `submit_retry_delay`.
+ *
+ * @internal
+ */
+export async function submitRetryDelay(
+  response: Response,
+  opts: { startTime: number; provisionTimeoutMs: number },
+): Promise<number | undefined> {
+  if (response.status !== 503 || getRetryAfter(response) === undefined) return undefined;
+  const code = await getErrorCode(response.clone());
+  if (code === undefined || !SUBMIT_RETRY_503_ERROR_CODES.has(code)) return undefined;
+  return admissionRetryDelay(response, opts);
 }
 
 /**

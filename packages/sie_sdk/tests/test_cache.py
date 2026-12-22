@@ -4,15 +4,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from huggingface_hub import try_to_load_from_cache
 from huggingface_hub.errors import (
     GatedRepoError,
     HfHubHTTPError,
     RepositoryNotFoundError,
 )
 from sie_sdk.cache import (
+    HF_IGNORE_PATTERNS,
+    HF_LEGACY_WEIGHT_PATTERNS,
+    HF_TOKENIZER_ASSET_PATTERNS,
     CacheConfig,
     _download_directory,
+    bind_default_ref,
     ensure_model_cached,
     get_cache_config,
     is_model_cached,
@@ -20,6 +26,17 @@ from sie_sdk.cache import (
 )
 from sie_sdk.exceptions import GatedModelError
 from sie_sdk.storage import OSSBackend
+
+
+def _hub_error(error_type: type[HfHubHTTPError], message: str, status_code: int) -> HfHubHTTPError:
+    """Build a huggingface_hub HTTP error the way the installed hub requires.
+
+    huggingface_hub 1.x makes ``response`` a required keyword argument of
+    ``HfHubHTTPError`` and its subclasses, so ``HfHubHTTPError("...")`` raises
+    ``TypeError`` before the code under test sees the error.
+    """
+    request = httpx.Request("GET", "https://huggingface.co/api/models/org/model")
+    return error_type(message, response=httpx.Response(status_code, request=request))
 
 
 @pytest.fixture(autouse=True)
@@ -662,7 +679,7 @@ class TestGatedModelErrorHandling:
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
-            mock_download.side_effect = GatedRepoError("Access denied")
+            mock_download.side_effect = _hub_error(GatedRepoError, "Access denied", 403)
 
             with pytest.raises(GatedModelError) as exc_info:
                 ensure_model_cached("meta-llama/Llama-2-7b", config)
@@ -674,11 +691,7 @@ class TestGatedModelErrorHandling:
         """HTTP 401 errors are converted to GatedModelError."""
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
-        # Mock HfHubHTTPError with 401 status code
-        mock_response = MagicMock()
-        mock_response.status_code = 401
-        mock_error = HfHubHTTPError("Unauthorized")
-        mock_error.response = mock_response
+        mock_error = _hub_error(HfHubHTTPError, "Unauthorized", 401)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
             mock_download.side_effect = mock_error
@@ -692,11 +705,7 @@ class TestGatedModelErrorHandling:
         """HTTP 403 errors are converted to GatedModelError."""
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
-        # Mock HfHubHTTPError with 403 status code
-        mock_response = MagicMock()
-        mock_response.status_code = 403
-        mock_error = HfHubHTTPError("Forbidden")
-        mock_error.response = mock_response
+        mock_error = _hub_error(HfHubHTTPError, "Forbidden", 403)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
             mock_download.side_effect = mock_error
@@ -711,7 +720,7 @@ class TestGatedModelErrorHandling:
         config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
 
         with patch("huggingface_hub.snapshot_download") as mock_download:
-            mock_download.side_effect = RepositoryNotFoundError("Not found")
+            mock_download.side_effect = _hub_error(RepositoryNotFoundError, "Not found", 404)
 
             with patch("os.environ.get", return_value=None):
                 with pytest.raises(RuntimeError) as exc_info:
@@ -730,7 +739,7 @@ class TestGatedModelErrorHandling:
             patch("huggingface_hub.snapshot_download") as mock_download,
             patch("huggingface_hub.file_exists", return_value=False),
         ):
-            mock_download.side_effect = RepositoryNotFoundError("Not found")
+            mock_download.side_effect = _hub_error(RepositoryNotFoundError, "Not found", 404)
 
             with patch("os.environ.get", return_value="hf_token123"):
                 with pytest.raises(RepositoryNotFoundError):
@@ -799,6 +808,32 @@ def test_hub_download_pattern_filter_is_optional_and_forwarded(
     assert download.call_args.kwargs.get("allow_patterns") == allow_patterns
 
 
+@pytest.mark.parametrize(
+    ("has_safetensors", "expected"),
+    [(False, HF_IGNORE_PATTERNS), (True, HF_IGNORE_PATTERNS + HF_LEGACY_WEIGHT_PATTERNS)],
+)
+def test_hub_download_uses_default_ignore_patterns(
+    tmp_path: Path, offline_hf_metadata: MagicMock, has_safetensors: bool, expected: list[str]
+) -> None:
+    offline_hf_metadata.return_value = has_safetensors
+    with patch("huggingface_hub.snapshot_download") as download:
+        ensure_model_cached("org/model", CacheConfig(local_cache=tmp_path), revision="a" * 40)
+    assert download.call_args.kwargs["ignore_patterns"] == expected
+
+
+@pytest.mark.parametrize("ignore_patterns", [[], ["*.bin"], ["docs/*", "*.md"]])
+def test_hub_download_ignore_patterns_replace_the_default_list(
+    tmp_path: Path, offline_hf_metadata: MagicMock, ignore_patterns: list[str]
+) -> None:
+    offline_hf_metadata.return_value = True
+    with patch("huggingface_hub.snapshot_download") as download:
+        ensure_model_cached(
+            "org/model", CacheConfig(local_cache=tmp_path), revision="a" * 40, ignore_patterns=ignore_patterns
+        )
+    assert download.call_args.kwargs["ignore_patterns"] == ignore_patterns
+    offline_hf_metadata.assert_not_called()
+
+
 @pytest.mark.parametrize("revision", [None, "a" * 40])
 @pytest.mark.parametrize("required_files", [None, [], ["adapter_config.json"], ["adapter_model.safetensors"]])
 def test_opt_in_cache_completeness_keeps_ordinary_semantics(
@@ -848,3 +883,289 @@ def test_required_cache_files_support_safe_nested_files(tmp_path: Path) -> None:
     (directory / "nested").mkdir(parents=True)
     (directory / "nested" / "config.json").write_bytes(b"{}")
     assert is_model_cached("org/model", CacheConfig(local_cache=tmp_path), required_files=["nested/config.json"])
+
+
+DEPENDENCY_REVISION = "c" * 40
+
+
+def _snapshot(root: Path, files: dict[str, bytes], revision: str = DEPENDENCY_REVISION) -> Path:
+    snapshot = root / "models--org--model" / "snapshots" / revision
+    for name, content in files.items():
+        (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+        (snapshot / name).write_bytes(content)
+    return snapshot
+
+
+ASSETS = {"config.json": b"{}", "tokenizer_config.json": b"{}", "spm.model": b"sp"}
+
+
+@pytest.mark.parametrize("revision", [None, DEPENDENCY_REVISION])
+def test_whole_repository_request_completes_a_tokenizer_asset_snapshot(tmp_path: Path, revision: str | None) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download") as download:
+        result = ensure_model_cached("org/model", config, revision=revision)
+
+    assert result == tmp_path / "models--org--model"
+    download.assert_called_once()
+    assert download.call_args.kwargs["revision"] == revision
+    assert download.call_args.kwargs.get("allow_patterns") is None
+
+
+@pytest.mark.parametrize(
+    "request_filter",
+    [{"allow_patterns": HF_TOKENIZER_ASSET_PATTERNS}, {"required_files": ["config.json"]}],
+)
+def test_filtered_request_accepts_a_tokenizer_asset_snapshot(tmp_path: Path, request_filter: dict) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, cluster_cache="s3://must-not-contact", hf_fallback=True)
+
+    with (
+        patch("sie_sdk.cache.get_storage_backend", side_effect=AssertionError("storage must not be contacted")),
+        patch("huggingface_hub.snapshot_download", side_effect=AssertionError("Hub must not be contacted")),
+    ):
+        result = ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION, **request_filter)
+
+    assert result == tmp_path / "models--org--model"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"tokenizer_config.json": b"{}", "spm.model": b"sp"},
+        {"config.json": b"{}", "tokenizer_config.json": b"{}"},
+        {"config.json": b"{}", "vocab.json": b"{}"},
+    ],
+    ids=["no-config", "no-vocabulary", "bpe-without-merges"],
+)
+def test_asset_request_completes_an_interrupted_asset_snapshot(tmp_path: Path, files: dict[str, bytes]) -> None:
+    _snapshot(tmp_path, files)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download") as download:
+        result = ensure_model_cached(
+            "org/model", config, revision=DEPENDENCY_REVISION, allow_patterns=HF_TOKENIZER_ASSET_PATTERNS
+        )
+
+    assert result == tmp_path / "models--org--model"
+    download.assert_called_once()
+    assert download.call_args.kwargs["allow_patterns"] == HF_TOKENIZER_ASSET_PATTERNS
+
+
+@pytest.mark.parametrize(
+    "vocabulary",
+    [{"spm.model": b"sp"}, {"vocab.txt": b"a"}, {"tokenizer.json": b"{}"}, {"vocab.json": b"{}", "merges.txt": b"a"}],
+)
+def test_asset_request_accepts_a_snapshot_with_config_and_vocabulary(
+    tmp_path: Path, vocabulary: dict[str, bytes]
+) -> None:
+    _snapshot(tmp_path, {"config.json": b"{}", **vocabulary})
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=AssertionError("Hub must not be contacted")):
+        result = ensure_model_cached(
+            "org/model", config, revision=DEPENDENCY_REVISION, allow_patterns=HF_TOKENIZER_ASSET_PATTERNS
+        )
+
+    assert result == tmp_path / "models--org--model"
+
+
+def test_interrupted_asset_snapshot_is_used_with_a_warning_when_offline(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _snapshot(tmp_path, {"config.json": b"{}"})
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=OSError("offline")), caplog.at_level("WARNING"):
+        result = ensure_model_cached(
+            "org/model", config, revision=DEPENDENCY_REVISION, allow_patterns=HF_TOKENIZER_ASSET_PATTERNS
+        )
+
+    assert result == tmp_path / "models--org--model"
+    assert "org/model" in caplog.text
+
+
+@pytest.mark.parametrize("extra", ["model.safetensors", "gliner_config.json", "1_Pooling/config.json"])
+def test_snapshot_with_any_other_file_is_a_whole_repository_hit(tmp_path: Path, extra: str) -> None:
+    _snapshot(tmp_path, {**ASSETS, extra: b"x"})
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=AssertionError("Hub must not be contacted")):
+        assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
+
+
+def test_tokenizer_asset_snapshot_is_not_a_whole_repository_hit_from_the_cluster_cache(tmp_path: Path) -> None:
+    model_root = "models/models--org--model"
+    objects = {f"{model_root}/snapshots/{DEPENDENCY_REVISION}/{name}": content for name, content in ASSETS.items()}
+    backend = OSSBackend()
+    backend._buckets["model-cache"] = FakeOSSCacheBucket(objects)
+    config = CacheConfig(local_cache=tmp_path, cluster_cache="oss://model-cache/models", hf_fallback=True)
+
+    with (
+        patch("sie_sdk.cache.get_storage_backend", return_value=backend),
+        patch("huggingface_hub.snapshot_download") as download,
+    ):
+        ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION)
+
+    download.assert_called_once()
+    assert (tmp_path / "models--org--model" / "snapshots" / DEPENDENCY_REVISION / "spm.model").read_bytes() == b"sp"
+
+
+def test_tokenizer_asset_snapshot_is_used_when_no_tier_can_complete_it(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=False)
+
+    assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
+
+
+def test_tokenizer_asset_snapshot_is_used_when_the_hub_download_fails(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with patch("huggingface_hub.snapshot_download", side_effect=OSError("offline")):
+        assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
+
+
+def test_tokenizer_asset_snapshot_is_used_when_the_cluster_cache_fails(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, cluster_cache="s3://unreachable/models", hf_fallback=False)
+
+    with patch("sie_sdk.cache.get_storage_backend", side_effect=ConnectionError("unreachable")):
+        assert ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION) == tmp_path / "models--org--model"
+
+
+def test_cluster_cache_failure_without_a_cached_snapshot_still_raises(tmp_path: Path) -> None:
+    config = CacheConfig(local_cache=tmp_path, cluster_cache="s3://unreachable/models", hf_fallback=False)
+
+    with (
+        patch("sie_sdk.cache.get_storage_backend", side_effect=ConnectionError("unreachable")),
+        pytest.raises(ConnectionError, match="unreachable"),
+    ):
+        ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION)
+
+
+def test_gated_hub_failure_is_not_hidden_by_a_tokenizer_asset_snapshot(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+    gated = GatedModelError("org/model", OSError("401"))
+
+    with patch("sie_sdk.cache._download_from_huggingface", side_effect=gated), pytest.raises(GatedModelError):
+        ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION)
+
+
+def test_hub_failure_without_a_cached_snapshot_still_raises(tmp_path: Path) -> None:
+    config = CacheConfig(local_cache=tmp_path, hf_fallback=True)
+
+    with (
+        patch("huggingface_hub.snapshot_download", side_effect=OSError("offline")),
+        pytest.raises(OSError, match="offline"),
+    ):
+        ensure_model_cached("org/model", config, revision=DEPENDENCY_REVISION)
+
+
+def test_bind_default_ref_lets_an_unpinned_offline_lookup_resolve_the_pinned_snapshot(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    config = CacheConfig(local_cache=tmp_path)
+    assert try_to_load_from_cache("org/model", "config.json", cache_dir=tmp_path) is None
+
+    assert bind_default_ref("org/model", DEPENDENCY_REVISION, config) is True
+
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+    assert ref.read_text() == DEPENDENCY_REVISION
+    resolved = try_to_load_from_cache("org/model", "config.json", cache_dir=tmp_path)
+    assert resolved == str(tmp_path / "models--org--model" / "snapshots" / DEPENDENCY_REVISION / "config.json")
+    assert [path.name for path in (tmp_path / "models--org--model").iterdir() if path.name.startswith(".")] == []
+
+
+def test_bind_default_ref_works_without_hard_link_support(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+
+    with patch("sie_sdk.cache.os.link", side_effect=OSError("hard links are not supported")):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is True
+
+    assert ref.read_text() == DEPENDENCY_REVISION
+
+
+def test_bind_default_ref_removes_a_ref_it_could_not_finish_writing(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+    config = CacheConfig(local_cache=tmp_path)
+    real_open = Path.open
+
+    def open_with_full_disk(self: Path, mode: str = "r", *args: object, **kwargs: object):
+        handle = real_open(self, mode, *args, **kwargs)
+        if mode != "x":
+            return handle
+        handle.close()
+        broken = MagicMock()
+        broken.__enter__.return_value = broken
+        broken.write.side_effect = OSError("No space left on device")
+        return broken
+
+    with (
+        patch("sie_sdk.cache.os.link", side_effect=OSError("hard links are not supported")),
+        patch.object(Path, "open", open_with_full_disk),
+    ):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, config) is False
+
+    assert not ref.exists()
+    with patch("sie_sdk.cache.os.link", side_effect=OSError("hard links are not supported")):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, config) is True
+    assert ref.read_text() == DEPENDENCY_REVISION
+
+
+def test_bind_default_ref_reports_a_cache_it_cannot_write(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+
+    with patch("sie_sdk.cache.Path.mkdir", side_effect=PermissionError("read-only cache")):
+        assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is False
+
+    assert not (tmp_path / "models--org--model" / "refs").exists()
+
+
+def test_bind_default_ref_never_rebinds_an_existing_default_ref(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+    ref.parent.mkdir()
+    ref.write_text("d" * 40)
+
+    assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is False
+    assert ref.read_text() == "d" * 40
+
+
+def test_bind_default_ref_leaves_a_linked_default_ref_alone(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    outside = tmp_path / "outside"
+    outside.write_text("e" * 40)
+    ref = tmp_path / "models--org--model" / "refs" / "main"
+    ref.parent.mkdir()
+    ref.symlink_to(outside)
+
+    assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is False
+    assert ref.is_symlink()
+    assert outside.read_text() == "e" * 40
+
+
+def test_bind_default_ref_refuses_a_linked_refs_directory(tmp_path: Path) -> None:
+    _snapshot(tmp_path, ASSETS)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "models--org--model" / "refs").symlink_to(outside, target_is_directory=True)
+
+    assert bind_default_ref("org/model", DEPENDENCY_REVISION, CacheConfig(local_cache=tmp_path)) is False
+    assert list(outside.iterdir()) == []
+
+
+def test_bind_default_ref_requires_the_cached_snapshot(tmp_path: Path) -> None:
+    config = CacheConfig(local_cache=tmp_path)
+
+    assert bind_default_ref("org/model", DEPENDENCY_REVISION, config) is False
+    assert not (tmp_path / "models--org--model" / "refs").exists()
+
+
+@pytest.mark.parametrize("revision", ["main", "v1.0", "C" * 40, "c" * 39, "../" + "c" * 37])
+def test_bind_default_ref_only_accepts_a_full_commit_sha(tmp_path: Path, revision: str) -> None:
+    with pytest.raises(ValueError, match="full commit SHA"):
+        bind_default_ref("org/model", revision, CacheConfig(local_cache=tmp_path))

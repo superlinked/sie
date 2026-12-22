@@ -74,7 +74,7 @@ pip install sie-server
   ```
 
 - **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
-  multi-vector models, Perplexity decisions, and EmbeddingGemma 2) — requires `transformers` 5.x, and is served with `-b transformers5`.
+  multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
   `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. The GLiNER2.5-Decide
   and entity models also need `gliner2` 2.x. `sie-server` itself asks for `gliner2<2`, which the default bundle's GLiNER2
   models need, so pip reports that conflict when the second command below installs 2.x; the transformers5
@@ -136,6 +136,152 @@ result = client.extract(
 Use a GPU with enough memory for the approximately 52 GB BF16 checkpoint plus
 inference activations. This model uses native forward passes, not generation,
 and has no runtime LoRA or image support in this adapter.
+
+### Label-token decisions (fixed-question models)
+
+`sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter` serves a causal
+LM fine-tuned so that the next-token logits of a few label tokens after a fixed
+prompt score a fixed set of policies. It runs on the `sglang-cu130` bundle and
+scores every label of an input in one forward. The adapter packs an `extract`
+batch's rows longest-first into engine calls whose unpadded tokens sum to at most
+`max_forward_tokens`, so a batch of long inputs can take several calls (the engine's own `--max-prefill-tokens` can be set in `extra_launch_args`).
+`max_concurrent_dispatch` (default 64) lets the worker keep that many batches in
+flight so the engine batches them itself; served capacity is about this width over
+one engine round trip, so a small value caps it. Before the worker reports ready it
+scores batches of a short sample of every size from 1 up to what one call takes,
+at most 128 rows, independent of `max_concurrent_dispatch`.
+
+Put the adapter settings that stay the same between retrains under
+`profiles.default` in the model YAML.
+
+```yaml
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter
+    adapter_options:
+      loadtime:
+        prompt_template: "Message: {text}\nLabel:"   # exactly one {text} slot
+        labels: {spam: " A", harassment: " B", violence: " C"}
+        none_label: " N"          # optional
+        scoring: softmax          # or sigmoid: each label against none_label
+        max_forward_tokens: 16384
+        extra_launch_args: [--quantization, fp8]
+```
+
+A `decision_config.json` in the checkpoint directory holds what is refitted on
+every retrain, so one directory is one version:
+
+```json
+{
+  "format_id": "label-token-scoring-v1",
+  "version": "policy-2026-12-01",
+  "scoring": "softmax",
+  "calibration": {"harassment": {"scale": 0.8, "bias": -0.2}},
+  "segments": {"chat": ["spam", "harassment"], "comment": ["spam", "harassment", "violence"]}
+}
+```
+
+`scoring` is optional and replaces the YAML's for these weights. A server
+that does not know the field refuses the file.
+
+`calibration` maps a label's log-odds `z` to `sigmoid(scale * z + bias)` (the
+in-process Qwen3.5 adapter accepts `scale` in [0.001, 1000] and `bias` in
+[-1000, 1000], where a nonzero bias must stay nonzero in float32); it may live
+in the YAML instead when the checkpoint has none, and a file without
+`calibration` uses the YAML's. With `segments`, every
+input names its kind of content, and a label outside it is answered
+`not_applicable`. With `none_label`, such a label stays in the softmax, so an
+input that matches it matches none of the segment's labels; without
+`none_label`, it is left out of the softmax. With softmax scoring and no
+`none_label`, each segment needs at least two labels, or the checkpoint
+load fails: a segment must leave something for its labels to be scored
+against.
+
+On `/v1/decisions` a question's `name` selects its label and `instructions` are
+optional. `questions` may be omitted, meaning every question that applies;
+`segment` goes with `input`, and `inputs` scores up to 512 texts in one request (fewer when the server's
+`max_concurrent_requests` queue is set smaller on a standalone server; a larger batch is refused naming the
+limit, and inputs answered `INPUT_TOO_LONG` before dispatch do not count; through the gateway each input is
+queued as its own work item),
+each with its own `segment`; inputs times questions may be at most 16,384 (and inputs times the JSON-encoded
+bytes of the selected question names at most 4 MiB), and an
+omitted `questions` counts every configured label, so split a batch or select fewer
+questions above that. When the checkpoint carries a scoring config with a
+`version`, the response carries it whenever a worker answered (a checkpoint without
+one answers without `version`, and so does a batch whose inputs were all refused
+before reaching the model); for `inputs` the response has one entry per input in `results`; an input the model cannot
+read gets its own `error` without failing the others; a worker failure fails the
+request with its server status. These models read text, not
+message lists. Other decision models
+refuse `segment` and `inputs` and keep requiring `instructions`.
+
+The native `extract` primitive takes the same model: the segment rides in each
+item's metadata, and each answer carries the `version` when the checkpoint has one.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+results = client.extract(
+    "acme/policy-classifier",
+    [
+        {"text": "Buy cheap watches now!", "metadata": {"segment": "comment"}},
+        {"text": "You are awful.", "metadata": {"segment": "chat"}},
+    ],
+    output_schema={"spam": {"type": "noul"}, "harassment": {"type": "noul"}},
+)
+```
+
+### Fine-tuned classifiers on `/v1/decisions`
+
+`sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter`
+serves a fine-tuned `AutoModelForSequenceClassification` checkpoint. It is a
+fixed-question model: each class of the checkpoint's `config.id2label` is a
+question, a question's `name` selects it, and the answer is the class's score
+(a softmax over the classes, or a sigmoid per class for a multi-label head or a
+head with one class). For a softmax head the answer is true for the most
+probable class only, the lowest class index on a tie, so it can be true below
+0.5. For a sigmoid head, a one-class head included, it is true above 0.5, so a
+one-class head can answer false. `instructions` are not read, and the model has no segments.
+
+The decision routes read the questions from the profile's `labels`, which maps
+every class name to its index in `config.id2label`, so the gateway needs no
+access to the checkpoint. `/v1/decisions` may omit `questions`, which asks
+every class in that order. `/v1/systemone` requires a non-empty `questions`
+mapping. The load fails when `labels` and `config.id2label`
+disagree. Quote a class name such as `yes` or `no`, which YAML reads as a
+boolean:
+
+```yaml
+sie_id: acme/clause-classifier
+weights_path: /models/clause-classifier
+max_sequence_length: 256
+tasks:
+  extract: {}
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter
+    max_batch_tokens: 16384
+    compute_precision: float16
+    adapter_options:
+      loadtime:
+        labels: {unfair: 1, fair: 0}
+```
+
+Without `labels` the model still serves `extract`, and may fall back to a
+routing profile, but the decision routes know no question to ask it. On `extract`, `output_schema` predicate questions
+get the same answers:
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "acme/clause-classifier",
+    {"text": "We may terminate your account at any time."},
+    output_schema={"unfair": {"type": "noul"}},
+)
+```
 
 ### LightOnOCR-3 extraction
 
@@ -609,11 +755,184 @@ space is read only in its last 4,096 characters, and reading stops there. An ite
 not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 `INPUT_TOO_LONG` error while the other items succeed.
 
+### Qwen3.5 label-token decisions in process
+
+`sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter` serves
+label-token checkpoints, the contract of the SGLang label-token adapter, in the
+server process on CUDA (transformers5 bundle). A label-token checkpoint is a
+Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
+prompt score its policies, usually with a `none` label. Every question about an
+item is answered from one forward of its row. A batch whose rows hold more than
+`max_forward_tokens` runs in several forwards; no item is cut or refused for it.
+On `/v1/extract`, `labels` name the model's own labels and return
+`classifications`, as on the SGLang adapter. Each label is scored on its own
+unless `options.multi_label` is `false`: with softmax scoring, two or more
+labels are then an exclusive choice, each scored against the other requested
+labels and `none_label` only, so that their scores and `none_label`'s sum to
+one. With calibration, each label is calibrated on its own and the choice's
+scores, `none_label`'s included, are then rescaled to sum to one, so at most
+one label scores above 0.5. The choice names each label once and, without
+`none_label`, at least one label the selected adapter scores. Sigmoid scoring
+has no exclusive choice and refuses it.
+
+The adapter reads the same optional `decision_config.json` as the SGLang
+adapter (see [Label-token decisions](#label-token-decisions-fixed-question-models)):
+`version`, `scoring`, `calibration` and `segments`, with the same answers, refusals and
+messages on `/v1/decisions`, `/v1/systemone` and `extract`. The file describes
+only the weights in its own directory:
+
+- the base checkpoint's file applies to requests that select no LoRA;
+- a LoRA adapter's file applies to requests that select that adapter. It is
+  fetched with the adapter's weights at the same revision, read when the adapter
+  loads and published with its slot. An invalid file refuses that adapter's load
+  and evicts nothing. When every slot is taken, the adapter that would have made
+  room answers `LORA_LOADING` while the files are fetched, then serves again;
+- an adapter without the file inherits nothing from the base checkpoint's: its
+  answers carry no `version`, it has no segments (an input that names one is
+  refused), and every label it scores applies.
+
+With `scoring` in an adapter's file, adapters trained with `softmax` and with
+`sigmoid` share one model and one forward. An adapter whose file does not set it
+uses the profile's `scoring`, not the base checkpoint file's.
+
+`calibration` may be in the profile instead: it then applies to the base model
+and to every adapter, and a file that also has `calibration` is refused. A file
+without `calibration` uses the profile's, as on the SGLang adapter. With
+`calibration` in neither place, the probabilities are the uncalibrated ones.
+
+On the SGLang adapter, the base checkpoint's file applies to every LoRA as
+well, and a LoRA has none of its own.
+
+With `segments`, the labels an input is scored on are those of its segment that
+the selected adapter scores (`active_label_token_ids`, below). A label outside
+the segment is answered `not_applicable`, and with `none_label` it still takes
+its share of the softmax; a label inside it that the adapter does not score has
+probability 0. Each segment must keep at least one label the
+adapter scores, or two without `none_label`; otherwise the adapter's load is
+refused. An exclusive choice (`multi_label: false`) is made among the requested
+labels that are left (with `none_label`, those outside the segment as well), and
+returns no score for those outside the segment, so an
+input to which none of them applies gets an empty list. Without `none_label`, a
+choice that is left with a single scored label gives it 1, and an input to which
+only labels the adapter does not score apply is refused with `INVALID_INPUT`.
+
+```yaml
+profiles:
+  default:
+    adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
+    adapter_options:
+      loadtime:
+        prompt_template: "Message: {text}\nLabel:"
+        labels: {spam: " SPAM", harassment: " HARASS"}
+        none_label: " NONE"
+        linear: fp8_triton
+        max_prompt_tokens: 96
+        graph_tokens: [128, 256, 384, 512, 768, 1024, 1536, 2048]
+        max_forward_tokens: 2048
+        lora_paths:
+          support: acme/support-lora
+          legal: acme/legal-lora
+        preload_loras: [support]
+        lora_rank: 8
+```
+
+`linear: fp8_triton` runs the projections in FP8 with per-channel weight and
+per-token activation scales (`bf16` is the default). `graph_tokens` records one
+CUDA graph per token bucket, each at most `max_forward_tokens`; a forward
+replays the smallest bucket that fits its rows. The largest bucket must hold
+the longest row the model accepts (`max_prompt_tokens`, or `max_seq_length`
+without it; with `reuse_prefix`, less the shared prefix), or the model does not
+load. With `reuse_prefix: false`, `max_prompt_tokens: 200` and
+`graph_tokens: [128]`, for example, it does not. `allow_eager_rows: true` loads
+it, and longer rows then run eagerly, their kernel launches holding the GIL.
+Two other forwards run eagerly in any case: more rows than a bucket has slots
+and, with `reuse_prefix`, rows that do not all start with the shared prefix. The
+first eager forward of a model with graphs is logged as a warning, and every one
+is counted in `sie.worker.cuda_graph.eager_forwards`.
+
+`linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
+the model does not load on an older one.
+
+`reuse_prefix` (on by default) computes the prompt's leading tokens once at
+load and starts every row from their state.
+
+LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
+slots (at most 256) while the model serves. The `max_loras_per_model` engine
+setting (`SIE_MAX_LORAS_PER_MODEL`, default 10) is the number of slots unless
+the profile sets a lower `max_loaded_loras`. A profile that sets a higher one
+does not load. Every slot is allocated on the
+device when the model loads. Recorded graphs read a slot in
+place, so loading or evicting an adapter records nothing again. A batch mixes
+every resident adapter and the base model, each row with its own, selected
+per request with `options.lora`. A row's result does not depend on which
+adapters the other rows of its forward use. An adapter may carry `head.pt` and
+`label_tokens.json`, both or neither, to replace the model's label rows for
+that adapter; they are fetched with its weights, at the same revision. An
+adapter trained on some of the model's labels lists them in
+`label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
+example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
+103]}`): its rows leave the other labels out of their softmax, and those score
+0. Without that list, the adapter scores every label. With
+Hub fallback (`SIE_HF_FALLBACK`, on by default), a cached adapter that lacks
+these files or its `decision_config.json` asks the Hub for them once, and does
+not load while the Hub cannot be reached; without it, the cache is used as it
+stands. Slots
+require `linear: fp8_triton` and plain PEFT LoRA weights of
+rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
+modules, bias, or activated-LoRA invocation tokens.
+
+An adapter loads on the first request that selects it, which is answered with
+HTTP 503 `LORA_LOADING`, also after a worker restart. `preload_loras` names the
+adapters that load with the model instead and are never evicted. Unlike on
+SGLang, leaving it out preloads none, so `lora_paths` may declare adapters whose
+weights do not exist yet. If a named adapter cannot be loaded, the model does
+not load. The preloads may not exceed `max_loaded_loras`, and must leave a slot
+free when `lora_paths` declares other adapters.
+
+An adapter whose `adapter_config.json` records another commit of this model's
+repository as its base (`base_model_name_or_path` and `revision`) is refused
+when it loads.
+
+#### Rules in the prompt
+
+`sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter` runs the
+same engine for a checkpoint or LoRA trained to follow a rule written in the
+prompt. Its questions are open: a `predicate` question's `instructions` fill the
+template's `{instructions}` slot, on `/v1/decisions` and on `/v1/systemone`.
+
+```yaml
+adapter_path: sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter
+adapter_options:
+  loadtime:
+    prompt_template: "Rule: {instructions}\nMessage: {text}\nAnswer:"
+    labels: {applies: " YES"}
+    none_label: " NO"
+    linear: fp8_triton
+    max_seq_length: 2048
+    max_forward_tokens: 4096
+    graph_tokens: [256, 512, 1024, 2048]
+```
+
+`labels` names one label, whose token means that the rule applies, and
+`none_label` is the token that means it does not. Each question about an item is
+a row of its own, so an item with three rules costs three prompts; the rows of
+every item, rule and LoRA in a batch share forwards. A prompt longer than
+`max_seq_length` is refused with `INPUT_TOO_LONG` for its item and is never cut,
+so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
+classification `labels` and segments are refused. The template needs some text
+between its two slots. A `version` in `decision_config.json` is returned by
+`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
+no version. Everything else, including LoRA slots and graphs, is as above.
+
+`QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
+not read `instructions`.
+
 ### GLiNER2.5 entity extraction
 
-`fastino/gliner2.5-base-v1`, `fastino/gliner2.5-small-v1`, and
+`fastino/gliner2.5-base-v1`, `fastino/gliner2.5-small-v1`,
+`fastino/gliner2.5-multi-v1`, and
 `fastino/gliner2-privacy-filter-PII-multi` use the native `AutoExtractor` API in
-the Transformers 5 bundle. The base and small checkpoints use boundary
+the Transformers 5 bundle. The base, small and multilingual checkpoints use boundary
 extraction; the PII checkpoint uses span extraction. Existing GLiNER2 v1 and
 Decide routes keep their own adapters.
 
@@ -769,15 +1088,56 @@ with SIEClient("http://localhost:8080") as client:
 
 Options are `voice` (default `af_heart`; any voice file of the pinned
 checkpoint, such as `am_adam` or `bf_emma`), `speed` (0.5 to 2.0, default 1.0)
-and `lang`: `a` or `en-us` for American English (the default), `b` or `en-gb`
-for British English. Other Kokoro languages are not served. An unknown voice or
-option is an `INVALID_INPUT` error; `labels` and `output_schema` are rejected.
+and `lang`: `a` or `en-us` for American English, `b` or `en-gb` for British
+English. Without `lang`, the voice id's first letter picks it, so `bf_emma` is
+read as British English and `af_heart` as American; voices of other languages
+are read as American English. Other Kokoro languages are not served. An unknown
+voice or option is an `INVALID_INPUT` error; `labels` and `output_schema` are
+rejected.
 
 One item may hold up to 3,000 characters at speed 1.0, fewer below it, and its
 audio may last up to four minutes; a longer item fails alone with
-`INPUT_TOO_LONG` while the rest of the request is synthesized. Usage is the
+`INPUT_TOO_LONG` while the rest of the request is synthesized. An item with
+nothing to speak (only other scripts, emoji or punctuation) or with a number too
+long to read aloud (more than about 300 digits in a row) fails alone the same
+way with `INVALID_INPUT`. Usage is the
 number of phoneme ids the model read for the items that returned audio; a
 refused item counts nothing. Items are synthesized one at a time.
+
+The OpenAI-compatible `POST /v1/audio/speech` route, on the server and the
+gateway, sends one `input` text to such a model and returns the audio itself
+rather than JSON, so OpenAI clients work by changing their base URL:
+
+```bash
+curl http://localhost:8080/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model": "hexgrad/Kokoro-82M", "input": "Plants turn light into sugar.", "voice": "af_heart", "response_format": "wav"}' \
+  --output speech.wav
+```
+
+`voice` is a voice id of the model (the model's default when omitted) and
+`speed` is 0.5 to 2.0. `response_format` is `wav` (the default; OpenAI's is
+`mp3`) or `pcm`, the same audio as raw 16-bit little-endian mono samples at
+24 kHz. Other formats, `instructions` and `stream_format: "sse"` are refused
+with a `400` that names what is supported, as is a voice or text the model
+refuses; its `param` is `voice` or `speed` when the model's message names that
+option, and `input` otherwise, such as for a text over the model's length limit
+or with nothing to speak. OpenAI voice
+names such as `alloy` are not mapped; use the model's own ids. The route sets
+no `lang`, so the model picks the language (for Kokoro, from the voice id).
+
+Text becomes phonemes through misaki's English lexicon. A word outside it, such
+as a rare name or an invented word, is read by the `cisco-ai/mini-bart-g2p`
+letter-to-sound model (Apache-2.0, 16 MB), so it is spoken, though less reliably
+than a dictionary word. Tokens with digits or symbols, such as `5:30`, `km/h` or
+an e-mail address, are split and read piece by piece, and short words without
+vowels, such as `mg`, are spelled. The model is pinned to a revision
+(loadtime options `g2p_model` and `g2p_revision`). The default bundle installs
+that revision as the `mini-bart-g2p-snapshot` data wheel (about 16 MB), and the
+adapter reads it from there when the configured model and revision match, so a
+server without Hub access needs only the Kokoro checkpoint in its cache. Without
+the data wheel, or with another model or revision configured, the model is
+resolved from the Hub or its cache like the Kokoro checkpoint.
 
 ### ModernBERT CUDA graphs
 
@@ -1169,7 +1529,7 @@ values that carry different tokens, while the gateway reads only the first
 A refused request gets `401` with `WWW-Authenticate: Bearer` and the code
 `UNAUTHORIZED`, on the server and the gateway alike. On the OpenAI-compatible
 routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-`/v1/embeddings`, `/v1/audio/transcriptions`, and on the gateway also
+`/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/audio/speech`, and on the gateway also
 `/v1/models` and `/v1/moderations`) the body is the OpenAI error envelope,
 `{"error": {"message", "type": "authentication_error", "param": null, "code"}}`,
 so OpenAI clients read it; `/v1/messages` answers in the Anthropic envelope and
@@ -1296,8 +1656,8 @@ auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 | `SIE_MAX_LORAS_PER_MODEL` | `10` | Maximum concurrent LoRA adapters per base model. A request loads or selects only the adapters its selected profile declares. `options.lora` or `options.lora_id` naming any other is rejected with HTTP 400: `INVALID_INPUT` from this server, and `INVALID_REQUEST` from the gateway (code `unknown_lora_adapter` where it answers in the OpenAI error envelope). |
 | `SIE_MAX_ITEM_TEXT_BYTES` | `2097152` (2 MiB) | Most bytes of UTF-8 one encode, score, or extract item may carry in its `text` and `metadata` together. A larger item is rejected with `INVALID_INPUT` (HTTP 400) before it is tokenized. Generation prompts are not items and are not affected. |
 
-SGLang generation and embedding profiles can defer declared LoRAs until a
-request selects them. Keep one source allowlist in `lora_paths` and use
+SGLang generation, embedding and decision profiles can defer declared LoRAs
+until a request selects them. Keep one source allowlist in `lora_paths` and use
 `preload_loras` to select startup adapters:
 
 ```yaml
@@ -1338,23 +1698,52 @@ configured runtime limit is lower.
 
 Generation and chat requests select a selected-profile declared name with
 `lora_adapter` (a served alias or its declared source id);
-embedding requests use `options.lora` (or a declared source `options.lora_id`).
+embedding and decision requests use `options.lora` (or a declared source
+`options.lora_id`). A decision adapter that also targets `lm_head` scores the
+label tokens with its own label rows, so the adapters of one base model need
+not share a classification head.
 The first request for a cold adapter returns HTTP 503 `LORA_LOADING` with
-`Retry-After`; retry after loading finishes. Source files are downloaded outside
+`Retry-After`; retry after loading finishes. An adapter that is proven broken is
+refused with HTTP 400 and the reason instead, on every surface that selects a
+LoRA: do not retry that answer. The code is `INVALID_INPUT` from this server and
+`INVALID_REQUEST` from the gateway (`invalid_request` in the OpenAI error
+envelope). The proof is a file with wrong content, a missing
+or incomplete local directory, a repository, revision or required file that the
+Hub answers 404 for, or a missing Python dependency. The Hub also answers 404 for
+a private repository that this server's token cannot see. Any other failure keeps the
+503 however often it recurs, including network, disk, permission and memory
+errors, a Hub 401, 403 or 429, a gated repository, and an adapter the engine refuses to load.
+The worker tries either load again on a request that comes after a backoff of
+5 seconds, doubling up to 5 minutes. A fixed local directory, or a repository,
+revision or file that was missing on the Hub and now exists, therefore needs no
+model reload. A fix for a Hub adapter with wrong content is not picked up like
+this: its complete snapshot stays in the cache, and an unpinned revision is not
+downloaded again. Declare the fixed revision, or delete the cached copy (also from
+the cluster cache, if you use one).
+Source files are downloaded outside
 the inference mutation lock, while attachment may briefly pause SGLang's
 scheduler. Requests cannot supply a new repository or override its configured
 revision. Runtime adapters must contain ordinary LoRA A/B safetensors, without
 base-weight transforms, saved base modules, variable rank/alpha patterns,
-rsLoRA, or DoRA.
+rsLoRA, or DoRA. Every weight must belong to a module the adapter's
+`target_modules` declares, on a numbered decoder layer (`layers.<n>.`) or
+`embed_tokens`/`lm_head`: SGLang skips other LoRA weights without an error, so
+SIE rejects such an adapter when it loads.
 
 Generation streams keep independent adapter leases and can run concurrently
 through SGLang's continuous batcher. Eviction refuses new leases and waits for
-active streams to finish. Embedding dispatch remains serialized by selected
-LoRA; this change does not introduce a mixed-adapter embedding forward. Deferred
+active streams to finish. SGLang selects the adapter per request, so embedding
+batches are not serialized by LoRA either: the sidecar puts requests for
+different adapters in one batch, at most `max_loras_per_batch` distinct
+selections with the base model counting as one, the worker sends each
+adapter's part to SGLang at the same time, and `max_concurrent_dispatch`
+applies as for a profile without LoRA. In-process (PEFT) adapters keep one
+LoRA per batch, selected before each forward; the in-process Qwen3.5
+label-token adapter mixes its LoRA slots in one forward instead. Deferred
 LoRA profiles require one tokenizer worker and one data-parallel worker;
 LoRA generation on those profiles supports `n=1` and `best_of=1` because pinned
 upstream versions have unsafe multi-candidate unload accounting. SGLang
-0.5.10.post1 uses SIE's scoped GPU-slot release compatibility hook; 0.5.20
+0.5.10.post1 uses SIE's scoped GPU-slot release compatibility hook; 1.0.0
 already implements that cleanup natively.
 
 The single-server `/v1/models` response includes top-level `lora_adapters` with

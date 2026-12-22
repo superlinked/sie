@@ -159,12 +159,19 @@ impl std::fmt::Display for InvalidMachineProfileError {
         write!(
             f,
             "Unknown machine profiles: {:?}. Valid profiles: {:?}",
-            self.invalid_profiles, self.valid_profiles
+            self.invalid_profiles
+                .iter()
+                .map(|name| name.chars().take(MAX_ECHO_CHARS).collect::<String>())
+                .collect::<Vec<_>>(),
+            self.valid_profiles
         )
     }
 }
 
 impl std::error::Error for InvalidMachineProfileError {}
+
+/// The most characters of a caller's pool name a refusal repeats.
+const MAX_ECHO_CHARS: usize = 64;
 
 #[derive(Debug)]
 pub struct InvalidPoolNameError {
@@ -176,7 +183,7 @@ impl std::fmt::Display for InvalidPoolNameError {
         write!(
             f,
             "Invalid pool name '{}': only [A-Za-z0-9_-] are allowed (max 128 chars)",
-            self.name
+            self.name.chars().take(MAX_ECHO_CHARS).collect::<String>()
         )
     }
 }
@@ -193,7 +200,7 @@ impl std::fmt::Display for UnknownQueuePoolError {
         write!(
             f,
             "Unknown backing queue_pool '{}': non-default queue pools must be declared under queueRouting.staticQueuePools",
-            self.queue_pool
+            self.queue_pool.chars().take(MAX_ECHO_CHARS).collect::<String>()
         )
     }
 }
@@ -268,7 +275,6 @@ impl PoolManager {
     }
 
     /// Attach a K8s pool backend for persistent pool storage.
-    #[allow(dead_code)]
     pub fn with_k8s_backend(mut self, backend: Arc<K8sPoolBackend>) -> Self {
         self.k8s_backend = Some(backend);
         self
@@ -1176,7 +1182,6 @@ impl PoolManager {
         all_met
     }
 
-    #[allow(dead_code)]
     pub async fn get_all_assigned_urls(&self) -> HashSet<String> {
         let pools = self.pools.read().await;
         let mut urls = HashSet::new();
@@ -3410,3 +3415,6 @@ mod tests {
         assert_eq!(floors.get("company-a"), Some(&5));
     }
 }
+
+#[cfg(test)]
+mod echo_tests;

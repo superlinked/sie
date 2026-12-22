@@ -40,7 +40,7 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
@@ -66,6 +66,7 @@ from sie_server.adapters._generation_base import (
     ToolCallDelta,
     UpstreamTokenUsage,
     aclose_with_error_precedence,
+    apply_visible_stop,
     client_safe_generation_error_code,
     client_safe_generation_error_message,
     client_safe_generation_error_param,
@@ -73,6 +74,7 @@ from sie_server.adapters._generation_base import (
     resolve_reasoning_format,
     suppress_thinking_blocks,
     thinking_blocks_must_be_hidden,
+    thinking_mode_is_enabled,
 )
 from sie_server.adapters.errors import UpstreamFailureReason
 from sie_server.adapters.remote.openai import OpenAIUpstreamAdapter
@@ -89,13 +91,14 @@ from sie_server.core.video_frames import (
     check_generation_video_bounds,
     sniff_video_container,
 )
+from sie_server.core.worker.types import LoraLoadFailedError
 from sie_server.observability import worker_telemetry as _metrics
 from sie_server.observability.lifecycle import current_lifecycle, observe_generation
 from sie_server.processors.generate_params import extract_generate_params
 from sie_server.processors.grammar_cache import GrammarLRU
 from sie_server.processors.grammar_compile import compile_outlines
 from sie_server.processors.hybrid_usage import HybridCount, count_hybrid_usage
-from sie_server.processors.remote_chat import remote_chat_chunks
+from sie_server.processors.remote_chat import refuse_buffered_reasoning_logprobs, remote_chat_chunks
 from sie_server.processors.schema_prompt import (
     profile_schema_in_prompt,
     renders_system_role,
@@ -268,6 +271,7 @@ _CHUNK_PUT_TIMEOUT_S = 0.1
 # Matches the validated EngineConfig.oom_recovery.retry_after_s domain and
 # the gateway's independent trust-boundary check.
 _RESOURCE_EXHAUSTED_RETRY_AFTER_MAX_S = 60
+_RETRY_HINT_ERROR_CODES = frozenset({"RESOURCE_EXHAUSTED", "rate_limit_exceeded"})
 
 # Longer timeout for enqueuing the ``transport_failure`` terminal itself.
 # Reached only after a content-chunk enqueue already gave up: the publisher
@@ -727,13 +731,15 @@ class _MessagesInput:
 class _ValidationError:
     """Validation outcome for a generate work item.
 
-    Carries a wire-stable terminal-chunk ``code`` and the human-readable
-    message that the caller propagates to the gateway via
+    Carries a wire-stable terminal-chunk ``code``, the human-readable
+    message and, when the refusal is about one request field, that field's
+    name. The caller propagates all three to the gateway via
     :meth:`_publish_terminal_error`.
     """
 
     code: str
     message: str
+    param: str | None = None
 
 
 @dataclass
@@ -941,11 +947,12 @@ def _remote_chat_parameters(
             body[field] = value
     if params.logprobs:
         body["logprobs"] = True
-    if params.tools:
+    # ``tool_choice: "none"`` withholds the tools, as a locally rendered prompt does.
+    if params.tools and normalize_tool_choice(params.tool_choice)[0] != "none":
         body["tools"] = list(params.tools)
         body["parallel_tool_calls"] = params.parallel_tool_calls
-    if params.tool_choice is not None:
-        body["tool_choice"] = params.tool_choice
+        if params.tool_choice is not None:
+            body["tool_choice"] = params.tool_choice
     if params.grammar is not None:
         grammar = params.grammar
         name = grammar.label if grammar.label and _UPSTREAM_SCHEMA_NAME.fullmatch(grammar.label) else "response"
@@ -1959,6 +1966,7 @@ class StreamingProcessor:
                 seq=0,
                 code=validation.code,
                 message=validation.message,
+                param=validation.param,
                 msg=msg,
             )
             return
@@ -1980,14 +1988,18 @@ class StreamingProcessor:
         if params.lora_adapter is not None and adapter.lora_capability() is not None:
             try:
                 ready, _ = await self._registry.ensure_lora_loaded_async(model_id, params.lora_adapter)
-            except ValueError:
+            except ValueError as exc:
                 await self._terminal_error_then_settle(
                     reply_subject,
                     request_id=request_id,
                     attempt_id=attempt_id,
                     seq=0,
                     code="invalid_request",
-                    message="The selected profile does not support this LoRA adapter",
+                    message=(
+                        exc.describe({"lora_adapter": params.lora_adapter})
+                        if isinstance(exc, LoraLoadFailedError)
+                        else "The selected profile does not support this LoRA adapter"
+                    ),
                     param="lora_adapter",
                     msg=msg,
                 )
@@ -2051,6 +2063,10 @@ class StreamingProcessor:
             return
         suppress_thinking = thinking_blocks_must_be_hidden(config)
         keep_reasoning = params.include_reasoning and suppress_thinking
+        # An engine would match ``stop`` inside the private reasoning too.
+        visible_stop = params.stop if thinking_mode_is_enabled(config) else None
+        if visible_stop:
+            params = replace(params, stop=None)
         reasoning_format = resolve_reasoning_format(config, adapter)
 
         # Resolve ``tool_choice`` mode up front. When the caller set
@@ -2112,6 +2128,7 @@ class StreamingProcessor:
             )
             try:
                 assert isinstance(params.input, _MessagesInput)
+                refuse_buffered_reasoning_logprobs(adapter, config, logprobs=params.logprobs, stream=params.stream)
                 remote_body = (
                     await asyncio.get_running_loop().run_in_executor(_GRAMMAR_EXECUTOR, build_remote_body)
                     if any(message.images for message in params.input.messages)
@@ -2156,6 +2173,7 @@ class StreamingProcessor:
                     seq=0,
                     code=rendered_for_count.code,
                     message=rendered_for_count.message,
+                    param=rendered_for_count.param,
                     msg=msg,
                 )
                 return
@@ -2176,6 +2194,7 @@ class StreamingProcessor:
                         seq=0,
                         code=imageless.code,
                         message=imageless.message,
+                        param=imageless.param,
                         msg=msg,
                     )
                     return
@@ -2209,6 +2228,7 @@ class StreamingProcessor:
                         seq=0,
                         code=video_error.code,
                         message=video_error.message,
+                        param=video_error.param,
                         msg=msg,
                     )
                     return
@@ -2250,6 +2270,7 @@ class StreamingProcessor:
                     seq=0,
                     code=rendered.code,
                     message=rendered.message,
+                    param=rendered.param,
                     msg=msg,
                 )
                 return
@@ -2300,6 +2321,7 @@ class StreamingProcessor:
                 seq=0,
                 code=ctx_error.code,
                 message=ctx_error.message,
+                param=ctx_error.param,
                 msg=msg,
             )
             return
@@ -2333,10 +2355,23 @@ class StreamingProcessor:
                     seq=0,
                     code=counted.code,
                     message=counted.message,
+                    param=counted.param,
                     msg=msg,
                 )
                 return
             hybrid_count = counted
+        # The tokenizer count behind ``completion_tokens`` also counts the
+        # reasoning the worker separates. A completion an upstream counted
+        # keeps the upstream's reasoning count.
+        reasoning_count: Callable[[str], Awaitable[int]] | None = None
+        if hybrid_count is not None:
+            reasoning_count = hybrid_count.count_tokens
+        elif (
+            suppress_thinking
+            and not remote_chat
+            and not isinstance(adapter, (SieUpstreamAdapter, OpenAIUpstreamAdapter))
+        ):
+            reasoning_count = await self._token_counter(model_id)
 
         # Resolve the on-wire tool-call format once (config-driven, not a
         # per-block heuristic) and, for an enforced tool_choice
@@ -2481,8 +2516,22 @@ class StreamingProcessor:
         # footprint instead of just the short placeholder text.
         image_reserve = _vision_tokens_for_images(adapter, len(request_images) if request_images else 0)
         image_reserve += (len(request_videos) if request_videos else 0) * _VISION_TOKENS_PER_VIDEO_ESTIMATE
-        reserve_tokens = estimate_tokens_from_chars(prompt_str) + params.max_new_tokens + image_reserve
+        # Every sequence the request generates keeps its own KV, and that is
+        # not one: n asks for n completions, and best_of samples that many
+        # candidates before returning one. Counting a single sequence admits a
+        # request whose real footprint is several times what the gate reserved.
+        sequence_count = max(1, params.n or 1, params.best_of or 1)
+        single_sequence_reserve = estimate_tokens_from_chars(prompt_str) + params.max_new_tokens + image_reserve
+        reserve_tokens = single_sequence_reserve + params.max_new_tokens * (sequence_count - 1)
         effective_budget = budget_override if budget_override is not None else self._kv_budget_tokens
+        if effective_budget is not None:
+            # The engine holds back the sequences its KV pool cannot take yet
+            # and runs them as others finish. A request whose sequences
+            # together exceed the whole budget therefore reserves the whole
+            # budget and runs once the worker has nothing else in flight.
+            # Refusing it would answer a valid request with a retryable 429
+            # that no worker could ever accept.
+            reserve_tokens = min(reserve_tokens, max(single_sequence_reserve, effective_budget))
         admitted = await self._try_reserve(
             model_id,
             reserve_tokens,
@@ -2534,6 +2583,7 @@ class StreamingProcessor:
                 thinking_starts_in_prompt=thinking_starts_in_prompt,
                 reasoning_format=reasoning_format,
                 keep_reasoning=keep_reasoning,
+                visible_stop=visible_stop,
                 grammar=effective_grammar,
                 tools=effective_tools,
                 enable_tool_parser=enable_tool_parser,
@@ -2545,6 +2595,8 @@ class StreamingProcessor:
                 preflight_result=preflight_result,
                 generation_chunks=generation_chunks,
                 hybrid_count=hybrid_count,
+                reasoning_count=reasoning_count,
+                reasoning_enabled=thinking_mode_is_enabled(config),
                 cancel_event=cancel_event,
             )
         finally:
@@ -2580,6 +2632,7 @@ class StreamingProcessor:
         thinking_starts_in_prompt: bool = False,
         reasoning_format: ReasoningFormat = "qwen3",
         keep_reasoning: bool = False,
+        visible_stop: list[str] | None = None,
         grammar: GrammarSpec | None = None,
         tools: tuple[dict[str, Any], ...] | None = None,
         enable_tool_parser: bool | None = None,
@@ -2591,6 +2644,8 @@ class StreamingProcessor:
         preflight_result: GenerationPreflightResult | None = None,
         generation_chunks: AsyncIterator[GenerationChunk] | None = None,
         hybrid_count: HybridCount | None = None,
+        reasoning_count: Callable[[str], Awaitable[int]] | None = None,
+        reasoning_enabled: bool = True,
         cancel_event: asyncio.Event,
     ) -> None:
         # ``adapter.generate`` is typed as returning ``AsyncIterator`` on
@@ -2630,7 +2685,11 @@ class StreamingProcessor:
                 start_inside=thinking_starts_in_prompt,
                 reasoning_format=reasoning_format,
                 keep_reasoning=keep_reasoning,
+                count_tokens=reasoning_count,
+                report_zero=reasoning_enabled,
             )
+        if visible_stop:
+            chunks_iter = apply_visible_stop(chunks_iter, visible_stop)
         # OpenAI tools: when enabled, wrap the adapter iterator with the
         # tool-call parser so ``<tool_call>{...}</tool_call>`` blocks
         # emitted by the chat template surface as ``ToolCallDelta``s on
@@ -3017,6 +3076,7 @@ class StreamingProcessor:
                         prompt_tokens=chunk.prompt_tokens,
                         completion_tokens=chunk.completion_tokens,
                         cached_tokens=chunk.cached_tokens,
+                        reasoning_tokens=chunk.reasoning_tokens,
                         upstream_usage=chunk.upstream_usage,
                         images=image_count if not terminal_has_error and chunk.finish_reason != "cancelled" else None,
                         ttft_ms=_compute_ttft_ms(publish_at, first_text_at),
@@ -3405,9 +3465,13 @@ class StreamingProcessor:
         generate_task = config.tasks.generate if config is not None else None
         max_output_tokens = getattr(generate_task, "max_output_tokens", None)
         if isinstance(max_output_tokens, int) and max_new_tokens > max_output_tokens:
+            # The parameter tells the output cap apart from an input over the
+            # context window, which shares the code. The HTTP route names it
+            # the same way.
             return _ValidationError(
                 code="context_exceeded",
                 message=f"max_new_tokens ({max_new_tokens}) exceeds model cap ({max_output_tokens})",
+                param="max_new_tokens",
             )
 
         has_prompt = "prompt" in params
@@ -4363,19 +4427,21 @@ class StreamingProcessor:
             )
         prompt_tokens = len(ids) - placeholders
 
-        async def count_tokens(text: str) -> int:
-            if not text:
-                return 0
-            return await loop.run_in_executor(
-                _GRAMMAR_EXECUTOR, lambda: len(tok.encode(text, add_special_tokens=False))
-            )
-
         return HybridCount(
             prompt_tokens=prompt_tokens,
             completion_limit=max(0, min(max_new_tokens, context_length - prompt_tokens)) * choices,
-            count_tokens=count_tokens,
+            count_tokens=_text_token_counter(tok),
             upstream_image_tokens=bool(images),
         )
+
+    async def _token_counter(self, model_id: str) -> Callable[[str], Awaitable[int]] | None:
+        """Count generated text with the model's tokenizer; ``None`` when it does not load."""
+        try:
+            tok = await self._get_tokenizer(model_id)
+        except Exception:  # noqa: BLE001 - no local tokenizer leaves the count unknown
+            logger.debug("No local tokenizer to count the reasoning of %s", model_id, exc_info=True)
+            return None
+        return _text_token_counter(tok)
 
     async def _image_token_id(self, model_id: str) -> int | None:
         """The image placeholder token id the model's config declares, cached; ``None`` when unknown."""
@@ -4945,6 +5011,31 @@ def _generation_error_retry_after_s(error: GenerationError, registry: Any) -> in
     return None
 
 
+def _text_token_counter(tok: TokenizerLike) -> Callable[[str], Awaitable[int]]:
+    """Count a generated text with ``tok``, without special tokens, off the event loop.
+
+    The count runs on the default executor, never the grammar-compile pool, so a
+    terminal never waits behind grammar compiles. One counter serves one
+    request: after a count fails, every later count fails too, so a stage that
+    counts after a failed stage cannot report a partial figure as known.
+    """
+    failed = False
+
+    async def count_tokens(text: str) -> int:
+        nonlocal failed
+        if failed:
+            raise RuntimeError("an earlier token count of this request failed")
+        if not text:
+            return 0
+        try:
+            return await asyncio.to_thread(lambda: len(tok.encode(text, add_special_tokens=False)))
+        except Exception:
+            failed = True
+            raise
+
+    return count_tokens
+
+
 def _encode_chunk(
     *,
     kind: str,
@@ -4958,6 +5049,7 @@ def _encode_chunk(
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
     cached_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
     upstream_usage: UpstreamTokenUsage | None = None,
     images: int | None = None,
     ttft_ms: float | None = None,
@@ -5004,6 +5096,10 @@ def _encode_chunk(
             usage["prompt_tokens_details"] = {
                 "cached_tokens": min(int(cached_tokens), int(prompt_tokens or 0)),
             }
+        if reasoning_tokens is not None:
+            usage["completion_tokens_details"] = {
+                "reasoning_tokens": min(int(reasoning_tokens), int(completion_tokens or 0)),
+            }
         if upstream_usage is not None:
             upstream: dict[str, int] = {
                 "prompt_tokens": int(upstream_usage.prompt_tokens),
@@ -5026,7 +5122,7 @@ def _encode_chunk(
         if error_param is not None:
             error["param"] = error_param
         if (
-            safe_error_code == "RESOURCE_EXHAUSTED"
+            safe_error_code in _RETRY_HINT_ERROR_CODES
             and isinstance(error_retry_after_s, int)
             and not isinstance(error_retry_after_s, bool)
             and 1 <= error_retry_after_s <= _RESOURCE_EXHAUSTED_RETRY_AFTER_MAX_S

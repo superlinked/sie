@@ -112,6 +112,10 @@ line-length = 120
 indent-width = 4
 target-version = "py312"
 
+# The SDK supports Python 3.10, so its code and tests may only use what 3.10 has.
+[tool.ruff.per-file-target-version]
+"packages/sie_sdk/**/*.py" = "py310"
+
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
@@ -283,6 +287,8 @@ exclude = [
     "packages/sie_server/src/sie_server/adapters/rope_flash/**",
     "packages/sie_server/src/sie_server/adapters/qwen2_flash/**",
     "packages/sie_server/src/sie_server/adapters/modernbert_flash_cross_encoder/**",
+    "packages/sie_server/src/sie_server/adapters/_lora_triton.py",
+    "packages/sie_server/src/sie_server/adapters/_qwen3_5_kernels.py",
 ]
 
 [tool.ty.rules]

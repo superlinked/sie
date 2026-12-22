@@ -1,5 +1,8 @@
+import ctypes
 import logging
+import math
 import os
+import sys
 import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -21,8 +24,10 @@ from sie_server.api.openai_audio import router as openai_audio_router
 from sie_server.api.openai_compat import router as openai_router
 from sie_server.api.openai_completions import router as openai_completions_router
 from sie_server.api.openai_errors import OpenAIErrorEnvelopeMiddleware
+from sie_server.api.openai_local import close_proxy_client
 from sie_server.api.openai_local import router as openai_local_router
 from sie_server.api.openai_responses import router as openai_responses_router
+from sie_server.api.openai_speech import router as openai_speech_router
 from sie_server.api.openapi import setup_custom_openapi_schema
 from sie_server.api.root import router as root_router
 from sie_server.api.score import router as score_router
@@ -65,6 +70,58 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
+def _apply_python_switchinterval() -> None:
+    """Shorten the GIL switch interval for the serving process (#1136).
+
+    Between pre-formed batches the inference thread needs the GIL to start
+    the next forward while the event loop is still completing the finished
+    batch and writing its response. At CPython's 5 ms default switch
+    interval that loop work (measured ~2 ms per 64 items, ~5 ms per 128)
+    is never preempted, so the GPU idles waiting for it; at 0.5 ms the
+    measured GPU idle between forwards fell from ~3-7 ms to ~1.6-1.7 ms.
+
+    ``SIE_SWITCHINTERVAL_MS`` overrides the measured 0.5 ms default;
+    ``0`` (or negative) opts out and keeps the interpreter default, for
+    deployments whose adapters do substantial CPU work on worker threads
+    (tokenizers, preprocessors) and measure a cost from the shorter
+    interval. Unparsable values are ignored with a warning.
+    """
+    raw = os.environ.get("SIE_SWITCHINTERVAL_MS")
+    if raw is None:
+        interval_ms = 0.5
+    else:
+        try:
+            interval_ms = float(raw)
+        except ValueError:
+            logger.warning("Ignoring unparsable SIE_SWITCHINTERVAL_MS=%r", raw)
+            return
+        if not math.isfinite(interval_ms):
+            logger.warning("Ignoring nonfinite SIE_SWITCHINTERVAL_MS=%r", raw)
+            return
+        if interval_ms <= 0:
+            return
+    interval_s = interval_ms / 1000.0
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        # Huge finite ms can overflow to inf in seconds; tiny positives
+        # (e.g. 1e-321 ms) underflow to 0.0, which the setter rejects.
+        logger.warning("Ignoring out-of-range SIE_SWITCHINTERVAL_MS=%r", raw)
+        return
+    # The setter converts seconds to microseconds in an unsigned long with
+    # no range check (undefined conversion past its max, and the log would
+    # misreport the effective interval). Reject anything past that bound;
+    # the limit is platform-sized (narrower on Windows), so derive it.
+    max_us = (1 << (8 * ctypes.sizeof(ctypes.c_ulong))) - 1
+    if interval_s * 1_000_000 > max_us:
+        logger.warning("Ignoring out-of-range SIE_SWITCHINTERVAL_MS=%r", raw)
+        return
+    try:
+        sys.setswitchinterval(interval_s)
+    except ValueError:
+        logger.warning("Ignoring rejected SIE_SWITCHINTERVAL_MS=%r", raw)
+        return
+    logger.info("python switch interval set to %.3f ms", interval_ms)
+
+
 @asynccontextmanager
 async def _timed_stage(name: str, cm: Any) -> AsyncGenerator[Any, None]:
     """Wrap an async context manager to log its entry-phase elapsed time.
@@ -89,6 +146,7 @@ async def _timed_stage(name: str, cm: Any) -> AsyncGenerator[Any, None]:
 class AppFactory:
     @classmethod
     def create_app(cls, config: AppStateConfig) -> FastAPI:
+        _apply_python_switchinterval()
         shutdown_state = ShutdownState()
         app = FastAPI(
             title="SIE Server",
@@ -136,6 +194,7 @@ class AppFactory:
         app.include_router(score_router)
         app.include_router(models_router)
         app.include_router(openai_audio_router)  # OpenAI-compatible /v1/audio/transcriptions
+        app.include_router(openai_speech_router)  # OpenAI-compatible /v1/audio/speech
         app.include_router(openai_router)  # OpenAI-compatible /v1/embeddings
         app.include_router(openai_completions_router)  # OpenAI-compatible /v1/completions
         app.include_router(openai_responses_router)  # OpenAI-compatible /v1/responses
@@ -176,6 +235,8 @@ class AppFactory:
                 _timed_stage("telemetry", telemetry_sender()),
                 _timed_stage("model_registry", cls._model_registry(config)) as registry,
                 _timed_stage("ipc_server", cls._ipc_server(registry)) as ipc_server,
+                # Exits after in-flight requests drain and before the children stop.
+                _timed_stage("generation_proxy_client", cls._generation_proxy_client(app)),
                 _timed_stage("graceful_shutdown", cls._graceful_shutdown(shutdown_state)),
                 _timed_stage("readiness", cls._readiness_handling()),
             ):
@@ -277,6 +338,15 @@ class AppFactory:
         finally:
             register_liveness_probe(None)
             await server.stop()
+
+    @classmethod
+    @asynccontextmanager
+    async def _generation_proxy_client(cls, app: FastAPI) -> AsyncGenerator[None, None]:
+        """Close the pooled client the chat routes use to reach generation children."""
+        try:
+            yield
+        finally:
+            await close_proxy_client(app)
 
     @classmethod
     @asynccontextmanager

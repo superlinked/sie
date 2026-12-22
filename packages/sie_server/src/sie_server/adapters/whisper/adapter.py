@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from pathlib import Path
@@ -11,12 +12,13 @@ import numpy as np
 import torch
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.core.prepared import AudioPayload
-from sie_server.core.preprocessor.audio import AudioPreprocessor
+from sie_server.core.preprocessor.audio import AudioPreprocessor, audio_payloads, float_waveform
 
 if TYPE_CHECKING:
     from sie_server.types.inputs import Item
@@ -38,6 +40,8 @@ class WhisperAdapter(BaseAdapter):
         unload_fields=("_model", "_processor", "_pipeline", "_preprocessor"),
         default_preprocessor="audio",
     )
+
+    half_precision_devices = ("cuda",)
 
     def __init__(
         self,
@@ -110,15 +114,6 @@ class WhisperAdapter(BaseAdapter):
             runs_alone_above_samples=self._processor.feature_extractor.n_samples,
         )
 
-    def _resolve_dtype(self) -> torch.dtype:
-        if not self._device or not self._device.startswith("cuda"):
-            return torch.float32
-        return {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }.get(self._compute_precision, torch.float16)
-
     def get_preprocessor(self) -> AudioPreprocessor | None:
         return self._preprocessor
 
@@ -155,7 +150,7 @@ class WhisperAdapter(BaseAdapter):
             msg = "Whisper transcription does not accept output_schema"
             raise ValueError(msg)
 
-        payloads = _audio_payloads(items, prepared_items)
+        payloads = audio_payloads(items, prepared_items, adapter="WhisperAdapter")
         language, temperature, granularities = _parse_options(options)
 
         generation_kwargs: dict[str, Any] = {}
@@ -175,7 +170,7 @@ class WhisperAdapter(BaseAdapter):
 
         pipeline_inputs = [
             {
-                "raw": np.frombuffer(payload.pcm_s16le, dtype="<i2").astype(np.float32) / 32_768.0,
+                "raw": float_waveform(payload),
                 "sampling_rate": payload.sample_rate,
             }
             for payload in payloads
@@ -196,15 +191,16 @@ class WhisperAdapter(BaseAdapter):
                 timestamp_mode = long_form or "segment" in granularities
             attn_implementation = self._model.config._attn_implementation
             try:
-                group_outputs = self._pipeline(
-                    [pipeline_inputs[index] for index in indices],
-                    # Long-form features keep each recording's full frame count, and
-                    # the pipeline cannot pad different lengths into one batch.
-                    batch_size=1 if long_form else self._pipeline_batch_size,
-                    return_timestamps=timestamp_mode,
-                    return_language=True,
-                    generate_kwargs=generation_kwargs,
-                )
+                with recordings_held_off() if temperature else contextlib.nullcontext():  # sampling draws on the GPU
+                    group_outputs = self._pipeline(
+                        [pipeline_inputs[index] for index in indices],
+                        # Long-form features keep each recording's full frame count, and
+                        # the pipeline cannot pad different lengths into one batch.
+                        batch_size=1 if long_form else self._pipeline_batch_size,
+                        return_timestamps=timestamp_mode,
+                        return_language=True,
+                        generate_kwargs=generation_kwargs,
+                    )
             finally:
                 # Word timestamps make Whisper's generate() switch the shared
                 # model config to eager attention, and it never switches back,
@@ -231,20 +227,6 @@ class WhisperAdapter(BaseAdapter):
             data=data,
             batch_size=len(data),
         )
-
-
-def _audio_payloads(items: list[Item], prepared_items: list[Any] | None) -> list[AudioPayload]:
-    if prepared_items is None or len(prepared_items) != len(items):
-        msg = "WhisperAdapter requires one Rust-prepared audio payload per item"
-        raise ValueError(msg)
-    payloads = []
-    for prepared in prepared_items:
-        payload = getattr(prepared, "payload", None)
-        if not isinstance(payload, AudioPayload):
-            msg = "WhisperAdapter received a non-audio prepared item"
-            raise TypeError(msg)
-        payloads.append(payload)
-    return payloads
 
 
 def _parse_options(

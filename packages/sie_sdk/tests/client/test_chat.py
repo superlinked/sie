@@ -12,13 +12,14 @@ Mocks the httpx layer; exercises:
 from __future__ import annotations
 
 import json
-from typing import Any, Self
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sie_sdk import SIEClient
 from sie_sdk.client.errors import RequestError, ResourceExhaustedError, ServerError
 from sie_sdk.types import GenerateChunk
+from typing_extensions import Self
 
 
 def _ok_json(payload: dict[str, Any]) -> MagicMock:

@@ -29,7 +29,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from fastapi import HTTPException
-from peft import LoraConfig, PeftModel, get_peft_model
+from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
 from peft.tuners.tuners_utils import BaseTunerLayer
 from safetensors.torch import load_file, save_file
 from sie_server.adapters import peft_lora_mixin
@@ -41,10 +41,12 @@ from sie_server.adapters.peft_lora_mixin import (
     validate_lora_has_effect,
     validate_lora_target_modules,
 )
+from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
 from sie_server.api.helpers import ModelStateChecker
 from sie_server.config.model import AdapterOptions, EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.inference_output import EncodeOutput
+from sie_server.core.load_errors import permanent_lora_failure
 from sie_server.core.model_loader import DEFAULT_MAX_LORAS, LoadedLora, LoadedModel, ModelLoader
 from sie_server.core.prepared import make_text_item
 from sie_server.core.registry import ModelRegistry
@@ -270,6 +272,7 @@ class TestPEFTLoRAMixin:
                     base_model,
                     "org/my-lora",
                     adapter_name=peft_adapter_name,
+                    local_files_only=True,
                 )
                 assert peft_adapter_name.startswith("sie_lora_")
                 assert "/" not in peft_adapter_name
@@ -298,7 +301,9 @@ class TestPEFTLoRAMixin:
                 adapter.load_lora("org/lora2")
 
                 second_adapter_name = adapter._lora_adapter_names["org/lora2"]
-                mock_peft_model.load_adapter.assert_called_once_with("org/lora2", adapter_name=second_adapter_name)
+                mock_peft_model.load_adapter.assert_called_once_with(
+                    "org/lora2", adapter_name=second_adapter_name, local_files_only=True
+                )
                 assert "org/lora1" in adapter._loaded_loras
                 assert "org/lora2" in adapter._loaded_loras
                 assert adapter._lora_adapter_names["org/lora1"] != second_adapter_name
@@ -799,7 +804,7 @@ class TestMixinTargetModulesValidation:
 
             adapter.load_lora("org/matching-lora")
 
-            peft.PeftConfig.from_pretrained.assert_called_once_with("org/matching-lora")
+            peft.PeftConfig.from_pretrained.assert_called_once_with("org/matching-lora", local_files_only=True)
             peft.PeftModel.from_pretrained.assert_called_once()
             assert "org/matching-lora" in adapter._loaded_loras
 
@@ -827,7 +832,7 @@ class TestMixinTargetModulesValidation:
 
             adapter.load_lora("org/any-lora")
 
-            peft.PeftConfig.from_pretrained.assert_called_once_with("org/any-lora")
+            peft.PeftConfig.from_pretrained.assert_called_once_with("org/any-lora", local_files_only=True)
             peft.PeftModel.from_pretrained.assert_called_once()
             assert "org/any-lora" in adapter._loaded_loras
 
@@ -843,8 +848,8 @@ class TestMixinBiasRefusal:
     @staticmethod
     def _peft_module(biases: dict[str, str]) -> MagicMock:
         peft = MagicMock()
-        peft.PeftConfig.from_pretrained.side_effect = lambda path, revision=None: SimpleNamespace(
-            peft_type="LORA", bias=biases[path], target_modules=None
+        peft.PeftConfig.from_pretrained.side_effect = lambda path, revision=None, *, local_files_only=False: (
+            SimpleNamespace(peft_type="LORA", bias=biases[path], target_modules=None)
         )
         mock_peft_model = MagicMock()
         mock_peft_model.named_parameters.return_value = []
@@ -863,7 +868,7 @@ class TestMixinBiasRefusal:
             with pytest.raises(ValueError, match=f"bias={bias!r}"):
                 adapter.load_lora("org/bias-lora", revision=revision)
 
-            peft.PeftConfig.from_pretrained.assert_called_once_with("org/bias-lora")
+            peft.PeftConfig.from_pretrained.assert_called_once_with("org/bias-lora", local_files_only=True)
             peft.PeftModel.from_pretrained.assert_not_called()
             assert adapter._peft_model is None
             assert adapter._model is base_model
@@ -1381,6 +1386,79 @@ class _GatedFetchAdapter(_BlockingForwardAdapter):
             msg = f"LoRA '{lora_path}' could not be fetched"
             raise OSError(msg)
         return PEFTLoRAMixin.fetch_lora(self, lora_path, revision)
+
+
+def _embedding_with_tiny_model() -> PyTorchEmbeddingAdapter:
+    """A production PEFT-mixin adapter over the two-layer torch model, without a checkpoint download."""
+    adapter = PyTorchEmbeddingAdapter("org/tiny")
+    adapter._model = _tiny_encoder()
+    return adapter
+
+
+class TestPeftLoraLoadsOnlyTheFetchedDirectory:
+    """The PEFT mixin attaches only the directory its own fetch validated, and reads it from disk alone."""
+
+    def test_a_source_that_fetch_did_not_return_is_refused(self, tmp_path: Path) -> None:
+        adapter = _embedding_with_tiny_model()
+        lora = _save_plain_lora(tmp_path / "a")
+        other = _save_plain_lora(tmp_path / "b")
+
+        with pytest.raises(ValueError, match="fetch_lora returned"):
+            adapter.load_lora(lora, source=lora)
+        adapter.fetch_lora(other)
+        with pytest.raises(ValueError, match="fetch_lora returned"):
+            adapter.load_lora(lora, source=other)
+        assert adapter._peft_model is None
+
+        source = adapter.fetch_lora(lora)
+        with pytest.raises(ValueError, match="fetch_lora returned"):
+            adapter.load_lora(lora, revision="c" * 40, source=source)
+        assert adapter.load_lora(lora, source=source) > 0
+        assert lora in adapter._loaded_loras
+
+    @pytest.mark.parametrize("content", ["[]", "null", '{"peft_type": "NEW"}', "{}"])
+    def test_a_config_that_declares_no_lora_is_refused_for_good(self, tmp_path: Path, content: str) -> None:
+        lora = _save_plain_lora(tmp_path / "wrong")
+        (Path(lora) / "adapter_config.json").write_text(content)
+
+        with pytest.raises(ValueError, match="LoRA configuration must") as failed:
+            _embedding_with_tiny_model().fetch_lora(lora)
+        assert permanent_lora_failure(failed.value) == str(failed.value)
+
+    def test_a_repo_id_source_never_reaches_the_hub(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = _embedding_with_tiny_model()
+        connect = MagicMock(side_effect=AssertionError("network forbidden"))
+        monkeypatch.setattr(socket.socket, "connect", connect)
+
+        with pytest.raises(ValueError, match="fetch_lora returned"):
+            adapter.load_lora("org/remote-lora", source="org/remote-lora")
+        connect.assert_not_called()
+        assert adapter._peft_model is None
+
+    def test_peft_reads_the_fetched_directory_with_local_files_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _embedding_with_tiny_model()
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def spy(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
+            def record(*args: Any, **kwargs: Any) -> Any:
+                calls.append((name, kwargs))
+                return original(*args, **kwargs)
+
+            return record
+
+        monkeypatch.setattr(PeftConfig, "from_pretrained", spy("config", PeftConfig.from_pretrained))
+        monkeypatch.setattr(PeftModel, "from_pretrained", spy("model", PeftModel.from_pretrained))
+        monkeypatch.setattr(PeftModel, "load_adapter", spy("adapter", PeftModel.load_adapter))
+        first = _save_plain_lora(tmp_path / "first")
+        second = _save_plain_lora(tmp_path / "second")
+
+        adapter.load_lora(first, source=adapter.fetch_lora(first))
+        adapter.load_lora(second, source=adapter.fetch_lora(second))
+
+        assert {name for name, _ in calls} == {"config", "model", "adapter"}
+        assert all(kwargs.get("local_files_only") is True for _, kwargs in calls), calls
 
 
 class TestLoraFetchOutsideInference:

@@ -9,11 +9,15 @@ import binascii
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from sie_sdk import SIEAsyncClient
+from sie_sdk.client._shared import url_origin_for_logging
 
 from sie_mcp import describe, jobs, offload, qa, structured
 from sie_mcp.config import MCPConfig
@@ -35,6 +39,11 @@ def _validate_plain_text_size(content: str, max_bytes: int) -> str:
     if len(content.encode("utf-8")) > max_bytes:
         raise ValueError(f"content exceeds {max_bytes} bytes")
     return content
+
+
+def _page_spans(input_metadata: dict[str, Any]) -> Any:
+    """Return the converted document's ``page_spans``, or ``None`` for plain text."""
+    return input_metadata.get("document_metadata", {}).get("page_spans")
 
 
 async def _resolve_text_input(
@@ -70,6 +79,25 @@ async def _resolve_text_input(
     return result["markdown"], {"input_type": "document_base64", "document_metadata": result["metadata"]}
 
 
+def _user_agent() -> str:
+    try:
+        return f"sie-mcp/{_pkg_version('sie-mcp')}"
+    except PackageNotFoundError:
+        return "sie-mcp"
+
+
+def _client_headers(base_url: str) -> dict[str, str] | None:
+    """Name this client in the ``User-Agent`` of its SIE calls.
+
+    The SDK sends extra headers only to an https base URL without userinfo and
+    refuses them otherwise, so a plain-http cluster keeps the SDK's default.
+    """
+    parts = urlsplit(base_url)
+    if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None:
+        return None
+    return {"User-Agent": _user_agent()}
+
+
 @asynccontextmanager
 async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     config = MCPConfig.from_env()
@@ -77,8 +105,9 @@ async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         config.sie_base_url,
         api_key=config.sie_api_key,
         timeout_s=config.timeout_s,
+        base_url_headers=_client_headers(config.sie_base_url),
     )
-    logger.info("sie-mcp connected to cluster at %s", config.sie_base_url)
+    logger.info("sie-mcp connected to cluster at %s", url_origin_for_logging(config.sie_base_url))
     try:
         yield {"client": client, "config": config}
     finally:
@@ -94,7 +123,8 @@ def _transport_security(config: MCPConfig) -> TransportSecuritySettings:
     ingress and guarded by its own connector-secret auth, so:
 
     - With ``SIE_MCP_ALLOWED_HOSTS`` set, keep protection on, scoped to those hosts.
-    - Without it, disable Host validation here (auth is the access control).
+    - Without it, disable Host validation here (auth is the access control). An
+      anonymous edge has no auth, so ``sie_mcp.auth`` then admits loopback only.
     """
     if config.allowed_hosts:
         origins = [origin for host in config.allowed_hosts for origin in (f"https://{host}", f"http://{host}")]
@@ -286,6 +316,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             labels=labels,
             model=model or config.extract_model,
             gpu=config.extract_gpu,
+            page_spans=_page_spans(input_metadata),
         )
         result["metadata"] = {**input_metadata, **result["metadata"]}
         return result

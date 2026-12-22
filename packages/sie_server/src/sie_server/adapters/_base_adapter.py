@@ -12,6 +12,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED
 from sie_server.adapters._utils import grouped_score_pairs
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
+from sie_server.core import gc_heap
 
 if TYPE_CHECKING:
     import torch
@@ -29,13 +30,20 @@ class BaseAdapter(ModelAdapter):
     - ``capabilities`` / ``dims`` properties derived from ``spec``.
     - Standard ``unload()`` driven by ``spec.unload_fields``.
     - Default ``get_preprocessor()`` returning ``CharCountPreprocessor``.
-    - ``_resolve_dtype()`` mapping ``compute_precision`` string to dtype.
+    - ``_resolve_dtype()`` mapping ``compute_precision`` string to dtype. It is the one
+      precision rule, and ``half_precision_devices`` declares where an adapter keeps float32.
     - ``_check_loaded()`` guard for encode/score/extract entry points.
 
     Every concrete subclass must declare a class-level ``spec``.
     """
 
     spec: ClassVar[AdapterSpec]
+
+    # Device prefixes on which the profile's ``compute_precision`` applies. On any other
+    # device, or before a device is set, ``_resolve_dtype`` returns float32. ``None`` applies
+    # the precision on every device. An adapter sets it when its model is not run in half
+    # precision off those devices, so a profile's float16 or bfloat16 does not reach CPU or MPS.
+    half_precision_devices: ClassVar[tuple[str, ...] | None] = None
 
     # Guards the lazy creation of each instance's ``_tokenizer_lock`` (below).
     # A HuggingFace *fast* tokenizer wraps a Rust object behind a ``RefCell``:
@@ -130,8 +138,7 @@ class BaseAdapter(ModelAdapter):
         self._device = None
         self._truncation_tokenizer_copy = None
 
-        gc.collect()
-
+        gc_heap.collect()
         if device is not None:
             import torch as _torch
 
@@ -450,9 +457,12 @@ class BaseAdapter(ModelAdapter):
             raise RuntimeError(ERR_NOT_LOADED)
 
     def _resolve_dtype(self) -> torch.dtype:
-        """Map ``self._compute_precision`` to a ``torch.dtype``."""
+        """Map ``self._compute_precision`` to a ``torch.dtype``, float32 off ``half_precision_devices``."""
         import torch as _torch
 
+        devices = type(self).half_precision_devices
+        if devices is not None and not str(getattr(self, "_device", None) or "").startswith(devices):
+            return _torch.float32
         dtype_map: dict[str, torch.dtype] = {
             "float16": _torch.float16,
             "bfloat16": _torch.bfloat16,

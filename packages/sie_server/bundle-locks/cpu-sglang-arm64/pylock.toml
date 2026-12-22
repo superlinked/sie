@@ -84,10 +84,10 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a
 
 [[packages]]
 name = "av"
-version = "19.0.1"
+version = "18.0.0"
 marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux') or (platform_machine == 'armv7l' and sys_platform == 'linux')"
-sdist = { url = "https://files.pythonhosted.org/packages/90/bc/a2a40e503250fe5d4174471911828f31658864eb69a8a7cb960c715e17b7/av-19.0.1.tar.gz", upload-time = 2026-10-03T01:48:28Z, size = 4274648, hashes = { sha256 = "08674930eaf1af78a3ed8f93d3ba49383323b3a867e84349d9c399e36f7497da" } }
-wheels = [{ url = "https://files.pythonhosted.org/packages/10/4b/61f138fcf21e7bb50655ed21dd7fdc7a296baf72ea3c7ad8e89cb00b69c1/av-19.0.1-cp312-abi3-manylinux_2_28_aarch64.whl", upload-time = 2026-10-03T01:47:29Z, size = 32676941, hashes = { sha256 = "437d4c0d5a7d771f2c3af84cd28e6aac6e173851116c60b53e81dbf1eebe4eab" } }]
+sdist = { url = "https://files.pythonhosted.org/packages/ae/a4/570a5a35c8638aba01e739925846c35fdd6b0756a15526766d0a4dd3b7df/av-18.0.0.tar.gz", upload-time = 2026-07-02T06:37:58Z, size = 4340222, hashes = { sha256 = "4ef7e72c3d3a872584a1215173b16e0226811037f40dcdbf75992631098df1ba" } }
+wheels = [{ url = "https://files.pythonhosted.org/packages/84/74/6732f17b96dc23fd23b876b2805435855abdc8a3b397142be4e581165de8/av-18.0.0-cp311-abi3-manylinux_2_28_aarch64.whl", upload-time = 2026-07-02T06:37:05Z, size = 33387843, hashes = { sha256 = "4d683b7747a0ba9222b8a5f81e41db5f796e7f64473454ec4fe2548e083c2fa0" } }]
 
 [[packages]]
 name = "blobfile"

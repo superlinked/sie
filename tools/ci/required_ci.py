@@ -10,6 +10,7 @@ MANDATORY_JOBS = (
     "policy",
     "bootstrap",
     "python",
+    "python-sdk-oldest",
     "python-server-tests",
     "bundle-resolution",
     "typescript",

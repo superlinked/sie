@@ -261,15 +261,6 @@ class ModernBertFlashCrossEncoderAdapter(FlashBaseAdapter):
 
         return encode, [table for pair in tables.values() for table in pair]
 
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)
-
     def score(
         self,
         query: Item,

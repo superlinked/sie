@@ -1,6 +1,8 @@
 sie_id: knowledgator/modern-gliner-bi-base-v1.0
 hf_id: knowledgator/modern-gliner-bi-base-v1.0
 hf_revision: 2d73e4c02b52f96e2926baffc67b5e78532fc39c
+hf_tokenizer_dependencies:
+  BAAI/bge-small-en-v1.5: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
 inputs:
   text: true
   image: false

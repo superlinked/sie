@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from sie_server.adapters.lora import LoraUnavailableError
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.prepared import make_text_item
 from sie_server.core.worker import ModelWorker, WorkerConfig
@@ -124,6 +125,37 @@ class TestModelWorkerLoRABatching:
         assert raised.value.retry_after_s == 7
         callbacks.request_lora_load.assert_called_once_with("org/model", "org/evicted")
         callbacks.touch_lora_lru.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("preformed", [False, True])
+    @pytest.mark.parametrize("width", [1, 4])
+    async def test_a_lora_that_drains_after_selection_fails_its_requests_as_retryable(
+        self, mock_adapter: MagicMock, preformed: bool, width: int
+    ) -> None:
+        mock_adapter.supports_lora.return_value = True
+        mock_adapter.lora_capability.return_value = mock_adapter
+        mock_adapter.max_loras_per_batch.return_value = 4
+        mock_adapter.max_concurrent_dispatch.return_value = width
+        mock_adapter.encode.side_effect = LoraUnavailableError("The declared LoRA is loading or draining")
+        callbacks = MagicMock()
+        callbacks.request_lora_load.return_value = 3
+        worker = ModelWorker(
+            mock_adapter, WorkerConfig(max_batch_wait_ms=1), model_name="org/model", registry_callbacks=callbacks
+        )
+        await worker.start()
+        try:
+            submit = worker.submit_preformed if preformed else worker.submit
+            failing = await submit(
+                [make_text_item([1, 2, 3], 0)], [Item(text="hello")], ["dense"], options={"lora": "org/evicted"}
+            )
+            with pytest.raises(LoraNotReadyError) as raised:
+                await asyncio.wait_for(failing, 5)
+        finally:
+            await worker.stop()
+
+        assert raised.value.retry_after_s == 3
+        assert isinstance(raised.value.__cause__, LoraUnavailableError)
+        callbacks.request_lora_load.assert_called_once_with("org/model", "org/evicted")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("preformed", [False, True])
@@ -344,3 +376,16 @@ class TestDrainActiveBatcherFairness:
     async def test_drain_noop_when_batcher_absent(self) -> None:
         worker = ModelWorker(MagicMock(), WorkerConfig())
         assert await worker._drain_active_batcher("no-such-lora") is False
+
+
+@pytest.mark.parametrize("supports_lora", [True, False])
+def test_the_worker_reads_the_lora_batch_limit_from_the_capability(supports_lora: bool) -> None:
+    capability = MagicMock()
+    capability.max_loras_per_batch.return_value = 4
+    adapter = MagicMock()
+    adapter.supports_lora.return_value = supports_lora
+    adapter.max_loras_per_batch.return_value = 8 if supports_lora else None
+    adapter.lora_capability.return_value = capability if supports_lora else None
+
+    expected = 4 if supports_lora else None
+    assert ModelWorker(adapter, WorkerConfig()).max_loras_per_batch == expected

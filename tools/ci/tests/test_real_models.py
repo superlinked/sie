@@ -94,6 +94,14 @@ def test_cache_key_follows_lane_revisions_only(tmp_path):
     assert real_models.cache_key(models) != key
 
 
+def test_cache_key_follows_lane_download_ignore_patterns(tmp_path):
+    models = _copy_models(tmp_path)
+    key = real_models.cache_key(models)
+    bge = models / "BAAI__bge-m3.yaml"
+    bge.write_text(bge.read_text() + "\nhf_ignore_patterns: []\n")
+    assert real_models.cache_key(models) != key
+
+
 def test_missing_lane_model_config_is_rejected(tmp_path):
     models = _copy_models(tmp_path)
     (models / "BAAI__bge-m3.yaml").unlink()

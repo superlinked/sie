@@ -10,7 +10,8 @@ Run as::
 
     python -m sie_server._ipc_test_harness --socket /tmp/ipc.sock --worker-id w1
 
-The process exits on SIGINT / SIGTERM. All stubbed RPCs:
+The process exits on SIGINT / SIGTERM, or when its parent process is gone. All
+stubbed RPCs:
 
 * ``Ping`` — handled by ``IpcServer`` itself.
 * ``EnsureModelReady`` — always returns ``"ready"``.
@@ -29,7 +30,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import os
 import signal
 from typing import Any, cast
 
@@ -37,6 +40,7 @@ import msgpack
 
 from sie_server.ipc_server import IpcServer
 from sie_server.ipc_types import (
+    AdaptiveBatchingOverrides,
     BatchOutcome,
     ItemOutcome,
     ModelDescriptor,
@@ -55,6 +59,7 @@ logger = logging.getLogger(__name__)
 _CANNED_RESULT = {"smoke": "ok", "source": "ipc_test_harness"}
 _IPC_TEST_RESULT_BYTES_OPTION = "ipc_test_result_bytes"
 _MAX_IPC_TEST_RESULT_BYTES = 40 * 1024 * 1024
+_PARENT_POLL_INTERVAL_S = 1.0
 
 
 def _canned_result_bytes() -> bytes:
@@ -126,11 +131,13 @@ class _StubExecutor:
         generation_model: str | None = None,
         generation_hidden_polls: int = 0,
         max_batch_tokens: int | None = None,
+        adaptive_batching: AdaptiveBatchingOverrides | None = None,
     ) -> None:
         self._readiness = readiness
         self._batch_budget = batch_budget
         self._descriptor = descriptor
         self._max_batch_tokens = max_batch_tokens
+        self._adaptive_batching = adaptive_batching
         self._per_request_delay_ms = per_request_delay_ms
         self._pinned_models: frozenset[str] = frozenset()
         self.registry = _StubRegistry(generation_model, generation_hidden_polls)
@@ -146,6 +153,9 @@ class _StubExecutor:
 
     def get_max_batch_tokens(self, model_id: str) -> int | None:  # noqa: ARG002
         return self._max_batch_tokens
+
+    def get_adaptive_batching(self, model_id: str) -> AdaptiveBatchingOverrides | None:  # noqa: ARG002
+        return self._adaptive_batching
 
     def loaded_model_names(self) -> list[str]:
         return []
@@ -390,6 +400,7 @@ async def _main(
         generation_hidden_polls=fake_generate_hidden_polls,
     )
     stop = asyncio.Event()
+    parent_pid = os.getppid()
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -406,7 +417,13 @@ async def _main(
     async with server:
         # Ready marker the test can grep for on stdout.
         print(f"HARNESS_READY socket={socket_path}", flush=True)
-        await stop.wait()
+        while not stop.is_set():
+            # The sidecar tests SIGKILL the ``uv run`` wrapper, which cannot forward that signal.
+            # Skip the graceful stop: it unlinks the socket path, which a newer harness may own.
+            if os.getppid() != parent_pid:
+                os._exit(1)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=_PARENT_POLL_INTERVAL_S)
 
 
 def main() -> None:

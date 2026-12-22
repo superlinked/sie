@@ -1,5 +1,298 @@
 # Changelog
 
+## [0.13.0](https://github.com/superlinked/sie/compare/v0.12.0...v0.13.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sdk:** wait_for_capacity=False now applies to 503 MODEL_LOADING and 503 RESOURCE_EXHAUSTED in every call, so the SDK raises ModelLoadingError or ResourceExhaustedError at once instead of waiting. A wait that would pass the end of provision_timeout_s is clamped to the remaining budget and followed by one final attempt. With 50 ms or less of the budget left, the SDK raises at once.
+* **gateway:** a worker's context_exceeded or INPUT_TOO_LONG refusal on /v1/chat/completions, /v1/completions and /v1/generate/{model}, buffered and streamed, changes error.type from context_length_exceeded to invalid_request_error. An INPUT_TOO_LONG item or inner error on /v1/embeddings, /v1/moderations, /v1/audio/transcriptions and /v1/audio/speech changes error.code from invalid_request to context_length_exceeded. The TypeScript SDK's SIEStreamError.errorType for these stream errors changes from context_length_exceeded to invalid_request_error.
+* **wire:** the TypeScript EncodeOptions.outputDtype now takes OutputDType, which leaves out bfloat16. Callers that pass bfloat16, or any value typed as DType, as outputDtype no longer compile. The server already refused bfloat16 with 400, so no request that used to succeed is affected. Type the value as OutputDType. The outputDtype option of the LangChain and LlamaIndex TypeScript integrations is narrowed the same way.
+
+### Features
+
+* **config:** stamp adapter surfaces on config exports, deltas and the epoch ([#1265](https://github.com/superlinked/sie/issues/1265)) ([2b36ee1](https://github.com/superlinked/sie/commit/2b36ee1922ecf96b43321ec6affdcd121506592a))
+* **examples:** compare classifiers on a folder of labelled texts ([#1268](https://github.com/superlinked/sie/issues/1268)) ([befd04f](https://github.com/superlinked/sie/commit/befd04f2f8780cb4effcc027725b0df496e055fc))
+* **examples:** compare entity extractors on a folder of labelled spans ([#1284](https://github.com/superlinked/sie/issues/1284)) ([2303bef](https://github.com/superlinked/sie/commit/2303beff3599183ac353fc5fafdd477d26c21f64))
+* **examples:** compare OCR models on a folder of images with reference texts ([#1292](https://github.com/superlinked/sie/issues/1292)) ([0e9071a](https://github.com/superlinked/sie/commit/0e9071a71e20fe4f2a4e83e9ae371a4dd97f4d97))
+* **examples:** compare the recommended and named models in one table ([#1239](https://github.com/superlinked/sie/issues/1239)) ([c54c581](https://github.com/superlinked/sie/commit/c54c58169248d43d1b9cdb4c3803d8eab2f3b8aa))
+* **examples:** score a model on a local folder in the BEIR layout ([#1236](https://github.com/superlinked/sie/issues/1236)) ([7b90dac](https://github.com/superlinked/sie/commit/7b90dac678a6922331ba9be2e1f32f20a28ee7e5))
+* **examples:** turn chat orders into catalog order lines ([#1257](https://github.com/superlinked/sie/issues/1257)) ([3905799](https://github.com/superlinked/sie/commit/3905799e5abc4c8c7fbc904c2df39b7a689efef9))
+* **gateway:** AppState constructor with defaults for compositions ([#1280](https://github.com/superlinked/sie/issues/1280)) ([87a69cc](https://github.com/superlinked/sie/commit/87a69cc9d518958ac221d0d9ae01cbf21ccdfe04))
+* **gateway:** defaults and a constructor for the queue result types ([#1295](https://github.com/superlinked/sie/issues/1295)) ([cadc8fb](https://github.com/superlinked/sie/commit/cadc8fb765e5d0954271b0b1ef0e6b90a17cbb9c))
+* **gateway:** route decision models by adapter surfaces ([#1269](https://github.com/superlinked/sie/issues/1269)) ([131ea5b](https://github.com/superlinked/sie/commit/131ea5be80a8c30638793778a5f0994f2fe1c0b1))
+* **gateway:** serve OpenAI moderations from guard models ([#1215](https://github.com/superlinked/sie/issues/1215)) ([1c479e5](https://github.com/superlinked/sie/commit/1c479e5d063e91dc8773f29ec553188b57984ba1))
+* **github:** add an issue form for model requests ([#1256](https://github.com/superlinked/sie/issues/1256)) ([2bc7ee1](https://github.com/superlinked/sie/commit/2bc7ee18f915f736f0ae36eba0da0bc4bb6b0916))
+* **mcp:** default VL-OCR to a model SIE Serverless keeps loaded ([#1237](https://github.com/superlinked/sie/issues/1237)) ([18af2b7](https://github.com/superlinked/sie/commit/18af2b7ca63c4b9da95af21e737b388f270e2a86))
+* **mcp:** describe sie-mcp for the MCP registry as a local server ([#1262](https://github.com/superlinked/sie/issues/1262)) ([c289986](https://github.com/superlinked/sie/commit/c289986a7f09e53b2fbf61c92b8cfa860ecfb93d))
+* **mcp:** give each extracted entity the page it starts on ([#1230](https://github.com/superlinked/sie/issues/1230)) ([e302d8a](https://github.com/superlinked/sie/commit/e302d8a4d21bff8f60e801eb516033adba68b8a5))
+* **mcp:** keep page numbers and offsets in the VL-OCR markdown ([#1226](https://github.com/superlinked/sie/issues/1226)) ([98ca405](https://github.com/superlinked/sie/commit/98ca405fdd5b5bbbfd1c184f7a701993d49500c8))
+* **mcp:** name sie-mcp in the user agent of its SIE calls ([#1238](https://github.com/superlinked/sie/issues/1238)) ([9d62951](https://github.com/superlinked/sie/commit/9d6295195dea5134084f7996313b2c2aa553f5f0))
+* **mcp:** read each Docling text item with its page ([#1227](https://github.com/superlinked/sie/issues/1227)) ([b260dd6](https://github.com/superlinked/sie/commit/b260dd6e0458fb4732a267bfffb5aa60dc11a58e))
+* **mcp:** target SIE Serverless when only SIE_API_KEY is set ([#1260](https://github.com/superlinked/sie/issues/1260)) ([e28839b](https://github.com/superlinked/sie/commit/e28839b37d88d08ea92f3e71957b40c4f7308b58))
+* **models:** add a 256K H100 profile and a single-image bound to Qwen4-35B-A3B-FP8 ([#1196](https://github.com/superlinked/sie/issues/1196)) ([2d79919](https://github.com/superlinked/sie/commit/2d799192a35df9fb830e976b24753126e715dda1))
+* **models:** add an H100 MTP profile to Qwen4-35B-A3B-FP8 ([#1220](https://github.com/superlinked/sie/issues/1220)) ([369a6a1](https://github.com/superlinked/sie/commit/369a6a13aef210be16bc8a68b21e8b9e28906fca))
+* **models:** add perplexity-ai/pplx-decider-flash-v1.3 ([#1331](https://github.com/superlinked/sie/issues/1331)) ([e096774](https://github.com/superlinked/sie/commit/e0967740e1fc71d622c072d2833847059b0e897c))
+* **models:** declare a grammar profile for Qwen4-35B-A3B-FP8's 256K batch lane ([#1231](https://github.com/superlinked/sie/issues/1231)) ([13ef9ee](https://github.com/superlinked/sie/commit/13ef9ee6e3744d8c6e2d4cc10101f1586aa274dd))
+* **sdk:** add last_model_revision to the async client ([#1313](https://github.com/superlinked/sie/issues/1313)) ([842e62a](https://github.com/superlinked/sie/commit/842e62a15c3d31fa4a299413216616e22533ee0f))
+* **sdk:** one rule for model loading and resource exhaustion in every retry ladder ([#1319](https://github.com/superlinked/sie/issues/1319)) ([c92c592](https://github.com/superlinked/sie/commit/c92c59242b97b9695707ac90b2c312f627c88758))
+* **sdk:** raise SIEConnectionError with redacted messages for every transport failure ([#1317](https://github.com/superlinked/sie/issues/1317)) ([0c7867d](https://github.com/superlinked/sie/commit/0c7867d41df3581f435ce53815c63e2b068fb373))
+* **server:** answer /v1/decisions with fine-tuned sequence classifiers ([#1248](https://github.com/superlinked/sie/issues/1248)) ([0e479ae](https://github.com/superlinked/sie/commit/0e479ae73cc852e3f75a88786ce2484f70924ebd))
+* **server:** log shard token lengths and /v1/loads when an SGLang embedding POST times out ([#1242](https://github.com/superlinked/sie/issues/1242)) ([1642a32](https://github.com/superlinked/sie/commit/1642a32fce40b29facb6a6aa8455cc90440814cf))
+* **server:** serve EmbeddingGemma 2 through the generic transformers text encoder ([#1312](https://github.com/superlinked/sie/issues/1312)) ([7434c80](https://github.com/superlinked/sie/commit/7434c80fe2f343f77c1a53b01aaed13be7f6a1be))
+* **server:** serve fixed-head text classifiers through extract ([#1229](https://github.com/superlinked/sie/issues/1229)) ([9de172b](https://github.com/superlinked/sie/commit/9de172bb905a994119bbd30a566436cbb94f5a1a))
+* **sidecar:** carry profile adaptive_batching overrides over IPC ([#1200](https://github.com/superlinked/sie/issues/1200)) ([9799bd1](https://github.com/superlinked/sie/commit/9799bd1d4f2bb853f9f3d31b5a000e50348ab7b3))
+
+
+### Bug Fixes
+
+* **admission:** reserve KV for every generated sequence ([#1221](https://github.com/superlinked/sie/issues/1221)) ([d32b78c](https://github.com/superlinked/sie/commit/d32b78caaf215bb26bb84d5e94d8e0b2f663ff4b))
+* bound int() on digit strings from upstream replies, OCR output and extract results ([#1359](https://github.com/superlinked/sie/issues/1359)) ([0d62ae2](https://github.com/superlinked/sie/commit/0d62ae2476d109c1da5235c8ba39e49fff23a562))
+* bound the model string repeated in model-not-found messages ([#1250](https://github.com/superlinked/sie/issues/1250)) ([cf10f3c](https://github.com/superlinked/sie/commit/cf10f3c9b9169a9b1539c0944d7c6d588a4fdbf1))
+* check TypeScript extract responses and rerank scores as the Python SDK and integrations do ([#1363](https://github.com/superlinked/sie/issues/1363)) ([5f4bf8f](https://github.com/superlinked/sie/commit/5f4bf8fc1c8cde7124b10f09d83893faae20c444))
+* **config:** keep stored configs within the gateway YAML parser's limits ([#1318](https://github.com/superlinked/sie/issues/1318)) ([9707c3b](https://github.com/superlinked/sie/commit/9707c3bdffd94cfb8022efde8ce7468b587fc59b))
+* **deps:** replace orjson with meteorjson ([#1218](https://github.com/superlinked/sie/issues/1218)) ([636feee](https://github.com/superlinked/sie/commit/636feeed5b6041e8b41dbef677683d20e392be0f))
+* **gateway:** answer an input over the context window as OpenAI does ([#1286](https://github.com/superlinked/sie/issues/1286)) ([e18cdfe](https://github.com/superlinked/sie/commit/e18cdfe77a074bb8572b9fa6fd2c1e3ca5109759))
+* **gateway:** answer config and pool reads only about models the caller may see ([#1324](https://github.com/superlinked/sie/issues/1324)) ([45633fc](https://github.com/superlinked/sie/commit/45633fc4187a54aa308ef0556b2a92b2b16e161c))
+* **gateway:** bound caller names repeated in /v1/messages and /v1/responses refusals ([#1244](https://github.com/superlinked/sie/issues/1244)) ([8521f9b](https://github.com/superlinked/sie/commit/8521f9bde1510d8a39d1c971475b226f565f95be))
+* **gateway:** bound the recursion depth of the request-id peek ([#1349](https://github.com/superlinked/sie/issues/1349)) ([859ffbc](https://github.com/superlinked/sie/commit/859ffbcb99e656787b2c71ab6e1be2c3e3376ed5))
+* **gateway:** cut every caller value a refusal repeats at 64 characters ([#1321](https://github.com/superlinked/sie/issues/1321)) ([72d7373](https://github.com/superlinked/sie/commit/72d73738821bda80112b76c25b2f5ebac6780c25))
+* **gateway:** cut the model name a /v1/moderations refusal repeats at 64 characters ([#1252](https://github.com/superlinked/sie/issues/1252)) ([069608f](https://github.com/superlinked/sie/commit/069608f4dd55885088f675cdc8ccd83bece2b51a))
+* **gateway:** cut the model name and bundle override that refusals repeat for unregistered models ([#1323](https://github.com/superlinked/sie/issues/1323)) ([8fa9214](https://github.com/superlinked/sie/commit/8fa92148b5ea62aa10f459052691a06422674dbd))
+* **gateway:** cut the parse error text a refused JSON body repeats ([#1327](https://github.com/superlinked/sie/issues/1327)) ([fec9f01](https://github.com/superlinked/sie/commit/fec9f0195938052d8768cb30c7292b74654830a0))
+* **gateway:** fail fast on undecodable stream terminals and count result decode failures ([#1341](https://github.com/superlinked/sie/issues/1341)) ([f27c5b6](https://github.com/superlinked/sie/commit/f27c5b686d3f0b6869da530f23d66e44f1a09de5))
+* **gateway:** ignore an undecodable result where a decodable one would not be stored ([#1346](https://github.com/superlinked/sie/issues/1346)) ([a9010d3](https://github.com/superlinked/sie/commit/a9010d39a4e02fb668f98f3ca2187961d5e83f8e))
+* **gateway:** keep stream republish races from ending the wrong attempt ([#1351](https://github.com/superlinked/sie/issues/1351)) ([0423cca](https://github.com/superlinked/sie/commit/0423cca0063348191d9ad7e84f52fd53bb97e232))
+* **gateway:** name only the models the caller may see on the operational routes ([#1326](https://github.com/superlinked/sie/issues/1326)) ([e87be50](https://github.com/superlinked/sie/commit/e87be5037f727520825c095be44d88ea888336de))
+* **gateway:** reject a terminal generation chunk after a seq gap ([#1201](https://github.com/superlinked/sie/issues/1201)) ([24efa8b](https://github.com/superlinked/sie/commit/24efa8b45754379d85a357322ca316a6e8927189))
+* **gateway:** report a partial moderations result as the failing input, not a gateway fault ([#1224](https://github.com/superlinked/sie/issues/1224)) ([749e5ca](https://github.com/superlinked/sie/commit/749e5cab60893c4171deda59e948e5ff9f4c66a0))
+* **gateway:** track an offloaded payload again however its write ends ([#1350](https://github.com/superlinked/sie/issues/1350)) ([433cfb1](https://github.com/superlinked/sie/commit/433cfb137449ec9faf7f18d6bd8abe239e83643c))
+* **gateway:** type streamed worker errors from the buffered table ([#1267](https://github.com/superlinked/sie/issues/1267)) ([6d7a05e](https://github.com/superlinked/sie/commit/6d7a05e9be600b6805a8e2a39bff40abb10085d8))
+* **gateway:** wait for a stream leader within the request's retry budget ([#1342](https://github.com/superlinked/sie/issues/1342)) ([ee2ffc4](https://github.com/superlinked/sie/commit/ee2ffc48c8c256a3e83131664336891487ecc1b3))
+* **integrations:** never invent a score for an unscored rerank input ([#1365](https://github.com/superlinked/sie/issues/1365)) ([408cc7c](https://github.com/superlinked/sie/commit/408cc7c3956e04c8aa9fe4c9f2e8ac2301e0fafd))
+* **integrations:** type-check reply scores and LanceDB entity offsets and boxes ([#1360](https://github.com/superlinked/sie/issues/1360)) ([bc0f8cc](https://github.com/superlinked/sie/commit/bc0f8cc6c327c6b2948043c046b94000e84eec2b))
+* **kokoro:** phonemize long runs without spaces in linear time ([#1187](https://github.com/superlinked/sie/issues/1187)) ([e006ce4](https://github.com/superlinked/sie/commit/e006ce404cb40e4c12e11af9ea8d041e8da4189b))
+* **lancedb-ts:** rerank hybrid results by SIE score and keep column types ([#1366](https://github.com/superlinked/sie/issues/1366)) ([0b03e06](https://github.com/superlinked/sie/commit/0b03e0604205adafdba4c2ab0cdc1fcf387ae0be))
+* **mcp:** serve an anonymous edge without allowed hosts to this machine only ([#1251](https://github.com/superlinked/sie/issues/1251)) ([471966d](https://github.com/superlinked/sie/commit/471966d6fe76c4a7278b2c83c960bea84e23c14d))
+* **mcp:** treat blank model and base URL env vars as unset ([#1152](https://github.com/superlinked/sie/issues/1152)) ([468bf25](https://github.com/superlinked/sie/commit/468bf250ba8abd265bebf425b730d6fcc7b552a7))
+* **messages:** accept anthropic-version 2026-10-21 on /v1/messages ([#1216](https://github.com/superlinked/sie/issues/1216)) ([dbf3f3a](https://github.com/superlinked/sie/commit/dbf3f3abb42c73828fc455647ab3ebdc8b1e4c8f))
+* **openapi:** document extract objects, integer boxes and typed gateway classifications ([#1364](https://github.com/superlinked/sie/issues/1364)) ([61b7e46](https://github.com/superlinked/sie/commit/61b7e468b50978b6dbd56a274f635ac399d4bedf))
+* **release:** pass image matrix values to the GHCR publisher through env ([#1206](https://github.com/superlinked/sie/issues/1206)) ([f626e98](https://github.com/superlinked/sie/commit/f626e98a065706d08d30f3375ac76fedb200b953))
+* **release:** pin the chart's source and refuse OCI image annotations ([#1209](https://github.com/superlinked/sie/issues/1209)) ([48712c6](https://github.com/superlinked/sie/commit/48712c69945b5226da8c2816dbbb916896cd064e))
+* **release:** refuse a chart that declares another name or version ([#1208](https://github.com/superlinked/sie/issues/1208)) ([80a6078](https://github.com/superlinked/sie/commit/80a6078b8a709b2ed64da413c6c7269f1b49e4a0))
+* **sdk:** declare the WorkResult fields the worker writes, with their wire types ([#1352](https://github.com/superlinked/sie/issues/1352)) ([a3f5fb1](https://github.com/superlinked/sie/commit/a3f5fb1ffd40e51ec3c93f8a0f599613ee07ce00))
+* **sdk:** follow a 303 continuation under a base URL with userinfo ([#1343](https://github.com/superlinked/sie/issues/1343)) ([b8458d5](https://github.com/superlinked/sie/commit/b8458d578973f3ab07137751a32f58b666bcfac8))
+* **sdk:** give an accepted result one read timeout from its first redirect ([#1325](https://github.com/superlinked/sie/issues/1325)) ([5144eb6](https://github.com/superlinked/sie/commit/5144eb6c521d936e28e75fe012333070bc818f8f))
+* **sdk:** harden async pool creation and deletion, and clean server text in errors ([#1345](https://github.com/superlinked/sie/issues/1345)) ([70b4f1b](https://github.com/superlinked/sie/commit/70b4f1b8aeaae4873fb4cda5f90a635504636aae))
+* **sdk:** have async delete_pool act only on its own creation, and stop when cancelled ([#1354](https://github.com/superlinked/sie/issues/1354)) ([7525914](https://github.com/superlinked/sie/commit/7525914f4562b0eec4289c873aa93d5a1a9696a3))
+* **sdk:** keep a base URL path in both clients and keep credentialed requests under it ([#1330](https://github.com/superlinked/sie/issues/1330)) ([03d275c](https://github.com/superlinked/sie/commit/03d275cb34f5bb4d33e9f6ce33da8c4c113f9ad7))
+* **sdk:** keep base URL userinfo out of request and WebSocket URLs, and refuse refs that cannot be sent ([#1353](https://github.com/superlinked/sie/issues/1353)) ([e26ab7b](https://github.com/superlinked/sie/commit/e26ab7be8b4d7d9da9c167087bedbfe2199e2a29))
+* **sdk:** keep caught error text and control characters out of TypeScript errors and storage logs ([#1294](https://github.com/superlinked/sie/issues/1294)) ([75a2c2a](https://github.com/superlinked/sie/commit/75a2c2a0517dae6d40649faa4cf3882ec0c0d99b))
+* **sdk:** keep the final attempt's waits and reads inside its bound ([#1328](https://github.com/superlinked/sie/issues/1328)) ([975ea88](https://github.com/superlinked/sie/commit/975ea884995d10c33cd1c442d8ae103a4f592c11))
+* **sdk:** never send a generation again once it came back through a continuation ([#1322](https://github.com/superlinked/sie/issues/1322)) ([cbdad5e](https://github.com/superlinked/sie/commit/cbdad5ec312d678c493457ef5e3f5a31f2c5179e))
+* **sdk:** omit a meter header too long to convert ([#1358](https://github.com/superlinked/sie/issues/1358)) ([b77fa6f](https://github.com/superlinked/sie/commit/b77fa6fd1459086f8881bcd5f2971cc9aed5ad8a))
+* **sdk:** raise SDK errors for replies and messages that cannot be decoded, without the body in the chain ([#1356](https://github.com/superlinked/sie/issues/1356)) ([f478cff](https://github.com/superlinked/sie/commit/f478cffdd195a6b77b3fa19738b0f482d6048a22))
+* **sdk:** refuse a base URL with a dot segment ([#1344](https://github.com/superlinked/sie/issues/1344)) ([9581d8b](https://github.com/superlinked/sie/commit/9581d8bcec5dcc8d7b5972c3cfabae706692ab0b))
+* **sdk:** refuse every caller value a transport cannot send as a header ([#1357](https://github.com/superlinked/sie/issues/1357)) ([cf584a3](https://github.com/superlinked/sie/commit/cf584a338ed4a37e4fc09f2416333439857c9b11))
+* **sdk:** remove control characters from error codes, params and other labels ([#1355](https://github.com/superlinked/sie/issues/1355)) ([d926e34](https://github.com/superlinked/sie/commit/d926e34be6daf0d29405c899906ef03dbd750ec7))
+* **sdk:** wait past the server's redirect point by default ([#1335](https://github.com/superlinked/sie/issues/1335)) ([3fed110](https://github.com/superlinked/sie/commit/3fed110c7ae657f892bf90cf795d5e2739d8b186))
+* send scores on queued extract results and raise RequestError for malformed extract responses ([#1361](https://github.com/superlinked/sie/issues/1361)) ([bdcc508](https://github.com/superlinked/sie/commit/bdcc50894959e9ae415dca4ccfd8032a4843bb37))
+* **server:** bound the unknown field name repeated in chat, completions and rerank refusals ([#1249](https://github.com/superlinked/sie/issues/1249)) ([aa710b1](https://github.com/superlinked/sie/commit/aa710b163af595e7150fe62eb4166e894c5e36d1))
+* **server:** hold the cross-encoder LoRA runtime to its declared revision pins ([#1300](https://github.com/superlinked/sie/issues/1300)) ([811622b](https://github.com/superlinked/sie/commit/811622bd4fd3622d79127a3206d76f187a6bde0b))
+* **server:** hold the SGLang and label-token LoRA runtimes to their declared pins and fetched sources ([#1304](https://github.com/superlinked/sie/issues/1304)) ([e97037e](https://github.com/superlinked/sie/commit/e97037e293be785bd882926558c4acfb15c5803d))
+* **server:** honor offline policy in Sentence Transformers module loading ([#1197](https://github.com/superlinked/sie/issues/1197)) ([75bd43e](https://github.com/superlinked/sie/commit/75bd43e28016aef0ddebf824eb169323820de5ae))
+* **server:** keep labels outside a segment in the softmax when the model has none_label ([#1198](https://github.com/superlinked/sie/issues/1198)) ([a32d5cb](https://github.com/superlinked/sie/commit/a32d5cba0a7dd401aaaa4f6a5556ac8323334791))
+* **server:** load PEFT-mixin LoRAs only from the directory fetch_lora validated ([#1307](https://github.com/superlinked/sie/issues/1307)) ([f2e0feb](https://github.com/superlinked/sie/commit/f2e0feb1ecfe08a8c2df9f01f24091c27352da66))
+* **server:** pin local checkpoints and confirm scoring-config absence offline ([#1204](https://github.com/superlinked/sie/issues/1204)) ([12878a4](https://github.com/superlinked/sie/commit/12878a46a06c8b360784bc8d03154b88ad0d3511))
+* **server:** pool the first real token for CLS on a left-padded PyTorchEmbeddingAdapter batch ([#1311](https://github.com/superlinked/sie/issues/1311)) ([c8b6b85](https://github.com/superlinked/sie/commit/c8b6b85009b556887e5fc29514c45be9ce584aa3))
+* **server:** publish a derived serving artifact on macOS ([#1253](https://github.com/superlinked/sie/issues/1253)) ([47ad377](https://github.com/superlinked/sie/commit/47ad3777cc63fb0e2cb5d9b7ab238f209ec04150))
+* **server:** return pixel [x, y, w, h] boxes for Florence-2 OCR with region ([#1362](https://github.com/superlinked/sie/issues/1362)) ([b7b0edb](https://github.com/superlinked/sie/commit/b7b0edb5e5b658324ddb1e62ece81053f01b4c9d))
+* **server:** score a causal reranker on CPU as on CUDA ([#1258](https://github.com/superlinked/sie/issues/1258)) ([dd0698c](https://github.com/superlinked/sie/commit/dd0698c2c17df2174527b405823bf86eb55bd605))
+* **server:** start no remote request after a failure in the same batch ([#1235](https://github.com/superlinked/sie/issues/1235)) ([8b11663](https://github.com/superlinked/sie/commit/8b11663f4e21ea2acecadcf853c7056d3aa5dfc0))
+* **ts-sdk:** recover native score request token counts ([#1109](https://github.com/superlinked/sie/issues/1109)) ([c333f85](https://github.com/superlinked/sie/commit/c333f85e040c10230d1e19a0c1234460ae6d75be))
+* **wire:** one output_dtype value set on every encode surface ([#1290](https://github.com/superlinked/sie/issues/1290)) ([6ae649b](https://github.com/superlinked/sie/commit/6ae649be3969069aae593679d8075e87aeb7a9bf))
+* **wire:** read unit counts and terminal usage by field name only ([#1337](https://github.com/superlinked/sie/issues/1337)) ([97ec612](https://github.com/superlinked/sie/commit/97ec61263ab4c76647e333989920e652c821e437))
+
+
+### Performance Improvements
+
+* **server:** encode IPC responses with one msgspec encoder ([#1199](https://github.com/superlinked/sie/issues/1199)) ([0e37ab9](https://github.com/superlinked/sie/commit/0e37ab93599784214777e81c1731f303c67b136e))
+* **server:** group pre-formed batches before the adapter lock ([#1202](https://github.com/superlinked/sie/issues/1202)) ([10e115c](https://github.com/superlinked/sie/commit/10e115c1b4ac12c52ce1052b475eacf340c875aa))
+* **server:** reuse one pooled HTTP client for the chat proxy to the generation child ([#1177](https://github.com/superlinked/sie/issues/1177)) ([e0613b1](https://github.com/superlinked/sie/commit/e0613b10da6c0df68bca7d93b9b0206ff5f665e5))
+* **server:** shorten the first load of the label-token engine ([#1192](https://github.com/superlinked/sie/issues/1192)) ([ed0240d](https://github.com/superlinked/sie/commit/ed0240dfeb9cb7d0a09615cb367f89acd4e5ce03))
+* **sidecar:** cache EnsureModelReady Ready answers in the dispatcher ([#1203](https://github.com/superlinked/sie/issues/1203)) ([20b79fe](https://github.com/superlinked/sie/commit/20b79fefb85f898b07587f89c67d3265198a6ec5))
+
+## [0.12.0](https://github.com/superlinked/sie/compare/v0.11.7...v0.12.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sdk:** the SDKs no longer have `client.connections`, `client.jobs.execute`, `client.jobs.repair`, the connector arguments of `client.jobs.submit`, the `control_plane_url`/`controlPlaneUrl` and `org` client options, or the connector and connection types and helpers. Pass inline items to `client.jobs.submit` and write what `client.jobs.results` returns to your own store. COMPATIBILITY.md lists what was removed.
+
+### Features
+
+* **helm:** let worker sidecars use their own gateway token ([#1185](https://github.com/superlinked/sie/issues/1185)) ([46393b9](https://github.com/superlinked/sie/commit/46393b92d835d8e1e2acceda32f49fa8f6936897))
+* **sdk:** remove connector jobs and connections ([#1167](https://github.com/superlinked/sie/issues/1167)) ([51b1df4](https://github.com/superlinked/sie/commit/51b1df431ddfcc34923c2790686f84a88bbaba06))
+* **server:** preload LoRAs on the in-process label-token adapter ([#1181](https://github.com/superlinked/sie/issues/1181)) ([6cf2107](https://github.com/superlinked/sie/commit/6cf2107a5ba722b900d31dc225d18620e15707b9))
+
+
+### Bug Fixes
+
+* answer requests sooner after a NATS server vanishes ([#1193](https://github.com/superlinked/sie/issues/1193)) ([143789b](https://github.com/superlinked/sie/commit/143789bd730bb51cec265f88b3810f913aa4337b))
+* **gateway:** resend work that a lost NATS server did not acknowledge ([#1186](https://github.com/superlinked/sie/issues/1186)) ([1787a0e](https://github.com/superlinked/sie/commit/1787a0e80ba7abac53b3654b880df00f9ad10be2))
+* **helm:** keep the created Hugging Face token apart from other credentials ([#1188](https://github.com/superlinked/sie/issues/1188)) ([b058a5d](https://github.com/superlinked/sie/commit/b058a5df108b705f3ae288188640a171fcb5bd9c))
+* **helm:** keep the release record under the Secret size limit ([#1172](https://github.com/superlinked/sie/issues/1172)) ([b99bb9a](https://github.com/superlinked/sie/commit/b99bb9a8a317ca844060ce8ac4a49605e7fab0a6))
+* **helm:** make the config store writable and spread NATS across nodes ([#1173](https://github.com/superlinked/sie/issues/1173)) ([9325eb0](https://github.com/superlinked/sie/commit/9325eb03e288b8c93270c218e32d8a33896bb311))
+* **helm:** offer the transformers5 lane on AWS and drop Loki's memcached ([#1180](https://github.com/superlinked/sie/issues/1180)) ([a386163](https://github.com/superlinked/sie/commit/a3861633c47df93e88f1c6958bb0448f4934f925))
+* **helm:** spread gateways across zones and document rollouts behind an NLB ([#1195](https://github.com/superlinked/sie/issues/1195)) ([69549bd](https://github.com/superlinked/sie/commit/69549bd32d1071e4921afde383165570b4e47654))
+* **release:** retry interrupted image pushes and incomplete artifact downloads ([#1169](https://github.com/superlinked/sie/issues/1169)) ([c10d691](https://github.com/superlinked/sie/commit/c10d691abe6b2ae289c0e0932030b78107288976))
+* replace a NATS connection to a vanished server within seconds ([#1174](https://github.com/superlinked/sie/issues/1174)) ([00c6c89](https://github.com/superlinked/sie/commit/00c6c89ae3578296d6b729447f5257bfcd9316ae))
+* **sdk:** refuse job result refs that are not http(s) URLs ([#1171](https://github.com/superlinked/sie/issues/1171)) ([fbaa853](https://github.com/superlinked/sie/commit/fbaa8530feb0540b8046d5bf5e23c1a3a48733e3))
+* **server-sidecar:** avoid work refusals during config epoch takeover ([#1178](https://github.com/superlinked/sie/issues/1178)) ([f3685c9](https://github.com/superlinked/sie/commit/f3685c9e81e7023421fdeeb31e1dc8c2eb76cadb))
+* **server-sidecar:** restore configs to a restarted worker process ([#1176](https://github.com/superlinked/sie/issues/1176)) ([e0938f1](https://github.com/superlinked/sie/commit/e0938f1c932d6212d61894463d000b6d58f41892))
+* **server:** keep GPU random draws apart from CUDA graph recording ([#1168](https://github.com/superlinked/sie/issues/1168)) ([58bd2d4](https://github.com/superlinked/sie/commit/58bd2d40c2a5a358365b01dcd390749f9f3e81d2))
+* **server:** keep label-token scores independent of batch size ([#1189](https://github.com/superlinked/sie/issues/1189)) ([e79115c](https://github.com/superlinked/sie/commit/e79115c84b51d877fc42b69b838daf1dfad7c3b6))
+* **server:** let decision adapters default an unset max_sequence_length ([#1175](https://github.com/superlinked/sie/issues/1175)) ([2fba0b0](https://github.com/superlinked/sie/commit/2fba0b0eff6b37a600574f651d413b946f02346a))
+* **server:** read label-token weights before copying them to the GPU ([#1182](https://github.com/superlinked/sie/issues/1182)) ([9d2dc92](https://github.com/superlinked/sie/commit/9d2dc92be4770cc701c0bc954c869fdca21a1c80))
+
+
+### Performance Improvements
+
+* **server:** keep in-process Triton kernels and tuning results across restarts ([#1184](https://github.com/superlinked/sie/issues/1184)) ([507a3d8](https://github.com/superlinked/sie/commit/507a3d83349ff36962df16b3460781d580b055ce))
+
+## [0.11.7](https://github.com/superlinked/sie/compare/v0.11.6...v0.11.7) (2026-12-07)
+
+
+### Features
+
+* **config:** let a model alias select one of its target's LoRA adapters ([#1165](https://github.com/superlinked/sie/issues/1165)) ([a57c927](https://github.com/superlinked/sie/commit/a57c927ec347fbd1f258ec510c702e62be0c07b2))
+* **config:** publish a model version and roll it back through runtime aliases ([#1120](https://github.com/superlinked/sie/issues/1120)) ([ab0975c](https://github.com/superlinked/sie/commit/ab0975c0a226f1c41830e45ce585d4bda96cf163))
+* **decisions:** active labels per label-token LoRA slot and exclusive classification ([#1154](https://github.com/superlinked/sie/issues/1154)) ([8f15433](https://github.com/superlinked/sie/commit/8f1543301bfdb8f3cdae7a25fe0f4b81fd52c1d8))
+* **decisions:** in-process Qwen3.5 label-token adapter with mixed LoRA slots ([#1142](https://github.com/superlinked/sie/issues/1142)) ([f5a41e8](https://github.com/superlinked/sie/commit/f5a41e8cc6733a295b9b4fa6cafa4886fa350190))
+* **decisions:** one-pass label-token decision adapter on the SGLang lane ([#1122](https://github.com/superlinked/sie/issues/1122)) ([49bb710](https://github.com/superlinked/sie/commit/49bb71021e12bcd666aa2a607531dee1de7d5229))
+* **decisions:** segments, batched inputs and a version id for fixed-question models ([#1123](https://github.com/superlinked/sie/issues/1123)) ([755ae4f](https://github.com/superlinked/sie/commit/755ae4f18b8157f97fbbd5eb855a2c168613d5cd))
+* **decisions:** select a LoRA per request on the SGLang decision lane ([#1124](https://github.com/superlinked/sie/issues/1124)) ([f3a2f52](https://github.com/superlinked/sie/commit/f3a2f521f079c11bfca4f6483b0cb156dd8d9f42))
+* **decisions:** version, calibration and segments per LoRA slot in the in-process label-token adapter ([#1159](https://github.com/superlinked/sie/issues/1159)) ([70f3f73](https://github.com/superlinked/sie/commit/70f3f73db7623db53e17a5f563e951120fdc27cd))
+* **gateway,server:** add OpenAI-compatible POST /v1/audio/speech ([#1102](https://github.com/superlinked/sie/issues/1102)) ([3fe6a67](https://github.com/superlinked/sie/commit/3fe6a672b8478f72526c6638a32e325ab974b6a9))
+* **helm:** add AWS l40s and rtx-pro-6000 machine profiles ([#1118](https://github.com/superlinked/sie/issues/1118)) ([8fd37b3](https://github.com/superlinked/sie/commit/8fd37b3494a2acefcb2ecf051aa834371a3559cf))
+* **models:** add hyper3labs/hyper3-embed-deu on a transformers 5 dense adapter ([#1158](https://github.com/superlinked/sie/issues/1158)) ([2952ed7](https://github.com/superlinked/sie/commit/2952ed708312b218413bfe50701d90311234ccf8))
+* **server,sidecar:** mix LoRAs in one batch for adapters that select LoRA per request ([#1121](https://github.com/superlinked/sie/issues/1121)) ([aa1153b](https://github.com/superlinked/sie/commit/aa1153b3e51e454d18ce9b34be5f2be4cdd3ecf5))
+* **server:** add Qwen4-35B-A3B-FP8 generation config and qwen4 reasoning format ([#1157](https://github.com/superlinked/sie/issues/1157)) ([cb52a2e](https://github.com/superlinked/sie/commit/cb52a2ea91f72fb03a7104a32fe831f4d3a41084))
+* **server:** move the sglang-cu130 bundle to SGLang 1.0.0 ([#1125](https://github.com/superlinked/sie/issues/1125)) ([2742710](https://github.com/superlinked/sie/commit/2742710e723a12b48813643fdee0616dda5eb560))
+
+
+### Bug Fixes
+
+* **decisions:** keep a shared mixed-LoRA call within one forward's limits ([#1140](https://github.com/superlinked/sie/issues/1140)) ([c281a4d](https://github.com/superlinked/sie/commit/c281a4d5b75f3c51d29e24cc91b8f9b207e149ca))
+* **deps:** bump serde_json to 1.0.157 ([#1160](https://github.com/superlinked/sie/issues/1160)) ([20c0022](https://github.com/superlinked/sie/commit/20c002200407d063fff313398f1a3ca153099e21))
+* **deps:** bump yanked pin-project-lite to 0.2.19 ([#1106](https://github.com/superlinked/sie/issues/1106)) ([f253220](https://github.com/superlinked/sie/commit/f25322056ef1f9959c61f0a40c00352af87dd938))
+* **gateway:** pass the worker's Retry-After hint through for LORA_LOADING ([#1146](https://github.com/superlinked/sie/issues/1146)) ([57d72d7](https://github.com/superlinked/sie/commit/57d72d7ce6093c8e13d932898ccc7dab325807be))
+* **images:** pin sie-config and sie-mcp dependencies to uv.lock ([#1129](https://github.com/superlinked/sie/issues/1129)) ([ca8bfc5](https://github.com/superlinked/sie/commit/ca8bfc51d57bd13fc61f46533e02f6c6e19f187a))
+* **images:** pin the sie-server venv OpenTelemetry packages to uv.lock ([#1130](https://github.com/superlinked/sie/issues/1130)) ([fe12de7](https://github.com/superlinked/sie/commit/fe12de7b48fea676abb0873fc1cadac5ceb92e87))
+* **kokoro:** refuse unreadable and unspeakable text per item ([#1156](https://github.com/superlinked/sie/issues/1156)) ([fb5ef8e](https://github.com/superlinked/sie/commit/fb5ef8e1642b7067f80acc4b629a16b0539ba049))
+* **server:** fail a load at once when SGLang refuses a startup LoRA ([#1128](https://github.com/superlinked/sie/issues/1128)) ([ba97549](https://github.com/superlinked/sie/commit/ba97549d3648eb0cb71d717a025a2da3ef8e47e3))
+* **sidecar:** let local-ingest batches run as long as their caller waits ([#1166](https://github.com/superlinked/sie/issues/1166)) ([2cae32b](https://github.com/superlinked/sie/commit/2cae32b8a113288205f96772c37ee35c38c6cca4))
+
+
+### Performance Improvements
+
+* **decisions:** answer a mixed-LoRA batch in one engine call ([#1138](https://github.com/superlinked/sie/issues/1138)) ([ac076a8](https://github.com/superlinked/sie/commit/ac076a836801f9b8101a9f7abd691fd6e50bb3a6))
+* **decisions:** label-token warm-up ends with overlapping engine calls of varied row lengths ([#1147](https://github.com/superlinked/sie/issues/1147)) ([200225d](https://github.com/superlinked/sie/commit/200225da974dec7254fa27733823d2f7f628e946))
+* **decisions:** tokenize decision items once, through the fast tokenizer backend ([#1141](https://github.com/superlinked/sie/issues/1141)) ([7967686](https://github.com/superlinked/sie/commit/7967686e530f48aa2710c299ce4c843364d376ff))
+* **kokoro:** skip cuDNN autotuning in Kokoro's convolutions ([#1105](https://github.com/superlinked/sie/issues/1105)) ([6f27353](https://github.com/superlinked/sie/commit/6f273530817fb15355f60703a2929d55a1ee8d3f))
+* **kokoro:** warm up the adapter at load time ([#1107](https://github.com/superlinked/sie/issues/1107)) ([f276b49](https://github.com/superlinked/sie/commit/f276b495243b05f22f2b95a21719400fd47cdfd3))
+* **server,sidecar:** keep the serving heap out of full GC and let label-token items share engine calls ([#1127](https://github.com/superlinked/sie/issues/1127)) ([8035316](https://github.com/superlinked/sie/commit/8035316e4951a700fe48f5c3f8d0d60245bc8ec2))
+* **sidecar:** admit the batches in flight and the next one by default ([#1132](https://github.com/superlinked/sie/issues/1132)) ([b954a02](https://github.com/superlinked/sie/commit/b954a021f623c7d075340b64ba5c7dce963de395))
+* **sidecar:** do not hold batches open for an engine-batched backend ([#1133](https://github.com/superlinked/sie/issues/1133)) ([b456056](https://github.com/superlinked/sie/commit/b4560561b2963a636221b9cf44fa8056c879225a))
+* **sidecar:** raise the default batch item cap from 12 to 32 ([#1144](https://github.com/superlinked/sie/issues/1144)) ([db85a20](https://github.com/superlinked/sie/commit/db85a208c5c66081a2972c07faaaae45d27eef79))
+* **sidecar:** widen pull-loop admission for engine-batched backends ([#1131](https://github.com/superlinked/sie/issues/1131)) ([1e6e77d](https://github.com/superlinked/sie/commit/1e6e77d005c14c3a5d7cd7f70feaf36517969975))
+
+## [0.11.6](https://github.com/superlinked/sie/compare/v0.11.5...v0.11.6) (2026-12-02)
+
+
+### Features
+
+* **models:** add fastino/gliner2.5-multi-v1 ([#1027](https://github.com/superlinked/sie/issues/1027)) ([5141374](https://github.com/superlinked/sie/commit/5141374dd55c5259c4aecc9386e9cfa4cc81ef89))
+* **models:** add perplexity-ai/pplx-decider-v1.3 ([#1026](https://github.com/superlinked/sie/issues/1026)) ([22bea94](https://github.com/superlinked/sie/commit/22bea94b731ed8e34e982a148798931ace5c89da))
+* **server:** restore declared tokenizer dependencies through the model cache ([#1099](https://github.com/superlinked/sie/issues/1099)) ([f4cffc1](https://github.com/superlinked/sie/commit/f4cffc10b52e283873fd030cc289791b4decf608))
+
+
+### Bug Fixes
+
+* **sdk:** keep the response model on async encode and extract results ([#1067](https://github.com/superlinked/sie/issues/1067)) ([d16df39](https://github.com/superlinked/sie/commit/d16df39cf4bfe520ea7e0399166cf5721fc206ae))
+* **server:** let a model override the Hub download ignore list ([#1098](https://github.com/superlinked/sie/issues/1098)) ([321c60b](https://github.com/superlinked/sie/commit/321c60b3049978a152e00d12e8a2ce39b20780d3))
+
+## [0.11.5](https://github.com/superlinked/sie/compare/v0.11.4...v0.11.5) (2026-12-01)
+
+
+### Features
+
+* **api:** report completion_tokens_details.reasoning_tokens on chat usage ([#1084](https://github.com/superlinked/sie/issues/1084)) ([3a079ef](https://github.com/superlinked/sie/commit/3a079ef7c410117f857da97c3f3228ab89230c4b))
+* **helm:** let a worker lane override the sidecar batcher settings ([#1045](https://github.com/superlinked/sie/issues/1045)) ([15e0ea3](https://github.com/superlinked/sie/commit/15e0ea310fe2633160deae57fda454ccbae217e5))
+* **server:** forward SGLang engine output to the server log ([#1071](https://github.com/superlinked/sie/issues/1071)) ([4177a8a](https://github.com/superlinked/sie/commit/4177a8a24590df05fdd0ba6a4f940f1427adfacf))
+* **server:** load the Kokoro letter-to-sound model from a data wheel in the default bundle ([#1068](https://github.com/superlinked/sie/issues/1068)) ([67e439e](https://github.com/superlinked/sie/commit/67e439e395ee7ed7d56bb4f13fe2bf49f9762734))
+* **streaming:** keep idle chat streams alive with SSE comments ([#1083](https://github.com/superlinked/sie/issues/1083)) ([1653443](https://github.com/superlinked/sie/commit/1653443b0b2fb8b63eb9f7cb6d4951f7a2644d0f))
+
+
+### Bug Fixes
+
+* **examples:** make wine-recommender requirements installable ([#1088](https://github.com/superlinked/sie/issues/1088)) ([269b5f5](https://github.com/superlinked/sie/commit/269b5f5474075a0501e0fc26f20b904ea79749c5))
+* **gateway,server:** answer a reached upstream rate or concurrency cap with 429 ([#1077](https://github.com/superlinked/sie/issues/1077)) ([8866a79](https://github.com/superlinked/sie/commit/8866a799cad19eb000cfd2e0ae718017dabd8dd2))
+* **gateway:** give every error answer an X-SIE-Request-Id ([#1072](https://github.com/superlinked/sie/issues/1072)) ([bb6867a](https://github.com/superlinked/sie/commit/bb6867a7d8e42b34e9471cbd9b3efd0eb64a87a2))
+* **gateway:** keep the retryable refusal code in /v1/embeddings error bodies ([#1073](https://github.com/superlinked/sie/issues/1073)) ([480029b](https://github.com/superlinked/sie/commit/480029b2292bdf8756061e26982d766423612732))
+* **server:** apply chat stop to the visible answer and withhold tools for tool_choice none ([#1076](https://github.com/superlinked/sie/issues/1076)) ([fdefefe](https://github.com/superlinked/sie/commit/fdefefe203a0998d47952285f1d60678d1fd8c2c))
+* **server:** declare the Kokoro-82M runtime packages in the server manifest ([#1066](https://github.com/superlinked/sie/issues/1066)) ([1fc5e3f](https://github.com/superlinked/sie/commit/1fc5e3f7e86efd77ab73809da2ba24f554c191e6))
+* **server:** fail the SGLang generation load when the engine exits during warm-up ([#1075](https://github.com/superlinked/sie/issues/1075)) ([890dd44](https://github.com/superlinked/sie/commit/890dd44abb19fe9dd520297ef2702c9eaf8b3538))
+* **server:** keep ColQwen2 document outputs positional and one per item ([#1086](https://github.com/superlinked/sie/issues/1086)) ([8dab11c](https://github.com/superlinked/sie/commit/8dab11cc3eec40336c9dc7ac55093c6a248846ab)), closes [#1085](https://github.com/superlinked/sie/issues/1085)
+* **server:** refuse non-streaming chat logprobs that a reasoning upstream answer cannot carry ([#1080](https://github.com/superlinked/sie/issues/1080)) ([4a41fd4](https://github.com/superlinked/sie/commit/4a41fd4082d6b7453a2129666bd54c21317d1c16))
+* **server:** report upstream cached prompt tokens on locally counted chat usage ([#1074](https://github.com/superlinked/sie/issues/1074)) ([6e620ba](https://github.com/superlinked/sie/commit/6e620ba657d4a8be2645bd035b59645aca166b06))
+* **server:** retry an SGLang embedding POST the engine dropped before responding ([#1094](https://github.com/superlinked/sie/issues/1094)) ([b15fa0f](https://github.com/superlinked/sie/commit/b15fa0fc4548b893c90ac0d35466f03556930ccd))
+* **server:** tag GLiClass few-shot examples from the first example token ([#1070](https://github.com/superlinked/sie/issues/1070)) ([ccbf3ac](https://github.com/superlinked/sie/commit/ccbf3acfd31541a52b2bb4305330baf8148ee3f8))
+* **server:** warm the SGLang embedding route before the model reports ready ([#1069](https://github.com/superlinked/sie/issues/1069)) ([83fedea](https://github.com/superlinked/sie/commit/83fedea4a7060fb8aec9c1977c6d7690503e20ed))
+
+
+### Performance Improvements
+
+* **server:** compute MUVERA on the model device in the ColPali, ColQwen and ColSmol adapters ([#1081](https://github.com/superlinked/sie/issues/1081)) ([0ec75c0](https://github.com/superlinked/sie/commit/0ec75c0b345582ae1011a08741bb8a023e856f68)), closes [#443](https://github.com/superlinked/sie/issues/443)
+* **server:** compute MUVERA on the model device in the text ColBERT adapters ([#1082](https://github.com/superlinked/sie/issues/1082)) ([bff28ef](https://github.com/superlinked/sie/commit/bff28ef35f9f2bf2adc6a8ed1c09f9d3114ed82a))
+
+## [0.11.4](https://github.com/superlinked/sie/compare/v0.11.3...v0.11.4) (2026-11-30)
+
+
+### Features
+
+* **server:** add an RTX PRO 6000 32K thinking-bounded profile for recursive-language-model calls on Qwen3.8-27B-FP8 ([#949](https://github.com/superlinked/sie/issues/949)) ([3eb6ef1](https://github.com/superlinked/sie/commit/3eb6ef1397624e9b27e2b6ca61a42b186584d9ae))
+* **server:** read Kokoro-82M out-of-lexicon words with a letter-to-sound model ([#1063](https://github.com/superlinked/sie/issues/1063)) ([7e48ef2](https://github.com/superlinked/sie/commit/7e48ef2f054ba2d7a9e49de2b91b2fc2979bd5eb))
+* **server:** refuse more choices than an OpenAI upstream's max_choices ([#1041](https://github.com/superlinked/sie/issues/1041)) ([938f8b5](https://github.com/superlinked/sie/commit/938f8b5f38ae7d891b1e569fcaf6caeb6403f743))
+* **server:** serve Kokoro-82M text-to-speech through extract ([#1060](https://github.com/superlinked/sie/issues/1060)) ([a2a3874](https://github.com/superlinked/sie/commit/a2a3874730795ea1fc3d4a8b79fada9c609f1350))
+
+
+### Bug Fixes
+
+* **adapters:** accept cache-owned shared blobs in the LoRA resolver ([#1022](https://github.com/superlinked/sie/issues/1022)) ([5401b69](https://github.com/superlinked/sie/commit/5401b69115aedb3e905c9b55777705433a07f44a)), closes [#1001](https://github.com/superlinked/sie/issues/1001)
+* **gateway:** answer unknown paths and wrong methods with JSON errors ([#1061](https://github.com/superlinked/sie/issues/1061)) ([1acdbc9](https://github.com/superlinked/sie/commit/1acdbc955e1137b9e4cc9fc727205fac5ed934de))
+* **helm:** schedule dcgm-exporter on GPU nodes outside GKE ([#810](https://github.com/superlinked/sie/issues/810)) ([0e6d746](https://github.com/superlinked/sie/commit/0e6d746c8aa3fb8415c4d415979a66014ffe546f))
+* keep encoded, unbounded and failing error answers intact in the OpenAI envelope layers ([#1031](https://github.com/superlinked/sie/issues/1031)) ([112d8f2](https://github.com/superlinked/sie/commit/112d8f2410dc51d756c084c2dc3651de5ab959c5))
+* **mcp:** make sie-mcp work against SIE Serverless and redact every copy of a PII value ([#936](https://github.com/superlinked/sie/issues/936)) ([3edbb33](https://github.com/superlinked/sie/commit/3edbb337b70c71ec7081cc4eebc51cfe67c564d6))
+* **mcp:** summarize documents through chat completions ([#1037](https://github.com/superlinked/sie/issues/1037)) ([93fe32b](https://github.com/superlinked/sie/commit/93fe32bc1bfdfa50aa3840a760dc59c7b53ee9c2))
+* **models:** remove the bge-m3 banking profile, whose LoRA has no effect ([#948](https://github.com/superlinked/sie/issues/948)) ([96684b0](https://github.com/superlinked/sie/commit/96684b023bf0b2aed30bb37e6309932073d8e5af))
+* **sdk:** refuse non-uint8 image arrays instead of sending a black or white JPEG ([#876](https://github.com/superlinked/sie/issues/876)) ([732f186](https://github.com/superlinked/sie/commit/732f186e058b8d231dcfce70e553a1d8c205b348))
+* **sdk:** reject unresolved routes when selecting a bundle ([#1052](https://github.com/superlinked/sie/issues/1052)) ([510833f](https://github.com/superlinked/sie/commit/510833f887726b84060ff70bcc01991fcd37111c))
+* **sdk:** retry 503 LORA_LOADING on score and extract, like encode ([#883](https://github.com/superlinked/sie/issues/883)) ([e4f23cf](https://github.com/superlinked/sie/commit/e4f23cf8169b26417c55d046d073dcc62d907b71))
+* **server:** bound GLiClass queue waits with cost-weighted batch progress ([#1057](https://github.com/superlinked/sie/issues/1057)) ([cf04e32](https://github.com/superlinked/sie/commit/cf04e32fc92f2cab64f15f07b09f1b78c9b7112f))
+* **server:** dispatch a lone idle request without the coalesce window ([#1054](https://github.com/superlinked/sie/issues/1054)) ([256ad2e](https://github.com/superlinked/sie/commit/256ad2eee57e6b0112e11065c9ecf5829bf00b47))
+* **server:** hand a failed load's error over from the load thread ([#1050](https://github.com/superlinked/sie/issues/1050)) ([5519aa3](https://github.com/superlinked/sie/commit/5519aa3417ffa3eb23d05ccead2dab189fd5d0f4))
+* **server:** let a baked image serve models whose bundle dependencies it already ships ([#1049](https://github.com/superlinked/sie/issues/1049)) ([2bceca0](https://github.com/superlinked/sie/commit/2bceca044165653f1248a331d81c4a848ac02fa9))
+* **server:** load LoRAs when an installed torchao is too old for PEFT ([#1058](https://github.com/superlinked/sie/issues/1058)) ([0649cc6](https://github.com/superlinked/sie/commit/0649cc66efc32dd3a86b6c2ee15e494494ed5e57))
+* **server:** refuse a LoRA that cannot change any served output ([#968](https://github.com/superlinked/sie/issues/968)) ([8144b40](https://github.com/superlinked/sie/commit/8144b4045e4070d19db40c10806d7fb5f9c601e5))
+* **server:** release a failed load after the task step that delivered its error ([#1039](https://github.com/superlinked/sie/issues/1039)) ([4a55858](https://github.com/superlinked/sie/commit/4a55858a30282795b982ff1d90ff84559c8263db))
+
+
+### Performance Improvements
+
+* **server:** compute MUVERA on the model device for TopK-Embed ([#1056](https://github.com/superlinked/sie/issues/1056)) ([e9b32bc](https://github.com/superlinked/sie/commit/e9b32bcf3ccf2e419db0d5b35ca29ea296e32df2))
+* **server:** keep CUDA graph replay for base requests while a LoRA is loaded ([#1053](https://github.com/superlinked/sie/issues/1053)) ([8f9df91](https://github.com/superlinked/sie/commit/8f9df91a7998fb4dd045d0c8ae32da3de1852be9)), closes [#840](https://github.com/superlinked/sie/issues/840)
+
 ## [0.11.3](https://github.com/superlinked/sie/compare/v0.11.2...v0.11.3) (2026-11-27)
 
 

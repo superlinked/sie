@@ -149,6 +149,49 @@ const CALLS: Record<string, (client: SIEClient) => Promise<unknown>> = {
     }),
   extract_document: (client) =>
     client.extract("docling", { document: { data: media("pdf"), format: "pdf" } }),
+  decisions_free_questions: (client) =>
+    client.decisions({
+      model: "fastino/GLiNER2.5-Decide",
+      input: "I was charged twice and need a refund.",
+      questions: [
+        {
+          type: "predicate",
+          name: "refund",
+          instructions: "Is the customer asking for a refund?",
+        },
+        {
+          type: "choice",
+          instructions: "Which department should respond?",
+          choices: [
+            { value: "billing", description: "Payments and refunds" },
+            { value: "technical" },
+          ],
+        },
+        {
+          type: "score",
+          name: "urgency",
+          instructions: "How urgent is this?",
+          levels: [{ label: "Low" }, { label: "High" }],
+        },
+      ],
+    }),
+  decisions_fixed_question_batch: (client) =>
+    client.decisions(
+      {
+        model: "acme/policy-classifier",
+        inputs: [
+          { input: "Buy cheap watches now!", segment: "comment" },
+          { input: "You are awful.", segment: "chat" },
+        ],
+        questions: [
+          { type: "predicate", name: "spam" },
+          { type: "predicate", name: "violence" },
+        ],
+        lora_adapter: "policy-v2",
+        safety_identifier: "safety-9",
+      },
+      { gpu: "eval-bench/l4" },
+    ),
   generate_basic: (client) =>
     client.generate("Qwen/Qwen3-4B-Instruct-2507", "Write a haiku about the sea.", {
       maxNewTokens: 64,
@@ -303,9 +346,11 @@ function successFor(path: string, accept: string | undefined, itemCount: number)
   }
   const body = path.startsWith("/v1/generate/")
     ? { model: "m", text: "ok", finish_reason: "stop" }
-    : path === "/v1/responses"
-      ? { id: "resp-1", object: "response", model: "m", status: "completed", output: [] }
-      : { id: "chat-1", object: "chat.completion", model: "m", choices: [] };
+    : path === "/v1/decisions"
+      ? { model: "m", answers: [], results: [{ answers: [] }, { answers: [] }] }
+      : path === "/v1/responses"
+        ? { id: "resp-1", object: "response", model: "m", status: "completed", output: [] }
+        : { id: "chat-1", object: "chat.completion", model: "m", choices: [] };
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: { "Content-Type": "application/json" },
@@ -546,5 +591,22 @@ describe("runtime options", () => {
 describe("base URL", () => {
   it("drops every trailing slash", () => {
     expect(new SIEClient("http://localhost:8080//").getBaseUrl()).toBe("http://localhost:8080");
+  });
+});
+
+describe("generate fields", () => {
+  it("together, the generate cases send exactly the fields the gateway and the server accept", () => {
+    const declared = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL("../../wire-fixtures/generate_request.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as { fields: string[] };
+    const sent = new Set(
+      fixture.cases
+        .filter((testCase) => testCase.request.path.startsWith("/v1/generate/"))
+        .flatMap((testCase) => Object.keys(testCase.request.body as Record<string, unknown>)),
+    );
+    expect([...sent].sort()).toEqual([...declared.fields].sort());
   });
 });

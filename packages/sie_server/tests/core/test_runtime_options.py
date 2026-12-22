@@ -129,6 +129,12 @@ def test_a_request_may_not_select_a_lora_its_profile_does_not_declare(request_op
         merge_runtime_options_with_profile(_lora_config(), request_options)
 
 
+def test_the_refusal_does_not_repeat_the_lora_it_was_sent() -> None:
+    with pytest.raises(runtime_options.UndeclaredLoraError) as refused:
+        merge_runtime_options_with_profile(_lora_config(), {"lora": "attacker/lora"})
+    assert "attacker" not in str(refused.value)
+
+
 @pytest.mark.parametrize("field", ["lora_adapter", "lora", "lora_id"])
 def test_explicit_null_overrides_legacy_profile_default(field: str) -> None:
     merged = merge_runtime_options(_lora_config(), {"profile": "banking", field: None})

@@ -19,6 +19,7 @@
  * }
  */
 
+import { safeMessage } from "./internal/text.js";
 import type { EncodeResult, ExtractResult, RequestMetadata } from "./types.js";
 
 /**
@@ -26,10 +27,13 @@ import type { EncodeResult, ExtractResult, RequestMetadata } from "./types.js";
  *
  * All SIE errors extend this class, so you can catch all SDK errors with:
  * `catch (error) { if (error instanceof SIEError) { ... } }`
+ *
+ * The message has no control, line separator, bidi or format characters and
+ * is at most 2048 characters long, since it may quote text a server sent.
  */
 export class SIEError extends Error {
   constructor(message: string) {
-    super(message);
+    super(safeMessage(message));
     this.name = "SIEError";
     // Maintain proper prototype chain for instanceof checks
     Object.setPrototypeOf(this, new.target.prototype);
@@ -338,9 +342,15 @@ export class ResourceExhaustedError extends ServerError {
  * gateway emitted an error envelope partway through generation.
  */
 export class SIEStreamError extends SIEError {
-  /** SIE-native error code (e.g. `context_exceeded`, `empty_model_output`, `cancelled`). */
+  /**
+   * Error code from the chunk. A chat or completion stream sends OpenAI's
+   * `context_length_exceeded` for a prompt over the context window,
+   * `invalid_request` for a request over the model's output cap, and the SIE
+   * code otherwise (e.g. `empty_model_output`, `cancelled`). A native generate
+   * stream sends the SIE code (e.g. `context_exceeded`).
+   */
   readonly code: string | undefined;
-  /** OpenAI-style error type (e.g. `context_length_exceeded`, `server_error`). */
+  /** OpenAI-style error type (e.g. `invalid_request_error`, `server_error`). */
   readonly errorType: string | undefined;
   /** Offending field name when known. */
   readonly param: string | null | undefined;
@@ -540,8 +550,7 @@ export class JobFailedError extends SIEError {
   readonly state: string | undefined;
 
   /**
-   * The gateway's terminal outcome (e.g. `reexecution_required`), or
-   * `null`/`undefined` when the status doc carried none.
+   * The gateway's terminal outcome, or `null`/`undefined` when the status doc carried none.
    */
   readonly outcome: string | null | undefined;
 

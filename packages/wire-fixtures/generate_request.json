@@ -1,0 +1,46 @@
+{
+  "_comment": [
+    "The top-level fields of a native generation request (`POST /v1/generate/{model}`)",
+    "that the gateway and the server accept, and requests both refuse with",
+    "`400 unsupported_field`. Runtime sources: GENERATE_ACCEPTED_FIELDS in",
+    "packages/sie_gateway/src/handlers/proxy.rs and _SUPPORTED_FIELDS in",
+    "packages/sie_server/src/sie_server/api/generate.py.",
+    "`server_undocumented` lists accepted fields the server openapi.json leaves out.",
+    "Readers: packages/sie_server/tests/api/test_generate_field_contract.py, the",
+    "gateway's openapi.rs tests, packages/sie_sdk/tests/client/test_sdk_requests.py",
+    "and packages/sie_ts_sdk/tests/sdkRequests.test.ts."
+  ],
+  "path": "/v1/generate/{model}",
+  "fields": [
+    "prompt",
+    "images",
+    "max_new_tokens",
+    "temperature",
+    "top_p",
+    "stop",
+    "frequency_penalty",
+    "presence_penalty",
+    "grammar",
+    "routing_key",
+    "prompt_cache_key",
+    "safety_identifier",
+    "seed",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "lora_adapter",
+    "options",
+    "stream"
+  ],
+  "server_undocumented": [],
+  "reject": [
+    {"field": "n", "value": 2},
+    {"field": "best_of", "value": 2},
+    {"field": "stream_options", "value": {"include_usage": true}},
+    {"field": "tools", "value": []},
+    {"field": "max_tokens", "value": 8},
+    {"field": "model", "value": "Qwen/Qwen3.5-4B"}
+  ],
+  "reject_base": {"prompt": "Hello", "max_new_tokens": 8},
+  "reject_error": {"status": 400, "code": "unsupported_field", "param": "the rejected field"}
+}

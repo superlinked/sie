@@ -76,20 +76,18 @@ class TestFlorence2Adapter:
         with pytest.raises(RuntimeError, match="Model not loaded"):
             adapter.extract(items)
 
-    def test_quad_to_bbox_conversion(self, adapter: Florence2Adapter) -> None:
-        """Quad box is correctly converted to bbox."""
-        # Quad box: 4 corners (x1,y1,x2,y2,x3,y3,x4,y4)
-        quad_box = [10.0, 10.0, 100.0, 10.0, 100.0, 50.0, 10.0, 50.0]
-        image_size = (200, 100)
-
-        bbox = adapter._quad_to_bbox(quad_box, image_size)
-
-        # Expected: [10/200, 10/100, 100/200, 50/100] = [0.05, 0.1, 0.5, 0.5]
-        assert len(bbox) == 4
-        assert abs(bbox[0] - 0.05) < 1e-6
-        assert abs(bbox[1] - 0.1) < 1e-6
-        assert abs(bbox[2] - 0.5) < 1e-6
-        assert abs(bbox[3] - 0.5) < 1e-6
+    @pytest.mark.parametrize(
+        ("quad_box", "expected"),
+        [
+            ([10.0, 10.0, 100.0, 10.0, 100.0, 50.0, 10.0, 50.0], [10, 10, 90, 40]),
+            ([30.6, 20.2, 120.9, 25.0, 118.0, 60.7, 28.0, 55.0], [28, 20, 92, 40]),
+        ],
+    )
+    def test_quad_to_bbox_returns_pixel_xywh_of_bounding_rectangle(
+        self, adapter: Florence2Adapter, quad_box: list[float], expected: list[int]
+    ) -> None:
+        """A pixel-space quad becomes the pixel [x, y, w, h] of its bounding rectangle."""
+        assert adapter._quad_to_bbox(quad_box) == expected
 
     def test_build_prompt_basic_task(self, adapter: Florence2Adapter) -> None:
         """Build prompt returns task token for basic tasks."""
@@ -123,19 +121,21 @@ class TestFlorence2Adapter:
         """Convert output handles OCR_WITH_REGION format."""
         parsed = {
             "<OCR_WITH_REGION>": {
-                "quad_boxes": [[0.0, 0.0, 100.0, 0.0, 100.0, 50.0, 0.0, 50.0]],
-                "labels": ["Hello"],
+                "quad_boxes": [
+                    [0.0, 0.0, 100.0, 0.0, 100.0, 50.0, 0.0, 50.0],
+                    [140.0, 60.0, 190.0, 60.0, 190.0, 80.0, 140.0, 80.0],
+                ],
+                "labels": ["Hello", "World"],
             }
         }
-        image_size = (100, 100)
+        image_size = (200, 100)
 
         entities, objects = adapter._convert_output(parsed, "<OCR_WITH_REGION>", image_size)
 
-        assert len(entities) == 1
-        assert entities[0]["text"] == "Hello"
-        assert entities[0]["label"] == "text"
-        assert entities[0]["score"] == 1.0
-        assert entities[0]["bbox"] is not None
+        assert [entity["text"] for entity in entities] == ["Hello", "World"]
+        assert all(entity["label"] == "text" for entity in entities)
+        assert all(entity["score"] == 1.0 for entity in entities)
+        assert [entity["bbox"] for entity in entities] == [[0, 0, 100, 50], [140, 60, 50, 20]]
         assert len(objects) == 0
 
     def test_convert_output_object_detection(self, adapter: Florence2Adapter) -> None:

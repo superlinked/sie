@@ -13,15 +13,16 @@ from __future__ import annotations
 import json
 import traceback
 from types import MappingProxyType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient, SIEConnectionError
+from sie_sdk.client._retry import parse_generate_result
 from sie_sdk.client._shared import MODAL_CONTINUATION_MAX_HOPS, validate_generate_grammar
-from sie_sdk.client.async_ import _AioResponse, _parse_generate_result_async
+from sie_sdk.client.async_ import _AioResponse
 from sie_sdk.client.errors import ModelLoadingError, ProvisioningError, RequestError, ServerError
-from sie_sdk.client.sync import _parse_generate_result
+from sie_sdk.client.sync import _BodyLimit
 
 
 def _ok_response(payload: dict, headers: dict[str, str] | None = None) -> MagicMock:
@@ -104,6 +105,28 @@ def _ok_envelope() -> dict:
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         "attempt_id": "a",
     }
+
+
+# A meter header too long for int(), which refuses more than 4300 digits, is
+# left out of the request metadata. The reply or error keeps the other fields.
+_OVER_LONG_METER_HEADERS = {
+    "content-type": "application/json",
+    "X-SIE-Request-ID": "req-over-long-meter",
+    "X-SIE-Units-Input-Tokens": "1" * 5000,
+    "X-SIE-Units-Output-Tokens": "3",
+    "X-SIE-Credits-Debited": "1" * 5000,
+}
+_OVER_LONG_METER_REQUEST = {"id": "req-over-long-meter", "usage": {"output_tokens": 3}}
+_TIMEOUT_BODY = {"error": {"code": "GATEWAY_TIMEOUT", "message": "timeout"}}
+
+
+def _sync_reply(status: int, body: dict, headers: dict[str, str]) -> MagicMock:
+    response = MagicMock()
+    response.status_code = status
+    response.headers = headers
+    response.content = json.dumps(body).encode("utf-8")
+    response.json.return_value = body
+    return response
 
 
 def _aio_resp(status: int, body: object, headers: dict | None = None) -> object:
@@ -361,11 +384,9 @@ class TestSyncGenerate:
             assert client.last_retry_count == 0
             client.close()
 
-    def test_generate_wait_for_capacity_false_still_retries_model_loading(self) -> None:
-        # 503 MODEL_LOADING is retried regardless of wait_for_capacity,
-        # matching encode/score/extract/chat/responses/streaming: the worker
-        # already accepted the request and is loading the target model, so
-        # this is a pre-execution signal rather than a capacity wait.
+    def test_generate_wait_for_capacity_false_does_not_retry_model_loading(self) -> None:
+        # 503 MODEL_LOADING follows wait_for_capacity, as in every ladder: a
+        # caller that does not wait gets the typed error at once.
         with (
             patch("sie_sdk.client.sync.httpx.Client") as mock_client,
             patch("sie_sdk.client.sync.time.sleep") as mock_sleep,
@@ -375,37 +396,36 @@ class TestSyncGenerate:
                 _ok_response(_ok_envelope()),
             ]
             client = SIEClient("http://localhost:8080")
-            result = client.generate(
-                "m",
-                prompt="hi",
-                max_new_tokens=8,
-                wait_for_capacity=False,
-                provision_timeout_s=10,
-            )
-            assert result["text"] == "ok"
-            assert mock_client.return_value.post.call_count == 2
-            assert client.last_retry_count == 1
-            mock_sleep.assert_called_once()
+            with pytest.raises(ModelLoadingError, match="wait_for_capacity is False") as excinfo:
+                client.generate(
+                    "m",
+                    prompt="hi",
+                    max_new_tokens=8,
+                    wait_for_capacity=False,
+                    provision_timeout_s=10,
+                )
+            assert excinfo.value.model == "m"
+            assert mock_client.return_value.post.call_count == 1
+            assert client.last_retry_count == 0
+            mock_sleep.assert_not_called()
             client.close()
 
-    def test_generate_model_loading_delay_exhausting_budget_raises_typed_error(self) -> None:
-        # When the server's Retry-After delay would consume the remaining
-        # provision budget, generate() must raise the typed ModelLoadingError
-        # immediately instead of sleeping through the budget and letting the
-        # NEXT loop iteration raise a generic ProvisioningError.
+    def test_generate_model_loading_wait_is_clamped_to_the_budget(self) -> None:
+        # A Retry-After longer than the remaining provision budget is clamped
+        # to it, and one final attempt follows the wait.
         loading = _resp_503_model_loading()
         loading.headers = {**loading.headers, "Retry-After": "60"}
         with (
             patch("sie_sdk.client.sync.httpx.Client") as mock_client,
             patch("sie_sdk.client.sync.time.sleep") as mock_sleep,
         ):
-            mock_client.return_value.post.return_value = loading
+            mock_client.return_value.post.side_effect = [loading, _ok_response(_ok_envelope())]
             client = SIEClient("http://localhost:8080")
-            with pytest.raises(ModelLoadingError, match="provision timeout") as excinfo:
-                client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
-            assert excinfo.value.model == "m"
-            assert mock_client.return_value.post.call_count == 1
-            mock_sleep.assert_not_called()
+            result = client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
+            assert result["text"] == "ok"
+            assert mock_client.return_value.post.call_count == 2
+            mock_sleep.assert_called_once()
+            assert 9.0 < mock_sleep.call_args.args[0] <= 10.0
             client.close()
 
     def test_generate_wait_for_capacity_false_does_not_retry_provisioning(self) -> None:
@@ -499,7 +519,8 @@ class TestSyncGenerate:
         mock_client.return_value.get.assert_called_once_with(
             "/v1/generate/m?__modal_attempt_token=opaque",
             headers={"Accept": "application/json"},
-            timeout=httpx.Timeout(150.0, connect=10.0),
+            timeout=httpx.Timeout(180.0, connect=10.0),
+            extensions={"sie_response_deadline": _BodyLimit(not_after=ANY, whole_body=True)},
         )
         assert client.last_retry_count == 0
 
@@ -609,6 +630,20 @@ class TestSyncGenerate:
                 "credits_debited": 13,
             }
             client.close()
+
+    def test_generate_reply_omits_an_over_long_meter_header(self) -> None:
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.post.return_value = _sync_reply(200, _ok_envelope(), _OVER_LONG_METER_HEADERS)
+            with SIEClient("http://localhost:8080") as client:
+                result = client.generate("m", prompt="hi", max_new_tokens=4)
+        assert result["request"] == _OVER_LONG_METER_REQUEST
+
+    def test_generate_error_omits_an_over_long_meter_header(self) -> None:
+        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
+            mock_client.return_value.post.return_value = _sync_reply(504, _TIMEOUT_BODY, _OVER_LONG_METER_HEADERS)
+            with SIEClient("http://localhost:8080") as client, pytest.raises(ServerError) as excinfo:
+                client.generate("m", prompt="hi", max_new_tokens=4)
+        assert excinfo.value.request == _OVER_LONG_METER_REQUEST
 
     def test_generate_still_retries_503_provisioning(self) -> None:
         # 503 PROVISIONING is pre-execution (no capacity yet, nothing
@@ -781,7 +816,7 @@ class TestAsyncGenerate:
         assert ensure.return_value.post.call_count == 1
         assert continuation.call_count == 1
         get_call = ensure.return_value.get.call_args
-        assert get_call.args[0] == "/v1/generate/m?__modal_attempt_token=opaque"
+        assert get_call.args[0] == "https://gateway.example.test/v1/generate/m?__modal_attempt_token=opaque"
         assert get_call.kwargs["allow_redirects"] is False
 
     @pytest.mark.asyncio
@@ -900,7 +935,7 @@ class TestAsyncGenerate:
             call = session.post.call_args
             # Async client normalises HF model IDs to the SIE-safe path
             # (mirrors the sync client) so the gateway route matches.
-            assert call.args[0] == "/v1/generate/Qwen__Qwen3-4B-Instruct-2507"
+            assert call.args[0] == "http://localhost:8080/v1/generate/Qwen__Qwen3-4B-Instruct-2507"
             sent = json.loads(call.kwargs["data"].decode("utf-8"))
             assert sent["seed"] == -(1 << 63)
             assert sent["frequency_penalty"] == 0.25
@@ -964,6 +999,31 @@ class TestAsyncGenerate:
         }
 
     @pytest.mark.asyncio
+    async def test_generate_reply_omits_an_over_long_meter_header(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        reply = AsyncMock(return_value=_aio_resp(200, _ok_envelope(), _OVER_LONG_METER_HEADERS))
+        with patch.object(client, "_ensure_session") as ensure:
+            ensure.return_value.post = _make_session_post(reply)
+            try:
+                result = await client.generate("m", prompt="hi", max_new_tokens=4)
+            finally:
+                await client.close()
+        assert result["request"] == _OVER_LONG_METER_REQUEST
+
+    @pytest.mark.asyncio
+    async def test_generate_error_omits_an_over_long_meter_header(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        reply = AsyncMock(return_value=_aio_resp(504, _TIMEOUT_BODY, _OVER_LONG_METER_HEADERS))
+        with patch.object(client, "_ensure_session") as ensure:
+            ensure.return_value.post = _make_session_post(reply)
+            try:
+                with pytest.raises(ServerError) as excinfo:
+                    await client.generate("m", prompt="hi", max_new_tokens=4)
+            finally:
+                await client.close()
+        assert excinfo.value.request == _OVER_LONG_METER_REQUEST
+
+    @pytest.mark.asyncio
     async def test_generate_still_retries_503_model_loading(self) -> None:
         # 503 MODEL_LOADING is pre-execution (cold-start) and must keep retrying.
         client = SIEAsyncClient("http://localhost:8080")
@@ -1000,11 +1060,9 @@ class TestAsyncGenerate:
         assert client._post.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_generate_wait_for_capacity_false_still_retries_model_loading(self) -> None:
-        # 503 MODEL_LOADING is retried regardless of wait_for_capacity,
-        # matching encode/score/extract/chat/responses/streaming: the worker
-        # already accepted the request and is loading the target model, so
-        # this is a pre-execution signal rather than a capacity wait.
+    async def test_generate_wait_for_capacity_false_does_not_retry_model_loading(self) -> None:
+        # 503 MODEL_LOADING follows wait_for_capacity, as in every ladder: a
+        # caller that does not wait gets the typed error at once.
         client = SIEAsyncClient("http://localhost:8080")
         client._post = AsyncMock(  # type: ignore[method-assign]
             side_effect=[
@@ -1020,25 +1078,24 @@ class TestAsyncGenerate:
             ensure.return_value.post = _make_session_post(client._post)
             with patch("sie_sdk.client.async_.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
                 try:
-                    result = await client.generate(
-                        "m",
-                        prompt="hi",
-                        max_new_tokens=8,
-                        wait_for_capacity=False,
-                        provision_timeout_s=10,
-                    )
+                    with pytest.raises(ModelLoadingError, match="wait_for_capacity is False") as excinfo:
+                        await client.generate(
+                            "m",
+                            prompt="hi",
+                            max_new_tokens=8,
+                            wait_for_capacity=False,
+                            provision_timeout_s=10,
+                        )
                 finally:
                     await client.close()
-        assert result["text"] == "ok"
-        assert client._post.call_count == 2
-        mock_sleep.assert_awaited_once()
+        assert excinfo.value.model == "m"
+        assert client._post.call_count == 1
+        mock_sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_generate_model_loading_delay_exhausting_budget_raises_typed_error(self) -> None:
-        # When the server's Retry-After delay would consume the remaining
-        # provision budget, generate() must raise the typed ModelLoadingError
-        # immediately instead of sleeping through the budget and letting the
-        # NEXT loop iteration raise a generic ProvisioningError.
+    async def test_generate_model_loading_wait_is_clamped_to_the_budget(self) -> None:
+        # A Retry-After longer than the remaining provision budget is clamped
+        # to it, and one final attempt follows the wait.
         client = SIEAsyncClient("http://localhost:8080")
         client._post = AsyncMock(  # type: ignore[method-assign]
             side_effect=[
@@ -1058,13 +1115,13 @@ class TestAsyncGenerate:
             ensure.return_value.post = _make_session_post(client._post)
             with patch("sie_sdk.client.async_.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
                 try:
-                    with pytest.raises(ModelLoadingError, match="provision timeout") as excinfo:
-                        await client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
+                    result = await client.generate("m", prompt="hi", max_new_tokens=8, provision_timeout_s=10)
                 finally:
                     await client.close()
-        assert excinfo.value.model == "m"
-        assert client._post.call_count == 1
-        mock_sleep.assert_not_awaited()
+        assert result["text"] == "ok"
+        assert client._post.call_count == 2
+        mock_sleep.assert_awaited_once()
+        assert 9.0 < mock_sleep.await_args.args[0] <= 10.0
 
     @pytest.mark.asyncio
     async def test_generate_does_not_retry_mid_flight_transport_error(self) -> None:
@@ -1112,17 +1169,13 @@ class TestParseGenerateResultUsageRobustness:
         ],
     )
     def test_sync_parser_coerces_non_numeric_usage(self, usage: dict, expected: tuple[int, int, int]) -> None:
-        from sie_sdk.client.sync import _parse_generate_result
-
-        result = _parse_generate_result(self._envelope_with_usage(usage))
+        result = parse_generate_result(self._envelope_with_usage(usage))
         assert result["usage"]["prompt_tokens"] == expected[0]
         assert result["usage"]["completion_tokens"] == expected[1]
         assert result["usage"]["total_tokens"] == expected[2]
 
     def test_async_parser_coerces_non_numeric_usage(self) -> None:
-        from sie_sdk.client.async_ import _parse_generate_result_async
-
-        result = _parse_generate_result_async(
+        result = parse_generate_result(
             self._envelope_with_usage({"prompt_tokens": "x", "completion_tokens": object(), "total_tokens": None})
         )
         assert result["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -1224,10 +1277,8 @@ class TestParseGenerateResultStrictContract:
         ],
     )
     def test_sync_parser_raises_on_missing_or_non_string_required_fields(self, envelope: dict) -> None:
-        from sie_sdk.client.sync import _parse_generate_result
-
         with pytest.raises(RequestError):
-            _parse_generate_result(envelope)
+            parse_generate_result(envelope)
 
     @pytest.mark.parametrize(
         "envelope",
@@ -1238,17 +1289,14 @@ class TestParseGenerateResultStrictContract:
         ],
     )
     def test_async_parser_raises_on_missing_or_non_string_required_fields(self, envelope: dict) -> None:
-        from sie_sdk.client.async_ import _parse_generate_result_async
-
         with pytest.raises(RequestError):
-            _parse_generate_result_async(envelope)
+            parse_generate_result(envelope)
 
 
 @pytest.mark.parametrize("images", [None, 0, -1, True, "1", 1.5, 2**32])
 def test_generate_parsers_omit_invalid_image_usage(images: object) -> None:
-    for parse in (_parse_generate_result, _parse_generate_result_async):
-        result = parse({"model": "test/model", "text": "ok", "usage": {"images": images}})
-        assert "images" not in result["usage"]
+    result = parse_generate_result({"model": "test/model", "text": "ok", "usage": {"images": images}})
+    assert "images" not in result["usage"]
 
 
 @pytest.mark.asyncio

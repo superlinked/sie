@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
     from transformers import PreTrainedTokenizerFast
 
+    from sie_server.adapters.base import ModelAdapter
+
 logger = logging.getLogger(__name__)
 
 _ERR_CUDA_REQUIRED = "Qwen2FlashCrossEncoder requires CUDA for Flash Attention."
@@ -80,6 +82,7 @@ class _PrefixGraphRunner(VarlenGraphRunner):
 
 InputFormat = Literal["mxbai", "qwen3"]
 ScoreMode = Literal["logit_diff", "log_softmax"]
+_DEFAULT_SCORE_MODE: ScoreMode = "logit_diff"
 
 # mxbai-rerank template pieces
 _MXBAI_SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
@@ -155,6 +158,16 @@ class Qwen2FlashCrossEncoderAdapter(FlashBaseAdapter):
         ),
     )
 
+    @classmethod
+    def create_for_device(cls, device: str, **kwargs: Any) -> ModelAdapter:
+        """Create this adapter, or off flash attention its CrossEncoder fallback.
+
+        The fallback keeps the checkpoint's own activation unless it is told
+        this adapter's score mode, so it always receives one: an mxbai
+        checkpoint saves none, and sentence-transformers then applies a sigmoid.
+        """
+        return super().create_for_device(device, **{"score_mode": _DEFAULT_SCORE_MODE, **kwargs})
+
     def __init__(
         self,
         model_name_or_path: str | Path,
@@ -166,7 +179,7 @@ class Qwen2FlashCrossEncoderAdapter(FlashBaseAdapter):
         yes_token: str = "1",  # noqa: S107
         no_token: str = "0",  # noqa: S107
         input_format: InputFormat = "mxbai",
-        score_mode: ScoreMode = "logit_diff",
+        score_mode: ScoreMode = _DEFAULT_SCORE_MODE,
         default_instruction: str | None = None,
         fused_kernels: bool = False,
         prefix_reuse: bool = False,
@@ -1207,12 +1220,3 @@ class Qwen2FlashCrossEncoderAdapter(FlashBaseAdapter):
             max_tokens=self._graph_tokens,
             name=self._model_name_or_path,
         )
-
-    def _resolve_dtype(self) -> torch.dtype:
-        """Resolve compute dtype."""
-        dtype_map = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }
-        return dtype_map.get(self._compute_precision, torch.bfloat16)

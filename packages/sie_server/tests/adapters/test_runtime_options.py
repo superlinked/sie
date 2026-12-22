@@ -75,7 +75,7 @@ class TestAdapterEncodeAcceptsOptions:
             "sie_server.adapters.donut",
             "sie_server.adapters.owlv2.adapter",
             "sie_server.adapters.grounding_dino.adapter",
-            "sie_server.adapters.pytorch_embedding",
+            "sie_server.adapters.pytorch_embedding.adapter",
         ]
 
         missing = []
@@ -111,7 +111,7 @@ class TestRuntimeOptionsConsumption:
 
     def test_format_texts_uses_query_template_from_options(self) -> None:
         """query_template from options overrides the loadtime default."""
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter(
             "test-model",
@@ -131,7 +131,7 @@ class TestRuntimeOptionsConsumption:
 
     def test_format_texts_uses_doc_template_from_options(self) -> None:
         """doc_template from options overrides the loadtime default."""
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter(
             "test-model",
@@ -150,7 +150,7 @@ class TestRuntimeOptionsConsumption:
 
     def test_format_texts_uses_default_instruction_from_options(self) -> None:
         """default_instruction from options overrides the loadtime default."""
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter(
             "test-model",
@@ -170,7 +170,7 @@ class TestRuntimeOptionsConsumption:
 
     def test_format_texts_falls_back_to_loadtime_defaults(self) -> None:
         """Empty options dict falls back to loadtime defaults."""
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter(
             "test-model",
@@ -184,7 +184,7 @@ class TestRuntimeOptionsConsumption:
 
     def test_format_texts_none_options_uses_loadtime_defaults(self) -> None:
         """None passed for template params falls back to loadtime defaults."""
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter(
             "test-model",
@@ -276,7 +276,7 @@ class TestRuntimeOptionsConsumption:
     def test_apply_pooling_cls_override(self) -> None:
         """Pooling can be overridden to 'cls' at runtime."""
         import torch
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter("test-model", pooling="mean")
         hidden = torch.randn(2, 5, 10)
@@ -290,7 +290,7 @@ class TestRuntimeOptionsConsumption:
     def test_apply_pooling_mean_override(self) -> None:
         """Pooling can be overridden to 'mean' at runtime."""
         import torch
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter("test-model", pooling="cls")
         hidden = torch.randn(2, 5, 10)
@@ -304,7 +304,7 @@ class TestRuntimeOptionsConsumption:
     def test_apply_pooling_falls_back_to_loadtime(self) -> None:
         """Pooling falls back to loadtime config when not overridden."""
         import torch
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter("test-model", pooling="cls")
         hidden = torch.randn(2, 5, 10)
@@ -318,7 +318,7 @@ class TestRuntimeOptionsConsumption:
 
     def test_last_token_pooling_rejected_at_runtime_when_not_loaded(self) -> None:
         """Requesting last_token pooling at runtime when loaded with mean raises ValueError."""
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter("test-model", pooling="mean")
         # Pretend model is loaded
@@ -421,7 +421,7 @@ class TestRuntimeOptionsConsumption:
     def test_encode_respects_normalize_false_override(self) -> None:
         """options={"normalize": False} disables normalization even when loadtime is True."""
         import torch
-        from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+        from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 
         adapter = PyTorchEmbeddingAdapter("test-model", normalize=True, pooling="cls")
 
@@ -588,7 +588,7 @@ class TestRuntimeOptionsWiringRegression:
 
     def test_pytorch_format_texts_accepts_all_template_params(self) -> None:
         """PyTorchEmbeddingAdapter._format_texts must accept template and instruction params."""
-        cls = self._get_adapter_class("pytorch_embedding", "PyTorchEmbeddingAdapter")
+        cls = self._get_adapter_class("pytorch_embedding.adapter", "PyTorchEmbeddingAdapter")
         params = self._get_param_names(cls, "_format_texts")
         assert "query_template" in params
         assert "doc_template" in params
@@ -596,7 +596,7 @@ class TestRuntimeOptionsWiringRegression:
 
     def test_pytorch_apply_pooling_accepts_pooling_param(self) -> None:
         """PyTorchEmbeddingAdapter._apply_pooling must accept pooling param."""
-        cls = self._get_adapter_class("pytorch_embedding", "PyTorchEmbeddingAdapter")
+        cls = self._get_adapter_class("pytorch_embedding.adapter", "PyTorchEmbeddingAdapter")
         params = self._get_param_names(cls, "_apply_pooling")
         assert "pooling" in params
 
@@ -633,7 +633,7 @@ class TestRuntimeOptionsWiringRegression:
         ("xlm_roberta_flash", "XLMRobertaFlashAdapter"),
         ("splade_flash.adapter", "SPLADEFlashAdapter"),
         ("gte_sparse_flash", "GTESparseFlashAdapter"),
-        ("pytorch_embedding", "PyTorchEmbeddingAdapter"),
+        ("pytorch_embedding.adapter", "PyTorchEmbeddingAdapter"),
         ("sglang.embedding", "SGLangEmbeddingAdapter"),
         ("bge_m3_flash", "BGEM3FlashAdapter"),
         ("bge_m3", "BGEM3Adapter"),

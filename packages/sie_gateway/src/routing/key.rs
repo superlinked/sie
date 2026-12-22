@@ -40,7 +40,7 @@
 //! 2. `prompt_cache_key` — OpenAI-compatible cache key (exact full-string hash).
 //! 3. **Cache-aware prefix** — a normalized (or byte-preserving) leading
 //!    window of the system message (or prompt), optionally salted; see
-//!    [`derive_prefix_key`] and [`PrefixConfig`].
+//!    [`derive_prefix_key_with`] and [`PrefixConfig`].
 //! 4. Legacy whole-window hash of the system message / prompt (first 512
 //!    bytes) — used when the prefix is too short to pin, or `mode=off`.
 //! 5. None — caller falls through to round-robin / pool publish.
@@ -178,27 +178,6 @@ impl KeySource {
 pub struct RoutingKeyResolved {
     pub hash: Option<u64>,
     pub source: KeySource,
-    /// Set only when raw logging is opted in (`SIE_ROUTING_LOG_RAW=1`).
-    /// Always `None` in production by construction. Read by the
-    /// `SIE_ROUTING_LOG_RAW` startup-warning code path and by ops
-    /// tooling; not read on the hot path so dead-code lint allowed.
-    ///
-    /// Only compiled in when the `raw-routing-logs` Cargo feature is
-    /// enabled. In default release builds this field does not exist on
-    /// the struct, so raw key strings cannot leak into any consumer
-    /// (logs, metrics labels, debug dumps) regardless of env var.
-    #[cfg(feature = "raw-routing-logs")]
-    #[allow(dead_code)]
-    pub raw_for_debug: Option<String>,
-}
-
-/// Stub trait the chat-completions surface implements.
-/// The routing entry point only ships the trait so the priority cascade in
-/// [`resolve_from_generate`] has a well-defined extension point.
-#[allow(dead_code)]
-pub trait MaybeChatRequest {
-    /// Returns the system-message text used as a fallback routing key.
-    fn extract_system_message(&self) -> Option<&str>;
 }
 
 /// Resolve a routing key for a `/v1/generate/...` (or `/v1/chat/...`) request.
@@ -270,10 +249,10 @@ pub fn resolve_with_prefix(
 ) -> RoutingKeyResolved {
     // 1–2: caller-supplied exact keys (full-string hash).
     if let Some(s) = routing_key.filter(|s| !s.is_empty()) {
-        return build_resolved(KeySource::RoutingKey, Some(hash_full_bytes(s)), Some(s));
+        return build_resolved(KeySource::RoutingKey, Some(hash_full_bytes(s)));
     }
     if let Some(s) = prompt_cache_key.filter(|s| !s.is_empty()) {
-        return build_resolved(KeySource::PromptCacheKey, Some(hash_full_bytes(s)), Some(s));
+        return build_resolved(KeySource::PromptCacheKey, Some(hash_full_bytes(s)));
     }
 
     // 3: cache-aware prefix from the system message (preferred) else prompt.
@@ -289,7 +268,7 @@ pub fn resolve_with_prefix(
                 cfg.byte_preserving,
                 cfg.salt.as_deref(),
             ) {
-                return build_resolved(KeySource::PromptPrefixCacheAware, Some(h), Some(src));
+                return build_resolved(KeySource::PromptPrefixCacheAware, Some(h));
             }
         }
     }
@@ -297,31 +276,18 @@ pub fn resolve_with_prefix(
     // 4: legacy whole-window fallback (short/unique prefix, or mode=off) —
     // identical to the prior behaviour, so never worse than today.
     if let Some(s) = system_message.filter(|s| !s.is_empty()) {
-        return build_resolved(KeySource::SystemMessage, Some(hash_bytes(s)), Some(s));
+        return build_resolved(KeySource::SystemMessage, Some(hash_bytes(s)));
     }
     if let Some(s) = prompt.filter(|s| !s.is_empty()) {
-        return build_resolved(KeySource::PromptPrefix, Some(hash_bytes(s)), Some(s));
+        return build_resolved(KeySource::PromptPrefix, Some(hash_bytes(s)));
     }
 
     // 5: nothing to key on → caller falls through to round-robin / pool.
-    build_resolved(KeySource::None, None, None)
+    build_resolved(KeySource::None, None)
 }
 
-fn build_resolved(source: KeySource, hash: Option<u64>, raw: Option<&str>) -> RoutingKeyResolved {
-    #[cfg(feature = "raw-routing-logs")]
-    let raw_for_debug = if super::log_raw_keys_enabled() {
-        raw.map(|s| s.to_string())
-    } else {
-        None
-    };
-    #[cfg(not(feature = "raw-routing-logs"))]
-    let _ = raw;
-    RoutingKeyResolved {
-        hash,
-        source,
-        #[cfg(feature = "raw-routing-logs")]
-        raw_for_debug,
-    }
+fn build_resolved(source: KeySource, hash: Option<u64>) -> RoutingKeyResolved {
+    RoutingKeyResolved { hash, source }
 }
 
 /// Derive a cache-aware prefix key from a leading window of `source`.
@@ -335,12 +301,9 @@ fn build_resolved(source: KeySource, hash: Option<u64>, raw: Option<&str>) -> Ro
 /// multibyte char split at the window boundary is harmless: identical input
 /// always yields an identical key.
 ///
-/// This is the back-compat entry point; it calls
-/// [`derive_prefix_key_with`] with `byte_preserving = false` and `salt = None`.
-/// Kept primarily so existing tests and external callers retain the
-/// unsalted-normalized signature; production code paths go through
-/// [`derive_prefix_key_with`] via [`resolve_with_prefix`].
-#[allow(dead_code)]
+/// Test-only shorthand for [`derive_prefix_key_with`] with
+/// `byte_preserving = false` and `salt = None`.
+#[cfg(test)]
 pub fn derive_prefix_key(source: &str, prefix_bytes: usize, min_bytes: usize) -> Option<u64> {
     derive_prefix_key_with(source, prefix_bytes, min_bytes, false, None)
 }

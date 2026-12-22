@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
+      # This runs before mise and uv, so no file that it refuses can affect it.
+      - run: python3 tools/ci/check_public_tree.py
       # Keep the same explicit selection in every exec below to avoid lazy tool installs.
       - run: bash tools/ci/mise_binary.bash
       - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
@@ -42,7 +44,9 @@ jobs:
       - run: >-
           mise exec --no-deps python uv github:rhysd/actionlint -- uv run --frozen --project . pytest -q
           tools/ci/tests/test_required_ci.py tools/ci/tests/test_public_tree.py
-      - run: mise exec --no-deps python uv github:rhysd/actionlint -- python tools/ci/check_public_tree.py
+      - run: >-
+          mise exec --no-deps python uv github:rhysd/actionlint -- uv run --frozen --project .
+          python tools/ci/check_release_contract.py
       - run: >-
           mise exec --no-deps python uv github:rhysd/actionlint -- actionlint
           -ignore '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
@@ -146,6 +150,29 @@ jobs:
       - name: Pinned collector privacy
         run: mise exec -- uv run --frozen --project . --no-sync pytest -q -m docker tools/ci/tests/test_collector_*privacy.py
 
+  python-sdk-oldest:
+    name: CI / Python SDK on 3.10
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - run: bash tools/ci/mise_binary.bash
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+        with:
+          version: 2026.5.5
+          sha256: 3aaab5c05a8a94a93b42b4f581779bbd5c44ddb251e7f3639fc671ec5c6aab8a
+          install_args: --jobs=1
+          cache: true
+      # The workspace lock is for Python 3.12 only, so the SDK and its tests are
+      # installed outside it, on the oldest Python the SDK supports.
+      - name: SDK unit tests on Python 3.10
+        run: >-
+          mise exec --no-deps uv -- uv run --no-config --no-project --isolated --python 3.10
+          --with './packages/sie_sdk[storage]' --with pytest==9.0.3 --with pytest-asyncio==1.4.0
+          pytest -p no:cacheprovider packages/sie_sdk/tests
+
   python-server-tests:
     name: CI / Python server tests (${{ matrix.shard }})
     # Not 2 vCPU: test_registry_load_oom.py failed there in one of four runs
@@ -246,6 +273,8 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
+          # The advisory step compares the commit with its first parent.
+          fetch-depth: 2
       - name: Keep the Rust toolchain inside the directory mise-action caches
         run: |
           echo "RUSTUP_HOME=$HOME/.local/share/mise/rustup" >> "$GITHUB_ENV"
@@ -264,12 +293,21 @@ jobs:
       - run: mise run rust-fmt -- --check
       - run: mise run rust-check
       - run: mise run rust-clippy
-      - run: mise run gateway-deny
+      - run: mise run gateway-deny -- bans,licenses,sources
       - name: Audit standalone Rust worker dependencies
         run: >-
           mise exec -- cargo-deny --locked
           --manifest-path packages/sie_server_rust/Cargo.toml --all-features
-          --config deny.toml check
+          --config deny.toml check bans licenses sources
+      # A new advisory must not fail a change that leaves the dependencies alone.
+      # The Advisories workflow finds it within a day.
+      - name: Check advisories when the Rust dependencies or their policy change
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- Cargo.lock packages/sie_server_rust/Cargo.lock deny.toml; then
+            echo "No Cargo lockfile or deny.toml change."
+          else
+            bash tools/ci/rust_advisories.bash
+          fi
       - run: mise exec -- cargo fmt --manifest-path packages/sie_server_rust/Cargo.toml -- --check
       - run: mise exec -- cargo check --manifest-path packages/sie_server_rust/Cargo.toml --locked --all-targets
       - run: mise exec -- cargo clippy --manifest-path packages/sie_server_rust/Cargo.toml --locked --all-targets -- -D warnings
@@ -481,7 +519,7 @@ jobs:
   required:
     name: CI / Required
     if: ${{ always() }}
-    needs: [policy, bootstrap, python, python-server-tests, bundle-resolution, typescript, rust-checks, rust-tests, contracts, helm, live-sdk, cpu-stack, python-distributions, npm-distributions]
+    needs: [policy, bootstrap, python, python-sdk-oldest, python-server-tests, bundle-resolution, typescript, rust-checks, rust-tests, contracts, helm, live-sdk, cpu-stack, python-distributions, npm-distributions]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:

@@ -33,6 +33,9 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -63,13 +66,30 @@ SAMPLE_QUERIES = [
 
 # ── SIE Client ─────────────────────────────────────────────────────────
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    """Parse a Retry-After header, either delay seconds or an HTTP-date (RFC 9110)."""
+    if not value:
+        return None
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max((when - datetime.now(UTC)).total_seconds(), 0.0)
+
+
 class SIEClient:
     """Minimal SIE client using urllib (no external dependencies)."""
 
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
 
-    def _post(self, path: str, body: dict, timeout: int = 120) -> dict:
+    def _post(self, path: str, body: dict, timeout: int = 120, load_wait_s: float = 600) -> dict:
         data = json.dumps(body).encode()
         req = urllib.request.Request(
             f"{self.base_url}{path}",
@@ -79,13 +99,23 @@ class SIEClient:
                 "Accept": "application/json",
             },
         )
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
-            return json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode()[:500]
-            print(f"  ERROR {e.code}: {error_body}", file=sys.stderr)
-            return {"error": e.code, "detail": error_body}
+        deadline = time.monotonic() + load_wait_s
+        while True:
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                return json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                error_body = e.read().decode()[:500]
+                # sie-server answers 503 with Retry-After while it loads a
+                # model or LoRA adapter on first use.
+                delay = _retry_after_seconds(e.headers.get("Retry-After"))
+                if e.code == HTTPStatus.SERVICE_UNAVAILABLE and delay is not None:
+                    wait = min(delay, 30)
+                    if wait < deadline - time.monotonic():
+                        time.sleep(wait)
+                        continue
+                print(f"  ERROR {e.code}: {error_body}", file=sys.stderr)
+                return {"error": e.code, "detail": error_body}
 
     def encode(
         self, model: str, texts: list[str], profile: str | None = None

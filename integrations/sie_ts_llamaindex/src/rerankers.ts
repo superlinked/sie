@@ -62,6 +62,14 @@ export interface SIENodePostprocessorOptions {
 }
 
 /**
+ * Return a reply score when it is a finite number. Nothing is coerced: a
+ * boolean, string or other value, NaN or an infinity is refused.
+ */
+function finiteScore(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/**
  * Extract a plain query string from LlamaIndex's MessageContent type.
  *
  * MessageContent is `string | MessageContentDetail[]`. For reranking
@@ -175,11 +183,14 @@ export class SIENodePostprocessor implements BaseNodePostprocessor {
     for (const entry of result.scores) {
       const idx = positions.get(entry.itemId);
       positions.delete(entry.itemId);
-      const original = idx === undefined ? undefined : nodes[idx];
+      // An entry whose score is not a finite number is skipped. It still uses
+      // up its itemId, so the first entry for an id decides.
+      const score = finiteScore(entry.score);
+      const original = idx === undefined || score === undefined ? undefined : nodes[idx];
       if (original) {
         reranked.push({
           node: original.node,
-          score: entry.score,
+          score,
         });
       }
     }

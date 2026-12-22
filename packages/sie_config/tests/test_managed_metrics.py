@@ -79,6 +79,7 @@ def test_managed_config_contract_is_dotted_bounded_and_complete() -> None:
     contract.set_models(source="api", count=3)
     contract.record_publish(operation="user-op", outcome="raw-error")
     contract.record_store_write(operation="write_model", outcome="success")
+    contract.record_export_non_finite()
     contract.set_messaging_ready(True)
 
     data = reader.get_metrics_data()
@@ -97,6 +98,9 @@ def test_managed_config_contract_is_dotted_bounded_and_complete() -> None:
     assert duration_point.sum == pytest.approx(0.125)
     assert duration_point.explicit_bounds == mm.REQUEST_DURATION_BUCKETS_S
     assert _point(by_name[mm.EPOCH_METRIC_NAME]).value == 7
+    export_non_finite = _point(by_name[mm.EXPORT_NON_FINITE_METRIC_NAME])
+    assert export_non_finite.value == 1
+    assert dict(export_non_finite.attributes) == {}
     assert by_name[mm.EPOCH_METRIC_NAME].unit == "{epoch}"
     assert dict(_point(by_name[mm.MODELS_METRIC_NAME]).attributes) == {"source": "api"}
     assert by_name[mm.MODELS_METRIC_NAME].unit == "{model}"

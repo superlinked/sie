@@ -94,7 +94,6 @@ impl WorkerState {
         self.healthy() && self.ready_gpu_slots > 0 && !self.saturated
     }
 
-    #[allow(dead_code)]
     pub fn memory_utilization(&self) -> f64 {
         if self.memory_total_bytes <= 0 {
             return 0.0;
@@ -153,17 +152,6 @@ pub struct ModelInfo {
     pub worker_count: i32,
     pub gpu_types: Vec<String>,
     pub total_queue_depth: i32,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MachineProfile {
-    pub name: String,
-    pub gpu_type: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub machine_type: String,
-    #[serde(default)]
-    pub spot: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -86,8 +86,9 @@ config:
   # -- Pod annotations
   podAnnotations: {}
 
-  # -- Optional pod-level security context. Set fsGroup when a CSI-backed
-  # configStore volume needs to be writable by the non-root sie-config user.
+  # -- Optional pod-level security context. With configStore.enabled the chart
+  # adds fsGroup 1000, the group of the sie-config image, so the pod can write
+  # to a new volume. An fsGroup set here wins; null leaves it unset.
   podSecurityContext: {}
 
   # -- Node selector
@@ -226,7 +227,7 @@ gateway:
   #     = 10 + 120 + 5 = 135s with the defaults below
   #
   # The trailing 5s is the gateway's own post-serve `drain_pending(5s)`
-  # (packages/sie_gateway/src/main.rs) and is not chart-configurable.
+  # (packages/sie_gateway/src/run.rs) and is not chart-configurable.
   drain:
     # -- Seconds the pod stays up, still serving, after it goes Terminating
     # and before its container is signalled. Endpoint removal is eventually
@@ -321,16 +322,16 @@ gateway:
   tolerations: []
 
   # -- Affinity rules. Empty keeps the chart default: a PREFERRED pod
-  # anti-affinity on `kubernetes.io/hostname` that spreads gateway replicas
-  # across nodes, mirroring the worker StatefulSet. Preferred rather than
-  # required so a single-node dev cluster still schedules every replica.
+  # anti-affinity that spreads gateway replicas across nodes
+  # (`kubernetes.io/hostname`) and, with less weight, across zones
+  # (`topology.kubernetes.io/zone`). Preferred rather than required so a
+  # single-node dev cluster still schedules every replica.
   # Setting this replaces the default outright (no merge).
   #
-  # `topologySpreadConstraints` are deliberately not rendered: nothing in this
-  # chart declares a zone topology (no zone nodeSelectors, no zone-aware
-  # storage), the worker tier already establishes host-level anti-affinity as
-  # the chart's spreading idiom, and a DoNotSchedule constraint would leave
-  # replicas Pending on the single- and two-node clusters the chart supports.
+  # `topologySpreadConstraints` are deliberately not rendered: the worker tier
+  # already establishes anti-affinity as the chart's spreading idiom, and a
+  # DoNotSchedule constraint would leave replicas Pending on the single- and
+  # two-node clusters the chart supports.
   affinity: {}
 
   # -- Gateway auth (static token). The gateway does not receive the sie-config
@@ -342,8 +343,9 @@ gateway:
     mode: none
     # -- Secret with comma-separated tokens. When set, it is used unchanged and
     # no Secret is generated. Worker sidecars receive it as SIE_GATEWAY_API_KEY
-    # and present its first token to the gateway. It must not name the Secret
-    # and key of a checked credential, such as the Hugging Face
+    # and present its first token to the gateway, unless
+    # workers.common.workerSidecar.gatewayToken names their own. It must not name
+    # the Secret and key of a checked credential, such as the Hugging Face
     # token, a NATS password, the gateway admin token, either sie-config token,
     # an image pull secret, an oauth2-proxy secret, the Better Stack token, the
     # bundled same-namespace dependency keys listed in README "Gateway token",
@@ -437,6 +439,10 @@ gateway:
     # Example:
     #   - key: default.yaml
     #     file: default.yaml
+    #   - key: adapter_surfaces.json
+    #     file: adapter_surfaces.json
+    # adapter_surfaces.json is optional: without it the gateway uses the
+    # adapter surfaces manifest compiled into it.
     # -- Model configs to mount (key: ConfigMap key, mounted as models/<key>.yaml)
     models: []
     # Example:
@@ -540,6 +546,8 @@ workers:
           l4: "89"
           l4-spot: "89"
           nvidia-l4: "89"
+          # L40S is also compute capability 8.9, so it runs the sm89 image.
+          l40s: "89"
         pullPolicy: IfNotPresent
       resources:
         requests:
@@ -570,6 +578,8 @@ workers:
     bundlePlatforms:
       # SGLang cu130 (Gemma 4 plus newer Qwen profiles) ships only as a CUDA 13 image.
       sglang-cu130: cuda13
+      # Temporary SGLang Qwen4 engine pin; ships only as a CUDA 13 image.
+      sglang-qwen4: cuda13
       # TensorRT-LLM direct-HF encoder-decoder workers ship only as CUDA 13 images.
       tensorrt-llm: cuda13
 
@@ -643,6 +653,9 @@ workers:
     # shared across replicas because upstream JIT writers are not safe under
     # concurrent cross-process mutation. A bundle-level
     # `kernelCache.enabled` overrides this common default.
+    # The in-process Qwen3.5 label-token adapter uses the same claim. Without
+    # one it keeps its Triton kernels and tuning results on the pod's model
+    # volume, where they survive a container restart but not a pod replacement.
     kernelCache:
       enabled: false
       # -- Requested storage for each retained per-replica compiler cache.
@@ -799,6 +812,15 @@ workers:
       probePort: 9095
       # -- Log level for the worker-sidecar (maps to RUST_LOG).
       logLevel: info
+      # -- Gateway token the sidecars present (SIE_GATEWAY_API_KEY), from an
+      # existing Secret. While existingSecretName is empty, the sidecars receive
+      # the gateway's whole client token Secret key (gateway.auth). Set
+      # both fields or neither. The key must hold one token that the gateway's
+      # client tokens also list; the chart cannot check that at render time. See
+      # README "Gateway token".
+      gatewayToken:
+        existingSecretName: ""
+        secretKey: ""
       # -- Optional startup seed for the bounded telemetry model catalog.
       # Trusted, successfully applied live config/full exports become
       # authoritative; model IDs outside the active catalog report as "other".
@@ -893,7 +915,7 @@ workers:
         # -- Hard cap on items per batch. This gives the scheduler
         # headroom for short arrival bursts without unbounded
         # tail-batch growth.
-        maxBatchRequests: 12
+        maxBatchRequests: 32
         # -- Flush the first item after an idle gap immediately.
         # Default true preserves low-load p50. Disable selectively
         # for passthrough GPU runtimes when multi-worker fanout
@@ -1151,6 +1173,15 @@ workers:
   #     extraEnv:      list. Extra env vars on the ``worker`` container.
   #                    Rendered after workers.common.extraEnv so a
   #                    bundle-level entry wins on duplicate names.
+  #     workerSidecar: Optional `{batcher: {coalesceMs, maxBatchRequests,
+  #                    idleBypassEnabled}}`. Each key set here replaces the
+  #                    same key of workers.common.workerSidecar.batcher on
+  #                    this lane's sidecars only. The item cap counts items,
+  #                    not tokens: a lane of very short text items can raise
+  #                    maxBatchRequests without raising it on every lane.
+  #                    coalesceMs must be a non-negative number (0 turns the
+  #                    gather off); maxBatchRequests must be a whole number
+  #                    of at least 1.
   #     maxReplicas:   KEDA upper bound.
   #     minReplicas:   baseline replicas (0 = scale-to-zero).
   #     envelope:      Optional `{floorMin, floorMax}`, the warm-floor range
@@ -1688,7 +1719,10 @@ hooks:
 # Create via Helm instead of kubectl for fully declarative deploys.
 # Pass token at install time: --set hfToken.create=true --set hfToken.value=<token>
 hfToken:
-  # -- Create an hf-token Secret in the release namespace
+  # -- Create the Secret hf-token (key: token) in the namespace of the workers.
+  # Set workers.common.hfCache.tokenSecret=hf-token to give it to the workers. No
+  # gateway, sie-config, worker or upstream token setting may name this Secret
+  # key.
   create: false
   # -- Token value (passed via --set, never baked into values files)
   value: ""
@@ -2423,6 +2457,13 @@ loki:
     replicas: 0
   backend:
     replicas: 0
+  # -- Memcached for chunks and query results. The subchart enables both by default
+  # and requests 9.6 GiB and 1.2 GiB of memory for them; the single binary serves
+  # this chart's log volume without them.
+  chunksCache:
+    enabled: false
+  resultsCache:
+    enabled: false
   test:
     enabled: false
   gateway:
@@ -2552,7 +2593,8 @@ mcpEdge:
   oauthEnabled: true
   # SIE_BASE_URL override; empty => the in-cluster gateway Service.
   clusterBaseUrl: ""
-  # Optional cluster API key (SIE_API_KEY) from an existing Secret.
+  # Optional cluster API key (SIE_API_KEY) from an existing Secret. The key must
+  # hold one token.
   clusterApiKey:
     existingSecretName: ""
     secretKey: api-key

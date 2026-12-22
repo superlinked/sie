@@ -1,0 +1,16 @@
+[project]
+name = "superlinked-sie-order-intake-example"
+version = "0.1.0"
+description = "Turn chat orders (voice notes, photos of handwritten lists, multilingual texts) into catalog order lines with SIE"
+requires-python = ">=3.12,<3.13"
+dependencies = ["numpy>=2,<3", "pillow>=12.2.0", "sie-sdk==0.12.0"]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["ruff==0.14.14"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

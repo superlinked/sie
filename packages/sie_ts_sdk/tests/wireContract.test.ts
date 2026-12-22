@@ -33,12 +33,13 @@ function jsonResponse(body: unknown): Response {
   });
 }
 
-/** The six top-level keys the client camelCases; everything else passes through. */
+/** The seven top-level keys the client camelCases; everything else passes through. */
 const WIRE_TO_CLIENT_KEY: Record<string, string> = {
   max_sequence_length: "maxSequenceLength",
   context_length: "contextLength",
   max_output_tokens: "maxOutputTokens",
   last_error: "lastError",
+  alias_loras: "aliasLoras",
   pending_generation: "pendingGeneration",
   release_date: "releaseDate",
 };
@@ -84,6 +85,7 @@ const FULL_WIRE_ENTRY = {
   pending_generation: { total: 0, groups: [] },
   routing: { policy: "remote_only", upstream_kind: "sie" },
   aliases: ["sparse-embeddings-best"],
+  alias_loras: { "sparse-embeddings-best": "support" },
   // OpenAI retrieve-model compat keys, merged in by the detail endpoint.
   id: "BAAI/bge-m3",
   object: "model",
@@ -142,6 +144,7 @@ describe("getModel wire mapping", () => {
     expect(model.loaded).toBe(true);
     expect(model.state).toBe("loaded");
     expect(model.aliases).toEqual(FULL_WIRE_ENTRY.aliases);
+    expect(model.aliasLoras).toEqual(FULL_WIRE_ENTRY.alias_loras);
     expect(model.routing).toEqual(FULL_WIRE_ENTRY.routing);
     expect(model.lastError).toBeNull();
     expect(model.inputs).toEqual(FULL_WIRE_ENTRY.inputs);

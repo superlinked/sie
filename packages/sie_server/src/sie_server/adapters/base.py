@@ -300,9 +300,10 @@ class ModelAdapter(ABC):
         with batched results suitable for postprocessing. All embedding adapters
         must implement this method.
 
-        For LoRA support: The worker calls set_active_lora() before encode() to
-        switch the active LoRA adapter. Adapters that support LoRA should read
-        the active LoRA from their internal state (set by set_active_lora).
+        For LoRA support: an adapter whose LoRA selection is adapter-global
+        (``max_loras_per_batch()`` is ``None``) reads the LoRA the worker set
+        with set_active_lora() before encode(). One that selects per request
+        reads ``options["lora"]``.
 
         Args:
             items: List of items to encode.
@@ -546,11 +547,49 @@ class ModelAdapter(ABC):
         pass at a time on the inference thread. An adapter whose inference runs
         in an out-of-process engine with its own continuous batching (SGLang)
         can return more, so a batch that waits on its longest sequence does not
-        hold back every request queued behind it. The worker only honours
-        values above 1 for adapters without LoRA support, because LoRA
-        selection is adapter-global state.
+        hold back every request queued behind it. The worker honours values
+        above 1 only when no LoRA selection is adapter-global state: for an
+        adapter without LoRA support, or one that selects LoRA per request
+        (see :meth:`max_loras_per_batch`).
         """
         return 1
+
+    def extract_items_share_batches(self) -> bool:
+        """Return whether extract items may share a batch while several batches are in flight.
+
+        With :meth:`max_concurrent_dispatch` above 1 the worker and the sidecar send each
+        extract item in a batch of its own, because a shared batch answers only when its
+        slowest item does. An adapter whose batch is one engine call that answers every item
+        together, such as short rows of one forward each, can return True: queued items then
+        share a batch, which saves a call per item without making any wait for a longer one.
+        """
+        return False
+
+    def extract_groups_share_one_call(self) -> bool:
+        """Return whether one extract batch's configurations, LoRAs included, may be handed over together.
+
+        An adapter that returns True implements ``prime_extract_groups`` so that it
+        answers every configuration of a batch in one engine call, whatever LoRA each
+        selects, and keeps each answer for the call with that configuration's own
+        ``items``. The queue path then keeps a mixed-LoRA batch whole instead of
+        running one batch per LoRA, and the worker primes at any dispatch width.
+        """
+        return False
+
+    def max_loras_per_batch(self) -> int | None:
+        """Return how many distinct LoRA selections one batch may carry, or ``None``.
+
+        ``None``, the default, means LoRA selection is adapter-global state
+        (in-process PEFT): the worker calls :meth:`set_active_lora` before
+        each batch, and every batch carries one LoRA. An integer means the
+        adapter selects the LoRA per request (an out-of-process engine such as
+        SGLang, which takes the adapter with each call): each call reads its
+        LoRA from ``options["lora"]``, :meth:`set_active_lora` only checks that
+        a LoRA can be selected, and batches may mix LoRAs, up to this many
+        distinct ones with the base model counting as one, as the engine's own
+        per-batch limit counts them.
+        """
+        return None
 
     # -------------------------------------------------------------------------
     # LoRA Support (optional - adapters opt-in by overriding these methods)
@@ -660,7 +699,9 @@ class ModelAdapter(ABC):
         Called before each batch to switch to the appropriate LoRA adapter.
 
         For PEFT adapters: Calls peft_model.set_adapter(lora_name).
-        For SGLang adapters: No-op (LoRA is selected per-request via model name).
+        For adapters that select LoRA per request (``max_loras_per_batch()``
+        is not ``None``, such as SGLang): keeps no state and raises when the
+        LoRA cannot be selected now; each call reads its own LoRA.
 
         Args:
             lora_name: LoRA adapter name, or None for base model.

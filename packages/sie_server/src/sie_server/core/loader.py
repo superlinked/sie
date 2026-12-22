@@ -648,7 +648,14 @@ def load_adapter(
     if "lora_revisions" in constructor_parameters:
         adapter_kwargs["lora_revisions"] = config.lora_revisions()
     if "max_loaded_loras" in constructor_parameters and max_loras_per_model is not None:
-        adapter_kwargs["max_loaded_loras"] = max_loras_per_model
+        declared = adapter_kwargs.get("max_loaded_loras")
+        if type(declared) is int and declared > max_loras_per_model:
+            raise ValueError(
+                f"Model '{config.sie_id}' declares max_loaded_loras {declared}, but this server keeps at most "
+                f"{max_loras_per_model} adapters per model. Raise SIE_MAX_LORAS_PER_MODEL or lower max_loaded_loras"
+            )
+        if declared is None:
+            adapter_kwargs["max_loaded_loras"] = max_loras_per_model
     for keyword, dim in (
         ("sparse_dim", config.dims.get("sparse")),
         ("multivector_dim", config.dims.get("multivector")),

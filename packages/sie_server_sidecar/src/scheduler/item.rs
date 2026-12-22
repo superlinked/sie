@@ -60,7 +60,7 @@ use crate::ipc_types::{
 };
 use crate::work_types::WorkItem;
 
-use super::batch_former::HasCost;
+use super::batch_former::{HasCost, LoraSelection};
 use super::engine::{LoraKey, Op};
 
 /// Sum of per-inner-sequence token counts on a [`PreparedTokens`]
@@ -257,6 +257,14 @@ impl HasCost for SchedulerItem {
         }
     }
 
+    fn lora_selection(&self) -> LoraSelection<'_> {
+        match self {
+            Self::Encode(e) => lora_selection_from_options(e.options.as_ref()),
+            Self::Extract(x) => lora_selection_from_options(x.options.as_ref()),
+            Self::Score { .. } => LoraSelection::default(),
+        }
+    }
+
     fn request_key(&self) -> Option<&str> {
         let request_id = match self {
             Self::Encode(e) => e.request_id.as_str(),
@@ -376,6 +384,29 @@ impl std::fmt::Debug for SchedulerMeta {
             .field("submitted_at", &self.submitted_at)
             .field("worker_child_index", &self.worker_child_index)
             .finish_non_exhaustive()
+    }
+}
+
+/// The request option fields that select a LoRA, as the backend reads them:
+/// `lora_adapter` is canonical, `lora` and `lora_id` are older spellings,
+/// and the backend refuses a request whose fields disagree.
+const LORA_SELECTION_FIELDS: [&str; 3] = ["lora_adapter", "lora", "lora_id"];
+
+/// The [`LoraSelection`] an item's options make: the profile they name
+/// (`"default"` and absent alike) and the first LoRA selection field present.
+fn lora_selection_from_options(options: Option<&serde_json::Value>) -> LoraSelection<'_> {
+    let Some(options) = options.and_then(serde_json::Value::as_object) else {
+        return LoraSelection::default();
+    };
+    LoraSelection {
+        profile: options
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .filter(|profile| !profile.is_empty() && *profile != "default"),
+        lora: LORA_SELECTION_FIELDS
+            .iter()
+            .find_map(|field| options.get(*field))
+            .map(serde_json::Value::as_str),
     }
 }
 
@@ -824,6 +855,41 @@ mod tests {
     }
 
     // ---- LoraKey from options ----
+
+    #[test]
+    fn lora_selection_reads_the_profile_and_the_first_selection_field() {
+        let selection = |options: serde_json::Value| {
+            let mut item = encode_item(0, None);
+            item.options = Some(options);
+            let item = SchedulerItem::Encode(item);
+            let selection = item.lora_selection();
+            (
+                selection.profile.map(str::to_owned),
+                selection.lora.map(|lora| lora.map(str::to_owned)),
+            )
+        };
+        assert_eq!(selection(serde_json::json!({})), (None, None));
+        assert_eq!(
+            selection(serde_json::json!({"profile": "default", "lora": "a"})),
+            (None, Some(Some("a".into())))
+        );
+        assert_eq!(
+            selection(serde_json::json!({"lora_adapter": "a", "lora": "a"})),
+            (None, Some(Some("a".into())))
+        );
+        assert_eq!(
+            selection(serde_json::json!({"profile": "tuned", "lora": null})),
+            (Some("tuned".into()), Some(None))
+        );
+        assert_eq!(
+            selection(serde_json::json!({"profile": "tuned"})),
+            (Some("tuned".into()), None)
+        );
+        assert_eq!(
+            SchedulerItem::Encode(encode_item(0, None)).lora_selection(),
+            LoraSelection::default()
+        );
+    }
 
     #[test]
     fn lora_from_options_none_is_base() {

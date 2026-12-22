@@ -70,6 +70,37 @@ describe("SIEClient.chatCompletions", () => {
     });
   });
 
+  it("keeps the reasoning token count in usage", async () => {
+    const completion: ChatCompletion = {
+      ...SAMPLE_COMPLETION,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "" },
+          finish_reason: "length",
+          logprobs: null,
+        },
+      ],
+      usage: {
+        prompt_tokens: 9,
+        completion_tokens: 40,
+        total_tokens: 49,
+        completion_tokens_details: { reasoning_tokens: 40 },
+      },
+    };
+    mockFetch.mockResolvedValueOnce(jsonResponse(completion));
+
+    const client = new SIEClient("http://localhost:8080");
+    const result = await client.chatCompletions({
+      model: "Qwen/Qwen3-4B-Instruct-2507",
+      messages: [{ role: "user", content: "Hi" }],
+      max_completion_tokens: 40,
+    });
+
+    expect(result.usage.completion_tokens_details).toEqual({ reasoning_tokens: 40 });
+    expect(result.usage.completion_tokens).toBe(40);
+  });
+
   it("POSTs JSON to /v1/chat/completions with stream:false in the body", async () => {
     mockFetch.mockResolvedValueOnce(jsonResponse(SAMPLE_COMPLETION));
 

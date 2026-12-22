@@ -19,7 +19,7 @@ from sie_server.core.prepared import TextPreparedItem, make_text_item
 from sie_server.core.worker import ModelWorker, WorkerConfig
 from sie_server.core.worker import model_worker as model_worker_module
 from sie_server.core.worker.model_worker import PreformedExtractRequest, PreformedScoreRequest
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 
 class RecordingAdapter:
@@ -247,6 +247,58 @@ async def test_preformed_submit_does_not_batch_across_calls(
 
 
 @pytest.mark.asyncio
+async def test_preformed_batch_is_grouped_before_the_adapter_lock(
+    prepared_item: TextPreparedItem,
+) -> None:
+    # #1136: while batch A is inside its forward (holding the adapter
+    # lock), batch B's grouping must already have happened — only its
+    # dispatch waits for the lock. Before the fix, B grouped only after
+    # A released the lock, serialising grouping behind the forward.
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    class BlockingAdapter(RecordingAdapter):
+        def encode(self, items, *args, **kwargs):  # type: ignore[override]
+            order.append(f"encode_start_{len(items)}")
+            entered.set()
+            release.wait(timeout=10)
+            order.append(f"encode_end_{len(items)}")
+            return super().encode(items, *args, **kwargs)
+
+    worker = ModelWorker(BlockingAdapter(), WorkerConfig())
+    grouped_sizes: list[int] = []
+    original_group = worker._group_by_inference_config
+
+    def recording_group(batch):  # type: ignore[no-untyped-def]
+        grouped_sizes.append(batch.size)
+        return original_group(batch)
+
+    worker._group_by_inference_config = recording_group  # ty: ignore[method-assign]
+    await worker.start()
+    try:
+        first = asyncio.create_task(worker.submit_preformed([prepared_item], [Item(text="a")], ["dense"]))
+        assert await asyncio.to_thread(entered.wait, 10)
+
+        second = asyncio.create_task(worker.submit_preformed([make_text_item([6, 7], 0)], [Item(text="b")], ["dense"]))
+        await asyncio.sleep(0.3)
+
+        assert grouped_sizes == [1, 1]
+        assert order == ["encode_start_1"]
+
+        release.set()
+        first_future = await first
+        second_future = await second
+        assert first_future.result().output.batch_size == 1
+        assert second_future.result().output.batch_size == 1
+    finally:
+        release.set()
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_preformed_submit_serializes_lora_switch(
     adapter: RecordingAdapter, prepared_item: TextPreparedItem
 ) -> None:
@@ -292,5 +344,24 @@ async def test_normal_submit_still_uses_python_batcher(
 
         assert worker._process_task is not None
         assert adapter.encode_calls == [(2, None)]
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submit", ["submit", "submit_preformed"])
+async def test_a_lora_is_refused_by_an_adapter_without_lora_support(
+    adapter: RecordingAdapter, prepared_item: TextPreparedItem, submit: str
+) -> None:
+    adapter.supports_lora = lambda: False  # ty: ignore[unresolved-attribute]
+    worker = ModelWorker(adapter, WorkerConfig())  # ty: ignore[invalid-argument-type]
+    await worker.start()
+    try:
+        items = [Item(text="hello")]
+        with pytest.raises(InvalidInputError, match="does not support LoRA"):
+            await getattr(worker, submit)([prepared_item], items, ["dense"], options={"lora": "v8"})
+        assert adapter.encode_calls == []
+        await (await getattr(worker, submit)([prepared_item], items, ["dense"], options={"lora": None}))
+        assert adapter.encode_calls == [(1, None)]
     finally:
         await worker.stop()

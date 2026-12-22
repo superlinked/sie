@@ -19,7 +19,10 @@ use super::stream::{stream_body, Frame, FrameParser, StreamMachine};
 use crate::handlers::proxy::{
     chat_completions_dispatch_inputs, compat_request_body_limit, responses_dispatch_inputs,
 };
-use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE};
+use crate::handlers::test_support::{
+    add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
+    TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
+};
 
 const CODER_MODEL: &str = "\
 sie_id: acme/coder
@@ -713,6 +716,40 @@ fn tool_call_deltas_the_translation_cannot_place_fail_the_response() {
 }
 
 #[test]
+fn a_streamed_chat_error_fails_the_response_with_its_codes() {
+    // The chat error chunks the chat stream sends for a worker refusal: an
+    // input over the context window, an output over the cap, and a code the
+    // compatible route keeps (no `sie_code`).
+    let cases = [
+        (
+            json!({"message": "prompt too long", "type": "invalid_request_error", "param": null, "code": "context_length_exceeded", "sie_code": "context_exceeded"}),
+            json!({"code": "context_length_exceeded", "message": "prompt too long", "sie_code": "context_exceeded"}),
+        ),
+        (
+            json!({"message": "max_new_tokens (9) exceeds model cap (8)", "type": "invalid_request_error", "param": "max_tokens", "code": "invalid_request", "sie_code": "context_exceeded"}),
+            json!({"code": "invalid_request", "message": "max_new_tokens (9) exceeds model cap (8)", "sie_code": "context_exceeded"}),
+        ),
+        (
+            json!({"message": "busy", "type": "server_error", "param": null, "code": "RESOURCE_EXHAUSTED"}),
+            json!({"code": "RESOURCE_EXHAUSTED", "message": "busy"}),
+        ),
+    ];
+    for (error, expected) in cases {
+        let mut machine = StreamMachine::new(plain_shell());
+        let mut events = machine.start();
+        let chunk = json!({
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}],
+            "error": error,
+        });
+        events.extend(machine.on_data(&chunk.to_string()));
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal.name, "response.failed", "{expected}");
+        assert_eq!(terminal.data["response"]["error"], expected);
+    }
+}
+
+#[test]
 fn a_closed_call_delta_without_arguments_is_ignored() {
     let events = run_steps(&[
         Step::ToolStart(0, "f"),
@@ -1169,4 +1206,33 @@ async fn unreadable_bodies_are_refused_in_the_openai_envelope() {
         assert_eq!(answer["error"]["code"], "invalid_request");
     }
     assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
+fn short_response() -> Request {
+    responses_request(json!({"model": "acme/chat", "input": "hi", "max_output_tokens": 16}))
+}
+
+#[tokio::test]
+async fn the_inner_request_carries_only_allowlisted_headers() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let mut request = short_response();
+    add_reentry_headers(request.headers_mut());
+    let (response, inner) =
+        with_inner_requests(proxy_responses(State(Arc::clone(&gateway.state)), request)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_inner_request_headers(&inner);
+}
+
+#[tokio::test]
+async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+    let mut gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.install_policy(Arc::new(CallerOnly));
+    let hidden = proxy_responses(State(Arc::clone(&gateway.state)), short_response()).await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(gateway.dispatcher.dispatched().is_empty());
+    let mut request = short_response();
+    request.extensions_mut().insert(Caller);
+    let response = proxy_responses(State(Arc::clone(&gateway.state)), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
 }

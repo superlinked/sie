@@ -3,4 +3,5 @@ opencv-python
 pillow
 deskew
 rapidfuzz
-sie-sdk==0.1.9
+sie-sdk==0.11.4
+python-dotenv

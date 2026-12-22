@@ -32,7 +32,7 @@ import re
 from collections.abc import Callable, Hashable, Iterator
 from typing import Any
 
-import orjson
+import meteorjson
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import UndefinedTypeCheck
 
@@ -533,8 +533,8 @@ def _check_schema_cache_collisions(tags: list[dict[str, Any]]) -> None:
     first_with_key: dict[bytes, dict[str, Any]] = {}
     for schema in _json_schema_contents(tags):
         for subschema in iter_subschemas(schema):
-            cache_key = orjson.dumps(
-                _without_keys(subschema, _XGRAMMAR_CACHE_SKIPPED_KEYS), option=orjson.OPT_SORT_KEYS
+            cache_key = meteorjson.dumps(
+                _without_keys(subschema, _XGRAMMAR_CACHE_SKIPPED_KEYS), option=meteorjson.OPT_SORT_KEYS
             )
             first = first_with_key.setdefault(cache_key, subschema)
             if first is not subschema and _schema_meaning(first) != _schema_meaning(subschema):
@@ -548,7 +548,9 @@ def _check_schema_cache_collisions(tags: list[dict[str, Any]]) -> None:
 
 def _schema_meaning(schema: dict[str, Any]) -> bytes:
     """``schema`` without annotation keywords, property names kept."""
-    return orjson.dumps(without_schema_keywords(schema, _XGRAMMAR_CACHE_SKIPPED_KEYS), option=orjson.OPT_SORT_KEYS)
+    return meteorjson.dumps(
+        without_schema_keywords(schema, _XGRAMMAR_CACHE_SKIPPED_KEYS), option=meteorjson.OPT_SORT_KEYS
+    )
 
 
 def _json_schema_contents(value: Any) -> Iterator[dict[str, Any]]:
@@ -586,7 +588,7 @@ def _hermes_json_tool_tag(function: dict[str, Any], *, strict: bool, path: str) 
     The call is ``<tool_call>``, a newline, ``{"name": "NAME", "arguments": ARGS}``,
     a newline, and ``</tool_call>``.
     """
-    begin = _HERMES_CALL_START + orjson.dumps(function["name"]).decode() + ', "arguments": '
+    begin = _HERMES_CALL_START + meteorjson.dumps(function["name"]).decode() + ', "arguments": '
     if strict:
         schema = _function_parameters(function, path)
         _check_constrainable(schema, path)

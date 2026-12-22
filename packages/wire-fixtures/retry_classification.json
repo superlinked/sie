@@ -1,5 +1,5 @@
 {
-  "description": "How the SDKs classify one non-2xx response to a buffered call. Each case is served verbatim, followed by a success; 'retry' means the SDK sends the request again and returns that success, 'terminal' means it raises after one request. 'idempotent' covers encode, score and extract; 'generation' covers buffered generate, chat completions and responses. Decisions assume the default wait_for_capacity=true.",
+  "description": "How the SDKs classify one non-2xx response to a buffered call. Each case is served verbatim, followed by a success; 'retry' means the SDK sends the request again and returns that success, 'terminal' means it raises after one request. 'idempotent' covers encode, score and extract; 'generation' covers buffered generate, chat completions and responses. 'submit' covers the job and batch submits, which start new work and so retry only a refusal sent before the request is accepted. Decisions assume the default wait_for_capacity=true.",
   "responses": [
     {
       "name": "provisioning",
@@ -7,7 +7,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"detail": {"code": "PROVISIONING", "message": "Provisioning capacity"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "model_loading",
@@ -15,7 +16,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"detail": {"code": "MODEL_LOADING", "message": "Model is loading"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "resource_exhausted",
@@ -23,7 +25,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"detail": {"code": "RESOURCE_EXHAUSTED", "message": "Out of memory"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "queue_full",
@@ -31,7 +34,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"detail": {"code": "QUEUE_FULL", "message": "Queue is full"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "queue_full_without_retry_after",
@@ -39,7 +43,8 @@
       "headers": {},
       "body": {"detail": {"code": "QUEUE_FULL", "message": "Queue is full"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "billing_capacity_unavailable",
@@ -47,7 +52,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"error": {"code": "BILLING_CAPACITY_UNAVAILABLE", "message": "Capacity unavailable"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "queue_unavailable_backpressure",
@@ -55,7 +61,8 @@
       "headers": {"Retry-After": "5"},
       "body": {"detail": {"code": "QUEUE_UNAVAILABLE", "message": "Queue publish failed: backpressure"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "retry"
     },
     {
       "name": "queue_unavailable_backpressure_http_date",
@@ -63,7 +70,8 @@
       "headers": {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
       "body": {"detail": {"code": "QUEUE_UNAVAILABLE", "message": "Queue publish failed: backpressure"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "retry"
     },
     {
       "name": "queue_unavailable_header_code",
@@ -71,7 +79,8 @@
       "headers": {"Retry-After": "5", "X-SIE-Error-Code": "QUEUE_UNAVAILABLE"},
       "body": {"error": {"message": "queue unavailable", "type": "server_error", "param": null, "code": "transport_failure"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "retry"
     },
     {
       "name": "queue_unavailable_without_retry_after",
@@ -79,7 +88,8 @@
       "headers": {},
       "body": {"detail": {"code": "QUEUE_UNAVAILABLE", "message": "Queue durability confirmation failed"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "queue_unavailable_malformed_retry_after",
@@ -87,7 +97,8 @@
       "headers": {"Retry-After": "soon"},
       "body": {"detail": {"code": "QUEUE_UNAVAILABLE", "message": "Queue unavailable"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "openai_transport_failure_backpressure",
@@ -95,7 +106,8 @@
       "headers": {"Retry-After": "5"},
       "body": {"error": {"message": "Queue publish failed: backpressure", "type": "server_error", "param": null, "code": "transport_failure"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "openai_transport_failure_without_retry_after",
@@ -103,7 +115,8 @@
       "headers": {},
       "body": {"error": {"message": "Queue durability confirmation failed", "type": "server_error", "param": null, "code": "transport_failure"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "key_state_unavailable",
@@ -111,7 +124,8 @@
       "headers": {"Retry-After": "5"},
       "body": {"detail": {"code": "KEY_STATE_UNAVAILABLE", "message": "API key authorization state is temporarily unavailable"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "retry"
     },
     {
       "name": "key_state_unavailable_without_retry_after",
@@ -119,7 +133,8 @@
       "headers": {},
       "body": {"detail": {"code": "KEY_STATE_UNAVAILABLE", "message": "API key authorization state is temporarily unavailable"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "account_state_unavailable",
@@ -127,7 +142,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"error": {"code": "ACCOUNT_STATE_UNAVAILABLE", "message": "Account state unavailable"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "service_unavailable_without_code",
@@ -135,7 +151,8 @@
       "headers": {},
       "body": {"detail": "Service unavailable"},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "rate_limit",
@@ -143,7 +160,8 @@
       "headers": {"Retry-After": "1"},
       "body": {"error": {"code": "RATE_LIMIT", "message": "Rate limited"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "rate_limit_without_retry_after",
@@ -151,7 +169,17 @@
       "headers": {},
       "body": {"error": {"code": "RATE_LIMIT", "message": "Rate limited"}},
       "idempotent": "retry",
-      "generation": "retry"
+      "generation": "retry",
+      "submit": "terminal"
+    },
+    {
+      "name": "upstream_rate_cap",
+      "status": 429,
+      "headers": {"Retry-After": "3", "X-SIE-Error-Code": "RATE_LIMIT"},
+      "body": {"error": {"message": "the request rate cap for the upstream is reached, please retry", "type": "rate_limit_error", "param": null, "code": "rate_limit_exceeded", "reason": "upstream_busy"}},
+      "idempotent": "retry",
+      "generation": "retry",
+      "submit": "terminal"
     },
     {
       "name": "gateway_timeout",
@@ -159,7 +187,8 @@
       "headers": {"Retry-After": "5"},
       "body": {"detail": {"code": "GATEWAY_TIMEOUT", "message": "Timed out waiting for a worker result"}},
       "idempotent": "retry",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "model_load_failed",
@@ -167,7 +196,8 @@
       "headers": {},
       "body": {"detail": {"code": "MODEL_LOAD_FAILED", "message": "Model failed to load", "error_class": "GATED", "permanent": true, "attempts": 1}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "internal_error",
@@ -175,7 +205,8 @@
       "headers": {},
       "body": {"detail": {"code": "INTERNAL_SERVER_ERROR", "message": "Internal error"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "input_too_long",
@@ -183,7 +214,8 @@
       "headers": {},
       "body": {"detail": {"code": "INPUT_TOO_LONG", "message": "Input exceeds the model's maximum token capacity"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "insufficient_credits",
@@ -191,7 +223,8 @@
       "headers": {},
       "body": {"error": {"code": "INSUFFICIENT_CREDITS", "message": "Insufficient credits"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     },
     {
       "name": "account_suspended",
@@ -199,7 +232,8 @@
       "headers": {},
       "body": {"error": {"code": "ACCOUNT_SUSPENDED", "message": "Account suspended"}},
       "idempotent": "terminal",
-      "generation": "terminal"
+      "generation": "terminal",
+      "submit": "terminal"
     }
   ],
   "retry_after": [

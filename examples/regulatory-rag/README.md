@@ -1,11 +1,10 @@
 # Private fine-tuned compliance RAG
 
 The "advanced hosting" example. Shows how to run a real production
-RAG stack on SIE with **two things you won't find in a stock
-sie-server**: a domain-adapted LoRA encoder and a custom cross-encoder
-adapter that does reranking *and* token-level context pruning in one
-forward pass. Everything needed to host the advanced stuff lives in
-[`server-plugin/`](./server-plugin) as a thin Docker-baked extension.
+RAG stack on SIE with a domain-adapted LoRA encoder and a custom
+cross-encoder adapter that does reranking *and* token-level context
+pruning in one forward pass. Both ship in the stock `sie-server`
+image, so the example runs against an unmodified server.
 
 ## The pipeline
 
@@ -43,28 +42,24 @@ Two model additions drive the pipeline:
 | **score** | Cross-encoder reranking of retrieved candidates |
 | **extract** | Token-level pruning + sentence-level highlight spans |
 | **profiles** | `us-regulatory` profile activates LoRA weights at request time |
-| **custom adapter** | `StablebridgePrunerAdapter` extends `sie_server.adapters.ModelAdapter` to add pruning under the `extract` primitive |
+| **custom adapter** | [`StablebridgePrunerAdapter`](../../packages/sie_server/src/sie_server/adapters/stablebridge_pruner/__init__.py) extends `sie_server.adapters.base.ModelAdapter` to add pruning under the `extract` primitive |
 | **cost-based batching** | SIE batches by token count, handling variable-length regulatory docs |
 | **model sharing** | Encoder + pruner share one GPU via SIE's LRU memory management |
 
 ## Quick start
 
-### 1. Build a custom sie-server image
+### 1. Start sie-server
 
-Everything the pipeline needs on the server side is packaged in
-[`server-plugin/`](./server-plugin): the custom adapter and the model YAMLs.
+The adapter and both model configs ship in the default `sie-server`
+image, so no custom build is needed:
 
 ```bash
-# From this directory
-docker build -t sie-regulatory --build-arg SIE_TAG=latest-cuda12-default ./server-plugin
-docker run --gpus all -p 8080:8080 sie-regulatory
+docker run --gpus all -p 8080:8080 ghcr.io/superlinked/sie-server:latest-cuda12-default
 # CPU-only also works for the tiny sample corpus:
-# docker build -t sie-regulatory --build-arg SIE_TAG=latest-cpu-default ./server-plugin
-# docker run -p 8080:8080 sie-regulatory
+# docker run -p 8080:8080 ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
 
-See [`server-plugin/README.md`](./server-plugin/README.md) for what's
-in the image and how to extend it further.
+Weights download on the first request to each model.
 
 ### 2. Run the pipeline
 
@@ -105,17 +100,16 @@ numbers.
 regulatory-rag/
 ├── rag_pipeline.py          # 3-stage RAG pipeline (stdlib only)
 ├── sample_corpus.json       # 12 US regulatory passages
-├── README.md                # This file
-└── server-plugin/
-    ├── README.md            # What the plugin does, how to extend it
-    ├── Dockerfile           # Builds sie-server with the extensions baked in
-    ├── adapters/
-    │   └── stablebridge_pruner/
-    │       └── __init__.py  # Custom ModelAdapter, 659 lines
-    └── models/
-        ├── answerdotai__ModernBERT-base.yaml
-        └── sugiv__stablebridge-pruner-highlighter.yaml
+└── README.md                # This file
 ```
+
+The server side lives in `sie-server` itself:
+
+- [`adapters/stablebridge_pruner/__init__.py`](../../packages/sie_server/src/sie_server/adapters/stablebridge_pruner/__init__.py): the custom `ModelAdapter`
+- [`models/answerdotai__ModernBERT-base.yaml`](../../packages/sie_server/models/answerdotai__ModernBERT-base.yaml): the `us-regulatory` LoRA profile
+- [`models/sugiv__stablebridge-pruner-highlighter.yaml`](../../packages/sie_server/models/sugiv__stablebridge-pruner-highlighter.yaml): the pruner with `default` / `aggressive` / `conservative` profiles
+
+Use them as a template for your own adapter or LoRA profile.
 
 ## Architecture notes
 

@@ -149,7 +149,7 @@ class TestColFamilyTextQueriesBatchThroughWorker:
         adapter._model = object()
         adapter._processor = object()
         adapter._device = "cpu"
-        adapter._encode_text = lambda text: np.zeros((3, 4), dtype=np.float32)  # type: ignore[method-assign]
+        adapter._encode_text = lambda text, **_: (np.zeros((3, 4), dtype=np.float32), None)  # type: ignore[method-assign]
 
         calls, worker = await _run_concurrent(adapter, n_requests=6, output_types=["multivector"], is_query=True)
 
@@ -166,7 +166,7 @@ class TestColFamilyTextQueriesBatchThroughWorker:
         adapter._model = object()
         adapter._processor = object()
         adapter._device = "cpu"
-        adapter._encode_text = lambda text: np.zeros((3, 4), dtype=np.float32)  # type: ignore[method-assign]
+        adapter._encode_text = lambda text, **_: (np.zeros((3, 4), dtype=np.float32), None)  # type: ignore[method-assign]
 
         calls, worker = await _run_concurrent(adapter, n_requests=6, output_types=["multivector"], is_query=True)
 

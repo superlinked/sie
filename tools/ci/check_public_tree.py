@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Reject references that cannot be resolved from the public repository."""
+"""Reject unresolvable references, and files that tools would load by name from the repository root."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,14 @@ FORBIDDEN = (
     b"packages/" + b"sie_tools",
     b"packages/" + b"sie_cloud",
     b"tools/" + b"internal_python",
+)
+# Python, mise and npm load these by name, so a release or CI step could run them without naming them.
+AMBIENT = re.compile(
+    r"[^/]+\.(py|pyc|pyd|so|pth)"  # a module in the repository root
+    r"|(?!integrations/)[^/]+/__init__\.[^/]+"  # a package in the repository root, including tools
+    r"|\.?mise(rc)?([./-].*)?|\.config/mise.*|\.tool-versions"  # mise configuration or tasks
+    r"|\.npmrc"
+    r"|(\.github|tools/ci|tools/mise_tasks)/(.*/)?\..*"  # a hidden file next to the release code
 )
 ARCHIVE_GENERATED_DIRS = {
     ".git",
@@ -66,12 +75,23 @@ def violations(paths: list[Path]) -> list[str]:
     return findings
 
 
+def ambient_files(paths: list[Path]) -> list[str]:
+    names = [path.relative_to(REPOSITORY_ROOT).as_posix() for path in paths]
+    # A link to a directory is one tracked path, but Python imports it as a package.
+    links = [path.name for path in paths if path.parent == REPOSITORY_ROOT and path.is_symlink() and path.is_dir()]
+    return [
+        f"{name}: not allowed, because a tool would load it without being told to"
+        for name in [*(name for name in names if name != "mise.toml" and AMBIENT.fullmatch(name)), *links]
+    ]
+
+
 def main() -> int:
-    findings = violations(candidate_paths())
+    paths = candidate_paths()
+    findings = violations(paths) + ambient_files(paths)
     if findings:
         print("\n".join(findings))
         return 1
-    print("Public-tree reference check passed.")
+    print("Public-tree check passed.")
     return 0
 
 

@@ -45,6 +45,8 @@ from sie_server.ipc_types import (
 from sie_server.queue_executor import QueueExecutor
 
 MODEL = "acme/tiny-lora"
+# A missing adapter is loading until its load fails, and is then refused.
+LORA_REFUSALS = {(503, "LORA_LOADING"), (400, "INVALID_INPUT")}
 ADAPTER_SOURCE = """\
 import hashlib
 
@@ -376,7 +378,7 @@ class TestDirectEncodeRoute:
 
         assert "ships no adapter_model.safetensors" in caplog.text
 
-    def test_a_failing_declared_lora_backs_off_with_a_retryable_answer(
+    def test_a_missing_declared_lora_is_refused_without_a_fetch_inside_its_backoff(
         self, tmp_path: Path, helpers: ModuleType, serve: Any
     ) -> None:
         declared = _save_lora(helpers, tmp_path / "declared-lora")
@@ -396,13 +398,14 @@ class TestDirectEncodeRoute:
             fetches = server.fetches().count(missing)
             for _ in range(5):
                 response = _encode(server.url, "hello", {"profile": "missing"})
-                assert response.status_code == 503, response.text
-                assert _error_code(response) == "LORA_LOADING"
-                assert int(response.headers["Retry-After"]) > 1
+                assert response.status_code == 400, response.text
+                assert _error_code(response) == "INVALID_INPUT"
+                assert "Retry-After" not in response.headers
+                assert "profile 'missing' failed to load" in response.text
                 assert missing not in response.text
             assert server.fetches().count(missing) == fetches
             own = _encode(server.url, "hello", {"profile": "missing", "lora_id": missing})
-            assert own.status_code == 503, own.text
+            assert own.status_code == 400, own.text
             assert missing in own.text
 
     def test_a_caller_who_names_only_the_profile_is_not_told_its_adapter_source(
@@ -416,17 +419,16 @@ class TestDirectEncodeRoute:
             for profile in ("selects", "loads"):
                 for _ in range(3):
                     response = _encode(server.url, "hello", {"profile": profile})
-                    assert response.status_code == 503, response.text
-                    assert _error_code(response) == "LORA_LOADING"
+                    assert (response.status_code, _error_code(response)) in LORA_REFUSALS, response.text
                     assert str(tmp_path) not in response.text
             deadline = time.monotonic() + 30
             while True:
                 response = httpx.post(
                     f"{server.url}/v1/embeddings", json={"model": f"{MODEL}:loads", "input": "hello"}, timeout=10
                 )
-                assert response.status_code == 503, response.text
+                assert response.status_code in {400, 503}, response.text
                 assert str(tmp_path) not in response.text
-                if "LORA_LOADING" in response.text:
+                if "LORA_LOADING" in response.text or "failed to load" in response.text:
                     break
                 assert time.monotonic() < deadline, response.text
                 time.sleep(0.05)
@@ -586,7 +588,7 @@ class TestQueuedAndSidecarPaths:
             )
             (item,) = outcome.outcomes
             assert item.disposition == "publish_error_and_ack", options
-            assert item.error_code == "INVALID_INPUT", (options, item.error)
+            assert item.error_code == "invalid_request", (options, item.error)
         assert set(executor._registry._loaded[MODEL].loras) == {banking, legal}
 
     async def test_a_caller_who_names_only_the_profile_is_not_told_its_adapter_source(
@@ -645,7 +647,7 @@ class TestQueuedAndSidecarPaths:
 
         for outcome in (*queued.outcomes, *extracted.outcomes, *sidecar.outcomes):
             assert outcome.disposition == "publish_error_and_ack"
-            assert outcome.error_code == "INVALID_INPUT", outcome.error
+            assert outcome.error_code == "invalid_request", outcome.error
             assert outcome.error is not None
             assert "private-lora" not in outcome.error
 

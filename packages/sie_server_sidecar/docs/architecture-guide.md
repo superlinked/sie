@@ -54,7 +54,8 @@ Encode, score, and extract queue traffic follows this path:
    payload storage.
 5. The sidecar groups work by model.
 6. The sidecar calls `EnsureModelReady` over IPC.
-7. The scheduler batches compatible items by operation and LoRA key.
+7. The scheduler batches compatible items by operation and, unless the
+   backend selects LoRA per request, LoRA key.
 8. The sidecar sends scheduled batches over IPC with `RunBatch`.
 9. The backend returns per-item outcomes.
 10. The sidecar publishes a `WorkResult`, or a negotiated bounded sequence of
@@ -164,7 +165,8 @@ Work-item deadlines:
 - A `RunBatch` call waits for the longer of `SIE_IPC_REQUEST_TIMEOUT_S` and
   the time until the batch's latest deadline, at most
   `SIE_WORK_DEADLINE_MAX_BUDGET_S`, so a legitimate slow batch is not cut short
-  and retried.
+  and retried. For local ingest the deadline is when the `publish_work` call
+  itself times out.
 
 Source: [`dispatcher.rs`](../src/dispatcher.rs),
 [`publisher.rs`](../src/publisher.rs), and [`work_types.rs`](../src/work_types.rs).
@@ -201,6 +203,16 @@ subject tokens by the gateway and sidecar helpers.
 
 The sidecar creates one long-lived async-nats pull stream for pool work. A slow
 reconciler re-ensures stream and durable metadata outside the fetch loop.
+Its pull requests expire after 200 ms, and the consumer leader sends a heartbeat
+every 100 ms while it has no work. After 2 s without either, or when no leader is
+subscribed, the sidecar builds a new stream, because the requests were lost with
+the old leader. It waits 100 ms before that, doubling to 1 s.
+
+The short expiry limits how much work goes to a lost connection (see below), and
+it costs about 15 small messages per second for each pull loop. With 200 idle
+loops on 50 consumers, each of three local NATS servers used about 22% of a CPU
+core, against 2.5% with an expiry of 5 s. `SIE_NATS_PULL_EXPIRES_S` sets a longer
+one in whole seconds (1 to 29), with a heartbeat every 500 ms.
 
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it
@@ -256,6 +268,41 @@ worker's behalf past its publish permissions, the sidecar drops cancel
 signals that carry a reply subject or a `Nats-` header, and drops (ACKs) work
 that carries a `Nats-` header other than the gateway's `Nats-Msg-Id`. A
 subject transform on the pool stream still adds work without such a header.
+
+A NATS server that vanishes without closing the connection is noticed after 3 s
+(a PING every second, dropped at the third without an answer). Results and ACKs
+written in that time are lost. The sidecar therefore repeats the encode, score,
+and extract results from 4 s before the disconnect to 4 s after the reconnect.
+It does so in 8 rounds, the first at once and the last 30 s or more after the
+reconnect, because a gateway that used the same server may return later than the
+sidecar. NATS does not tell when it has: for over a minute the other servers
+still accept messages for the subscription that the lost server held. The gateway
+keeps the first result of an item and ignores copies.
+
+Many sidecars reconnect together when a NATS server restarts, so the copies are
+bounded. Otherwise they could overload a gateway's connection, and the server
+would close it. Each sidecar:
+
+- repeats only results of at most 64 KiB, and at most 4 MiB in a round, the newest
+  ones;
+- sends copies at no more than 1 MiB per second, counting each one as at least
+  1 KiB, and adds a random delay to each round;
+- stops repeating a result 45 s after it was first sent, also when the connection
+  is replaced again.
+
+Lost ACKs are not repeated. Without a confirmation that the gateway has the
+result, JetStream must still be able to redeliver the item, so it runs again
+after `ack_wait` (30 s). Not covered:
+
+- Work that the consumer leader delivered to the lost connection before the pull
+  requests expired. JetStream redelivers it after `ack_wait`.
+- Generation chunks. The gateway's architecture guide describes what a lost one
+  causes.
+- Results above these bounds. If the ACK was lost too, JetStream redelivers the
+  item. A result sent after the sidecar's reconnect to a gateway that is still
+  disconnected is lost, and its request ends in `504`. Upgrade the gateways before
+  the sidecars, because older gateways take longer to reconnect.
+- Results published while only the gateway is disconnected.
 
 On the generation path the sidecar publishes a backend `publish` event only
 when its reply subject equals the work item's `reply_subject`. The backend
@@ -564,6 +611,17 @@ request count, coalescing windows, adaptive pull timing, and model-specific
 scheduler state. Oversize items flush alone. Per-item outcomes are published
 without dropping the rest of the batch.
 
+A backend whose adapter selects LoRA per request (SGLang, which takes the
+adapter with each call) reports `max_loras_per_batch` in its
+`EnsureModelReady` descriptor. The model's encode and extract items then share
+one queue: a batch takes items for at most that many distinct LoRA selections
+(the request's profile and its `lora_adapter`/`lora`/`lora_id` option, the base
+model counting as one) and leaves the others queued, in order, for the next
+batch. Such a `RunBatch` carries an empty `lora_key`, so each item's own
+options select its adapter. Without the descriptor field, as for in-process
+adapters whose LoRA selection is adapter-global, each LoRA keeps its own queue
+and every batch carries one LoRA.
+
 Each model's scheduler sizes its cost cap from the model's own
 `max_batch_tokens`, as the Python worker does for its own batcher: the static
 cost cap starts at that budget, and the adaptive cost range runs from
@@ -618,7 +676,7 @@ already bounds each item's wait. The Python batcher applies the same rule, but
 there only the Whisper adapter flags audio as long-form, a turn is always one
 batch, and it is ordered by cost alone.
 
-The item cap (`SIE_BATCHER_MAX_BATCH_REQUESTS`, default 12) cuts a request of
+The item cap (`SIE_BATCHER_MAX_BATCH_REQUESTS`, default 32) cuts a request of
 more items than the cap into batches that run one after another.
 `SIE_BATCHER_MAX_REQUEST_ITEMS` (default 0, off) keeps a request of up to that
 many items in one batch past the item cap; the cost cap and the per-item media
@@ -626,6 +684,13 @@ caps still cut. Like the aged promotion, it applies only outside the turns of
 the long-recording lane. It is off by default because whether one large batch
 beats several smaller ones is the adapter's property: one that pads a batch to
 its longest row can be slower on the whole request.
+
+The item cap counts items, not cost. Thirty-two text items of about ten tokens
+use about 2% of the 16,384-token default cost budget, so a lane that serves very
+short items reaches the item cap long before the cost cap. In the Helm chart,
+`workers.common.workerSidecar.batcher` sets these knobs for every lane, and a
+lane's own `workerSidecar.batcher` replaces any of `coalesceMs`,
+`maxBatchRequests` and `idleBypassEnabled` for that lane's sidecars only.
 
 ### When a batch leaves
 
@@ -842,11 +907,40 @@ which cannot write configs. When the variable is set it decides, and a blank
 value sends no token. When it is unset, the sidecar falls back to
 `SIE_ADMIN_TOKEN` and logs a deprecation warning at startup.
 
-Export reconciliation skips unchanged periodic exports. Exports older than the
+An export that equals what the backend already holds is not sent again; the
+sidecar only takes over its epoch, and inference goes on. A model alias change is
+such a case. After a delta, the next export is sent in full. While a config
+apply is running, a model readiness check waits for it for up to 5 s instead of
+refusing the work, which would return only after the NAK delay. Exports older than the
 local epoch are skipped unless the reconciler is handling an epoch-rewind
 recovery. Partial or rejected replacements do not update the advertised bundle
 hash. Neither does a control-plane/backend hash mismatch; the snapshot remains
 eligible for retry rather than being recorded as reconciled.
+
+A worker container can restart while the sidecar keeps running. The new process
+has the models of its image and none of the configs delivered at run time. `Ping`
+returns `runtime_instance_id`, which is different for every worker process. When
+it changes, the sidecar sends that child the last export, the deltas applied
+after it, and the child's pinned models. It uses its own record, so this works
+while `sie-config` is unreachable and does not change the applied epoch or hash.
+Other children keep serving. The next IPC heartbeat after the new process
+answers detects it (`SIE_WORKER_PING_INTERVAL_MS`, default 2000). That can take
+longer than one interval: a round of heartbeats ends only when every child has
+answered or timed out, so a child that stalls delays the next round.
+From the first heartbeat that fails on the socket or finds a new process until
+the configs are restored, the child gets no inference or pins and does not count
+as ready. A process that no heartbeat has seen yet gets none either: before the
+first model work on a connection, the sidecar asks for the process's instance id
+on that connection and refuses the work if it is not the configured one. It asks
+with `Ping` and `identity_only`, which skips the worker's GPU check. This check
+needs a worker that reports the id. With `SIE_IPC_MUX=1` it covers only
+generation, which opens its own connection; other work stops when a heartbeat
+finds the new process, and a restart of a worker without an id can be missed. Pins that fail after a restore are sent again at the next
+heartbeat. If no other child is ready, heartbeats stop refreshing readiness; `/readyz` still returns 200 until the last successful heartbeat is
+older than its freshness window. For a worker that does not report an instance
+id, a broken IPC connection counts as a restart. If the
+restored process reports a different config hash than its predecessor, the child
+stays not ready and the sidecar logs a warning and retries at each heartbeat.
 
 Grouped encode, score, extract, and generate work carries the gateway's
 expected bundle config hash for the resolved pool and bundle. Config mutation
@@ -895,6 +989,7 @@ image.
 
 Source: [`config_subscriber.rs`](../src/config_subscriber.rs),
 [`config_reconciler.rs`](../src/config_reconciler.rs),
+[`config_restorer.rs`](../src/config_restorer.rs),
 [`dispatcher.rs`](../src/dispatcher.rs), and the gateway
 [config guide](../../sie_gateway/docs/architecture-guide.md#43-live-deltas).
 

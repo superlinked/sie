@@ -15,7 +15,10 @@
 //!
 //! * **Encode / Extract** route by `options["lora"]` → per-LoRA batcher.
 //!   `None` (or the empty-string normalisation, see [`LoraKey`]) means
-//!   the base model.
+//!   the base model. For a model whose backend selects LoRA per request
+//!   ([`Scheduler::set_lora_batch_limit`]) they all go to the base queue
+//!   instead, which mixes LoRAs up to the engine's per-batch limit
+//!   ([`BatchConfig::max_batch_loras`]).
 //! * **Score** always goes to the base batcher regardless of
 //!   `options["lora"]`. Keeping score on the base queue avoids a
 //!   head-of-line-blocking class of incidents that fired the last
@@ -39,12 +42,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, RwLock};
 
+use crate::ipc_types::AdaptiveBatchingOverrides;
 use crate::latency::LatencyTracker;
 
 use super::adaptive::AdaptiveBatchController;
@@ -215,6 +219,12 @@ pub struct Scheduler<I: HasCost, T> {
     /// Where the `SIE_ADAPTIVE_BATCH_*` overrides are read when the
     /// controller is derived from a budget, at build time and on re-base.
     env: EnvLookup,
+    /// The profile adaptive-batching overrides (#1135) currently applied to
+    /// the controller, as last reported by the backend. Re-applied after a
+    /// controller rebuild ([`Self::adopt_cost_budget`]) and compared on
+    /// adoption so steady-state groups never rebuild. A plain mutex: held
+    /// only briefly, never across an await.
+    adaptive_overrides: std::sync::Mutex<Option<AdaptiveBatchingOverrides>>,
     /// Fired on every submit, and on every batch return reported through
     /// [`Scheduler::note_return`]. [`Scheduler::consume_next`] and
     /// [`Scheduler::next_dispatch`] use this to wake without polling.
@@ -232,7 +242,22 @@ pub struct Scheduler<I: HasCost, T> {
     /// Monotonic origin shared by per-batcher FCFS head timestamps so
     /// comparisons are unaffected by wall-clock jumps.
     epoch: Instant,
+    /// Distinct LoRAs one batch may mix; `0` keeps one queue per LoRA. See
+    /// [`Self::set_lora_batch_limit`]. Mirrors `config.max_batch_loras` so
+    /// the submit path routes without the config lock.
+    lora_batch_limit: AtomicUsize,
+    /// Whether the backend batches across calls in its engine. See
+    /// [`Self::set_engine_batched`].
+    engine_batched: AtomicBool,
 }
+
+/// Longest the controller may hold a batch open for a backend whose engine
+/// batches across calls, and its floor. Such an engine already merges the
+/// calls in flight into its forwards, so a longer wait only adds latency:
+/// served label-token decisions on one RTX PRO 6000 at 600 req/s had p95
+/// 212 ms with the default 1-50 ms window and 116 ms with 0.5-2 ms.
+const ENGINE_BATCHED_MAX_WAIT_MS: f64 = 2.0;
+const ENGINE_BATCHED_MIN_WAIT_MS: f64 = 0.5;
 
 impl<I, T> Scheduler<I, T>
 where
@@ -304,10 +329,28 @@ where
         };
         *controller =
             AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
+        // The rebuild derives from budget+env only; the model's profile
+        // overrides (#1135) sit on top of both and must survive a re-base.
+        if let Some(overrides) = self
+            .adaptive_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            controller.apply_profile_overrides(&overrides);
+        }
+        let capped = self.engine_batched.load(Ordering::Acquire)
+            && self.cap_engine_batched_wait(&mut controller);
         // Batches formed before the first controller step already honour
         // the operator's `SIE_ADAPTIVE_BATCH_*_COST` range.
         let new_cfg = BatchConfig {
             max_batch_cost: controller.current_batch_cost(),
+            max_batch_loras: self.lora_batch_limit.load(Ordering::Acquire),
+            max_batch_wait_ms: if capped {
+                controller.current_wait_ms()
+            } else {
+                budget_cfg.max_batch_wait_ms
+            },
             ..budget_cfg
         };
         *self.config.write().await = new_cfg;
@@ -315,6 +358,157 @@ where
         self.cost_budget.store(max_batch_tokens, Ordering::Release);
         self.propagate_config(new_cfg).await;
         true
+    }
+
+    /// Apply (or clear) the model's profile adaptive-batching overrides
+    /// (#1135), as reported on `EnsureModelReady`.
+    ///
+    /// A no-op returning `false` when the overrides are unchanged — the
+    /// steady-state case for every group after the first. Otherwise the
+    /// incoming value is treated as a complete snapshot, not a patch:
+    /// the controller is rebuilt from the current budget+env, the new
+    /// fields are applied on top, and learned knob positions carry over
+    /// re-clamped into the resulting bounds. Fields the new profile no
+    /// longer sets therefore fall back to env/default instead of keeping
+    /// the previous profile's values — and passing `None` after overrides
+    /// were applied clears them the same way (rebuild to env/default); it
+    /// does not retain the previous profile. Either way the static caps
+    /// move to the controller's current values and live batchers are
+    /// updated. Returns whether anything changed.
+    pub async fn adopt_adaptive_overrides(
+        &self,
+        overrides: Option<AdaptiveBatchingOverrides>,
+    ) -> bool {
+        // Same lock order as `adopt_cost_budget` (controller, then config), and
+        // the controller lock is held until propagation completes, as in
+        // `record_completion`: unlocking first would let a concurrent
+        // completion commit newer caps that this adoption then overwrites
+        // on live batchers with its older snapshot.
+        let mut controller = self.controller.lock().await;
+        {
+            let stored = self
+                .adaptive_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *stored == overrides {
+                return false;
+            }
+        }
+        // Store the incoming snapshot before the engine-batched wait cap
+        // below reads it, so the cap exemption follows the incoming
+        // profile's `max_wait_ms`, not the previous profile's.
+        *self
+            .adaptive_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = overrides.clone();
+
+        let (prev_wait, prev_cost) = (
+            controller.current_wait_ms(),
+            controller.current_batch_cost(),
+        );
+        let budget_cfg = BatchConfig {
+            max_batch_cost: self.cost_budget(),
+            ..self.initial_config
+        };
+        *controller =
+            AdaptiveBatchController::from_batch_config_and_lookup(&budget_cfg, &*self.env);
+        if let Some(overrides) = &overrides {
+            controller.apply_profile_overrides(overrides);
+        }
+        controller.restore_currents(prev_wait, prev_cost);
+        if self.engine_batched.load(Ordering::Acquire) {
+            self.cap_engine_batched_wait(&mut controller);
+        }
+        let new_cfg = {
+            let mut cfg = self.config.write().await;
+            cfg.max_batch_wait_ms = controller.current_wait_ms();
+            cfg.max_batch_cost = controller.current_batch_cost();
+            *cfg
+        };
+        self.propagate_config(new_cfg).await;
+        true
+    }
+
+    /// Let one batch mix up to `limit` distinct LoRAs, the base model counting
+    /// as one, or keep one LoRA per batch (`None`, the default).
+    ///
+    /// A limit is for a model whose backend selects LoRA per request (an
+    /// engine such as SGLang, given the LoRA with each call): encode and
+    /// extract items then share the base queue, whose batches take at most
+    /// `limit` distinct [`super::LoraSelection`]s, and leave with the base
+    /// [`LoraKey`] so each item's own options select its LoRA. Items already
+    /// queued per LoRA drain from their queues as before. Returns whether
+    /// the limit changed.
+    pub async fn set_lora_batch_limit(&self, limit: Option<usize>) -> bool {
+        let limit = limit.unwrap_or(0);
+        if self.lora_batch_limit.load(Ordering::Acquire) == limit {
+            return false;
+        }
+        // Same lock order as `record_completion` and `adopt_cost_budget`.
+        let _controller = self.controller.lock().await;
+        if self.lora_batch_limit.load(Ordering::Acquire) == limit {
+            return false;
+        }
+        let new_cfg = {
+            let mut cfg = self.config.write().await;
+            cfg.max_batch_loras = limit;
+            *cfg
+        };
+        // Every queue caps its batches before a submit can route by the limit.
+        self.propagate_config(new_cfg).await;
+        self.lora_batch_limit.store(limit, Ordering::Release);
+        true
+    }
+
+    /// Record whether the backend batches across calls in its engine (it
+    /// reported a dispatch width above 1). For such a backend the controller
+    /// holds a batch open for at most [`ENGINE_BATCHED_MAX_WAIT_MS`] unless the
+    /// operator set `SIE_ADAPTIVE_BATCH_MAX_WAIT_MS`. Returns whether this
+    /// changed the wait. Only ever narrows the window; a backend that later
+    /// reports width 1 keeps it until the scheduler is rebuilt.
+    pub async fn set_engine_batched(&self, engine_batched: bool) -> bool {
+        if !engine_batched || self.engine_batched.load(Ordering::Acquire) {
+            return false;
+        }
+        // Same lock order as `record_completion` and `adopt_cost_budget`.
+        let mut controller = self.controller.lock().await;
+        if self.engine_batched.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if !self.cap_engine_batched_wait(&mut controller) {
+            return false;
+        }
+        let new_cfg = {
+            let mut cfg = self.config.write().await;
+            cfg.max_batch_wait_ms = controller.current_wait_ms();
+            *cfg
+        };
+        self.propagate_config(new_cfg).await;
+        true
+    }
+
+    fn cap_engine_batched_wait(&self, controller: &mut AdaptiveBatchController) -> bool {
+        if (self.env)("SIE_ADAPTIVE_BATCH_MAX_WAIT_MS").is_some() {
+            return false;
+        }
+        // A profile that sets `max_wait_ms` explicitly (#1135) is the
+        // per-model operator intent and likewise opts out of the cap.
+        let profile_sets_max_wait = self
+            .adaptive_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|overrides| overrides.max_wait_ms.is_some());
+        if profile_sets_max_wait {
+            return false;
+        }
+        controller.cap_wait(ENGINE_BATCHED_MIN_WAIT_MS, ENGINE_BATCHED_MAX_WAIT_MS);
+        true
+    }
+
+    /// Distinct LoRAs one batch may mix; `0` means one LoRA per batch.
+    pub fn lora_batch_limit(&self) -> usize {
+        self.lora_batch_limit.load(Ordering::Acquire)
     }
 
     /// Sum of pending items across every (op, lora) batcher.
@@ -366,7 +560,7 @@ where
     /// `(op, lora)`; score always forces `lora = base` regardless of
     /// what the caller passed.
     pub async fn submit(&self, op: Op, lora: LoraKey, item: I, metadata: T) {
-        let key = Self::route_key(op, lora);
+        let key = self.submit_key(op, lora);
         let entry = self.get_or_create(&key).await;
         entry.former.submit(item, metadata).await;
         self.lane().on_arrival(Instant::now(), 1);
@@ -379,7 +573,7 @@ where
         if items.is_empty() {
             return;
         }
-        let key = Self::route_key(op, lora);
+        let key = self.submit_key(op, lora);
         let entry = self.get_or_create(&key).await;
         let requests = distinct_requests(items.iter().map(|(item, _)| item));
         entry.former.submit_many(items).await;
@@ -693,6 +887,15 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The queue a new item joins: [`Self::route_key`], or the base queue for
+    /// every op when batches may mix LoRAs.
+    fn submit_key(&self, op: Op, lora: LoraKey) -> BatcherKey {
+        if self.lora_batch_limit.load(Ordering::Acquire) > 0 {
+            return (op, LoraKey::base());
+        }
+        Self::route_key(op, lora)
+    }
+
     fn route_key(op: Op, lora: LoraKey) -> BatcherKey {
         match op {
             // Score always lives on the base queue, regardless of
@@ -878,11 +1081,14 @@ where
             initial_config: self.config,
             cost_budget: AtomicU64::new(self.config.max_batch_cost),
             env,
+            adaptive_overrides: std::sync::Mutex::new(None),
             new_item: Notify::new(),
             lane: std::sync::Mutex::new(Lane::default()),
             gather_quiet_us: AtomicU64::new(whole_micros(self.config.effective_coalesce_ms())),
             gather_longest_us: AtomicU64::new(whole_micros(self.config.max_batch_wait_ms)),
             epoch: Instant::now(),
+            lora_batch_limit: AtomicUsize::new(self.config.max_batch_loras),
+            engine_batched: AtomicBool::new(false),
         }
     }
 }
@@ -1933,6 +2139,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profile_adaptive_overrides_apply_change_and_clear() {
+        // #1135: a profile's adaptive_batching overrides reported on
+        // EnsureModelReady reach this model's controller — target and wait
+        // bounds change, `enabled: false` freezes adaptation, adopting the
+        // same set again is a no-op, and clearing rebuilds env/default.
+        let s: Scheduler<StubItem, u32> =
+            Scheduler::builder().config(BatchConfig::default()).build();
+        let overrides = AdaptiveBatchingOverrides {
+            enabled: Some(false),
+            target_p50_ms: Some(123.0),
+            min_wait_ms: Some(7.0),
+            max_wait_ms: Some(9.0),
+            ..Default::default()
+        };
+
+        assert!(s.adopt_adaptive_overrides(Some(overrides.clone())).await);
+        assert!(!s.adopt_adaptive_overrides(Some(overrides)).await);
+
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, Some(123.0));
+        assert!(!snap.enabled);
+        {
+            let ctrl = s.controller.lock().await;
+            assert_eq!(ctrl.min_wait_ms, 7.0);
+            assert_eq!(ctrl.max_wait_ms, 9.0);
+        }
+
+        // Disabled: completions never adapt the wait off its current value.
+        let before = s.controller_snapshot().await.current_wait_ms;
+        let outcome = s.record_completion(10_000, 1).await;
+        assert_eq!(outcome.new_wait_ms, before);
+
+        // Replacing the snapshot wholesale: fields the new profile no
+        // longer sets fall back to env/default instead of keeping the
+        // previous profile's values (enabled/target are restored).
+        let replacement = AdaptiveBatchingOverrides {
+            max_wait_ms: Some(9.0),
+            ..Default::default()
+        };
+        assert!(s.adopt_adaptive_overrides(Some(replacement)).await);
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, None);
+        assert!(snap.enabled);
+        {
+            let ctrl = s.controller.lock().await;
+            assert_eq!(ctrl.max_wait_ms, 9.0);
+            // The 15 ms production floor lowers to the profile's ceiling.
+            assert_eq!(ctrl.min_wait_ms, 9.0);
+        }
+
+        assert!(s.adopt_adaptive_overrides(None).await);
+        let snap = s.controller_snapshot().await;
+        assert_eq!(snap.target_p50_ms, None);
+        assert!(snap.enabled);
+    }
+
+    #[tokio::test]
     async fn adopt_cost_budget_rebases_every_batcher_and_rebuilds_the_controller() {
         let s: Scheduler<StubItem, u32> = Scheduler::new(BatchConfig::default());
         assert_eq!(s.cost_budget(), 16_384);
@@ -1990,6 +2253,62 @@ mod tests {
         let _ = s.record_completion(1, 1).await;
         assert!(!s.adopt_cost_budget(720_000).await);
         assert_eq!(s.controller_snapshot().await.starvation_streak, 1);
+    }
+
+    #[tokio::test]
+    async fn an_engine_batched_backend_narrows_the_batch_wait() {
+        let s: Scheduler<StubItem, u32> = Scheduler::builder()
+            .config(BatchConfig::default())
+            .env_lookup(Arc::new(|_| None))
+            .build();
+        let before = s.controller_snapshot().await.current_wait_ms;
+        assert!(before > ENGINE_BATCHED_MAX_WAIT_MS);
+        assert!(!s.set_engine_batched(false).await);
+        assert_eq!(s.controller_snapshot().await.current_wait_ms, before);
+
+        assert!(s.set_engine_batched(true).await);
+        let wait = s.controller_snapshot().await.current_wait_ms;
+        assert!(wait <= ENGINE_BATCHED_MAX_WAIT_MS);
+        assert_eq!(s.config.read().await.max_batch_wait_ms, wait);
+        assert_eq!(
+            s.gather_longest_us.load(Ordering::Acquire),
+            whole_micros(wait)
+        );
+        assert!(!s.set_engine_batched(true).await);
+
+        // A budget rebase rebuilds the controller and keeps the narrow window
+        // everywhere it is published.
+        s.submit(
+            Op::Extract,
+            LoraKey::base(),
+            StubItem { cost: 1, idx: 0 },
+            0,
+        )
+        .await;
+        assert!(s.adopt_cost_budget(720_000).await);
+        let wait = s.controller_snapshot().await.current_wait_ms;
+        assert!(wait <= ENGINE_BATCHED_MAX_WAIT_MS);
+        assert_eq!(s.config.read().await.max_batch_wait_ms, wait);
+        assert_eq!(
+            s.gather_longest_us.load(Ordering::Acquire),
+            whole_micros(wait)
+        );
+        for entry in s.batchers.read().await.values() {
+            assert_eq!(entry.former.config().await.max_batch_wait_ms, wait);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operator_batch_wait_outranks_the_engine_batched_window() {
+        let s: Scheduler<StubItem, u32> = Scheduler::builder()
+            .config(BatchConfig::default())
+            .env_lookup(Arc::new(|var: &str| {
+                (var == "SIE_ADAPTIVE_BATCH_MAX_WAIT_MS").then(|| "30".to_owned())
+            }))
+            .build();
+        let before = s.controller_snapshot().await.current_wait_ms;
+        assert!(!s.set_engine_batched(true).await);
+        assert_eq!(s.controller_snapshot().await.current_wait_ms, before);
     }
 
     #[tokio::test]
@@ -2067,6 +2386,7 @@ mod tests {
                     max_batch_wait_ms: 10_000.0,
                     coalesce_ms: 40.0,
                     coalesce_ratio: 1.0,
+                    max_batch_requests: 12,
                     ..BatchConfig::default()
                 })
                 .env_lookup(Arc::new(|_| None))
@@ -2183,5 +2503,126 @@ mod tests {
             .await;
         assert_eq!(s.total_pending_count().await, 3);
         assert_eq!(s.total_pending_cost().await, 15);
+    }
+
+    /// An encode item that names its LoRA in its options, as production
+    /// items do.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct LoraStub {
+        lora: Option<&'static str>,
+    }
+    impl HasCost for LoraStub {
+        fn cost(&self) -> u64 {
+            1
+        }
+        fn original_index(&self) -> usize {
+            0
+        }
+        fn lora_selection(&self) -> super::super::LoraSelection<'_> {
+            super::super::LoraSelection {
+                profile: None,
+                lora: self.lora.map(Some),
+            }
+        }
+    }
+
+    fn lora_key(lora: Option<&str>) -> LoraKey {
+        lora.map_or_else(LoraKey::base, LoraKey::from_name)
+    }
+
+    #[tokio::test]
+    async fn a_lora_batch_limit_mixes_loras_in_the_base_queue_up_to_the_limit() {
+        let s: Arc<Scheduler<LoraStub, usize>> = Arc::new(
+            Scheduler::builder()
+                .config(BatchConfig {
+                    max_batch_cost: 1_000_000,
+                    max_batch_requests: 1000,
+                    ..BatchConfig::default()
+                })
+                .build(),
+        );
+        assert!(s.set_lora_batch_limit(Some(3)).await);
+        assert!(!s.set_lora_batch_limit(Some(3)).await);
+        let loras = [Some("a"), None, Some("b"), Some("c"), Some("a"), Some("d")];
+        for (i, lora) in loras.into_iter().enumerate() {
+            s.submit(Op::Encode, lora_key(lora), LoraStub { lora }, i)
+                .await;
+        }
+        assert_eq!(s.batchers.read().await.len(), 1, "one shared queue");
+
+        let mut served = Vec::new();
+        while s.total_pending_count().await > 0 {
+            let dispatch = timeout(TDuration::from_millis(500), s.next_dispatch(true))
+                .await
+                .expect("a batch leaves");
+            assert!(dispatch.lora.is_base(), "items carry their own LoRA");
+            let distinct: HashSet<_> = dispatch
+                .batch
+                .items
+                .iter()
+                .map(LoraStub::lora_selection)
+                .collect();
+            assert!(distinct.len() <= 3, "{:?}", dispatch.batch.items);
+            served.extend(dispatch.batch.metadata);
+            s.note_return(dispatch.completes, Duration::from_millis(1));
+        }
+        served.sort_unstable();
+        assert_eq!(served, (0..loras.len()).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn without_a_lora_batch_limit_each_lora_keeps_its_queue() {
+        let s: Scheduler<LoraStub, usize> = Scheduler::new(BatchConfig::default());
+        for (i, lora) in [Some("a"), Some("b"), None].into_iter().enumerate() {
+            s.submit(Op::Encode, lora_key(lora), LoraStub { lora }, i)
+                .await;
+        }
+        assert_eq!(s.batchers.read().await.len(), 3);
+        assert_eq!(s.config().await.max_batch_loras, 0);
+    }
+
+    #[tokio::test]
+    async fn queues_formed_per_lora_still_drain_after_the_limit_is_set() {
+        let s: Scheduler<LoraStub, usize> = Scheduler::new(BatchConfig::default());
+        s.submit(
+            Op::Encode,
+            lora_key(Some("a")),
+            LoraStub { lora: Some("a") },
+            0,
+        )
+        .await;
+        assert!(s.set_lora_batch_limit(Some(2)).await);
+        s.submit(
+            Op::Encode,
+            lora_key(Some("b")),
+            LoraStub { lora: Some("b") },
+            1,
+        )
+        .await;
+        let (_, lora, batch) = s.consume_next(true).await;
+        assert_eq!(lora, LoraKey::from_name("a"));
+        assert_eq!(batch.metadata, vec![0]);
+        assert!(s.try_drain_same(Op::Encode, lora).await.is_none());
+        let (_, lora, batch) = s.consume_next(true).await;
+        assert!(lora.is_base());
+        assert_eq!(batch.metadata, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn the_lora_batch_limit_survives_a_new_cost_budget() {
+        let s: Scheduler<LoraStub, usize> = Scheduler::new(BatchConfig::default());
+        assert!(s.set_lora_batch_limit(Some(4)).await);
+        s.submit(Op::Encode, LoraKey::base(), LoraStub { lora: None }, 0)
+            .await;
+        assert!(s.adopt_cost_budget(720_000).await);
+        assert_eq!(s.config().await.max_batch_loras, 4);
+        let former = {
+            let map = s.batchers.read().await;
+            Arc::clone(&map[&(Op::Encode, LoraKey::base())].former)
+        };
+        assert_eq!(former.config().await.max_batch_loras, 4);
+        assert!(s.set_lora_batch_limit(None).await);
+        assert_eq!(former.config().await.max_batch_loras, 0);
+        assert_eq!(s.lora_batch_limit(), 0);
     }
 }

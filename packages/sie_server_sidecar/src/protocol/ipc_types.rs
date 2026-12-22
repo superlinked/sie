@@ -173,6 +173,11 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingRequest {
     pub timestamp_ms: f64,
+    /// Answer with the process identity only. Not a heartbeat: the worker does
+    /// not compute readiness, which can wait for the GPU. A worker that does
+    /// not know this field sends its full answer.
+    #[serde(default)]
+    pub identity_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +196,10 @@ pub struct PingResponse {
     /// an empty list is the steady state after Ready, Failed, or Cancelled.
     #[serde(default)]
     pub loading_models: Vec<String>,
+    /// Changes whenever the worker process is replaced. Empty from a worker
+    /// that does not report it.
+    #[serde(default)]
+    pub runtime_instance_id: String,
 }
 
 // -----------------------------------------------------------------------------
@@ -299,6 +308,55 @@ pub struct ModelDescriptor {
     /// batching and the default pipeline depth.
     #[serde(default)]
     pub max_concurrent_dispatch: Option<u32>,
+    /// `true` when the adapter answers every extract item of a batch in one
+    /// engine call that finishes for all of them together (Python:
+    /// `BaseAdapter.extract_items_share_batches()`): queued extract items of
+    /// such a model then share a `RunBatch` even with a width above 1, which
+    /// saves a call per item. `None` (older backends) and `false` keep each
+    /// item alone at a width above 1.
+    #[serde(default)]
+    pub extract_items_share_batches: Option<bool>,
+    /// Set when the adapter selects LoRA per request (Python:
+    /// `ModelWorker.max_loras_per_batch`): one `RunBatch` may then mix items
+    /// for different LoRAs, at most this many distinct selections with the
+    /// base model counting as one, and goes with an empty `lora_key` so each
+    /// item's own `options` select its LoRA. `None` (older backends, and
+    /// adapters whose LoRA selection is adapter-global) keeps one LoRA per
+    /// `RunBatch`.
+    #[serde(default)]
+    pub max_loras_per_batch: Option<u32>,
+}
+
+/// Per-model profile adaptive-batching overrides (#1135). Mirrors
+/// `sie_server.ipc_types.AdaptiveBatchingOverrides` (and Python's
+/// `ProfileAdaptiveBatching`) field-for-field: every field is optional and
+/// absent means "inherit" — from the sidecar's `SIE_ADAPTIVE_BATCH_*` env
+/// layer, then the production-parity defaults. Older servers omit the whole
+/// struct; the scheduler then runs exactly as before.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveBatchingOverrides {
+    /// `false` turns adaptive batching off for this model (static caps):
+    /// the profile can turn it off, never on — see `_merge_adaptive_params`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub target_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub calibration_multiplier: Option<f64>,
+    #[serde(default)]
+    pub min_target_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub max_target_p50_ms: Option<f64>,
+    #[serde(default)]
+    pub min_wait_ms: Option<f64>,
+    #[serde(default)]
+    pub max_wait_ms: Option<f64>,
+    /// Proportional gain; the cost gain follows it as `gain * 0.5`, as in
+    /// Python's production wiring.
+    #[serde(default)]
+    pub gain: Option<f64>,
+    #[serde(default)]
+    pub integral_gain: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +384,14 @@ pub struct EnsureModelReadyResponse {
     /// budget.
     #[serde(default)]
     pub max_batch_tokens: Option<u64>,
+    /// The model's profile adaptive-batching overrides (#1135). Mirrors
+    /// `sie_server.ipc_types.EnsureModelReadyResponse.adaptive_batching`;
+    /// the Candle worker does not send it. Only populated when
+    /// `state == Ready`. The scheduler applies the set fields per model on
+    /// top of its env/default controller, as `ModelWorker` does on the
+    /// direct HTTP path.
+    #[serde(default)]
+    pub adaptive_batching: Option<AdaptiveBatchingOverrides>,
 }
 
 // -----------------------------------------------------------------------------
@@ -1682,6 +1748,7 @@ mod tests {
         assert_eq!(back.bundle_config_hash, "");
         assert!(back.loaded_models.is_empty());
         assert!(back.loading_models.is_empty());
+        assert!(back.runtime_instance_id.is_empty());
     }
 
     #[test]
@@ -1693,6 +1760,7 @@ mod tests {
             bundle_config_hash: String::new(),
             loaded_models: vec!["org/ready".into()],
             loading_models: vec!["org/loading".into()],
+            runtime_instance_id: String::new(),
         };
         let bytes = rmp_serde::to_vec_named(&response).unwrap();
         let back: PingResponse = rmp_serde::from_slice(&bytes).unwrap();

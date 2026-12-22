@@ -18,20 +18,25 @@ This task handles:
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import fnmatch
+import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -50,6 +55,12 @@ CHART_DIR = Path("deploy/helm/sie-cluster")
 RELEASE_NAME = os.environ.get("SIE_HELM_RELEASE", "sie")
 NAMESPACE = os.environ.get("SIE_HELM_NAMESPACE", "sie")
 DEFAULT_VALIDATION_ARGS = ["--set", "payloadStore.enabled=false"]
+# Generated beside the bundles. A gateway with embedded configs reads it to
+# route the decision models.
+ADAPTER_SURFACES_MANIFEST = "adapter_surfaces.json"
+# Helm stores each release revision in one Secret, and Kubernetes refuses a
+# Secret over 1,048,576 bytes. The difference is left for an operator's values.
+RELEASE_RECORD_BUDGET_BYTES = 917_504
 
 
 @contextmanager
@@ -73,6 +84,11 @@ def _helm_config_sync_lock() -> Iterator[None]:
         os.close(lock_fd)
 
 
+def _catalog_files(source: Path) -> list[Path]:
+    """The files the chart embeds from a catalog directory: its YAMLs and the adapter surfaces manifest."""
+    return [*source.glob("*.yaml"), *source.glob(ADAPTER_SURFACES_MANIFEST)]
+
+
 def _sync_configs_to_helm() -> None:
     """Copy bundle and model configs into the Helm chart's files/ directory.
 
@@ -92,7 +108,7 @@ def _sync_configs_to_helm() -> None:
     if dst_bundles.exists():
         shutil.rmtree(dst_bundles)
     dst_bundles.mkdir(parents=True, exist_ok=True)
-    for f in src_bundles.glob("*.yaml"):
+    for f in _catalog_files(src_bundles):
         shutil.copy2(f, dst_bundles / f.name)
 
     # Clean and re-copy models
@@ -366,7 +382,7 @@ def validate_packaged_configs(archive: Path) -> None:
     expected = {
         f"{chart_name}/files/{kind}/{path.name}": path.read_bytes()
         for kind in ("bundles", "models")
-        for path in (root / "packages/sie_server" / kind).glob("*.yaml")
+        for path in _catalog_files(root / "packages/sie_server" / kind)
     }
     actual = {}
     with tarfile.open(archive, "r:gz") as chart:
@@ -381,6 +397,112 @@ def validate_packaged_configs(archive: Path) -> None:
             actual[member.name] = contents.read()
     if not expected or actual != expected:
         raise ValueError("packaged chart catalogs differ from the checked-in bundle/model configs")
+
+
+@contextmanager
+def _discovery_server(manifest: str) -> Iterator[str]:
+    """Serve API discovery for the kinds in a manifest on loopback, and yield the URL.
+
+    Even `helm install --dry-run=client` asks an API server for its version and
+    resource kinds, and whether each object exists. Every object is reported missing.
+    """
+    kinds: dict[str, set[str]] = {}
+    for document in re.split(r"(?m)^---", manifest):
+        version = re.search(r"(?m)^apiVersion: *[\"']?([^\s\"']+)", document)
+        kind = re.search(r"(?m)^kind: *[\"']?(\w+)", document)
+        if version and kind:
+            kinds.setdefault(version[1], set()).add(kind[1])
+    groups = [
+        {"name": name.split("/")[0], "versions": [{"groupVersion": name, "version": name.split("/")[1]}]}
+        for name in sorted(kinds)
+        if "/" in name
+    ]
+    responses: dict[str, dict] = {
+        "/version": {"major": "1", "minor": "35", "gitVersion": "v1.35.0"},
+        "/api": {"kind": "APIVersions", "versions": ["v1"]},
+        "/apis": {"kind": "APIGroupList", "apiVersion": "v1", "groups": groups},
+    }
+    for name, members in kinds.items():
+        responses[f"/apis/{name}" if "/" in name else f"/api/{name}"] = {
+            "kind": "APIResourceList",
+            "groupVersion": name,
+            "resources": [
+                {"name": f"{kind.lower()}s", "kind": kind, "namespaced": True, "verbs": ["get"]}
+                for kind in sorted(members)
+            ],
+        }
+    missing = {"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            response = responses.get(self.path.split("?")[0])
+            body = json.dumps(response or missing).encode()
+            self.send_response(200 if response else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep requests out of the task output."""
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+
+
+def release_record_bytes(archive: Path, options: list[str]) -> int:
+    """Return the size of the record Helm stores for an install: base64(gzip(release JSON)).
+
+    Helm compresses with Go's gzip, whose output is about 1% larger than zlib's.
+    """
+    helm = ["mise", "exec", "--", "helm"]
+    target = [RELEASE_NAME, str(archive), "--namespace", NAMESPACE, *validation_args(options)]
+    rendered = subprocess.run([*helm, "template", *target], check=True, capture_output=True, text=True)  # noqa: S603
+    with tempfile.TemporaryDirectory(prefix="sie-helm-record-") as temporary, _discovery_server(rendered.stdout) as url:
+        # A kubeconfig of its own, so a developer's clusters and credentials are never used.
+        kubeconfig = Path(temporary) / "config"
+        kubeconfig.write_text('{"apiVersion": "v1", "kind": "Config"}', encoding="utf-8")
+        kubeconfig.chmod(0o600)
+        release = subprocess.run(  # noqa: S603
+            [
+                *helm,
+                "install",
+                *target,
+                "--dry-run=client",
+                "--disable-openapi-validation",
+                "--output=json",
+                f"--kubeconfig={kubeconfig}",
+                f"--kube-apiserver={url}",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "KUBECACHEDIR": temporary},
+        ).stdout
+    return len(base64.b64encode(gzip.compress(release.rstrip("\n").encode(), 9)))
+
+
+def check_release_records(archive: Path) -> bool:
+    """Check the release record of the default values and of every shipped values file."""
+    within_budget = True
+    for values in (None, *sorted((resolve_project_root() / CHART_DIR).glob("values-*.yaml"))):
+        name = values.name if values else "default values"
+        try:
+            size = release_record_bytes(archive, ["-f", str(values)] if values else [])
+        except subprocess.CalledProcessError as error:
+            log_error(f"Cannot measure the Helm release record for {name}: {error.stderr}")
+            return False
+        summary = f"Helm release record for {name}: {size:,} of {RELEASE_RECORD_BUDGET_BYTES:,} bytes"
+        if size > RELEASE_RECORD_BUDGET_BYTES:
+            log_error(f"{summary}. Make the packaged chart smaller; see Release record size in the chart README.")
+            within_budget = False
+        else:
+            log(f"[helm] {summary}")
+    return within_budget
 
 
 def cmd_package(extra_args: list[str]) -> int:
@@ -421,6 +543,8 @@ def cmd_package(extra_args: list[str]) -> int:
             if result.returncode:
                 log_error(result.stderr)
                 return result.returncode
+        if not check_release_records(archive):
+            return 1
         args.destination.mkdir(parents=True, exist_ok=True)
         destination = args.destination / archive.name
         if destination.exists() and destination.read_bytes() != archive.read_bytes():

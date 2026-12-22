@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
@@ -24,11 +25,20 @@ pub struct ModelNotFoundError {
 
 impl std::fmt::Display for ModelNotFoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Model not found: {}", self.model)
+        write!(
+            f,
+            "Model not found: {}",
+            self.model.chars().take(MAX_ECHO_CHARS).collect::<String>()
+        )
     }
 }
 
 impl std::error::Error for ModelNotFoundError {}
+
+/// The most characters of the caller's model or bundle that a
+/// [`ModelNotFoundError`] or [`BundleConflictError`] message repeats. The
+/// caller chooses its length.
+const MAX_ECHO_CHARS: usize = 64;
 
 #[derive(Debug)]
 pub struct BundleConflictError {
@@ -42,7 +52,9 @@ impl std::fmt::Display for BundleConflictError {
         write!(
             f,
             "Bundle '{}' does not support model '{}'. Compatible bundles: {:?}",
-            self.bundle, self.model, self.compatible_bundles
+            self.bundle.chars().take(MAX_ECHO_CHARS).collect::<String>(),
+            self.model,
+            self.compatible_bundles
         )
     }
 }
@@ -61,7 +73,6 @@ pub enum ResolveError {
 /// come from the same `ArcSwap` generation.  In particular, a config reload
 /// must never pair revision A with bundle hash B or dense dimension C.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
 pub struct ModelExecutionEvidence {
     /// Canonical base model used by rate-book identity.
     pub model: String,
@@ -81,7 +92,6 @@ pub struct ModelExecutionEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
 pub enum ModelExecutionEvidenceError {
     ModelUnavailable,
     BundleUnavailable,
@@ -158,21 +168,69 @@ struct RegistrySnapshot {
     model_names_lower: HashMap<String, String>,
     bundle_config_hashes: HashMap<String, String>,
     bundle_pool_config_hashes: HashMap<(String, String), String>,
+    /// Model aliases distributed by the control plane (alias -> target spec),
+    /// kept exactly as exported so [`ModelRegistry::model_aliases_hash`]
+    /// matches the fingerprint `sie-config` serves on `/v1/configs/epoch`.
+    model_aliases: Arc<HashMap<String, String>>,
+    /// Question surfaces per adapter class path, as [`AdapterSurfaces`]
+    /// describes.
+    adapter_surfaces: Arc<AdapterSurfaces>,
+    /// `adapter_surfaces_hash` of `GET /v1/configs/epoch` read before the
+    /// export this snapshot installed. Empty before any export, and from a
+    /// control plane that publishes none.
+    adapter_surfaces_hash: String,
 }
+
+/// The question surfaces (`decisions`, `fixed_questions`) each adapter class
+/// (`module:Class`) answers. The single source is each class's
+/// `AdapterSpec.surfaces`, generated into the manifest beside the bundles
+/// ([`ADAPTER_SURFACES_MANIFEST`]) and compiled into the gateway.
+///
+/// Behind `sie-config` the gateway installs the `surfaces` each exported model
+/// and live delta carries: `sie-config`'s answer wins. Where they are missing
+/// (an older `sie-config`, or one without a manifest), the compiled-in
+/// manifest answers for the classes the model names. A standalone gateway
+/// reads the manifest beside its bundles, or the compiled-in one without it.
+/// A class with no entry, such as a custom adapter, answers no surface.
+pub type AdapterSurfaces = HashMap<String, Vec<String>>;
+
+/// The manifest of [`AdapterSurfaces`], beside the bundle YAMLs.
+pub const ADAPTER_SURFACES_MANIFEST: &str = "adapter_surfaces.json";
+
+/// The manifest this gateway was built with.
+fn compiled_adapter_surfaces() -> &'static AdapterSurfaces {
+    static SURFACES: OnceLock<AdapterSurfaces> = OnceLock::new();
+    SURFACES.get_or_init(|| {
+        parse_adapter_surfaces(include_str!(
+            "../../../sie_server/bundles/adapter_surfaces.json"
+        ))
+        .expect("the compiled-in adapter surfaces manifest parses")
+    })
+}
+
+fn parse_adapter_surfaces(content: &str) -> Result<AdapterSurfaces, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        adapters: AdapterSurfaces,
+    }
+    serde_json::from_str::<Manifest>(content).map(|manifest| manifest.adapters)
+}
+/// Answers typed questions as an `output_schema` mapping: `/v1/decisions` and
+/// `/v1/systemone`.
+pub const SURFACE_DECISIONS: &str = "decisions";
+/// Its questions are fixed by its weights: a question's `name` selects one of
+/// the profile's `labels`.
+pub const SURFACE_FIXED_QUESTIONS: &str = "fixed_questions";
 
 #[derive(Default)]
-pub(crate) struct AuthoritativeHashes {
+pub struct AuthoritativeHashes {
     pub bundle: HashMap<String, String>,
     pub pool: HashMap<String, HashMap<String, String>>,
+    /// `adapter_surfaces_hash` from `GET /v1/configs/epoch`, read before the
+    /// export. The epoch poller re-reads the export when it changes.
+    pub adapter_surfaces: String,
 }
 
-/// Opaque handle to one immutable [`ModelRegistry`] snapshot generation.
-///
-/// Derived-state publishers can compute every value from this handle, perform
-/// asynchronous work, then publish through
-/// [`ModelRegistry::with_current_generation`]. Holding the `Arc` also prevents
-/// pointer reuse, so the identity check is ABA-safe.
-#[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
 /// Floor on how much of the served surface an authoritative snapshot may
 /// remove in one apply, as a fraction of what is currently served. `0`
 /// disables the guard, which is the escape hatch for a deliberate bulk
@@ -197,13 +255,18 @@ fn min_retained_ratio() -> f64 {
 /// authoritative export produces them.
 type AuthoritativeModels = (HashMap<String, ModelEntry>, HashMap<String, String>);
 
+/// Opaque handle to one immutable [`ModelRegistry`] snapshot generation.
+///
+/// Derived-state publishers can compute every value from this handle, perform
+/// asynchronous work, then publish through
+/// [`ModelRegistry::with_current_generation`]. Holding the `Arc` also prevents
+/// pointer reuse, so the identity check is ABA-safe.
 pub struct ModelRegistryGeneration {
     snapshot: Arc<RegistrySnapshot>,
 }
 
 impl ModelRegistryGeneration {
     /// Compute a pool-scoped bundle hash from this captured generation.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper
     pub fn compute_bundle_config_hash_for_pool(&self, bundle_id: &str, pool_name: &str) -> String {
         ModelRegistry::bundle_config_hash_for_pool(&self.snapshot, bundle_id, pool_name)
     }
@@ -302,7 +365,6 @@ impl ModelRegistry {
     }
 
     /// Capture one immutable snapshot generation for coherent derived reads.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper
     pub fn capture_generation(&self) -> ModelRegistryGeneration {
         ModelRegistryGeneration {
             snapshot: self.snapshot.load_full(),
@@ -314,7 +376,6 @@ impl ModelRegistry {
     /// The registry write lock remains held through the closure, making the
     /// identity check and publication one linearized operation. The closure
     /// must stay synchronous and must not call a registry mutator.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper
     pub fn with_current_generation<T>(
         &self,
         generation: &ModelRegistryGeneration,
@@ -453,9 +514,59 @@ impl ModelRegistry {
             model_names_lower: new_model_names_lower,
             bundle_config_hashes,
             bundle_pool_config_hashes,
+            model_aliases: Arc::clone(&self.snapshot.load().model_aliases),
+            adapter_surfaces: Arc::new(Self::load_adapter_surfaces(&self.bundles_dir)),
+            adapter_surfaces_hash: String::new(),
         };
         self.snapshot.store(Arc::new(snap));
         self.authoritative_surface.store(false, Ordering::Release);
+    }
+
+    /// The adapter surfaces manifest beside the bundles, or the compiled-in
+    /// one when there is none or it is malformed.
+    fn load_adapter_surfaces(bundles_dir: &Path) -> AdapterSurfaces {
+        let path = bundles_dir.join(ADAPTER_SURFACES_MANIFEST);
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return compiled_adapter_surfaces().clone();
+        };
+        parse_adapter_surfaces(&content).unwrap_or_else(|e| {
+            error!(path = %path.display(), error = %e, "malformed adapter surfaces manifest; using the compiled-in one");
+            compiled_adapter_surfaces().clone()
+        })
+    }
+
+    /// The surfaces of the adapter classes `config`'s profiles name, from
+    /// `stamps` (a model's `surfaces` on the config wire) or, when it carries
+    /// none, the compiled-in manifest. A class neither lists is absent.
+    pub fn model_adapter_surfaces(
+        config: &ModelConfig,
+        stamps: Option<&AdapterSurfaces>,
+    ) -> AdapterSurfaces {
+        let source = stamps.unwrap_or_else(|| compiled_adapter_surfaces());
+        Self::model_adapter_classes(config)
+            .filter_map(|class| Some((class.to_string(), source.get(class)?.clone())))
+            .collect()
+    }
+
+    fn model_adapter_classes(config: &ModelConfig) -> impl Iterator<Item = &str> {
+        config
+            .profiles
+            .values()
+            .filter_map(|profile| profile.adapter_path.as_deref())
+    }
+
+    /// `adapter_surfaces_hash` installed with the last export.
+    pub fn adapter_surfaces_hash(&self) -> String {
+        self.snapshot.load().adapter_surfaces_hash.clone()
+    }
+
+    /// Whether the adapter class `adapter_path` answers question `surface`.
+    pub fn adapter_answers(&self, adapter_path: &str, surface: &str) -> bool {
+        self.snapshot
+            .load()
+            .adapter_surfaces
+            .get(adapter_path)
+            .is_some_and(|surfaces| surfaces.iter().any(|s| s == surface))
     }
 
     fn load_bundle_file(path: &Path) -> Result<BundleInfo, Box<dyn std::error::Error>> {
@@ -1689,6 +1800,25 @@ impl ModelRegistry {
         !self.snapshot.load().models.is_empty()
     }
 
+    /// Model aliases the control plane distributed (alias -> target spec).
+    pub fn model_aliases(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&self.snapshot.load().model_aliases)
+    }
+
+    /// SHA-256 over [`Self::model_aliases`], computed exactly as `sie-config`
+    /// computes the `model_aliases_hash` it serves on `/v1/configs/epoch`
+    /// (compact JSON, keys sorted, UTF-8 unescaped). The epoch poller
+    /// re-fetches the export when the two differ.
+    pub fn model_aliases_hash(&self) -> String {
+        let aliases = self.model_aliases();
+        let sorted: BTreeMap<&String, &String> = aliases.iter().collect();
+        let payload = serde_json::to_string(&sorted).expect("a string map serializes");
+        Sha256::digest(payload.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     pub fn list_models(&self) -> Vec<String> {
         let snap = self.snapshot.load();
         let mut names: Vec<String> = snap.models.keys().cloned().collect();
@@ -1705,19 +1835,16 @@ impl ModelRegistry {
     /// Models are left exactly as they were — only their derived bundle
     /// associations are rebuilt against the new bundle set.
     ///
-    /// Used by `state::config_bootstrap` to apply bundles fetched from
-    /// `sie-config`'s `GET /v1/configs/bundles` endpoint at startup, so the
-    /// gateway no longer needs a filesystem seed of its own. Calling this with
-    /// an empty `bundles` list is valid and clears the registry's bundle map
-    /// (every subsequent `add_model_config` will then reject every adapter as
-    /// unknown — that's the correct behavior when `sie-config` is unreachable
-    /// and we have no seed).
-    /// `dead_code`-allowed because the `sie-gateway` BINARY compiles this
-    /// module tree independently of the library (see the note in `lib.rs`):
-    /// the bootstrap now installs bundles and models together through
-    /// [`Self::replace_authoritative_surface`], and this standalone path is
-    /// kept for the library's downstream consumers.
-    #[allow(dead_code)]
+    /// Calling this with an empty `bundles` list is valid and clears the
+    /// registry's bundle map (every subsequent `add_model_config` will then
+    /// reject every adapter as unknown — that's the correct behavior when
+    /// `sie-config` is unreachable and we have no seed).
+    ///
+    /// The bootstrap does not use this. It installs the bundles, models,
+    /// aliases and adapter surfaces of one export together through
+    /// [`Self::replace_authoritative_surface_if_current`], which also checks
+    /// that the registry has not changed since the export was requested. This
+    /// standalone path is kept for the library's downstream consumers.
     pub fn install_bundles(&self, bundles: Vec<BundleInfo>) {
         let _write = self
             .write_lock
@@ -2075,7 +2202,6 @@ impl ModelRegistry {
 
     /// Look up pre-computed bundle config hash (O(1) HashMap get).
     /// Hash is computed during reload() and add_model_config(), not per-request.
-    #[allow(dead_code)]
     pub fn compute_bundle_config_hash(&self, bundle_id: &str) -> String {
         let snap = self.snapshot.load();
         snap.bundle_config_hashes
@@ -2162,7 +2288,6 @@ impl ModelRegistry {
     /// output-affecting value is absent.  A durable connector checkpoint may
     /// only name a model whose weights, route config, and dense shape are all
     /// immutable and known before source admission.
-    #[allow(dead_code)] // consumed by the managed gateway wrapper, not the standalone binary
     pub fn resolve_execution_evidence(
         &self,
         model: &str,
@@ -2553,8 +2678,22 @@ impl ModelRegistry {
             })
     }
 
+    /// Kept for the library's downstream consumers. The binary applies deltas
+    /// through [`Self::add_model_config_with_surfaces`].
     pub fn add_model_config(&self, config: ModelConfig) -> Result<AddModelConfigOutcome, String> {
-        self.add_model_config_inner(config, false)
+        self.add_model_config_inner(config, None, false)
+    }
+
+    /// [`Self::add_model_config`] for a live delta, installing the adapter
+    /// surfaces it carries (`None` when it carries none) in the same snapshot
+    /// as the model. Each class the model's profiles name takes its surfaces
+    /// from the delta, or loses them when the delta lists it with none.
+    pub fn add_model_config_with_surfaces(
+        &self,
+        config: ModelConfig,
+        adapter_surfaces: Option<AdapterSurfaces>,
+    ) -> Result<AddModelConfigOutcome, String> {
+        self.add_model_config_inner(config, adapter_surfaces, false)
     }
 
     /// Test-only entry point for the per-model authoritative merge branch.
@@ -2567,7 +2706,7 @@ impl ModelRegistry {
         &self,
         config: ModelConfig,
     ) -> Result<AddModelConfigOutcome, String> {
-        self.add_model_config_inner(config, true)
+        self.add_model_config_inner(config, None, true)
     }
 
     /// Replace the model surface with the exact exported control-plane set.
@@ -2609,14 +2748,20 @@ impl ModelRegistry {
         ))
     }
 
-    /// `dead_code`-allowed for the same reason as [`Self::install_bundles`]:
-    /// the binary no longer calls it, the downstream composition crate does.
-    #[allow(dead_code)]
+    /// Kept for the library's downstream consumers. The binary no longer calls
+    /// it.
     pub fn replace_model_configs_authoritative(
         &self,
         configs: Vec<ModelConfig>,
     ) -> Result<usize, String> {
-        self.apply_authoritative(None, configs, None, AuthoritativeHashes::default())
+        self.apply_authoritative(
+            None,
+            configs,
+            None,
+            AuthoritativeHashes::default(),
+            None,
+            None,
+        )
     }
 
     /// Install a matched bundle set and model export as ONE snapshot.
@@ -2626,23 +2771,42 @@ impl ModelRegistry {
     /// retention on the combined result, means a bundle change that only
     /// makes sense together with its model change can never be half-applied
     /// or refused on the strength of the half already installed.
-    #[allow(dead_code)]
     pub fn replace_authoritative_surface(
         &self,
         bundles: Vec<BundleInfo>,
         configs: Vec<ModelConfig>,
     ) -> Result<usize, String> {
-        self.apply_authoritative(Some(bundles), configs, None, AuthoritativeHashes::default())
+        self.apply_authoritative(
+            Some(bundles),
+            configs,
+            None,
+            AuthoritativeHashes::default(),
+            None,
+            None,
+        )
     }
 
-    pub(crate) fn replace_authoritative_surface_if_current(
+    /// Install the bundles, models, model aliases and adapter surfaces of one
+    /// control-plane export as ONE snapshot, so an alias never names a model
+    /// the same snapshot lacks. `adapter_surfaces` replaces the installed set:
+    /// the union of [`Self::model_adapter_surfaces`] over the exported models.
+    pub fn replace_authoritative_surface_if_current(
         &self,
         generation: &ModelRegistryGeneration,
         bundles: Vec<BundleInfo>,
         configs: Vec<ModelConfig>,
         hashes: AuthoritativeHashes,
+        model_aliases: HashMap<String, String>,
+        adapter_surfaces: AdapterSurfaces,
     ) -> Result<usize, String> {
-        self.apply_authoritative(Some(bundles), configs, Some(generation), hashes)
+        self.apply_authoritative(
+            Some(bundles),
+            configs,
+            Some(generation),
+            hashes,
+            Some(model_aliases),
+            Some(adapter_surfaces),
+        )
     }
 
     fn apply_authoritative(
@@ -2651,6 +2815,8 @@ impl ModelRegistry {
         configs: Vec<ModelConfig>,
         generation: Option<&ModelRegistryGeneration>,
         hashes: AuthoritativeHashes,
+        model_aliases: Option<HashMap<String, String>>,
+        adapter_surfaces: Option<AdapterSurfaces>,
     ) -> Result<usize, String> {
         let _write = self
             .write_lock
@@ -2667,6 +2833,13 @@ impl ModelRegistry {
             None => old_snap.bundles.clone(),
         };
         let applied = configs.len();
+        // Without stamps, the compiled-in manifest answers for these models.
+        let adapter_surfaces = adapter_surfaces.unwrap_or_else(|| {
+            configs
+                .iter()
+                .flat_map(|config| Self::model_adapter_surfaces(config, None))
+                .collect()
+        });
         let (new_models, new_model_names_lower) =
             Self::build_authoritative_models(configs, &new_bundles, self.threshold_enabled)?;
 
@@ -2732,12 +2905,19 @@ impl ModelRegistry {
             "replaced model configs from authoritative export"
         );
 
+        let model_aliases = match model_aliases {
+            Some(aliases) => Arc::new(aliases),
+            None => Arc::clone(&old_snap.model_aliases),
+        };
         self.snapshot.store(Arc::new(RegistrySnapshot {
             bundles: new_bundles,
             models: new_models,
             model_names_lower: new_model_names_lower,
             bundle_config_hashes,
             bundle_pool_config_hashes,
+            model_aliases,
+            adapter_surfaces: Arc::new(adapter_surfaces),
+            adapter_surfaces_hash: hashes.adapter_surfaces,
         }));
         self.authoritative_surface.store(true, Ordering::Release);
 
@@ -2813,6 +2993,7 @@ impl ModelRegistry {
     fn add_model_config_inner(
         &self,
         config: ModelConfig,
+        adapter_surfaces: Option<AdapterSurfaces>,
         authoritative: bool,
     ) -> Result<AddModelConfigOutcome, String> {
         // Serialize mutators. `ArcSwap` gives us lock-free reads but no CAS
@@ -2846,6 +3027,22 @@ impl ModelRegistry {
 
         if config.profiles.is_empty() {
             return Err("Missing required field: profiles".to_string());
+        }
+
+        // Each class the delta's profiles name takes the delta's surfaces, or
+        // loses them when it lists none. A delta without stamps defers to the
+        // compiled-in manifest.
+        let mut surfaces = (*snap.adapter_surfaces).clone();
+        let stamped = Self::model_adapter_surfaces(&config, adapter_surfaces.as_ref());
+        for class in Self::model_adapter_classes(&config) {
+            match stamped.get(class) {
+                Some(class_surfaces) => {
+                    surfaces.insert(class.to_string(), class_surfaces.clone());
+                }
+                None => {
+                    surfaces.remove(class);
+                }
+            }
         }
 
         let mut new_adapter_modules: HashSet<String> = HashSet::new();
@@ -3078,6 +3275,13 @@ impl ModelRegistry {
             "added model config"
         );
 
+        // Changed surfaces no longer match the export the recorded hash names.
+        // Clearing it makes the poller re-read the export, so a delta that was
+        // published before a manifest change cannot keep stale surfaces.
+        if surfaces != *snap.adapter_surfaces {
+            snap.adapter_surfaces_hash.clear();
+        }
+        snap.adapter_surfaces = Arc::new(surfaces);
         self.snapshot.store(Arc::new(snap));
 
         Ok((created_profiles, skipped_profiles, affected_bundles))
@@ -6477,7 +6681,7 @@ name: default
 priority: 10
 adapters:
   - sie_server.adapters.sentence_transformer
-  - sie_server.adapters.pytorch_embedding
+  - sie_server.adapters.pytorch_embedding.adapter
 "#,
         )
         .unwrap();
@@ -6493,7 +6697,7 @@ adapters:
         // Same sie_id and profile, different adapter_path: conflict.
         let err = registry
             .add_model_config(cfg_for_test_model(
-                "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter",
+                "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter",
                 4096,
             ))
             .expect_err("plain add_model_config must reject conflicting profile config");
@@ -6543,10 +6747,17 @@ adapters:
                         "default".into(),
                         HashMap::from([(" CUSTOM ".into(), "pool-hash".into())]),
                     )]),
+                    adapter_surfaces: String::new(),
                 },
+                HashMap::from([("test/public".into(), "test/model".into())]),
+                AdapterSurfaces::new(),
             )
             .unwrap();
         let installed = registry.capture_generation();
+        assert_eq!(
+            *registry.model_aliases(),
+            HashMap::from([("test/public".to_string(), "test/model".to_string())])
+        );
         assert_eq!(
             installed.snapshot.bundle_config_hashes["default"],
             "authority-hash"
@@ -6561,6 +6772,8 @@ adapters:
                 bundles,
                 vec![named_cfg_for_test("test/other")],
                 AuthoritativeHashes::default(),
+                HashMap::new(),
+                AdapterSurfaces::new(),
             )
             .is_err());
         assert!(registry
@@ -6568,6 +6781,176 @@ adapters:
             .is_some());
         assert!(registry.get_model_info("test/model").is_some());
         assert!(registry.get_model_info("test/other").is_none());
+        assert_eq!(registry.model_aliases().len(), 1);
+    }
+
+    /// A delta whose surfaces differ from the installed ones clears the hash
+    /// recorded with the last export, so the poller re-reads the export.
+    #[test]
+    fn a_delta_that_changes_the_installed_surfaces_clears_the_export_hash() {
+        let decider = "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter";
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        let stamps = AdapterSurfaces::from([(decider.to_string(), vec!["decisions".to_string()])]);
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                vec![BundleInfo {
+                    name: "default".into(),
+                    priority: 10,
+                    adapters: vec!["sie_server.adapters.gliner2.decide".into()],
+                    engine: DEFAULT_ENGINE.into(),
+                }],
+                vec![ModelConfig {
+                    name: "test/decider".to_string(),
+                    ..cfg_for_test_model(decider, 4096)
+                }],
+                AuthoritativeHashes {
+                    adapter_surfaces: "export-hash".into(),
+                    ..AuthoritativeHashes::default()
+                },
+                HashMap::new(),
+                stamps.clone(),
+            )
+            .unwrap();
+        let delta = |name: &str| ModelConfig {
+            name: name.to_string(),
+            ..cfg_for_test_model(decider, 4096)
+        };
+
+        registry
+            .add_model_config_with_surfaces(delta("test/same"), Some(stamps))
+            .unwrap();
+        assert_eq!(registry.adapter_surfaces_hash(), "export-hash");
+
+        registry
+            .add_model_config_with_surfaces(delta("test/stale"), Some(AdapterSurfaces::new()))
+            .unwrap();
+        assert!(!registry.adapter_answers(decider, SURFACE_DECISIONS));
+        assert_eq!(registry.adapter_surfaces_hash(), "");
+    }
+
+    /// A standalone gateway reads the adapter surfaces manifest beside the
+    /// bundles, and the compiled-in one when it is missing or malformed.
+    #[test]
+    fn filesystem_reload_reads_the_adapter_surfaces_manifest() {
+        const DECIDER: &str = "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter";
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        let manifest = temp.path().join(ADAPTER_SURFACES_MANIFEST);
+        for (content, answers) in [
+            (Some(r#"{"adapters": {}}"#.to_string()), false),
+            (
+                Some(format!(r#"{{"adapters": {{"{DECIDER}": "decisions"}}}}"#)),
+                true,
+            ),
+            (None, true),
+        ] {
+            match content {
+                Some(content) => std::fs::write(&manifest, content).unwrap(),
+                None => std::fs::remove_file(&manifest).unwrap(),
+            }
+            registry.reload();
+            assert_eq!(
+                registry.adapter_answers(DECIDER, SURFACE_DECISIONS),
+                answers
+            );
+            assert!(!registry.adapter_answers(DECIDER, SURFACE_FIXED_QUESTIONS));
+        }
+    }
+
+    /// Shared with `sie-config`'s `test_a_model_is_stamped_as_the_shared_fixture_says`:
+    /// a model's surfaces are the manifest entries of exactly the classes its
+    /// profiles name.
+    #[test]
+    fn model_adapter_surfaces_match_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../wire-fixtures/adapter_surfaces.json"))
+                .unwrap();
+        let manifest: AdapterSurfaces =
+            serde_json::from_value(fixture["manifest"]["adapters"].clone()).unwrap();
+        for case in fixture["models"].as_array().unwrap() {
+            let config: ModelConfig = serde_json::from_value(case["model_config"].clone()).unwrap();
+            let expected: AdapterSurfaces =
+                serde_json::from_value(case["surfaces"].clone()).unwrap();
+            assert_eq!(
+                ModelRegistry::model_adapter_surfaces(&config, Some(&manifest)),
+                expected,
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    /// Shared with `sie-config`'s `test_alias_hash_matches_the_gateway_vector`:
+    /// both sides must hash one alias map to one digest, or the epoch poller
+    /// re-fetches the export on every tick.
+    #[test]
+    fn model_aliases_hash_matches_the_control_plane_vector() {
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        assert_eq!(
+            registry.model_aliases_hash(),
+            "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                Vec::new(),
+                Vec::new(),
+                AuthoritativeHashes::default(),
+                HashMap::from([
+                    ("sql".into(), "bf16:/Qwen/Qwen3-4B".into()),
+                    ("acme/classifier".into(), "acme/classifier-v2".into()),
+                ]),
+                AdapterSurfaces::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.model_aliases_hash(),
+            "8f148dd94bc17272f5e65f1e3cf576bba154eec674877c518d8170c554973711"
+        );
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                Vec::new(),
+                Vec::new(),
+                AuthoritativeHashes::default(),
+                HashMap::from([(
+                    "acme/classifier".into(),
+                    "default:/acme/policy?lora=policy-v8".into(),
+                )]),
+                AdapterSurfaces::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.model_aliases_hash(),
+            "fc50e0a6ef9a1140d01120f5267c9e04c260efbf51b17c5327f404da0e9997b7"
+        );
+    }
+
+    #[test]
+    fn filesystem_reload_keeps_control_plane_aliases() {
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                Vec::new(),
+                Vec::new(),
+                AuthoritativeHashes::default(),
+                HashMap::from([("acme/classifier".into(), "acme/classifier-v2".into())]),
+                AdapterSurfaces::new(),
+            )
+            .unwrap();
+        registry.reload();
+        registry
+            .replace_model_configs_authoritative(Vec::new())
+            .unwrap();
+        assert_eq!(
+            registry.model_aliases()["acme/classifier"],
+            "acme/classifier-v2"
+        );
     }
 
     #[test]
@@ -6670,7 +7053,7 @@ adapters:
                     "default".to_string(),
                     crate::types::model::ProfileConfig {
                         adapter_path: Some(
-                            "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter"
+                            "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter"
                                 .to_string(),
                         ),
                         max_batch_tokens: Some(4096),
@@ -6691,7 +7074,7 @@ adapters:
         let new_bundles = vec![BundleInfo {
             name: "torch".to_string(),
             priority: 10,
-            adapters: vec!["sie_server.adapters.pytorch_embedding".to_string()],
+            adapters: vec!["sie_server.adapters.pytorch_embedding.adapter".to_string()],
             engine: DEFAULT_ENGINE.to_string(),
         }];
         registry
@@ -6875,7 +7258,7 @@ name: default
 priority: 10
 adapters:
   - sie_server.adapters.sentence_transformer
-  - sie_server.adapters.pytorch_embedding
+  - sie_server.adapters.pytorch_embedding.adapter
 "#,
         )
         .unwrap();
@@ -6893,7 +7276,7 @@ adapters:
         // the same profile. Authoritative apply must accept it.
         registry
             .add_model_config_authoritative(cfg_for_test_model(
-                "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter",
+                "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter",
                 8192,
             ))
             .expect("authoritative apply must override on diff, not fail");
@@ -6905,7 +7288,7 @@ adapters:
         // call would hit append-only and return Err.
         let (created, _skipped, _bundles) = registry
             .add_model_config(cfg_for_test_model(
-                "sie_server.adapters.pytorch_embedding:PyTorchEmbeddingAdapter",
+                "sie_server.adapters.pytorch_embedding.adapter:PyTorchEmbeddingAdapter",
                 8192,
             ))
             .expect("replay of the now-stored config must succeed under append-only");

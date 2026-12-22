@@ -29,6 +29,15 @@
  */
 
 import {
+  type DecisionBatchRequest,
+  type DecisionBatchResult,
+  type DecisionOptions,
+  type DecisionRequest,
+  type DecisionResult,
+  checkDecisionsRequest,
+  checkDecisionsResponse,
+} from "./decisions.js";
+import {
   JobFailedError,
   LoraLoadingError,
   MalformedChunkError,
@@ -92,9 +101,11 @@ import {
 import {
   admissionRetryDelay,
   nextOomRetryDelay,
+  submitRetryDelay,
   withProvisioningRetry,
 } from "./internal/provisioning.js";
 import { applyRetryJitter } from "./internal/retry.js";
+import { safeLabel } from "./internal/text.js";
 import {
   type JobResultItem,
   type JobResults,
@@ -105,9 +116,6 @@ import {
   buildJobBody,
   decodeChunkBytes,
   jobChunks,
-  requireConnectionName,
-  requireConnectionSchemaPolicy,
-  requireConnectorIdempotencyKey,
 } from "./jobs.js";
 import { normalizeLoraOptions, validateLoraSelectors } from "./lora.js";
 import { packMessage, unpackMessage } from "./msgpack.js";
@@ -121,7 +129,6 @@ import {
   systemOneResult,
 } from "./systemone.js";
 import type {
-  AddConnectionOptions,
   Batch,
   BatchList,
   CapacityInfo,
@@ -129,9 +136,6 @@ import type {
   ChatCompletionChunk,
   ChatCompletionOptions,
   ChatCompletionRequest,
-  Connection,
-  ConnectionCreated,
-  ConnectionRevoked,
   CostEstimate,
   CreatePoolOptions,
   EncodeOptions,
@@ -205,6 +209,7 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
     pending_generation,
     release_date,
     aliases,
+    alias_loras,
     id: _id,
     object: _object,
     created: _created,
@@ -218,6 +223,7 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
     // SIE server omits it entirely, and the rest spread would then hand the
     // caller `undefined` for a field `ModelInfo` declares as always present.
     aliases: aliases ?? [],
+    ...(alias_loras !== undefined ? { aliasLoras: alias_loras } : {}),
     ...(max_sequence_length !== undefined ? { maxSequenceLength: max_sequence_length } : {}),
     ...(context_length !== undefined ? { contextLength: context_length } : {}),
     ...(max_output_tokens !== undefined ? { maxOutputTokens: max_output_tokens } : {}),
@@ -229,23 +235,24 @@ function toModelInfo(wire: WireModelInfo): ModelInfo {
 
 /** The `client.jobs` batch namespace. */
 export interface JobsNamespace {
-  /** Submit a batch job; exact connector replays may return current status. */
-  submit(options: SubmitJobOptions): Promise<JobSubmitResult | JobStatus>;
+  /**
+   * Submit a batch job (`POST /v1/jobs`).
+   *
+   * The job is sent again, after the `Retry-After` wait, only when the gateway
+   * refuses it before accepting it: `503 QUEUE_UNAVAILABLE` or
+   * `503 KEY_STATE_UNAVAILABLE` with a usable `Retry-After`. Retries start
+   * within one submit timeout (the client's `timeoutMs`, at least 120000 ms) of
+   * the first attempt, or within `provisionTimeout` when that is shorter; after
+   * that the refusal is thrown as a `ServerError`. A timeout, a lost connection
+   * and every other error are thrown at once, because the job may already exist.
+   */
+  submit(options: SubmitJobOptions): Promise<JobSubmitResult>;
   /** Fetch a job's public status doc (`GET /v1/jobs/{id}`). */
   get(jobId: string): Promise<JobStatus>;
   /** List the org's jobs (`GET /v1/jobs`; scoped to the key's org). */
   list(): Promise<JobStatus[]>;
   /** Cancel a job (`POST /v1/jobs/{id}/cancel`); the hold's remainder releases. */
   cancel(jobId: string): Promise<JobStatus>;
-  /** Confirm one exact connector plan revision for execution. */
-  execute(jobId: string, planRevision: number, idempotencyKey: string): Promise<JobStatus>;
-  /** Repair one exact recovery-required connector attempt and cutoff. */
-  repair(
-    jobId: string,
-    planRevision: number,
-    recoveryAttemptOrdinal: number,
-    idempotencyKey: string,
-  ): Promise<JobStatus>;
   /**
    * Retrieve a terminal job's chunk refs and decode the per-item results.
    *
@@ -270,27 +277,12 @@ export interface JobsNamespace {
    * (`failed`/`suspended`/`cancelled`) throws {@link JobFailedError} carrying
    * the status doc's `outcome`/`error_code`, so the failure is actionable
    * without re-reading the doc. The default is unchanged and back-compatible:
-   * every terminal (and the `planned` plan phase) is returned as-is.
+   * every terminal is returned as-is.
    */
   wait(
     jobId: string,
     options?: { timeoutMs?: number; pollMs?: number; raiseOnFailure?: boolean },
   ): Promise<JobStatus>;
-}
-
-/** The `client.connections` namespace (org-scoped connector auth). */
-export interface ConnectionsNamespace {
-  /** Create an org-scoped connection (connector auth by name). */
-  add(
-    name: string,
-    type: string,
-    secret: string,
-    options?: AddConnectionOptions,
-  ): Promise<ConnectionCreated>;
-  /** List the org's active connections (secrets redacted). */
-  list(): Promise<Connection[]>;
-  /** Revoke (soft-delete) a connection; frees the name for reuse. */
-  revoke(name: string): Promise<ConnectionRevoked>;
 }
 
 /** Accepted upload payloads — the same shapes `fetch` sends as a body. */
@@ -338,7 +330,10 @@ export interface FilesNamespace {
  * is mechanical.
  */
 export interface BatchesNamespace {
-  /** Create a batch (`POST /v1/batches`); returns the Batch object. */
+  /**
+   * Create a batch (`POST /v1/batches`); returns the Batch object. A refusal is
+   * retried as for `client.jobs.submit`.
+   */
   create(options: {
     input_file_id: string;
     endpoint?: string;
@@ -417,20 +412,13 @@ function resolveBaseUrl(baseUrl: string | undefined, apiKey: string | undefined)
 
 /**
  * `SIE_API_KEY`, scoped to the origin named by `SIE_BASE_URL`, or to SIE
- * Serverless while `SIE_BASE_URL` is unset. Connection requests reuse the
- * client's key, so a control-plane URL on another origin requires an explicit
- * key.
+ * Serverless while `SIE_BASE_URL` is unset.
  */
-function envApiKeyFor(baseUrl: string, controlPlaneUrl: string | undefined): string | undefined {
+function envApiKeyFor(baseUrl: string): string | undefined {
   const apiKey = readEnv(SIE_API_KEY_ENV);
   const envOrigin = urlOrigin(readEnv(SIE_BASE_URL_ENV) ?? SIE_SERVERLESS_BASE_URL);
   if (!apiKey || envOrigin === undefined || urlOrigin(baseUrl) !== envOrigin) {
     return undefined;
-  }
-  if (controlPlaneUrl && urlOrigin(controlPlaneUrl) !== envOrigin) {
-    throw new TypeError(
-      `${SIE_API_KEY_ENV} is scoped to the ${SIE_BASE_URL_ENV} origin (SIE Serverless when unset) and is not sent to controlPlaneUrl on another origin; pass apiKey explicitly.`,
-    );
   }
   return apiKey;
 }
@@ -730,7 +718,7 @@ function extractChatChunkError(chunk: ChatCompletionChunk): SIEStreamError | nul
   // — the `chatcmpl-*` id is not the correlation key gateway logs use, and
   // streamed responses have no terminal headers. Forward it for correlation.
   const requestId = validateRequestId(chunk.request_id);
-  return new SIEStreamError(chunk.error.message ?? "stream error", {
+  return new SIEStreamError(streamErrorMessage(chunk.error.message), {
     code: chunk.error.code,
     errorType: chunk.error.type,
     param: validatedStreamErrorParam(chunk.error),
@@ -745,7 +733,12 @@ function extractResponseEventError(event: ResponseStreamEvent): SIEStreamError |
   if (record.type !== "response.failed") return null;
   const response = record.response as Partial<ResponseResult> | undefined;
   const error = response?.error;
-  return new SIEStreamError(error?.message ?? "stream error", { code: error?.code });
+  return new SIEStreamError(streamErrorMessage(error?.message), { code: error?.code });
+}
+
+/** A stream error's message, or `"stream error"` when the server sent no text. */
+function streamErrorMessage(message: unknown): string {
+  return typeof message === "string" ? message : "stream error";
 }
 
 /**
@@ -758,14 +751,64 @@ function extractResponseEventError(event: ResponseStreamEvent): SIEStreamError |
  * cannot be parsed, so a malformed value never leaks verbatim.
  */
 function urlOriginForLogging(url: string): string {
+  return urlOriginForMessage(url) || "<redacted-url>";
+}
+
+/**
+ * Only the `scheme://host[:port]` of `url`, for a message about a rejected
+ * baseUrl, or `""` when it may not have one.
+ *
+ * Userinfo, path, query and fragment never appear, and control characters
+ * are removed. A value shows nothing unless it starts with `scheme://` and a
+ * character other than `/` or `\`, and has no tab, CR or LF. The URL parser
+ * reads a host from `admin:secret@host:8080` (scheme "admin"), from
+ * `https:/admin:12345/x@host` and from `https:admin:12345/x@host`, so in
+ * those the "host" may be a user name and password. A value with `@` after
+ * its host, such as `https://admin:12345/x@host` (a password with an
+ * unencoded `/`), shows nothing either, because its "host" and "port" may be
+ * part of the userinfo.
+ *
+ * The SDK never puts a caught error's own `message` into its messages or
+ * warnings. fetch quotes an invalid header value (credential included) and
+ * an unparsable URL (userinfo and query included). Only `error.name` and the
+ * `cause` error codes are used. `tests/connectionErrorText.test.ts` sweeps
+ * the sources for this.
+ */
+function urlOriginForMessage(url: string): string {
+  let parsed: URL;
   try {
-    const parsed = new URL(url);
-    // `parsed.host` is host[:port]; `parsed.origin` would work for http(s)
-    // but is "null" for opaque origins, so build it explicitly.
-    return `${parsed.protocol}//${parsed.host}`;
+    parsed = new URL(url);
   } catch {
-    return "<redacted-url>";
+    return "";
   }
+  if (!parsed.host || !hasPlainAuthority(url) || hasAtAfterHost(url)) return "";
+  // `parsed.host` is host[:port], IPv6 in brackets. `parsed.origin` is "null"
+  // for a scheme other than http(s), so the origin is built explicitly.
+  return safeLabel(`${parsed.protocol}//${parsed.host}`);
+}
+
+/**
+ * Whether the raw `url` starts with `scheme://` and an authority character,
+ * with no tab, CR or LF, so the host the parser reads is the one that follows
+ * `//`. The parser accepts any run of `/` and `\` after a special scheme, none
+ * included, and drops tab, CR and LF.
+ */
+function hasPlainAuthority(url: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\\]/.test(url) && !/[\t\n\r]/.test(url);
+}
+
+/**
+ * Whether `@` appears after the authority of the raw `url`, so its "host" may
+ * be userinfo. The raw text is checked because the parser removes dot
+ * segments: in `https://admin:12345/x@host/..` it drops `x@host`.
+ */
+function hasAtAfterHost(url: string): boolean {
+  const start = url.indexOf("//");
+  if (start < 0) return false;
+  const rest = url.slice(start + 2);
+  // The authority ends at the first "/", "\", "?" or "#", as an http(s) parser reads it.
+  const end = rest.search(/[/\\?#]/);
+  return end >= 0 && rest.slice(end).includes("@");
 }
 
 /**
@@ -836,14 +879,14 @@ function connectionErrorFromFetchTypeError(error: TypeError): SIEConnectionError
     error.message.includes("Invalid URL")
   ) {
     return new SIEConnectionError(
-      `Invalid request URL (${error.message}). baseUrl must be an absolute http(s) URL, e.g. "http://localhost:8080".`,
+      `Invalid request URL (${error.name}). baseUrl must be an absolute http(s) URL, e.g. "http://localhost:8080".`,
       "other",
     );
   }
   if (codes.length === 0) {
-    return new SIEConnectionError(`Connection failed: ${error.message}`, "connect");
+    return new SIEConnectionError(`Connection failed (${error.name})`, "connect");
   }
-  const detail = `${error.message} (${codes.join(", ")})`;
+  const detail = `${error.name} (${codes.join(", ")})`;
   if (codes.some((code) => SENT_REQUEST_TIMEOUT_CODES.has(code))) {
     return new SIEConnectionError(
       `Request timed out waiting for the response: ${detail}. Not retried because the server may already be processing the request.`,
@@ -940,7 +983,7 @@ function extractGenerateChunkError(chunk: GenerateChunk): SIEStreamError | null 
   // The gateway request id rides in-band on the error chunk (streamed
   // responses have no terminal headers), so forward it for correlation (#3136).
   const requestId = validateRequestId(chunk.request_id);
-  return new SIEStreamError(chunk.error.message, {
+  return new SIEStreamError(streamErrorMessage(chunk.error.message), {
     code: chunk.error.code,
     param: validatedStreamErrorParam(chunk.error),
     requestId,
@@ -980,14 +1023,10 @@ export class SIEClient {
   private readonly apiKey?: string;
   private readonly defaultWaitForCapacity: boolean;
   private readonly provisionTimeout: number;
-  private readonly controlPlaneUrl?: string;
-  private readonly org?: string;
   private readonly remote?: "forbid";
 
   /** Batch class — `POST/GET /v1/jobs` on the keyed gateway. */
   readonly jobs: JobsNamespace;
-  /** Org-scoped connections (connector auth by name) on the control plane. */
-  readonly connections: ConnectionsNamespace;
   /** OpenAI-compatible Files API — `POST/GET /v1/files`. */
   readonly files: FilesNamespace;
   /** OpenAI-compatible Batch API — `POST/GET /v1/batches`. */
@@ -1016,11 +1055,19 @@ export class SIEClient {
    *   When omitted, the `SIE_BASE_URL` environment variable is used; without
    *   it, SIE Serverless (`https://api.superlinked.com`) is used when an API
    *   key is available (`options.apiKey` or `SIE_API_KEY`). With neither a
-   *   base URL nor a key, construction throws a `TypeError`.
+   *   base URL nor a key, construction throws a `TypeError`. An `@` after
+   *   the host, in the path, query or fragment, must be percent-encoded as
+   *   `%40`; otherwise construction throws a `TypeError`, because the host
+   *   could be part of a password with an unencoded `/`.
    * @param options - Client options
    */
   constructor(baseUrl?: string, options: SIEClientOptions = {}) {
     const url = resolveBaseUrl(baseUrl, options.apiKey);
+    if (typeof url !== "string") {
+      throw new TypeError(
+        `Invalid baseUrl (not shown): must be a string, e.g. "http://localhost:8080", not ${typeof url}.`,
+      );
+    }
     // Validate eagerly: a scheme-less baseUrl ("localhost:8080") would
     // otherwise only surface at request time as a fetch `TypeError`.
     let parsed: URL | undefined;
@@ -1032,17 +1079,24 @@ export class SIEClient {
     // `new URL()` normalizes `http:/v1`, `http:///v1`, `https:///v1` to a
     // bogus host `"v1"` (WHATWG slash-coalescing), so those pass a `hostname`
     // check while silently targeting the wrong host. Require a real
-    // `scheme://<authority>`: `https?://` immediately followed by a non-slash
-    // authority character.
-    const hasRealAuthority = /^https?:\/\/[^/]/i.test(url);
+    // `scheme://<authority>`, as `hasPlainAuthority` reads it: `//` followed by
+    // a character other than `/` or `\`, and no tab, CR or LF anywhere.
     if (
       !parsed ||
       (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
       !parsed.hostname ||
-      !hasRealAuthority
+      !hasPlainAuthority(url)
     ) {
+      const shown = urlOriginForMessage(url);
       throw new TypeError(
-        `Invalid baseUrl "${url}": must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+        `Invalid baseUrl ${shown ? `"${shown}"` : "(not shown)"}: must be an absolute http(s) URL with a host, e.g. "http://localhost:8080".`,
+      );
+    }
+    if (hasAtAfterHost(url)) {
+      // In `https://admin:12345/x@host` the "host" and "port" are part of a
+      // password with an unencoded "/", so the value is not shown.
+      throw new TypeError(
+        'Invalid baseUrl (not shown): "@" may appear only in the userinfo before the host. Percent-encode it as %40 in a path, query or fragment.',
       );
     }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
@@ -1056,15 +1110,13 @@ export class SIEClient {
     // for the same MILLISECONDS value. `timeoutMs` wins if both are set.
     this.timeout = options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT;
     this.gpu = options.gpu;
-    this.apiKey = options.apiKey ?? envApiKeyFor(this.baseUrl, options.controlPlaneUrl);
+    this.apiKey = options.apiKey ?? envApiKeyFor(this.baseUrl);
     // BREAKING CHANGE (0.7): default flipped from `false` to `true` to match
     // the Python SDK (`wait_for_capacity=True`). Callers that relied on
     // fail-fast 503 PROVISIONING / connect-error behaviour must now pass
     // `waitForCapacity: false` explicitly.
     this.defaultWaitForCapacity = options.waitForCapacity ?? true;
     this.provisionTimeout = options.provisionTimeout ?? DEFAULT_PROVISION_TIMEOUT;
-    this.controlPlaneUrl = options.controlPlaneUrl?.replace(/\/$/, "");
-    this.org = options.org;
     if (options.remote !== undefined && options.remote !== "forbid") {
       throw new TypeError(
         `remote must be "forbid" or omitted, got ${JSON.stringify(options.remote)}`,
@@ -1072,23 +1124,14 @@ export class SIEClient {
     }
     this.remote = options.remote;
 
-    // First-class batch + connector surface.
+    // First-class batch surface.
     this.jobs = {
       submit: (submitOptions) => this.jobSubmit(submitOptions),
       get: (jobId) => this.jobGet(jobId),
       list: () => this.jobList(),
       cancel: (jobId) => this.jobCancel(jobId),
-      execute: (jobId, planRevision, idempotencyKey) =>
-        this.jobExecute(jobId, planRevision, idempotencyKey),
-      repair: (jobId, planRevision, recoveryAttemptOrdinal, idempotencyKey) =>
-        this.jobRepair(jobId, planRevision, recoveryAttemptOrdinal, idempotencyKey),
       results: (jobId) => this.jobResults(jobId),
       wait: (jobId, options) => this.jobWait(jobId, options),
-    };
-    this.connections = {
-      add: (name, type, secret, options) => this.connectionAdd(name, type, secret, options),
-      list: () => this.connectionList(),
-      revoke: (name) => this.connectionRevoke(name),
     };
     // OpenAI-compatible Files + Batches surface — a base_url
     // swap makes an `openai` batch caller work unchanged.
@@ -2182,7 +2225,7 @@ export class SIEClient {
           chunk = JSON.parse(payload) as T;
         } catch (err) {
           throw new RequestError(
-            `Failed to parse SSE chunk as JSON: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to parse SSE chunk as JSON (${err instanceof Error ? err.name : typeof err})`,
           );
         }
         const streamErr = extractError(chunk);
@@ -2294,6 +2337,61 @@ export class SIEClient {
   }
 
   /**
+   * Answer typed questions about one text or many (`POST /v1/decisions`).
+   *
+   * A free-question model reads each question's `instructions`. A
+   * fixed-question model answers its own labels: a question then needs only
+   * `type` and `name`, and omitted `questions` mean every label that applies.
+   * Only a fixed-question model takes `inputs`; an input it could not read has
+   * an `error` in its entry and does not fail the others.
+   *
+   * Scoring is idempotent, so retries follow `extract`.
+   *
+   * @example
+   * ```typescript
+   * const batch = await client.decisions({
+   *   model: "acme/policy-classifier",
+   *   inputs: [{ input: "Buy cheap watches now!" }, { input: "See you at noon." }],
+   *   questions: [{ type: "predicate", name: "spam" }],
+   * });
+   * for (const entry of batch.results) {
+   *   console.log(entry.error?.code ?? entry.answers?.[0]);
+   * }
+   * ```
+   */
+  async decisions(req: DecisionRequest, options?: DecisionOptions): Promise<DecisionResult>;
+  async decisions(
+    req: DecisionBatchRequest,
+    options?: DecisionOptions,
+  ): Promise<DecisionBatchResult>;
+  async decisions(
+    req: DecisionRequest | DecisionBatchRequest,
+    options: DecisionOptions = {},
+  ): Promise<DecisionResult | DecisionBatchResult> {
+    checkDecisionsRequest(req);
+    validateLoraSelectors({ lora_adapter: req.lora_adapter });
+    const { pool, gpu } = this.parseGpuParam(options.gpu);
+    const response = await this.requestWithRetry(
+      "/v1/decisions",
+      req,
+      pool,
+      gpu,
+      options.waitForCapacity ?? this.defaultWaitForCapacity,
+      req.model,
+      JSON_CONTENT_TYPE,
+    );
+    const data = await parseTerminalJsonObject(response, "decisions");
+    checkDecisionsResponse(
+      data,
+      req.inputs ?? undefined,
+      parseRequestMetadata(response.headers, data),
+    );
+    const result = data as unknown as DecisionResult | DecisionBatchResult;
+    attachRequestMetadata([result], response.headers, data);
+    return result;
+  }
+
+  /**
    * Extract entities or structured data from a single item.
    *
    * @param model - Model name (e.g., "urchade/gliner_multi-v2.1")
@@ -2391,12 +2489,17 @@ export class SIEClient {
     // Wire format response: {"model": "...", "items": [...]}
     interface WireResponse {
       model?: unknown;
-      items: unknown[];
+      items?: unknown;
     }
 
     const data = unpackMessage<WireResponse>(new Uint8Array(await response.arrayBuffer()));
 
-    const results = parseExtractResults(data.items);
+    // Header metadata only, as for other malformed terminal bodies: nothing
+    // from a malformed body reaches the error.
+    const results = parseExtractResults(data?.items, {
+      statusCode: response.status,
+      request: parseRequestMetadata(response.headers),
+    });
     if (typeof data.model === "string" && data.model) {
       for (const result of results) result.model = data.model;
     }
@@ -2542,14 +2645,19 @@ export class SIEClient {
       });
 
       if (response.status >= HTTP_CLIENT_ERROR_MIN) {
-        let errorMsg = response.statusText;
+        // The server's own text when it sent one, never the whole body.
+        let errorMsg = response.statusText || `HTTP ${response.status}`;
         try {
-          const data = (await response.json()) as { detail?: { message?: string } };
-          errorMsg = data.detail?.message ?? JSON.stringify(data);
+          const data = (await response.json()) as { detail?: { message?: unknown } };
+          const detailMessage = data.detail?.message;
+          if (typeof detailMessage === "string") errorMsg = detailMessage;
         } catch {
-          // Use status text
+          // Use the status
         }
-        throw new PoolError(`Failed to create pool '${name}': ${errorMsg}`, name);
+        throw new PoolError(
+          `Failed to create pool '${safeLabel(name)}': ${safeLabel(errorMsg)}`,
+          name,
+        );
       }
 
       if (alreadyTracking || this.pools.has(name)) {
@@ -2632,10 +2740,10 @@ export class SIEClient {
         throw error;
       }
       if (error instanceof Error && error.name === "AbortError") {
-        throw new PoolError(`Timeout creating pool '${name}'`, name);
+        throw new PoolError(`Timeout creating pool '${safeLabel(name)}'`, name);
       }
       throw new PoolError(
-        `Failed to create pool '${name}': ${error instanceof Error ? error.message : "Unknown error"}`,
+        `Failed to create pool '${safeLabel(name)}' (${error instanceof Error ? error.name : "Unknown error"})`,
         name,
       );
     } finally {
@@ -2765,7 +2873,7 @@ export class SIEClient {
       }
       if (sdkMajor !== serverMajor || Math.abs(sdkMinor - serverMinor) > 1) {
         console.warn(
-          `[SIE SDK] Version skew detected: SDK ${SDK_VERSION}, server ${serverVersion}. Consider upgrading.`,
+          `[SIE SDK] Version skew detected: SDK ${SDK_VERSION}, server ${safeLabel(serverVersion)}. Consider upgrading.`,
         );
         this.versionWarningLogged = true;
       }
@@ -2896,7 +3004,7 @@ export class SIEClient {
   }
 
   /**
-   * Make a msgpack HTTP request with retry logic.
+   * Make an idempotent POST with retry logic, in msgpack unless `contentType` is JSON.
    *
    * Retried (capped by `provisionTimeout`):
    *  - 503 `PROVISIONING` when `waitForCapacity: true`
@@ -2918,10 +3026,11 @@ export class SIEClient {
     gpu: string | undefined,
     waitForCapacity: boolean,
     model: string,
+    contentType = MSGPACK_CONTENT_TYPE,
   ): Promise<Response> {
     const startTime = Date.now();
 
-    // Local retry counter for LoRA loading (uses retry count, not time-based)
+    // LoRA loading is bounded by a retry count and by provisionTimeout.
     // Model loading uses cumulative time check, not retry counter
     let loraRetries = 0;
     // Retry counter for server-side OOM (RESOURCE_EXHAUSTED). Bounded so a
@@ -2935,7 +3044,7 @@ export class SIEClient {
     while (true) {
       let response: Response;
       try {
-        response = await this.request(path, body, pool, gpu, startTime);
+        response = await this.request(path, body, pool, gpu, startTime, contentType);
       } catch (err) {
         // Only retry connect-time failures; see docstring for rationale.
         if (waitForCapacity && err instanceof SIEConnectionError && err.kind === "connect") {
@@ -2944,7 +3053,7 @@ export class SIEClient {
             if (!warnedConnectRetry) {
               warnedConnectRetry = true;
               console.warn(
-                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.message}); ` +
+                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.name}); ` +
                   `retrying for up to ${this.provisionTimeout}ms`,
               );
             }
@@ -3004,6 +3113,17 @@ export class SIEClient {
         }
 
         if (errorCode === LORA_LOADING_ERROR_CODE) {
+          const elapsed = Date.now() - startTime;
+          if (elapsed >= this.provisionTimeout) {
+            throw new ProvisioningError(
+              `Provision timeout (${this.provisionTimeout}ms) exceeded while a LoRA for '${model}' was loading`,
+              gpu,
+              getRetryAfter(response),
+              await getErrorParam(response.clone()),
+              parseRequestMetadata(response.headers),
+            );
+          }
+
           loraRetries += 1;
 
           if (loraRetries > LORA_LOADING_MAX_RETRIES) {
@@ -3019,7 +3139,7 @@ export class SIEClient {
           // Wait and retry
           const retryAfter = getRetryAfter(response);
           const delay = retryAfter ?? LORA_LOADING_DEFAULT_DELAY;
-          await sleep(delay);
+          await sleep(Math.min(delay, this.provisionTimeout - elapsed));
           continue;
         }
 
@@ -3106,7 +3226,7 @@ export class SIEClient {
   }
 
   /**
-   * Make a single msgpack HTTP request to the SIE server (no retry logic).
+   * Make a single POST to the SIE server (no retry logic).
    */
   private async request(
     path: string,
@@ -3114,16 +3234,17 @@ export class SIEClient {
     pool?: string,
     gpu?: string,
     startTime = Date.now(),
+    contentType = MSGPACK_CONTENT_TYPE,
   ): Promise<Response> {
     const url = `${this.baseUrl}${path}`;
 
     const headers: Record<string, string> = {
-      Accept: MSGPACK_CONTENT_TYPE,
+      Accept: contentType,
       [SDK_VERSION_HEADER]: SDK_VERSION,
     };
 
     if (body !== undefined) {
-      headers["Content-Type"] = MSGPACK_CONTENT_TYPE;
+      headers["Content-Type"] = contentType;
     }
 
     // Pool header takes precedence for routing
@@ -3169,7 +3290,7 @@ export class SIEClient {
         if (error instanceof TypeError) {
           if (followingContinuation) {
             throw new SIEConnectionError(
-              `Failed to retrieve the in-flight request result: ${error.message}`,
+              `Failed to retrieve the in-flight request result (${error.name})`,
               "other",
             );
           }
@@ -3181,12 +3302,16 @@ export class SIEClient {
       }
     };
 
+    let payload: RequestInit["body"];
+    if (body !== undefined) {
+      payload = contentType === JSON_CONTENT_TYPE ? JSON.stringify(body) : packMessage(body);
+    }
     let response = await fetchWithinBudget(
       url,
       {
         method: "POST",
         headers,
-        body: body !== undefined ? packMessage(body) : undefined,
+        body: payload,
         redirect: "manual",
       },
       false,
@@ -3262,37 +3387,36 @@ export class SIEClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Jobs + connections namespaces. Jobs ride the keyed gateway
-  // (`/v1/jobs`); connections ride the control plane (`/internal/orgs/{org}/…`).
+  // Jobs namespace, on the keyed gateway (`/v1/jobs`).
   // ---------------------------------------------------------------------------
 
   /**
-   * One JSON request over `fetch` (bearer auth reused; absolute or
-   * base-relative URL).
+   * One JSON request over `fetch` to a path under the base URL, with the
+   * client's bearer key.
    *
    * `onError` runs BEFORE the generic {@link handleError} dispatch, so a route
    * with its own typed failure taxonomy (the #2435 cost estimate's unroutable
    * verdict) can short-circuit without a second copy of this request path.
+   *
+   * A string `body` is sent as it is: it is JSON already.
    */
   private async jsonRequest<T>(
-    target: string,
+    path: string,
     method: "GET" | "POST" | "DELETE",
     body?: unknown,
     timeoutMs: number = this.timeout,
     onError?: (response: Response) => Promise<void>,
-    extraHeaders?: Record<string, string>,
   ): Promise<T> {
-    const url = target.startsWith("http") ? target : `${this.baseUrl}${target}`;
+    const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       Accept: JSON_CONTENT_TYPE,
       [SDK_VERSION_HEADER]: SDK_VERSION,
     };
-    if (extraHeaders) Object.assign(headers, extraHeaders);
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     const init: RequestInit = { method, headers };
     if (body !== undefined) {
       headers["Content-Type"] = JSON_CONTENT_TYPE;
-      init.body = JSON.stringify(body);
+      init.body = typeof body === "string" ? body : JSON.stringify(body);
     }
 
     const controller = new AbortController();
@@ -3321,26 +3445,38 @@ export class SIEClient {
     }
   }
 
-  private async jobSubmit(options: SubmitJobOptions): Promise<JobSubmitResult | JobStatus> {
-    const body = buildJobBody(options);
-    let extraHeaders: Record<string, string> | undefined;
-    if ("src" in body) {
-      extraHeaders = { "Idempotency-Key": requireConnectorIdempotencyKey(options.idempotencyKey) };
-    } else if (options.idempotencyKey != null) {
-      throw new RequestError(
-        "idempotencyKey applies only to connector-src jobs; inline items must omit it",
-        "invalid_request",
-        400,
-      );
+  /**
+   * `POST` new work, sending it again while the gateway refuses it as busy.
+   *
+   * {@link submitRetryDelay} decides what is retried. Each attempt has the whole
+   * submit timeout, because a shorter one could give up on a submit the server
+   * accepts. No retry starts later than one submit timeout after the first
+   * attempt, or `provisionTimeout` when that is shorter.
+   */
+  private async submitJson<T>(path: string, body: unknown): Promise<T> {
+    // Serialized once, so a caller that changes its items during a wait does
+    // not change the job.
+    const json = JSON.stringify(body);
+    const timeoutMs = Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT);
+    const provisionTimeoutMs = Math.min(timeoutMs, this.provisionTimeout);
+    const startTime = Date.now();
+    while (true) {
+      const retry: { delayMs?: number } = {};
+      try {
+        return await this.jsonRequest<T>(path, "POST", json, timeoutMs, async (response) => {
+          retry.delayMs = await submitRetryDelay(response, { startTime, provisionTimeoutMs });
+        });
+      } catch (error) {
+        if (retry.delayMs === undefined) throw error;
+        await sleep(retry.delayMs);
+        // A wait can end late, for example when the computer slept.
+        if (Date.now() - startTime > provisionTimeoutMs) throw error;
+      }
     }
-    return this.jsonRequest<JobSubmitResult | JobStatus>(
-      "/v1/jobs",
-      "POST",
-      body,
-      Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT),
-      undefined,
-      extraHeaders,
-    );
+  }
+
+  private async jobSubmit(options: SubmitJobOptions): Promise<JobSubmitResult> {
+    return this.submitJson<JobSubmitResult>("/v1/jobs", buildJobBody(options));
   }
 
   private async jobGet(jobId: string): Promise<JobStatus> {
@@ -3354,40 +3490,6 @@ export class SIEClient {
 
   private async jobCancel(jobId: string): Promise<JobStatus> {
     return this.jsonRequest<JobStatus>(`/v1/jobs/${encodeURIComponent(jobId)}/cancel`, "POST");
-  }
-
-  private async jobExecute(
-    jobId: string,
-    planRevision: number,
-    idempotencyKey: string,
-  ): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(
-      `/v1/jobs/${encodeURIComponent(jobId)}/execute`,
-      "POST",
-      { plan_revision: planRevision },
-      this.timeout,
-      undefined,
-      { "Idempotency-Key": requireConnectorIdempotencyKey(idempotencyKey) },
-    );
-  }
-
-  private async jobRepair(
-    jobId: string,
-    planRevision: number,
-    recoveryAttemptOrdinal: number,
-    idempotencyKey: string,
-  ): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(
-      `/v1/jobs/${encodeURIComponent(jobId)}/repair`,
-      "POST",
-      {
-        plan_revision: planRevision,
-        recovery_attempt_ordinal: recoveryAttemptOrdinal,
-      },
-      this.timeout,
-      undefined,
-      { "Idempotency-Key": requireConnectorIdempotencyKey(idempotencyKey) },
-    );
   }
 
   private async jobResults(jobId: string): Promise<JobResults> {
@@ -3420,7 +3522,7 @@ export class SIEClient {
             // than folding it into the neutral incompleteness warning below.
             if (!(error instanceof MalformedChunkError)) throw error;
             console.warn(
-              `[SIE SDK] job ${jobId} chunk (seq=${chunk.seq}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
+              `[SIE SDK] job ${safeLabel(jobId)} chunk (seq=${Number.isSafeInteger(chunk.seq) ? chunk.seq : "?"}) ref could not be decoded (malformed bytes); its items are omitted from the results`,
             );
           }
         }
@@ -3438,13 +3540,15 @@ export class SIEClient {
       const withDims = items.find((it) => it.dims != null);
       const retrieved = items.length;
       const totalItems = job.total_items;
-      if (totalItems != null && retrieved < totalItems) {
+      // Only a validated count is compared and shown: the status document is
+      // not validated, and a string such as "\n2" would pass the comparison.
+      if (Number.isSafeInteger(totalItems) && retrieved < (totalItems as number)) {
         // Neutral: state only what is known (fewer items decoded than the job's
         // item count). Do NOT assert a cause — the shortfall may be an
         // unpublished chunk OR an undecodable ref, and this call cannot prove
         // billing from the status doc.
         console.warn(
-          `[SIE SDK] job ${jobId} results are incomplete: retrieved ${retrieved} of ${totalItems} items`,
+          `[SIE SDK] job ${safeLabel(jobId)} results are incomplete: retrieved ${retrieved} of ${totalItems} items`,
         );
       }
       return {
@@ -3470,7 +3574,6 @@ export class SIEClient {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const job = await this.jobGet(jobId);
-      if (job.phase === "planned") return job;
       const state = job.state;
       if (state && TERMINAL_JOB_STATES.has(state)) {
         if (options?.raiseOnFailure && state !== "succeeded") {
@@ -3504,7 +3607,7 @@ export class SIEClient {
   private async readRef(ref: string): Promise<Uint8Array> {
     if (!ref.startsWith("http://") && !ref.startsWith("https://")) {
       throw new RequestError(
-        `cannot retrieve payload-store ref ${JSON.stringify(ref)} (the TS SDK reads http(s) refs)`,
+        "cannot retrieve a payload-store ref that is not an http(s) URL",
         "bad_ref",
         400,
       );
@@ -3532,64 +3635,6 @@ export class SIEClient {
     } finally {
       clearTimeout(timeoutId);
     }
-  }
-
-  private connectionsBase(): string {
-    if (!this.controlPlaneUrl) {
-      throw new RequestError(
-        "connections require controlPlaneUrl on the client: new SIEClient(url, { controlPlaneUrl, org })",
-        "missing_control_plane_url",
-        400,
-      );
-    }
-    if (!this.org) {
-      throw new RequestError(
-        "connections require org on the client: new SIEClient(url, { controlPlaneUrl, org })",
-        "missing_org",
-        400,
-      );
-    }
-    return `${this.controlPlaneUrl}/internal/orgs/${encodeURIComponent(this.org)}/connections`;
-  }
-
-  private async connectionAdd(
-    name: string,
-    type: string,
-    secret: string,
-    options: AddConnectionOptions = {},
-  ): Promise<ConnectionCreated> {
-    requireConnectionName(name);
-    const schemaPolicy = requireConnectionSchemaPolicy(
-      type,
-      options.sourceSchema,
-      options.sinkSchema,
-    );
-    const body: Record<string, unknown> = {
-      type,
-      name,
-      secret,
-    };
-    if (schemaPolicy) {
-      body.source_schema = schemaPolicy.sourceSchema;
-      body.sink_schema = schemaPolicy.sinkSchema;
-    }
-    return this.jsonRequest<ConnectionCreated>(this.connectionsBase(), "POST", body);
-  }
-
-  private async connectionList(): Promise<Connection[]> {
-    const data = await this.jsonRequest<{ connections?: Connection[] }>(
-      this.connectionsBase(),
-      "GET",
-    );
-    return Array.isArray(data) ? data : (data.connections ?? []);
-  }
-
-  private async connectionRevoke(name: string): Promise<ConnectionRevoked> {
-    const canonicalName = requireConnectionName(name);
-    return this.jsonRequest<ConnectionRevoked>(
-      `${this.connectionsBase()}/${canonicalName}`,
-      "DELETE",
-    );
   }
 
   // ---------------------------------------------------------------------------
@@ -3753,12 +3798,7 @@ export class SIEClient {
     if (options.metadata !== undefined) {
       body.metadata = options.metadata;
     }
-    return this.jsonRequest<Batch>(
-      "/v1/batches",
-      "POST",
-      body,
-      Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT),
-    );
+    return this.submitJson<Batch>("/v1/batches", body);
   }
 
   private async batchRetrieve(batchId: string): Promise<Batch> {

@@ -42,6 +42,18 @@ def _make_config(name: str = "test-model", hf_id: str = "org/test") -> ModelConf
     )
 
 
+_LORA_REFUSAL_LOG = (
+    "Multi-thread loading shards: 100% Completed | 4/4\n"
+    "Traceback (most recent call last):\n"
+    '  File "/sglang/srt/lora/lora_manager.py", line 120, in __init__\n'
+    "    raise ValueError(\n"
+    "ValueError: LoRA adapter 'p' contains target modules ['in_proj_qkv', 'in_proj_z'] that are not included in "
+    "the specified --lora-target-modules ['down_proj', 'gate_up_proj', 'in_proj_qkvz', 'o_proj', 'out_proj', "
+    "'qkv_proj']. Please update --lora-target-modules to include all required modules.\n"
+    "Killed\n"
+)
+
+
 @pytest.fixture(autouse=True)
 def patch_ensure_model_cached():
     """Avoid real HF downloads in unit tests."""
@@ -99,6 +111,35 @@ class TestClassifyLoadError:
         assert result.cooldown_s is not None
         assert "Tried to allocate" not in str(exc)
 
+    @pytest.mark.parametrize(("crash_exit_code", "permanent"), [(-9, True), (1, True), (None, False)])
+    def test_sglang_refusing_a_startup_lora_is_a_permanent_config_error(
+        self, crash_exit_code: int | None, permanent: bool
+    ) -> None:
+        with tempfile.NamedTemporaryFile(mode="w+") as output_file:
+            output_file.write(_LORA_REFUSAL_LOG)
+            output_file.flush()
+
+            exc = sglang_server.startup_failure_error(output_file, crash_exit_code=crash_exit_code)
+            result = classify_load_error(exc)
+
+        assert result.is_permanent is permanent
+        if permanent:
+            assert result.error_class is LoadErrorClass.CONFIG
+            assert "in_proj_qkv" in str(exc)
+            assert "--lora-target-modules" in str(exc)
+
+    def test_sglang_crash_on_an_unrelated_value_error_stays_retryable(self) -> None:
+        with tempfile.NamedTemporaryFile(mode="w+") as output_file:
+            output_file.write(
+                "Traceback (most recent call last):\nValueError: invalid literal for int() with base 10\n"
+            )
+            output_file.flush()
+
+            result = classify_load_error(sglang_server.startup_failure_error(output_file, crash_exit_code=-9))
+
+        assert result.error_class is LoadErrorClass.ENGINE
+        assert not result.is_permanent
+
     def test_connection_error_is_network_with_cooldown(self) -> None:
         result = classify_load_error(ConnectionError("dns failure"))
         assert result.error_class is LoadErrorClass.NETWORK
@@ -133,6 +174,27 @@ class TestRegistryFailedState:
         assert failure.error_class is LoadErrorClass.GATED
         assert failure.attempts == 1
         assert failure.is_permanent
+
+    async def test_a_refused_startup_lora_fails_the_load_once_with_the_engine_reason(
+        self, registry_with_model: ModelRegistry
+    ) -> None:
+        with tempfile.NamedTemporaryFile(mode="w+") as output_file:
+            output_file.write(_LORA_REFUSAL_LOG)
+            output_file.flush()
+            refusal = sglang_server.startup_failure_error(output_file, crash_exit_code=-9)
+        with patch("sie_server.core.model_loader.load_adapter") as mock_load:
+            mock_load.side_effect = refusal
+
+            await registry_with_model._load_model_background("test-model", "cpu")
+            started_again = await registry_with_model.start_load_async("test-model", "cpu")
+
+        failure = registry_with_model.get_failure("test-model")
+        assert failure is not None
+        assert failure.error_class is LoadErrorClass.CONFIG
+        assert failure.is_permanent
+        assert "in_proj_qkv" in failure.message
+        assert started_again is False
+        assert mock_load.call_count == 1
 
     async def test_repeated_failures_increment_attempts(self, registry_with_model: ModelRegistry) -> None:
         """Each ``_record_load_failure`` bumps the attempt counter."""

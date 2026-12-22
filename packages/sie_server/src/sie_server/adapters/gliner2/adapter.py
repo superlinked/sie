@@ -146,7 +146,11 @@ class GLiNER2Adapter(BaseAdapter):
                 that a text takes when any window of it takes that label, such
                 as ``unsafe`` for a guard (see ``pool_window_classifications``).
                 It applies only when the request's labels include it, and may
-                be overridden per request through runtime options.
+                be overridden per request through runtime options. Set it only
+                when the label means a policy violation: on a single-label
+                classification over two load-time ``default_labels``, it puts
+                the model on the gateway's ``/v1/moderations`` route, which
+                flags a text given that label.
             max_seq_length: Maximum document and schema input length.
             max_prompt_tokens: Most tokens a request's labels, class labels,
                 relation types or schema fields may take in the task prompt

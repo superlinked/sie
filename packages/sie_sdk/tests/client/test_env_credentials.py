@@ -101,52 +101,6 @@ def test_sync_client_withholds_env_key_from_other_origins(
     assert "Authorization" not in sync_headers["headers"]
 
 
-def test_clients_require_an_explicit_key_for_a_cross_origin_control_plane(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.example.com")
-    monkeypatch.setenv("SIE_API_KEY", "env-key")
-
-    with pytest.raises(ValueError, match="control_plane_url"):
-        SIEClient(control_plane_url="https://control.example.com")
-    with pytest.raises(ValueError, match="control_plane_url"):
-        SIEAsyncClient(control_plane_url="https://control.example.com")
-
-
-def test_sync_client_keeps_env_key_for_a_same_origin_control_plane(
-    monkeypatch: pytest.MonkeyPatch, sync_headers: dict[str, Any]
-) -> None:
-    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.example.com")
-    monkeypatch.setenv("SIE_API_KEY", "env-key")
-
-    SIEClient(control_plane_url="https://gateway.example.com/control")
-
-    assert sync_headers["headers"]["Authorization"] == "Bearer env-key"
-
-
-@pytest.mark.asyncio
-async def test_clients_treat_an_empty_control_plane_url_as_none(
-    monkeypatch: pytest.MonkeyPatch, sync_headers: dict[str, Any]
-) -> None:
-    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.example.com")
-    monkeypatch.setenv("SIE_API_KEY", "env-key")
-
-    SIEClient(control_plane_url="")
-    async_kwargs = await _async_session_kwargs(SIEAsyncClient(control_plane_url=""))
-
-    assert sync_headers["headers"]["Authorization"] == "Bearer env-key"
-    assert async_kwargs["headers"]["Authorization"] == "Bearer env-key"
-
-
-def test_sync_client_explicit_key_may_go_to_a_cross_origin_control_plane(
-    monkeypatch: pytest.MonkeyPatch, sync_headers: dict[str, Any]
-) -> None:
-    monkeypatch.setenv("SIE_BASE_URL", "https://gateway.example.com")
-    monkeypatch.setenv("SIE_API_KEY", "env-key")
-
-    SIEClient(api_key="explicit-key", control_plane_url="https://control.example.com")
-
-    assert sync_headers["headers"]["Authorization"] == "Bearer explicit-key"
-
-
 def test_sync_client_empty_api_key_opts_out_of_env_key(
     monkeypatch: pytest.MonkeyPatch, sync_headers: dict[str, Any]
 ) -> None:
@@ -260,17 +214,6 @@ def test_clients_with_an_empty_api_key_do_not_default_to_serverless(monkeypatch:
         SIEAsyncClient(api_key="")
 
 
-def test_clients_scope_the_serverless_env_key_away_from_a_cross_origin_control_plane(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("SIE_API_KEY", "env-key")
-
-    with pytest.raises(ValueError, match="control_plane_url"):
-        SIEClient(control_plane_url="https://control.example.com")
-    with pytest.raises(ValueError, match="control_plane_url"):
-        SIEAsyncClient(control_plane_url="https://control.example.com")
-
-
 def test_clients_validate_the_env_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SIE_BASE_URL", "localhost:8080")
     with pytest.raises(ValueError, match="http:// or https://"):
@@ -288,7 +231,8 @@ async def test_async_client_reads_base_url_and_api_key_from_env(monkeypatch: pyt
     kwargs = await _async_session_kwargs(client)
 
     assert client.base_url == "https://gateway.example.com"
-    assert kwargs["base_url"] == "https://gateway.example.com"
+    assert "base_url" not in kwargs
+    assert client._url("/v1/models") == "https://gateway.example.com/v1/models"
     assert kwargs["headers"]["Authorization"] == "Bearer env-key"
 
 
@@ -334,7 +278,8 @@ async def test_async_client_defaults_to_serverless_with_env_key(monkeypatch: pyt
     kwargs = await _async_session_kwargs(client)
 
     assert client.base_url == SERVERLESS
-    assert kwargs["base_url"] == SERVERLESS
+    assert "base_url" not in kwargs
+    assert client._url("/v1/models") == f"{SERVERLESS}/v1/models"
     assert kwargs["headers"]["Authorization"] == "Bearer env-key"
 
 

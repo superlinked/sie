@@ -6,9 +6,11 @@ from typing import Any
 from unittest.mock import NonCallableMagicMock
 
 import lancedb
+import numpy as np
 import pyarrow as pa
 import pytest
 from sie_lancedb import SIEReranker
+from sie_lancedb.rerankers import _scores_by_index
 
 
 @pytest.fixture
@@ -171,7 +173,7 @@ class TestSIEReranker:
         assert result.column("_relevance_score").to_pylist() == [3.0, 1.0, 0.0, 0.0]
 
     def test_rerank_skips_malformed_item_id(self, mock_sie_client: NonCallableMagicMock) -> None:
-        """Malformed item_ids are skipped (no crash, no misassignment)."""
+        """Malformed item_ids are skipped (no crash, no misassignment, no invented score)."""
         mock_sie_client.score.side_effect = None
         mock_sie_client.score.return_value = {
             "model": "test-model",
@@ -191,11 +193,27 @@ class TestSIEReranker:
 
         result = reranker.rerank_vector("query", table)
 
-        by_text = dict(
-            zip(result.column("text").to_pylist(), result.column("_relevance_score").to_pylist(), strict=True)
-        )
-        assert by_text == {"bravo": 0.5, "alpha": 0.0, "charlie": 0.0}
-        assert result.column("text").to_pylist()[0] == "bravo"
+        assert result.column("text").to_pylist() == ["bravo", "alpha", "charlie"]
+        assert result.column("_relevance_score").to_pylist() == [0.5, None, None]
+
+    def test_rerank_ranks_an_unscored_row_last_with_a_null_score(self, mock_sie_client: NonCallableMagicMock) -> None:
+        """An unscored row ranks below negative scores and has a null ``_relevance_score``."""
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = {
+            "model": "test-model",
+            "scores": [
+                {"item_id": "2", "score": -0.5, "rank": 0},
+                {"item_id": "0", "score": -2.0, "rank": 1},
+            ],
+        }
+        reranker = SIEReranker(model="test-model")
+        reranker._client = mock_sie_client
+        table = pa.table({"text": ["alpha", "bravo", "charlie"], "_rowid": [0, 1, 2]})
+
+        result = reranker.rerank_vector("query", table)
+
+        assert result.column("text").to_pylist() == ["charlie", "alpha", "bravo"]
+        assert result.column("_relevance_score").to_pylist() == [-0.5, -2.0, None]
 
     def test_rerank_on_real_lance_table(self, mock_sie_client: object, db) -> None:
         """Reranker works with a real LanceDB table's search results."""
@@ -230,3 +248,32 @@ class TestSIEReranker:
         assert reranked.num_rows == 4
         scores = reranked.column("_relevance_score").to_pylist()
         assert scores == sorted(scores, reverse=True)
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400, None]
+)
+def test_an_entry_whose_score_is_not_a_finite_number_is_skipped(score: object) -> None:
+    results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+def test_an_entry_without_a_score_leaves_its_input_unscored() -> None:
+    results = {"scores": [{"item_id": "0"}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+@pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])
+def test_a_real_score_reads_as_a_float(score: object) -> None:
+    scores = _scores_by_index({"scores": [{"item_id": "0", "score": score}]}, 1)
+
+    assert (scores, type(scores[0])) == ([1.0], float)
+
+
+@pytest.mark.parametrize("score", [1e39, -1e39])
+def test_an_entry_whose_score_does_not_fit_float32_is_skipped(score: float) -> None:
+    results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]

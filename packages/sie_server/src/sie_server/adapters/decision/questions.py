@@ -47,6 +47,24 @@ def neutralize(text: str, escapes: Sequence[str]) -> str:
     return text
 
 
+def spelled_across(pieces: Sequence[str], tokens: Sequence[str]) -> str | None:
+    """A special token that a prompt could spell across the edge of a value filled in between two of ``pieces``.
+
+    ``neutralize`` reads each value on its own, so it cannot see a token that a value and the template, or two values
+    around a short piece, spell together.
+    """
+    for token in tokens:
+        starts = tuple(token[:n] for n in range(1, len(token)))
+        ends = tuple(token[n:] for n in range(1, len(token)))
+        if (
+            any(piece.endswith(starts) for piece in pieces[:-1])
+            or any(piece.startswith(ends) for piece in pieces[1:])
+            or any(piece in token[1:-1] for piece in pieces[1:-1])
+        ):
+            return token
+    return None
+
+
 def content_text(tokenizer: Any, text: str) -> str:
     escapes: list[str] = [str(token) for token in tokenizer.all_special_tokens]
     escapes.sort(key=len, reverse=True)

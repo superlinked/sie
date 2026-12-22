@@ -29,7 +29,17 @@ class LoraStateUncertainError(RuntimeError):
 
 
 class LoraUnavailableError(ValueError):
-    """The declared adapter is absent or is draining for eviction."""
+    """The declared adapter cannot serve now, and nothing shows that its files are at fault.
+
+    It is absent, is draining for eviction, has no free slot yet, or could not be brought here whole.
+    """
+
+
+class LoraRefusedError(ValueError):
+    """The adapter's files are wrong or absent at their source, so loading them again fails again.
+
+    Callers are shown the text, so it names no path, source or credential.
+    """
 
 
 class LoraCapability(Protocol):
@@ -39,6 +49,16 @@ class LoraCapability(Protocol):
     this whole protocol, so callers no longer branch on ``supports_lora()`` and
     then hope the individual hooks are present.
     """
+
+    def max_loras_per_batch(self) -> int | None:
+        """Distinct LoRA selections one batch may carry, or ``None`` when selection is adapter-global.
+
+        ``None`` means the worker selects one LoRA before each batch. An integer
+        means each call carries its own LoRA, so batches may mix up to this many.
+        """
+
+    def lora_runtime_config(self) -> LoraRuntimeConfig | None:
+        """Describe engine-owned startup LoRAs, or ``None`` for the ordinary preload path."""
 
     def supports_hot_lora_reload(self) -> bool:
         """True when fetch can run in the background before a serialized attach.

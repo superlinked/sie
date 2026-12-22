@@ -165,6 +165,8 @@ class Sam3Adapter(BaseAdapter):
         default_preprocessor="image",
     )
 
+    half_precision_devices = ("cuda",)
+
     __slots__ = (
         "_compute_precision",
         "_device",
@@ -256,13 +258,6 @@ class Sam3Adapter(BaseAdapter):
         )
 
         logger.info("SAM 3 model loaded successfully")
-
-    def _resolve_dtype(self) -> torch.dtype:
-        if not self._device or not str(self._device).startswith("cuda"):
-            return torch.float32
-        return {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}.get(
-            self._compute_precision, torch.bfloat16
-        )
 
     def is_loaded(self) -> bool:
         return self._model is not None

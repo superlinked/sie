@@ -5,8 +5,11 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+import numpy as np
+import pytest
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 from sie_llamaindex import SIENodePostprocessor
+from sie_llamaindex.rerankers import _scores_by_index
 
 # Ranked entries reference input positions via item_id, out of input order and
 # sorted by relevance (doc-3 most relevant).
@@ -22,8 +25,8 @@ _RANKED_ENVELOPE = {
 }
 
 # Envelope for three inputs where only item_id "1" is usable; the rest are
-# malformed and must be skipped without crashing so their inputs keep the 0.0
-# default. The float 1.5 and bool True come AFTER the valid "1": if int()
+# malformed and must be skipped without crashing, leaving their inputs
+# unscored. The float 1.5 and bool True come AFTER the valid "1": if int()
 # accepted them (int(1.5) == 1, int(True) == 1) they would overwrite position 1.
 _MALFORMED_ENVELOPE = {
     "model": "test-reranker",
@@ -78,7 +81,7 @@ class TestSIENodePostprocessor:
         assert [n.score for n in result] == [0.9, 0.7, 0.5, 0.3, 0.1]
 
     def test_postprocess_nodes_skips_malformed_item_id(self, mock_sie_client: object) -> None:
-        """Malformed item_ids are skipped (no crash, no misassignment)."""
+        """Malformed item_ids are skipped (no crash, no misassignment, no invented score)."""
         nodes = [NodeWithScore(node=TextNode(text=f"doc-{i}"), score=0.5) for i in range(3)]
         mock_sie_client.score.side_effect = None
         mock_sie_client.score.return_value = _MALFORMED_ENVELOPE
@@ -87,10 +90,25 @@ class TestSIENodePostprocessor:
 
         result = postprocessor._postprocess_nodes(nodes, QueryBundle(query_str="query"))
 
-        assert len(result) == 3
-        by_content = {n.node.get_content(): n.score for n in result}
-        assert by_content == {"doc-1": 0.8, "doc-0": 0.0, "doc-2": 0.0}
-        assert result[0].node.get_content() == "doc-1"
+        assert [(n.node.get_content(), n.score) for n in result] == [("doc-1", 0.8)]
+
+    def test_postprocess_nodes_drops_an_unscored_node_rather_than_ranking_it(self, mock_sie_client: object) -> None:
+        """An unscored node is not given a score that would outrank negative scores."""
+        nodes = [NodeWithScore(node=TextNode(text=f"doc-{i}"), score=0.5) for i in range(3)]
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = {
+            "model": "test-reranker",
+            "scores": [
+                {"item_id": "2", "score": -0.5, "rank": 0},
+                {"item_id": "0", "score": -2.0, "rank": 1},
+            ],
+        }
+        postprocessor = SIENodePostprocessor(model="test-reranker")
+        postprocessor._client = mock_sie_client
+
+        result = postprocessor._postprocess_nodes(nodes, QueryBundle(query_str="query"))
+
+        assert [(n.node.get_content(), n.score) for n in result] == [("doc-2", -0.5), ("doc-0", -2.0)]
 
     def test_postprocess_nodes_ranks_through_sie_client(self, score_stub_server: Any) -> None:
         """Scores returned by a real ``SIEClient.score()`` call rank the matching node first."""
@@ -157,3 +175,25 @@ class TestSIENodePostprocessor:
     def test_class_name(self) -> None:
         """Test class_name returns correct identifier."""
         assert SIENodePostprocessor.class_name() == "SIENodePostprocessor"
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400, None]
+)
+def test_an_entry_whose_score_is_not_a_finite_number_is_skipped(score: object) -> None:
+    results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+def test_an_entry_without_a_score_leaves_its_input_unscored() -> None:
+    results = {"scores": [{"item_id": "0"}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+@pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])
+def test_a_real_score_reads_as_a_float(score: object) -> None:
+    scores = _scores_by_index({"scores": [{"item_id": "0", "score": score}]}, 1)
+
+    assert (scores, type(scores[0])) == ([1.0], float)

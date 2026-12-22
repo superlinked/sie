@@ -16,7 +16,9 @@ test without access to another repository, private registry, or secret.
 - Run `mise tasks` before assuming a task exists.
 
 Every pull request runs the public lint, typecheck, unit, integration, and
-package/container checks; these are not selected by changed paths. Benchmark
+package/container checks; these are not selected by changed paths. The exception
+is the Rust advisory audit, which runs only when a Cargo lockfile or `deny.toml`
+changes. The `Advisories` workflow runs it every day on `main`. Benchmark
 and quality-evaluation jobs are not part of this CI. The separate `Real models`
 workflow serves pinned public checkpoints on CPU nightly, on manual dispatch,
 and for pull requests that change model-serving, SDK, or integration paths. It

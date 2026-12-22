@@ -23,30 +23,19 @@
 export { SIEClient } from "./client.js";
 export type {
   JobsNamespace,
-  ConnectionsNamespace,
   FilesNamespace,
   BatchesNamespace,
   FileUploadInput,
 } from "./client.js";
 
 // Jobs surface (client.jobs) — pure helpers + wire types
-export { buildJobBody, connectionName, TERMINAL_JOB_STATES } from "./jobs.js";
+export { buildJobBody, TERMINAL_JOB_STATES } from "./jobs.js";
 export type {
   JobState,
   JobItem,
   JobSource,
-  JobFieldMap,
   SubmitJobOptions,
   JobPreflight,
-  ConnectorJobValidation,
-  ConnectorJobCapabilities,
-  ConnectorPlanOutputShape,
-  ConnectorJobPlan,
-  ConnectorJobCheckpoint,
-  ConnectorJobItemOutcomes,
-  ConnectorJobPublication,
-  ConnectorJobAttempt,
-  ConnectorJobRecovery,
   JobChunk,
   JobSubmitResult,
   JobStatus,
@@ -110,11 +99,6 @@ export type {
   PoolSpec,
   PoolStatus,
   PoolInfo,
-  // Connections (client.connections)
-  AddConnectionOptions,
-  Connection,
-  ConnectionCreated,
-  ConnectionRevoked,
   // Files (client.files) — OpenAI-compatible file objects
   File as SIEFile,
   FileList,
@@ -125,6 +109,7 @@ export type {
   BatchRequestCounts,
   // Options
   DType,
+  OutputDType,
   OutputType,
   SIEClientOptions,
   EncodeOptions,
@@ -244,6 +229,34 @@ export {
 
 // Client-side scoring (MaxSim for ColBERT-style models)
 export { maxsim, maxsimDocuments, maxsimBatch } from "./scoring.js";
+export type {
+  ChoiceAnswer,
+  ChoiceQuestion,
+  DecisionAnswer,
+  DecisionBatchRequest,
+  DecisionBatchResult,
+  DecisionInput,
+  DecisionInputResult,
+  DecisionOptions,
+  DecisionQuestion,
+  DecisionRequest,
+  DecisionResult,
+  NotApplicableAnswer,
+  PredicateAnswer,
+  PredicateQuestion,
+  RefusalAnswer,
+  ScoreAnswer,
+  ScoreQuestion,
+} from "./decisions.js";
+export { cascadeDecisions } from "./cascade.js";
+export type {
+  CascadeAnswer,
+  CascadeOptions,
+  CascadeQuestion,
+  CascadeRequest,
+  CascadeResult,
+  CascadeStage,
+} from "./cascade.js";
 export { choiceConfidence, scoreConfidence, MAX_SCORE_LEVELS } from "./systemone.js";
 export type {
   SystemOneOptions,

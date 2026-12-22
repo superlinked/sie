@@ -1,5 +1,4 @@
-from typing import Self
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import numpy as np
@@ -9,6 +8,8 @@ from sie_sdk import ProvisioningError, RequestError, ServerError, SIEAsyncClient
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.client._shared import get_error_detail, handle_error, parse_terminal_msgpack_object
 from sie_sdk.client.async_ import _AioResponse
+from sie_sdk.client.sync import _BodyLimit
+from typing_extensions import Self
 
 _ATTACKER_BODY = b"attacker-private-response-token"
 
@@ -106,7 +107,8 @@ def test_sync_terminal_operation_consumes_same_origin_modal_continuation(operati
     client_cls.return_value.get.assert_called_once_with(
         path,
         headers={"Accept": "application/msgpack"},
-        timeout=httpx.Timeout(150.0, connect=10.0),
+        timeout=httpx.Timeout(180.0, connect=10.0),
+        extensions={"sie_response_deadline": _BodyLimit(not_after=ANY, whole_body=True)},
     )
 
 
@@ -140,7 +142,7 @@ async def test_async_terminal_operation_consumes_same_origin_modal_continuation(
     assert isinstance(result, dict)
     client._post.assert_awaited_once()  # type: ignore[attr-defined]
     get_call = session.get.call_args
-    assert get_call.args == (path,)
+    assert get_call.args == (f"https://gateway.example.test{path}",)
     assert client._headers["Authorization"] == "Bearer sie-secret"
     assert get_call.kwargs["headers"]["Accept"] == "application/msgpack"
     assert get_call.kwargs["headers"]["Modal-Key"] == "edge-secret"
@@ -165,6 +167,7 @@ def test_sync_terminal_continuation_exhausted_budget_performs_no_get() -> None:
                     redirect,
                     start_time=0,
                     budget_s=30,
+                    accepted=None,
                     accept="application/msgpack",
                 )
         finally:
@@ -190,6 +193,7 @@ async def test_async_terminal_continuation_exhausted_budget_performs_no_get() ->
                 redirect,
                 start_time=0,
                 budget_s=30,
+                accepted=None,
                 accept="application/msgpack",
             )
     finally:

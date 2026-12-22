@@ -48,6 +48,8 @@ from sie_server.adapters.sglang.generation import (
     _raise_for_sglang_http_error,
     _thresholded_verdict,
 )
+from sie_server.core.load_errors import EngineExitedError
+from sie_server.core.model_loader import _run_load_with_markers
 from sie_server.types.grammar import OUTLINES_JSON_SCHEMA_TYPE_MESSAGE, GrammarSpec
 from sie_server.types.inputs import InvalidMediaError
 
@@ -215,14 +217,106 @@ def test_warmup_failure_leaves_the_model_loaded(
     assert "sampling warmup" in caplog.text
 
 
+@patch("sie_server.adapters.sglang._server.terminate_process")
 @patch("sie_server.adapters.sglang.generation.httpx.post")
-def test_warmup_refuses_an_exited_engine(mock_post: MagicMock, adapter) -> None:
-    _loaded(adapter)._process.poll.return_value = 1
+def test_warmup_refuses_an_exited_engine(mock_post: MagicMock, mock_terminate: MagicMock, adapter) -> None:
+    process = _loaded(adapter)._process
+    process.poll.return_value = 1
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(EngineExitedError):
         adapter.warmup()
 
     mock_post.assert_not_called()
+    mock_terminate.assert_called_once_with(process)
+    assert adapter._process is None
+    assert adapter._server_url is None
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        httpx.ConnectError("refused"),
+        httpx.ReadTimeout("slow"),
+        httpx.Response(500, text="boom", request=httpx.Request("POST", "http://x")),
+    ],
+)
+@patch("sie_server.adapters.sglang.generation.httpx.post")
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_model_load_survives_a_failed_warmup_against_a_live_engine(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    mock_post: MagicMock,
+    outcome: object,
+    adapter,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mock_find_port.return_value = 30005
+    mock_popen.return_value.poll.return_value = None
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    if isinstance(outcome, Exception):
+        mock_post.side_effect = outcome
+    else:
+        mock_post.return_value = outcome
+
+    with caplog.at_level("WARNING", logger="sie_server.adapters.sglang.generation"):
+        _run_load_with_markers("Qwen/Qwen3-4B-Instruct", "cuda:0", adapter)
+
+    mock_post.assert_called_once()
+    assert adapter._server_url == "http://localhost:30005"
+    assert adapter._process is mock_popen.return_value
+    assert "sampling warmup failed" in caplog.text
+
+
+@patch("sie_server.adapters.sglang._server.os.getpgid")
+@patch("sie_server.adapters.sglang._server.os.killpg")
+@patch("sie_server.adapters.sglang.generation.httpx.post")
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_model_load_fails_when_the_engine_exits_during_warmup(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    mock_post: MagicMock,
+    mock_killpg: MagicMock,
+    mock_getpgid: MagicMock,
+    adapter,
+) -> None:
+    """The failed load hands back the child, the port and the log."""
+    mock_find_port.return_value = 30005
+    process = mock_popen.return_value
+    process.pid = 12345
+    process.poll.return_value = None
+    mock_getpgid.return_value = 12345
+    mock_requests_get.return_value = MagicMock(status_code=200)
+
+    def engine_exits(*_args: object, **_kwargs: object) -> None:
+        process.poll.return_value = 1
+        raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    mock_post.side_effect = engine_exits
+    real_log = _server.open_output_log(prefix="sie_test_sglang_")
+    log_path = Path(real_log.name)
+
+    with (
+        patch("sie_server.adapters.sglang._server.open_output_log", return_value=real_log),
+        patch("sie_server.adapters.sglang._server.release_port") as mock_release,
+        pytest.raises(EngineExitedError),
+    ):
+        _run_load_with_markers("Qwen/Qwen3-4B-Instruct", "cuda:0", adapter)
+
+    mock_post.assert_called_once()
+    mock_killpg.assert_called()
+    mock_release.assert_called_once_with(30005)
+    assert adapter._process is None
+    assert adapter._port is None
+    assert adapter._server_url is None
+    assert adapter._device is None
+    assert adapter._output_file is None
+    assert not log_path.exists()
 
 
 def test_unloaded_generate_raises(adapter) -> None:
@@ -431,6 +525,118 @@ def test_load_emits_lora_launch_args(
     # served-name=path pairs follow --lora-paths.
     assert "acme-support=acme/support-lora" in cmd
     assert "acme-legal=acme/legal-lora" in cmd
+
+
+@pytest.mark.parametrize(
+    ("adapter_class", "preload", "keyed"),
+    [
+        (SGLangCuda13Adapter, [], True),
+        (SGLangGemmaAdapter, [], True),
+        (SGLangCuda13Adapter, None, False),
+        (SGLangGenerationAdapter, [], False),
+    ],
+)
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_only_a_cu130_engine_that_loads_lora_later_gets_an_admin_key(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    adapter_class: type[SGLangGenerationAdapter],
+    preload: list[str] | None,
+    keyed: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """SGLang 1.0 answers the LoRA load and unload routes with 403 unless the engine has an admin key."""
+    mock_find_port.return_value = 30005
+    mock_popen.return_value = MagicMock(poll=MagicMock(return_value=None))
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    adapter = adapter_class(
+        "Qwen/Qwen3-0.6B",
+        lora_paths={"acme-support": "acme/support-lora"},
+        preload_loras=preload,
+        max_lora_rank=8,
+        lora_target_modules=["q_proj"],
+    )
+
+    with patch.object(adapter._lora, "fetch", side_effect=lambda source: source), caplog.at_level("WARNING"):
+        adapter.load("cuda:0")
+
+    cmd = mock_popen.call_args.args[0]
+    child_env = mock_popen.call_args.kwargs["env"]
+    key = child_env.get("SGLANG_ADMIN_API_KEY")
+    assert not any("admin-api-key" in str(arg) for arg in cmd)
+    if not keyed:
+        assert key is None
+        assert adapter._lora.admin_headers() == {}
+        return
+    assert key is not None
+    assert len(key) >= 32
+    assert key not in caplog.text
+    assert adapter._lora.admin_headers() == {"Authorization": f"Bearer {key}"}
+
+    with patch.object(_server, "terminate_process"):
+        adapter.unload()
+    assert adapter._lora.admin_headers() == {}
+    with patch.object(adapter._lora, "fetch", side_effect=lambda source: source):
+        adapter.load("cuda:0")
+    assert mock_popen.call_args.kwargs["env"]["SGLANG_ADMIN_API_KEY"] != key
+
+
+@pytest.mark.parametrize(
+    ("adapter_class", "extra_env", "expected"),
+    [
+        (SGLangCuda13Adapter, None, "1"),
+        (SGLangGemmaAdapter, None, "1"),
+        (SGLangCuda13Adapter, {"TORCHINDUCTOR_COMPILE_THREADS": "4"}, "4"),
+        (SGLangGenerationAdapter, None, None),
+    ],
+)
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port")
+def test_cu130_engines_compile_inductor_kernels_in_process(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    adapter_class: type[SGLangGenerationAdapter],
+    extra_env: dict[str, str] | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising=False)
+    mock_find_port.return_value = 30005
+    mock_popen.return_value = MagicMock(poll=MagicMock(return_value=None))
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    adapter = adapter_class("Qwen/Qwen3-0.6B", extra_env=extra_env)
+
+    adapter.load("cuda:0")
+
+    assert mock_popen.call_args.kwargs["env"].get("TORCHINDUCTOR_COMPILE_THREADS") == expected
+
+
+def test_abort_request_presents_the_engine_admin_key() -> None:
+    adapter = SGLangCuda13Adapter(
+        "Qwen/Qwen3-0.6B",
+        lora_paths={"acme-support": "acme/support-lora"},
+        preload_loras=[],
+        max_lora_rank=8,
+        lora_target_modules=["q_proj"],
+    )
+    key = adapter._lora.issue_admin_key(required=True)
+    client = MagicMock(post=AsyncMock())
+
+    asyncio.run(adapter._abort_request(client, "http://localhost:30005", "rid-1"))
+
+    assert client.post.call_args.kwargs["headers"] == {"Authorization": f"Bearer {key}"}
+
+
+def test_cu130_adapters_turn_graphs_off_with_flags_sglang_1_0_accepts() -> None:
+    """SGLang 1.0 keeps --disable-cuda-graph declared only to refuse it at parse time."""
+    for adapter_class in (SGLangCuda13Adapter, SGLangGemmaAdapter, SGLangStrictThinkingAdapter):
+        assert adapter_class._CUDA_GRAPH_OFF_FLAGS == ("--disable-decode-cuda-graph", "--disable-prefill-cuda-graph")
+    assert SGLangGenerationAdapter._CUDA_GRAPH_OFF_FLAGS == ("--disable-cuda-graph",)
 
 
 @patch("sie_server.adapters.sglang._server.subprocess.Popen")
@@ -1044,6 +1250,37 @@ def test_gemma_generate_preserves_reasoning_markers_for_sie_suppression(mock_asy
             suppress_thinking_blocks(
                 adapter.generate(prompt="Hi", max_new_tokens=8),
                 reasoning_format="gemma4",
+            )
+        )
+    )
+
+    body = client_instance.stream.call_args.kwargs["json"]
+    assert body["sampling_params"]["skip_special_tokens"] is False
+    assert result.text == "answer"
+
+
+@patch("sie_server.adapters.sglang.generation.httpx.AsyncClient")
+def test_qwen4_generate_keeps_its_special_think_close_for_sie_suppression(mock_async_client: MagicMock) -> None:
+    # Qwen4's template seeds ``<think>`` in the prompt, so the engine text opens
+    # inside the block; ``</think>`` is a special token that would otherwise be dropped.
+    sse_lines = [
+        'data: {"text": "private</think>answer", "meta_info": {"prompt_tokens": 1, "completion_tokens": 3, "finish_reason": {"type": "stop"}}}',
+    ]
+    client_instance = _make_client_with_stream(_FakeStreamingResponse(sse_lines))
+    mock_async_client.return_value = client_instance
+    adapter = SGLangGenerationAdapter(
+        model_name_or_path="Qwen/Qwen4-35B-A3B-FP8",
+        served_model_name="Qwen/Qwen4-35B-A3B-FP8",
+        reasoning_parser="qwen4",
+    )
+    adapter._server_url = "http://localhost:30005"
+
+    result = asyncio.run(
+        collect_generation(
+            suppress_thinking_blocks(
+                adapter.generate(prompt="<|im_start|>assistant\n<think>", max_new_tokens=8),
+                start_inside=True,
+                reasoning_format="qwen4",
             )
         )
     )
@@ -2725,7 +2962,10 @@ print("single-image-bound-ready")
     assert completed.stdout.strip() == "single-image-bound-ready"
 
 
-def test_mm_process_config_compat_redacts_media_load_failures(tmp_path: Path) -> None:
+@pytest.mark.parametrize("raised", ["RuntimeError", "ValueError"])
+@pytest.mark.parametrize("loader_owner", ["BaseMultimodalProcessor", "MultimodalProcessorMixin"])
+def test_mm_process_config_compat_redacts_media_load_failures(tmp_path: Path, loader_owner: str, raised: str) -> None:
+    """SGLang 1.0 moved the loader to a mixin it inherits and raises ValueError where 0.5 raised RuntimeError."""
     package_root = tmp_path / "fake-package"
     processors = package_root / "sglang" / "srt" / "multimodal" / "processors"
     processors.mkdir(parents=True)
@@ -2736,19 +2976,7 @@ def test_mm_process_config_compat_redacts_media_load_failures(tmp_path: Path) ->
         processors,
     ):
         (package / "__init__.py").write_text("", encoding="utf-8")
-    (processors / "base_processor.py").write_text(
-        """import enum
-
-
-class Modality(enum.Enum):
-    IMAGE = 1
-    VIDEO = 2
-
-
-class BaseMultimodalProcessor:
-    def process_mm_data(self, input_text, images=None, videos=None, audios=None, **kwargs):
-        return kwargs
-
+    loader = """
     @classmethod
     def _load_single_item(cls, data, modality, frame_count_limit=None, audio_sample_rate=None, discard=True):
         try:
@@ -2756,7 +2984,26 @@ class BaseMultimodalProcessor:
                 return "loaded"
             raise ValueError(f"cannot decode {data}")
         except Exception as e:
-            raise RuntimeError(f"Error while loading data {data}: {e}")
+            raise RAISED(f"Error while loading data {data}: {e}") from e
+""".replace("RAISED", raised)
+    mixin = loader if loader_owner == "MultimodalProcessorMixin" else "    pass\n"
+    base = loader if loader_owner == "BaseMultimodalProcessor" else ""
+    (processors / "base_processor.py").write_text(
+        f"""import enum
+
+
+class Modality(enum.Enum):
+    IMAGE = 1
+    VIDEO = 2
+
+
+class MultimodalProcessorMixin:
+{mixin}
+
+class BaseMultimodalProcessor(MultimodalProcessorMixin):
+    def process_mm_data(self, input_text, images=None, videos=None, audios=None, **kwargs):
+        return kwargs
+{base}
 """,
         encoding="utf-8",
     )
@@ -2767,16 +3014,21 @@ import traceback
 
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor, Modality
 
+class ModelProcessor(BaseMultimodalProcessor):
+    pass
+
+
 secret = "data:video/mp4;base64,PRIVATEPAYLOADPRIVATEPAYLOAD"
-assert BaseMultimodalProcessor._load_single_item("ok", Modality.VIDEO) == "loaded"
-try:
-    BaseMultimodalProcessor._load_single_item(secret, Modality.VIDEO, None, None, True)
-except ValueError as exc:
-    rendered = "".join(traceback.format_exception(exc))
-    assert "PRIVATEPAYLOAD" not in rendered, rendered
-    assert str(exc) == "Error while loading VIDEO data (ValueError)", str(exc)
-else:
-    raise AssertionError("load failure was swallowed")
+for processor in (BaseMultimodalProcessor, ModelProcessor):
+    assert processor._load_single_item("ok", Modality.VIDEO) == "loaded"
+    try:
+        processor._load_single_item(secret, Modality.VIDEO, None, None, True)
+    except ValueError as exc:
+        rendered = "".join(traceback.format_exception(exc))
+        assert "PRIVATEPAYLOAD" not in rendered, rendered
+        assert str(exc) == "Error while loading VIDEO data (ValueError)", str(exc)
+    else:
+        raise AssertionError("load failure was swallowed")
 print("media-load-redaction-ready")
 """
     env = dict(os.environ)
@@ -3522,7 +3774,7 @@ def test_cuda13_adapters_turn_off_the_prefill_capture_path_by_its_current_name(
     [
         ({}, True),
         ({"disable_piecewise_cuda_graph": False}, False),
-        ({"disable_cuda_graph": True}, False),
+        ({"disable_cuda_graph": True}, True),
     ],
 )
 @patch("sie_server.adapters.sglang._server.subprocess.Popen")
@@ -3538,7 +3790,8 @@ def test_cuda13_adapters_keep_the_prefill_graph_off_at_width_one(
 ) -> None:
     """Every CUDA 13 profile was sized on an engine that never captured this graph.
 
-    A profile may opt back in, and turning all CUDA graphs off needs no second flag.
+    A profile may opt back in. Turning all CUDA graphs off names both phases,
+    because SGLang 1.0 refuses ``--disable-cuda-graph``.
     """
     mock_find_port.return_value = 30005
     mock_popen.return_value = MagicMock(poll=MagicMock(return_value=None))
@@ -3547,7 +3800,9 @@ def test_cuda13_adapters_keep_the_prefill_graph_off_at_width_one(
     cmd, _env = _launch(_tp_adapter(adapter_class, **overrides), mock_popen)
 
     assert cmd[cmd.index("--tensor-parallel-size") + 1] == "1"
-    assert ("--disable-prefill-cuda-graph" in cmd) is expected
+    assert cmd.count("--disable-prefill-cuda-graph") == int(expected)
+    assert ("--disable-decode-cuda-graph" in cmd) is bool(overrides.get("disable_cuda_graph"))
+    assert "--disable-cuda-graph" not in cmd
 
 
 @patch("sie_server.adapters.sglang._server.subprocess.Popen")

@@ -227,6 +227,34 @@ async def test_remote_refusal_is_single_attempt_and_sanitized(remote: tuple, sta
     msg.ack.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("limit", "code", "reason"),
+    [
+        ("rate_cap", "rate_limit_exceeded", "upstream_busy"),
+        ("concurrency_cap", "rate_limit_exceeded", "upstream_busy"),
+        ("breaker_open", "RESOURCE_EXHAUSTED", "upstream_unavailable"),
+    ],
+)
+async def test_a_limiter_refusal_ends_at_once_with_its_code_and_wait(
+    remote: tuple, limit: str, code: str, reason: str
+) -> None:
+    respond(remote)
+    limiter = upstream_limiter("queued-chat")
+    if limit == "rate_cap":
+        limiter._tokens = -0.5 * limiter._capacity
+        limiter._refilled_at = limiter._clock()
+    elif limit == "concurrency_cap":
+        limiter._in_flight = limiter._max_in_flight
+    else:
+        limiter._open_until = limiter._clock() + 30
+    msg, chunks = await run(remote)
+    error = chunks[-1]["error"]
+    assert (error["code"], error["reason"]) == (code, reason)
+    assert 1 <= error["retry_after_s"] <= 31
+    assert remote[3] == []
+    msg.ack.assert_awaited_once()
+
+
 @pytest.mark.parametrize("missing", ["done", "usage", "finish"])
 async def test_truncated_chat_never_settles_as_success(remote: tuple, missing: str) -> None:
     frames = events()
@@ -472,6 +500,84 @@ async def test_private_reasoning_logprobs_do_not_reach_queue(remote: tuple) -> N
     respond(remote, frames=[frame, *events()[1:]])
     _msg, chunks = await run(remote, logprobs=True)
     assert "PRIVATE" not in json.dumps(chunks)
+
+
+ANSWER_TOKENS = [{"token": "answer", "logprob": -0.25, "bytes": None, "top_logprobs": []}]
+
+
+def declare_reasoning(remote: tuple) -> None:
+    remote[1]._registry.get_config.return_value.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+
+
+def published_logprobs(chunks: list[dict]) -> list[Any]:
+    return [chunk["logprobs"] for chunk in chunks if chunk.get("logprobs")]
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+async def test_buffered_logprobs_for_a_reasoning_model_are_refused_without_dispatch(
+    remote: tuple, include_reasoning: bool
+) -> None:
+    declare_reasoning(remote)
+    answer = {"role": "assistant", "content": "answer"}
+    respond(
+        remote,
+        payload={
+            "choices": [
+                {"index": 0, "message": answer, "finish_reason": "stop", "logprobs": {"content": ANSWER_TOKENS}}
+            ],
+            "usage": USAGE,
+        },
+    )
+    msg, chunks = await run(remote, stream=False, logprobs=True, top_logprobs=2, include_reasoning=include_reasoning)
+    msg.ack.assert_awaited_once()
+    if isinstance(remote[0], SieUpstreamAdapter):
+        assert published_logprobs(chunks) == [ANSWER_TOKENS]
+        return
+    error = chunks[-1]["error"]
+    assert (error["code"], error["param"]) == ("unsupported_field", "logprobs")
+    assert chunks[-1]["finish_reason"] == "error"
+    assert "usage" not in chunks[-1]
+    assert remote[3] == []
+
+
+async def test_streamed_logprobs_for_a_reasoning_model_cover_only_the_answer(remote: tuple) -> None:
+    declare_reasoning(remote)
+    private = [{"token": "PRIVATE", "logprob": -0.1, "bytes": None, "top_logprobs": []}]
+    reasoning = {"index": 0, "delta": {"reasoning_content": "PRIVATE"}, "finish_reason": None}
+    frames: list[dict | str] = [
+        {"choices": [{**reasoning, "logprobs": {"content": private}}]},
+        choice(logprobs={"content": ANSWER_TOKENS}),
+        *events()[1:],
+    ]
+    respond(remote, frames=frames)
+    msg, chunks = await run(remote, logprobs=True)
+    assert "PRIVATE" not in json.dumps(chunks)
+    assert published_logprobs(chunks) == [ANSWER_TOKENS]
+    assert chunks[-1]["finish_reason"] == "stop"
+    msg.ack.assert_awaited_once()
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_logprobs_for_a_model_without_reasoning_are_unchanged(remote: tuple, streaming: bool) -> None:
+    if streaming:
+        respond(remote, frames=[choice(logprobs={"content": ANSWER_TOKENS}), *events()[1:]])
+    else:
+        answer = {"role": "assistant", "content": "answer"}
+        respond(
+            remote,
+            payload={
+                "choices": [
+                    {"index": 0, "message": answer, "finish_reason": "stop", "logprobs": {"content": ANSWER_TOKENS}}
+                ],
+                "usage": USAGE,
+            },
+        )
+    msg, chunks = await run(remote, stream=streaming, logprobs=True, top_logprobs=2)
+    assert published_logprobs(chunks) == [ANSWER_TOKENS]
+    assert chunks[-1]["finish_reason"] == "stop"
+    sent = json.loads(remote[3][0].content)
+    assert (sent["logprobs"], sent["top_logprobs"]) == (True, 2)
+    msg.ack.assert_awaited_once()
 
 
 async def test_buffered_chat_preserves_tools_and_exact_usage(remote: tuple) -> None:

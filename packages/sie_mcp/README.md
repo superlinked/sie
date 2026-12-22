@@ -1,5 +1,7 @@
 # sie-mcp: the SIE MCP edge
 
+<!-- mcp-name: io.github.superlinked/sie-mcp -->
+
 Run SIE's document jobs as an MCP server **in your own cloud**. Any Claude surface
 (Claude Code, the desktop app, claude.ai, Cowork) connects to it and offloads heavy,
 private document work to open models on your GPUs, then works from the small artifact it
@@ -19,9 +21,9 @@ documents stays accurate deeper into a session and hits context compaction later
 effect is strongest for `docs_to_markdown` (near-lossless density win); the summarize
 and extract tools trade some information for even smaller context.
 
-![SIE MCP edge architecture: Claude connects over MCP to the sie-mcp edge in your VPC, which holds the cluster credential and calls the SIE gateway and GPU workers](docs/architecture.png)
+![SIE MCP edge architecture: Claude connects over MCP to the sie-mcp edge in your VPC, which holds the cluster credential and calls the SIE gateway and GPU workers](https://raw.githubusercontent.com/superlinked/sie/main/packages/sie_mcp/docs/architecture.png)
 
-> Editable source: [`docs/architecture.excalidraw`](docs/architecture.excalidraw), open at [excalidraw.com](https://excalidraw.com) or the VS Code / Obsidian Excalidraw plugin.
+> Editable source: [`docs/architecture.excalidraw`](https://github.com/superlinked/sie/blob/main/packages/sie_mcp/docs/architecture.excalidraw), open at [excalidraw.com](https://excalidraw.com) or the VS Code / Obsidian Excalidraw plugin.
 
 The package is two things:
 
@@ -73,7 +75,9 @@ There are two different credentials:
 
 The edge also needs `SIE_BASE_URL`, the gateway URL for the SIE cluster. For an
 in-cluster Helm deployment this can be left unset and the chart points at the
-gateway service.
+gateway service. Outside the chart, an absent `SIE_BASE_URL` means SIE Serverless
+when `SIE_API_KEY` is set, as in the SDK, and `http://localhost:8080` when it is
+not. A blank `SIE_BASE_URL` with `SIE_API_KEY` set is a startup error.
 
 ## Quick Install For An Existing Hosted Edge
 
@@ -134,7 +138,10 @@ By default this writes
 
 Use this when you have a cluster gateway URL and, if required, a cluster API key.
 This starts only the lightweight MCP edge locally; document processing still runs
-on the configured SIE cluster.
+on the configured SIE cluster. When `SIE_BASE_URL` is an https URL without
+userinfo, the edge's calls to it carry `User-Agent: sie-mcp/<version>`, or
+`User-Agent: sie-mcp` when the package version is unknown. Other URLs keep the
+SDK's default user agent.
 
 ```bash
 export SIE_BASE_URL="https://gateway.example.com"
@@ -164,7 +171,7 @@ not pass one), then the env var below, then a built-in default.
 
 | Tool(s) | Model env var | Default |
 | --- | --- | --- |
-| `docs_to_markdown` | `SIE_MCP_DOCLING_MODEL`, `SIE_MCP_VLOCR_MODEL` | `docling`, MinerU2.5-Pro |
+| `docs_to_markdown` | `SIE_MCP_DOCLING_MODEL`, `SIE_MCP_VLOCR_MODEL` | `docling`, `zai-org/GLM-OCR` |
 | `extract_entities` | `SIE_MCP_EXTRACT_MODEL` | `urchade/gliner_multi-v2.1` |
 | `redact_pii` | `SIE_MCP_PII_MODEL` | `urchade/gliner_multi_pii-v1` |
 | `describe_image` | `SIE_MCP_CAPTION_MODEL`, `SIE_MCP_EMBED_MODEL` | Florence-2, CLIP |
@@ -194,22 +201,25 @@ export SIE_MCP_GPU="l4"                            # everything else on l4
 
 ## Running Against SIE Serverless
 
-Set `SIE_BASE_URL=https://api.superlinked.com` and `SIE_API_KEY` to run the
-edge against SIE Serverless. SIE Serverless serves most of the defaults above,
-but not all of them. When a model is not found, `answer_questions`,
-`describe_image` and the `docs_to_markdown` VL-OCR path fail with an error that
-names the model and the env var to set. The other tools return SIE's own
-"model not found" error, which names the model.
+Set `SIE_API_KEY` and leave `SIE_BASE_URL` unset to run the edge against SIE
+Serverless at `https://api.superlinked.com`. A `SIE_BASE_URL` that is set but
+blank, as `docker run -e SIE_BASE_URL="$SIE_BASE_URL"` passes when the shell
+variable is empty, stops the edge at startup instead. SIE Serverless serves every default above except
+the two `describe_image` models. The VL-OCR model, the three `answer_questions`
+models and the generation model are models that SIE Serverless keeps loaded,
+so their first call does not wait for a model to start.
 
 | Tool | Default not served | What to set |
 | --- | --- | --- |
-| `docs_to_markdown` (and the tools that accept `document_base64`) | `opendatalab/MinerU2.5-Pro-2604-1.2B`, the VL-OCR model for scanned pages | `SIE_MCP_VLOCR_MODEL=lightonai/LightOnOCR-3-4B` |
 | `describe_image` | `microsoft/Florence-2-base-ft` (caption) and `openai/clip-vit-base-patch32` (tags) | No replacement: SIE Serverless serves no captioning model on the `extract` path. Run `describe_image` against a cluster that serves Florence-2. |
 
-Without `SIE_MCP_VLOCR_MODEL`, documents where Docling extracts text convert as
-before. A PDF or image that Docling returns little or no text for (a scan, a
-photo of a page, a near-blank page) now fails with an error instead of
-returning near-empty markdown, because the VL-OCR fallback can't run.
+A self-hosted cluster serves `zai-org/GLM-OCR` from the `transformers5` or
+`sglang-vision-extract` bundle. A cluster without either sets
+`SIE_MCP_VLOCR_MODEL` to a VL-OCR model it serves, for example
+`opendatalab/MinerU2.5-Pro-2604-1.2B` from the `default` bundle. Without it,
+documents where Docling extracts text convert as before, and a PDF or image
+that Docling returns little or no text for fails with an error that names
+`SIE_MCP_VLOCR_MODEL`.
 
 ## Smoke Test The MCP Tool Path
 
@@ -416,6 +426,26 @@ The skill instructions tell Claude Code to:
 `401` from `/mcp` means the connector secret is missing or wrong. Retrieve the
 secret into `SIE_MCP_CONNECTOR_SECRET`, then re-run the placeholder-based
 `claude mcp add ...` command from `INSTALL.md`.
+
+With `SIE_MCP_ALLOW_ANONYMOUS=true` and no `SIE_MCP_ALLOWED_HOSTS`, the edge
+serves anonymous requests only from this machine. The client address must be
+loopback, and the `Host`, and the `Origin` when sent, must be `127.0.0.1`,
+`localhost` or `[::1]` at the port the edge listens on. Anything else gets `403`
+or `421`, so neither another machine nor a web page can use the edge to spend
+`SIE_API_KEY`. A request with a valid connector secret is not limited. Setting
+`SIE_MCP_ALLOWED_HOSTS` lifts this limit and opens the anonymous edge to whoever
+reaches those hosts, such as clients of a published container port or a proxy.
+
+An anonymous edge refuses with `403` any request that carries `Forwarded`,
+`X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`. A proxy on the same machine
+connects from loopback, so its clients would otherwise count as local, and a proxy
+that sends none of these headers cannot be told apart. An edge behind a proxy
+needs `SIE_MCP_ALLOWED_HOSTS`, and a connector secret if it is reachable beyond
+this machine.
+
+The OAuth and metadata routes (`/.well-known/...`, `/register`, `/authorize`,
+`/token`) and `/healthz` are exempt from these checks. On an anonymous edge they
+grant nothing beyond anonymous access.
 
 `/healthz` works but tools fail usually means the edge cannot call the SIE
 cluster. Check `SIE_BASE_URL`, `SIE_API_KEY`, and cluster worker availability.

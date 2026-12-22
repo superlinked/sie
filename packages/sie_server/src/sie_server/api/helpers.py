@@ -11,12 +11,13 @@ from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from sie_server.adapters.errors import InputTooLongError, UpstreamUnavailableError
+from sie_server.api.openai_errors import openai_type_for_status
 from sie_server.api.serialization import MsgPackResponse, _convert_for_json
-from sie_server.core.model_suggestions import suggestion_suffix
+from sie_server.core.model_suggestions import model_not_found_message
 from sie_server.core.oom import is_oom_error
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import QueueFullError
-from sie_server.core.worker.types import LoraNotReadyError, WorkerDrainedError
+from sie_server.core.worker.types import LoraLoadFailedError, LoraNotReadyError, WorkerDrainedError, lora_subject
 from sie_server.observability.tracing import get_current_trace_id
 from sie_server.observability.worker_telemetry import worker_telemetry, worker_telemetry_enabled
 from sie_server.types.responses import ErrorCode
@@ -325,9 +326,7 @@ def openai_error_response(exc: HTTPException) -> JSONResponse:
         message = str(detail)
         code = "invalid_request"
     if not isinstance(error_type, str):
-        error_type = (
-            "invalid_request_error" if exc.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR else "server_error"
-        )
+        error_type = openai_type_for_status(exc.status_code)
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"message": message, "type": error_type, "param": param, "code": code, **extras}},
@@ -362,9 +361,7 @@ class ModelStateChecker:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={
                     "code": ErrorCode.MODEL_NOT_FOUND.value,
-                    "message": (
-                        f"Model '{self.model}' not found{suggestion_suffix(self.model, self.registry.model_names)}"
-                    ),
+                    "message": model_not_found_message(self.model, self.registry.model_names),
                 },
             )
 
@@ -507,13 +504,10 @@ class ModelStateChecker:
             HTTPException: 503 ``LORA_LOADING`` with ``Retry-After`` while the
                 adapter loads or while a failed load waits for its backoff,
                 500 if it failed to load, 400 if the model cannot load a LoRA
-                at runtime or does not declare ``lora``.
+                at runtime, does not declare ``lora``, or its load failed for a
+                reason a retry does not fix.
         """
-        options = request_options or {}
-        if lora in (options.get("lora_id"), options.get("lora"), options.get("lora_adapter")):
-            subject = f"LoRA '{lora}'"
-        else:
-            subject = f"The LoRA adapter of profile '{options.get('profile') or 'default'}'"
+        subject = lora_subject(lora, request_options)
         try:
             is_ready, is_loading = await self.registry.ensure_lora_loaded_async(self.model, lora)
             if is_loading:
@@ -538,12 +532,13 @@ class ModelStateChecker:
                     },
                 )
         except ValueError as e:
-            self.span.set_attribute("error", "lora_not_supported")
+            broken = isinstance(e, LoraLoadFailedError)
+            self.span.set_attribute("error", "lora_load_failed" if broken else "lora_not_supported")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "code": ErrorCode.INVALID_INPUT.value,
-                    "message": str(e),
+                    "message": e.describe(request_options) if isinstance(e, LoraLoadFailedError) else str(e),
                 },
             ) from e
 
@@ -654,11 +649,13 @@ class InferenceErrorHandler:
         self._record_completion("retry")
         return queue_full_exception(error)
 
-    def handle_value_error(self, error: ValueError) -> HTTPException:
+    def handle_value_error(self, error: ValueError, request_options: dict[str, Any] | None = None) -> HTTPException:
         """Handle invalid input errors.
 
         Args:
             error: ValueError from adapter/worker.
+            request_options: The caller's own options, which decide whether a
+                failed LoRA is named.
 
         Returns:
             HTTPException with 400 status.
@@ -669,7 +666,7 @@ class InferenceErrorHandler:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": ErrorCode.INVALID_INPUT.value,
-                "message": str(error),
+                "message": error.describe(request_options) if isinstance(error, LoraLoadFailedError) else str(error),
             },
         )
 

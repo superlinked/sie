@@ -18,18 +18,18 @@ mod tests;
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
 pub use error::anthropic_error_envelope;
 
 use crate::handlers::proxy::{
-    buffer_compat_response_body, chat_completions_dispatch_inputs, is_length_limit_error,
-    is_openai_compat_inner_request_header, proxy_chat, CompatResponseBody, MAX_JSON_BODY_BYTES,
+    chat_completions_dispatch_inputs, is_length_limit_error, proxy_chat, MAX_JSON_BODY_BYTES,
 };
+use crate::handlers::reentry::{read_inner_answer, InnerRequest, InnerRoute, UnreadAnswer};
 use crate::http_error::GatewayOwnedFault;
 use crate::queue::publisher;
 use crate::server::AppState;
@@ -68,7 +68,7 @@ fn stamp_request_id(response: &mut Response, request_id: &str) {
                    are supported. POST /v1/messages/count_tokens is not served.",
     request_body = crate::handlers::messages::schema::MessagesRequest,
     params(
-        ("anthropic-version" = Option<String>, Header, description = "Absent or 2023-06-01"),
+        ("anthropic-version" = Option<String>, Header, description = "Absent, 2023-06-01 or 2026-10-21. On 2026-10-21, temperature, top_p and top_k are refused with 400"),
         ("anthropic-beta" = Option<String>, Header, description = "Accepted and ignored"),
         ("X-SIE-MACHINE-PROFILE" = Option<String>, Header, description = "Preferred GPU or machine profile"),
         ("X-SIE-Pool" = Option<String>, Header, description = "Explicit pool routing override")
@@ -127,27 +127,15 @@ pub async fn proxy_messages(State(state): State<Arc<AppState>>, request: Request
             .into_response()
         }
     };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri("/v1/chat/completions")
-        .version(parts.version);
-    for (name, value) in headers.iter() {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            builder = builder.header(name, value);
-        }
+    let inner = InnerRequest {
+        route: InnerRoute::Chat,
+        uri: Uri::from_static("/v1/chat/completions"),
+        content_type: "application/json",
+        caller_headers: &headers,
+        version: parts.version,
+        extensions: parts.extensions,
     }
-    builder = builder.header(header::CONTENT_TYPE, "application/json");
-    let mut inner = match builder.body(Body::from(chat_bytes)) {
-        Ok(inner) => inner,
-        Err(_) => {
-            return MessagesError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to build the chat request",
-            )
-            .into_response()
-        }
-    };
-    *inner.extensions_mut() = parts.extensions;
+    .build(chat_bytes);
 
     let answer = proxy_chat(State(state), inner).await;
     if !answer.status().is_success() {
@@ -176,15 +164,13 @@ fn translation_fault(stage: &'static str, message: &str) -> Response {
 
 async fn buffered_message(answer: Response, model: &str, request_id: &str) -> Response {
     let (parts, body) = answer.into_parts();
-    let bytes = match buffer_compat_response_body(body).await {
-        CompatResponseBody::Buffered(bytes) => bytes,
-        CompatResponseBody::TooLarge { .. } | CompatResponseBody::Unreadable => {
+    let message = match read_inner_answer(body).await {
+        Ok(chat) => response::chat_completion_to_message(&chat, model, request_id),
+        Err(UnreadAnswer::NotJson(_)) => Err("the chat completion is not valid JSON".to_string()),
+        Err(UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable) => {
             return translation_fault("read_chat_response", "failed to read the chat completion")
         }
     };
-    let message = serde_json::from_slice::<Value>(&bytes)
-        .map_err(|_| "the chat completion is not valid JSON".to_string())
-        .and_then(|chat| response::chat_completion_to_message(&chat, model, request_id));
     let message = match message {
         Ok(message) => message,
         Err(reason) => return translation_fault("translate_chat_response", &reason),
@@ -207,11 +193,7 @@ async fn buffered_message(answer: Response, model: &str, request_id: &str) -> Re
 /// A translation refusal is answered in the Anthropic envelope; a chat
 /// refusal keeps the chat envelope, which [`anthropic_error_envelope`]
 /// re-renders on the way out.
-///
-/// `dead_code`-allowed because the `sie-gateway` binary compiles this module
-/// tree independently of the library, and only a downstream composition
-/// calls this seam.
-#[allow(clippy::result_large_err, dead_code)]
+#[allow(clippy::result_large_err)]
 pub fn messages_dispatch_inputs(body: &Value) -> Result<(String, publisher::WorkParams), Response> {
     let translation =
         request::messages_to_chat(body, None).map_err(MessagesError::into_response)?;

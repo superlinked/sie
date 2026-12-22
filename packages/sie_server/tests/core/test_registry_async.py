@@ -3,6 +3,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -57,6 +58,27 @@ async def _drain_background_tasks(registry: ModelRegistry) -> None:
         assert not errors, f"background task(s) failed: {errors!r}"
     still_pending = [task for task in list(registry._background_tasks) if not task.done()]
     assert not still_pending, f"background tasks did not settle: {len(still_pending)} pending"
+
+
+def _record_unload(adapter: MagicMock) -> threading.Event:
+    """Return an event that is set once ``adapter.unload`` has been called and counted.
+
+    A mock sets ``called`` before it increments ``call_count``, so a test that polls
+    ``called`` from another thread can see an unload whose count is still zero. The
+    side effect runs only after the mock has recorded the call.
+    """
+    unloaded = threading.Event()
+    adapter.unload.side_effect = lambda *_args, **_kwargs: unloaded.set()
+    return unloaded
+
+
+async def _wait_until(condition: Callable[[], bool], message: str, timeout_s: float = 5.0) -> None:
+    """Wait, bounded, until ``condition`` holds, however slowly the monitor runs."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not condition():
+        assert loop.time() < deadline, message
+        await asyncio.sleep(0.01)
 
 
 @pytest.mark.parametrize("mutation", ["add", "remove", "replace"])
@@ -115,6 +137,27 @@ async def test_a_waiting_config_writer_does_not_deadlock_a_reader_lazy_load() ->
         assert not writer.done()
     await asyncio.wait_for(writer, 1)
     assert registry.get_config("test").tasks.encode.dense.dim == 384
+
+
+async def test_a_slow_load_is_logged_with_its_duration_and_no_guessed_cause(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = ModelRegistry()
+    registry.add_config(_make_config())
+    now = [1000.0]
+    monkeypatch.setattr("sie_server.core.registry.time", SimpleNamespace(monotonic=lambda: now[0]))
+    adapter = MagicMock()
+    adapter.memory_footprint.return_value = 1000
+    adapter.load.side_effect = lambda device: now.__setitem__(0, now[0] + 583)
+
+    with (
+        caplog.at_level("WARNING", logger="sie_server.core.registry"),
+        patch("sie_server.core.model_loader.load_adapter", return_value=adapter),
+    ):
+        await registry.load_async("test", "cpu")
+
+    slow = [message for message in caplog.messages if "583s" in message]
+    assert slow == ["Model 'test' loaded, but took 583s (>300s)"]
 
 
 async def test_cancelled_config_writer_reopens_reader_admission() -> None:
@@ -837,8 +880,6 @@ class TestProactiveEviction:
 
     async def test_background_monitor_loop_runs(self) -> None:
         """Background monitor loop runs and checks pressure periodically."""
-        import asyncio
-
         from sie_server.core.memory import MemoryConfig
 
         # Create registry with short check interval for testing
@@ -860,10 +901,7 @@ class TestProactiveEviction:
         with patch.object(registry._memory_manager, "check_pressure", side_effect=counting_check):
             await registry.start_memory_monitor()
             try:
-                # Wait for a few check cycles
-                await asyncio.sleep(0.02)
-                # Should have been called multiple times
-                assert check_count >= 2
+                await _wait_until(lambda: check_count >= 2, "the monitor checked pressure fewer than twice")
             finally:
                 await registry.stop_memory_monitor()
 
@@ -883,11 +921,13 @@ class TestProactiveEviction:
         mock_load_adapter.return_value = mock_adapter
 
         await registry.load_async("model-a", "cpu")
-        registry._memory_manager.check_pressure = MagicMock(return_value=True)
+        check_pressure = registry._memory_manager.check_pressure = MagicMock(return_value=True)
 
         await registry.start_memory_monitor()
         try:
-            await asyncio.sleep(0.02)
+            # A pass checks pressure at most three times before it skips the
+            # sole model, so ten checks span several complete passes.
+            await _wait_until(lambda: check_pressure.call_count >= 10, "the monitor never completed a pass")
         finally:
             await registry.stop_memory_monitor()
 
@@ -911,6 +951,7 @@ class TestProactiveEviction:
         adapter_pinned = mock_adapter_factory()
         adapter_other = mock_adapter_factory()
         mock_load_adapter.side_effect = [adapter_pinned, adapter_other]
+        other_unloaded = _record_unload(adapter_other)
 
         await registry.load_async("model-pinned", "cpu")
         await registry.load_async("model-other", "cpu")
@@ -918,7 +959,12 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            await asyncio.sleep(0.02)
+            # Eviction drops the model from the registry before its adapter's
+            # unload runs on a worker thread: wait, bounded, for the unload.
+            deadline = asyncio.get_running_loop().time() + 5
+            while not other_unloaded.is_set():
+                assert asyncio.get_running_loop().time() < deadline, "the LRU model was never unloaded"
+                await asyncio.sleep(0.01)
         finally:
             await registry.stop_memory_monitor()
 
@@ -1124,6 +1170,7 @@ class TestProactiveEviction:
         adapter_a.release_optional_memory.side_effect = release_a
         adapter_b.release_optional_memory.side_effect = release_b
         mock_load_adapter.side_effect = [adapter_a, adapter_b]
+        b_unloaded = _record_unload(adapter_b)
 
         registry._memory_manager.check_pressure = MagicMock(return_value=False)
         await registry.load_async("model-a", "cpu")
@@ -1132,10 +1179,17 @@ class TestProactiveEviction:
 
         await registry.start_memory_monitor()
         try:
-            deadline = asyncio.get_running_loop().time() + 1
+            # The stuck release must not hold up the eviction: model-b leaves the
+            # registry within a second. Its adapter's unload then runs on a
+            # worker thread, so wait for that separately, bounded.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1
             while registry.is_loaded("model-b"):
-                if asyncio.get_running_loop().time() > deadline:
-                    break
+                assert loop.time() < deadline, "model-b was not evicted within a second"
+                await asyncio.sleep(0.01)
+            deadline = loop.time() + 5
+            while not b_unloaded.is_set():
+                assert loop.time() < deadline, "model-b was never unloaded"
                 await asyncio.sleep(0.01)
             assert started.is_set()
             assert registry.is_loaded("model-a")

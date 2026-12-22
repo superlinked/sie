@@ -18,6 +18,7 @@ NATS_PUBLISH_FAILURE: Final = "failure"
 
 STORE_OP_WRITE_MODEL: Final = "write_model"
 STORE_OP_DELETE_MODEL: Final = "delete_model"
+STORE_OP_WRITE_ALIASES: Final = "write_aliases"
 STORE_OP_INCREMENT_EPOCH: Final = "increment_epoch"
 STORE_RESULT_SUCCESS: Final = "success"
 STORE_RESULT_FAILURE: Final = "failure"
@@ -70,3 +71,8 @@ def update_models_gauge(api_count: int, filesystem_count: int) -> None:
     """Publish the complete model-source snapshot."""
     managed_metrics().set_models(source="api", count=api_count)
     managed_metrics().set_models(source="filesystem", count=filesystem_count)
+
+
+def record_export_non_finite() -> None:
+    """Record one exported model whose non-finite values were written as null."""
+    managed_metrics().record_export_non_finite()

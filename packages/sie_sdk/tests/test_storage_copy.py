@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from azure.core.exceptions import HttpResponseError
 from botocore.exceptions import ClientError
 from google.api_core.exceptions import Forbidden
@@ -47,6 +48,19 @@ class TestS3ServerSideCopy:
         backend._client = FailingS3Client()
 
         assert backend.try_server_side_copy("s3://src-bucket/a.bin", "s3://dst-bucket/a.bin") is False
+
+    def test_client_error_text_is_not_logged(self, caplog: Any) -> None:
+        backend = S3Backend()
+
+        class FailingS3Client:
+            def copy(self, copy_source: dict[str, str], bucket: str, key: str, Config: Any = None) -> None:  # noqa: N803
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "fake-secret-token"}}, "CopyObject")
+
+        backend._client = FailingS3Client()
+
+        assert backend.try_server_side_copy("s3://src-bucket/a.bin", "s3://dst-bucket/a.bin") is False
+        assert "fake-secret-token" not in caplog.text
+        assert "failed (ClientError)" in caplog.text
 
 
 class FakeGcsBlob:
@@ -107,6 +121,20 @@ class TestGcsServerSideCopy:
         client.bucket("dst-bucket").blob("other/a.bin").rewrite = raise_forbidden  # type: ignore[method-assign]
 
         assert backend.try_server_side_copy("gs://src-bucket/path/a.bin", "gs://dst-bucket/other/a.bin") is False
+
+    def test_api_error_text_is_not_logged(self, caplog: Any) -> None:
+        backend = GCSBackend()
+        client = FakeGcsClient()
+        backend._client = client
+
+        def raise_forbidden(source: FakeGcsBlob, token: str | None = None) -> tuple[str | None, int, int]:
+            raise Forbidden("fake-secret-token")
+
+        client.bucket("dst-bucket").blob("other/a.bin").rewrite = raise_forbidden  # type: ignore[method-assign]
+
+        assert backend.try_server_side_copy("gs://src-bucket/path/a.bin", "gs://dst-bucket/other/a.bin") is False
+        assert "fake-secret-token" not in caplog.text
+        assert "failed (Forbidden)" in caplog.text
 
 
 class FakeAzureBlobClient:
@@ -213,6 +241,18 @@ class TestAzureServerSideCopy:
         # No copy ever started — nothing to abort.
         assert dst_blob.aborted == []
 
+    def test_http_error_text_is_not_logged(self, caplog: Any) -> None:
+        backend, _, dst_container = _azure_backend_with_fakes()
+
+        def raise_http_error(source_url: str, **kwargs: Any) -> None:
+            raise HttpResponseError(message="fake-secret-token")
+
+        dst_container.get_blob_client("models/a.bin").start_copy_from_url = raise_http_error  # type: ignore[method-assign]
+
+        assert backend.try_server_side_copy(self.SRC, self.DST) is False
+        assert "fake-secret-token" not in caplog.text
+        assert "failed (HttpResponseError)" in caplog.text
+
     def test_http_error_after_copy_started_aborts_pending_copy(self) -> None:
         backend, _, dst_container = _azure_backend_with_fakes()
         dst_blob = dst_container.get_blob_client("models/a.bin")
@@ -230,6 +270,27 @@ class TestAzureServerSideCopy:
         assert backend.try_server_side_copy(self.SRC, self.DST) is True
         ((_, kwargs),) = dst_container.blob_clients["models/a.bin"].copy_calls
         assert kwargs == {"source_authorization": "Bearer tok-123"}
+
+    # The token becomes a header value. One that is not ASCII, or holds a
+    # control character, made the transport raise an encoder error quoting
+    # it. It is refused before any copy starts, without being repeated.
+    @pytest.mark.parametrize(
+        "token",
+        ["\u201cfake-token\u201d", "fake-token\u00a0x", "fake-token\r\nX-Injected: 1", "fake-token ", "fake-token\t"],
+    )
+    def test_token_that_cannot_be_a_header_is_refused(self, token: str) -> None:
+        backend, _, dst_container = _azure_backend_with_fakes()
+        backend._account_auth["sieacct"] = (
+            "token",
+            SimpleNamespace(get_token=lambda _scope: SimpleNamespace(token=token)),
+        )
+
+        with pytest.raises(ValueError, match="storage token") as raised:
+            backend.try_server_side_copy(self.SRC, self.DST)
+        assert "fake-token" not in str(raised.value)
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        assert dst_container.get_blob_client("models/a.bin").copy_calls == []
 
     def test_sas_credential_rides_on_source_url(self) -> None:
         backend, src_container, dst_container = _azure_backend_with_fakes()

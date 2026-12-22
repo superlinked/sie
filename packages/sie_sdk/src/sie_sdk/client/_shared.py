@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import errno
+import json
 import logging
 import math
 import os
@@ -8,16 +10,21 @@ import random
 import re
 import socket
 import ssl
+import string
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
 
+import httpx
 import numpy as np
+import yarl
 from msgpack.exceptions import UnpackException
 
 from sie_sdk._msgpack import unpackb as unpack_msgpack
@@ -101,12 +108,120 @@ def copy_base_url_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
         if normalized in _RESERVED_BASE_URL_HEADERS or normalized.startswith("sec-websocket-"):
             msg = f"base_url_headers cannot override SDK-owned header {name!r}"
             raise ValueError(msg)
-        if any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value:
-            msg = f"invalid control character in base_url_headers value for {name!r}"
-            raise ValueError(msg)
+        check_header_value(value, f"base_url_headers value for {name!r}")
         normalized_names.add(normalized)
         copied[name] = value
     return copied
+
+
+def has_control_character(value: str) -> bool:
+    """Whether ``value`` holds a character that is illegal in an HTTP header value."""
+    return any(ord(char) < 0x20 and char != "\t" for char in value) or "\x7f" in value
+
+
+def check_header_value(value: str, label: str) -> None:
+    """Refuse ``value`` if a transport cannot send it as a header value.
+
+    httpx sends header values as ASCII, and h11 refuses a control character
+    or a leading or trailing space or tab. Each quotes the value in its own
+    error, and aiohttp sends some of them as they are. The ``ValueError``
+    names ``label`` and does not repeat the value.
+    """
+    if has_control_character(value):
+        msg = f"{label} contains a control character and cannot be sent as a header"
+    elif not value.isascii():
+        msg = f"{label} must be ASCII to be sent as a header"
+    elif value != value.strip(" \t"):
+        msg = f"{label} must not begin or end with a space or tab to be sent as a header"
+    else:
+        return
+    raise ValueError(msg)
+
+
+# C0 and C1 control characters, and the Unicode line and paragraph separators,
+# which some log viewers and terminals also treat as a line break.
+_CONTROL_CHARACTERS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+# Lone surrogates, which no log or terminal can encode, and the bidi controls
+# that can reorder how the rest of a line reads.
+_SURROGATES_AND_BIDI_CONTROLS = re.compile("[\ud800-\udfff\u202a-\u202e\u2066-\u2069]")
+SAFE_LABEL_LIMIT = 256
+SERVER_TEXT_LIMIT = 2048
+
+
+def _cleaned_and_capped(text: str, limit: int) -> str:
+    """``text`` without control characters, lone surrogates or bidi controls, cut at ``limit`` characters and marked."""
+    text = _SURROGATES_AND_BIDI_CONTROLS.sub("", _CONTROL_CHARACTERS.sub("", text))
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... [{len(text) - limit} more characters]"
+
+
+def safe_label(value: str) -> str:
+    """``value``, a caller- or server-supplied name, as text for a message or log line.
+
+    Control characters, lone surrogates and the bidi controls U+202A to U+202E
+    and U+2066 to U+2069 are removed. A label longer than
+    ``SAFE_LABEL_LIMIT`` characters is cut there and marked.
+    """
+    return _cleaned_and_capped(value, SAFE_LABEL_LIMIT)
+
+
+def server_text(value: object) -> str:
+    """``value`` from a server as text for an exception message.
+
+    It is cleaned as by ``safe_label``. Text longer than ``SERVER_TEXT_LIMIT``
+    characters is cut there and marked.
+    """
+    return _cleaned_and_capped(str(value), SERVER_TEXT_LIMIT)
+
+
+def url_origin_for_message(url: str) -> str:
+    """Only the ``scheme://host[:port]`` of ``url``, or ``""`` if it has no host.
+
+    Userinfo, path, query and fragment never appear, and control characters
+    are removed. A value without ``//``, such as ``admin:secret@host:8080``,
+    has no host and shows nothing, because its "scheme" may be a user name.
+    A value with ``@`` after its host, such as ``https://admin:12345/x@host``
+    (a password with an unencoded ``/``), shows nothing either, because its
+    "host" and "port" may be part of the userinfo.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return ""
+    if not parts.scheme or not host or _has_at_after_host(parts):
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port is None else f"{host}:{port}"
+    return safe_label(f"{parts.scheme}://{netloc}")
+
+
+def _has_at_after_host(parts: SplitResult) -> bool:
+    """Whether ``@`` appears in the path, query or fragment, so the host may be userinfo."""
+    return "@" in parts.path or "@" in parts.query or "@" in parts.fragment
+
+
+@lru_cache(maxsize=256)
+def _transport_host(host: str) -> str | None:
+    """``host`` as both clients' transports send it, or ``None`` if they would not agree.
+
+    An internationalized host reaches the wire in its xn-- form. httpx encodes
+    it with IDNA 2008, and yarl, under aiohttp, with UTS 46 mapping and an
+    IDNA 2003 fallback, so some text names a different host to each, or one
+    a transport refuses. An origin matches only through a form both would
+    send, so credentials go to that host whichever client sends them.
+    """
+    try:
+        sync_host = httpx.URL(scheme="http", host=host).raw_host.decode("ascii")
+        async_host = yarl.URL.build(scheme="http", host=host).raw_host
+    except (httpx.InvalidURL, ValueError):
+        return None
+    return sync_host if sync_host == async_host else None
 
 
 def _http_origin(url: str) -> tuple[str, str, int] | None:
@@ -120,15 +235,223 @@ def _http_origin(url: str) -> tuple[str, str, int] | None:
     host = parsed.hostname
     if scheme not in {"http", "https"} or host is None or parsed.username is not None or parsed.password is not None:
         return None
+    host = _transport_host(host)
+    if host is None:
+        return None
     if port is None:
         port = 443 if scheme == "https" else 80
-    return scheme, host.lower(), port
+    return scheme, host, port
 
 
 def base_url_accepts_origin_credentials(base_url: str) -> bool:
     """Whether gateway-origin credentials can be transported to ``base_url``."""
     origin = _http_origin(base_url)
     return origin is not None and origin[0] == "https"
+
+
+def check_base_url_headers_origin(base_url: str) -> None:
+    """Refuse ``base_url_headers`` for a base URL they cannot be confined to, saying why."""
+    if base_url_accepts_origin_credentials(base_url):
+        return
+    try:
+        host = urlsplit(base_url).hostname
+    except ValueError:
+        host = None
+    if host and _transport_host(host) is None:
+        msg = (
+            "base_url_headers need a base_url host both transports send the same way, and this host cannot be compared"
+        )
+    else:
+        msg = "base_url_headers require an absolute https base_url without embedded credentials"
+    raise ValueError(msg)
+
+
+def join_base_url(base_url: str, path: str) -> str:
+    """The URL a request for ``path`` goes to, joined to ``base_url`` the way httpx does.
+
+    The base URL's path is kept and ``path`` follows it, so
+    ``https://host/prefix`` and ``/v1/models`` give
+    ``https://host/prefix/v1/models``. An absolute ``path`` on the base URL's
+    origin is used as it is. Any other URL that names a host is refused with
+    ``ValueError``, since the request would carry the client's credentials.
+    So is a URL with an ASCII control character, raw anywhere or after one
+    percent-decoding in its path: aiohttp's URL parser removes a raw tab, CR
+    or LF, which could leave a dot segment. So is a URL with a surrogate,
+    which no URL can carry: aiohttp's URL parser drops it. The async client joins its URLs here, and the sync client lets httpx join
+    them by the same rule.
+    """
+    if _has_control_character(path) or _has_control_character(unquote(path.partition("?")[0])) or _has_surrogate(path):
+        msg = "request URL has a control character or a surrogate and is not sent"
+        raise ValueError(msg)
+    parts = urlsplit(path)
+    if parts.scheme or parts.netloc:
+        if parts.scheme and request_matches_base_url_origin(base_url, path):
+            return path
+        msg = "request URL is not on the base URL's origin"
+        raise ValueError(msg)
+    joined = base_url if base_url.endswith("/") else base_url + "/"
+    return joined + path.lstrip("/")
+
+
+def _has_control_character(text: str) -> bool:
+    """Whether ``text`` holds an ASCII control character, 0x00 to 0x1F or 0x7F."""
+    return any(char < " " or char == "\x7f" for char in text)
+
+
+def _has_surrogate(text: str) -> bool:
+    """Whether ``text`` holds a surrogate code point, U+D800 to U+DFFF, which UTF-8 cannot encode."""
+    return any("\ud800" <= char <= "\udfff" for char in text)
+
+
+def _proxy_could_move(path: str) -> bool:
+    """Whether a proxy that decodes ``path`` once could read it as a path outside its own.
+
+    That is so for a ``;``, a backslash, an ASCII control character or a
+    surrogate, and for a segment, or a part of one after an encoded slash or
+    backslash, that is empty or made only of dots. A URL parser removes a raw
+    tab, CR or LF and aiohttp's drops a surrogate, so these are refused rather
+    than stripped.
+    """
+    for segment in path.split("/"):
+        decoded = unquote(segment)
+        if ";" in decoded or "\\" in decoded or _has_control_character(decoded) or _has_surrogate(decoded):
+            return True
+        if any(not part.strip(".") for part in decoded.split("/")):
+            return True
+    return False
+
+
+def check_request_path(path: str) -> str:
+    """``path`` unchanged, or ``ValueError`` if a proxy could read it as a path outside the base URL's.
+
+    The async client checks every relative path it joins here. The query is
+    not checked. One literal trailing slash, as a result URL may end in, is
+    allowed.
+    """
+    raw = path.partition("?")[0]
+    body = raw.removeprefix("/").removesuffix("/")
+    if raw not in {"", "/"} and _proxy_could_move(body):
+        msg = (
+            "request path has an empty or dot-only segment, a ';', a backslash, a control character or a surrogate,"
+            " and is not sent"
+        )
+        raise ValueError(msg)
+    return path
+
+
+def model_path(model: str) -> str:
+    """``model`` unchanged for a request path, or ``ValueError`` if a proxy could read it as another path.
+
+    A model name is a path by design, such as ``org/name``, so it is not
+    quoted. A ``?`` or ``#`` in it would start a query or end the path.
+    """
+    if "?" in model or "#" in model or _proxy_could_move(model):
+        msg = (
+            "model name has an empty or dot-only segment, a ';', '?', '#', a backslash, a control character"
+            " or a surrogate, and is not sent"
+        )
+        raise ValueError(msg)
+    return model
+
+
+def path_segment(value: str, label: str) -> str:
+    """``value``, such as a job, file or batch id, quoted as one path segment.
+
+    A proxy such as nginx decodes a quoted ``/`` and resolves dot segments, so
+    a value that is empty, made only of dots, or holds ``/``, a backslash or
+    ``;`` is refused with ``ValueError``, which names it by ``label``. So is a
+    non-ASCII value: ids are opaque ASCII tokens, and a server that normalises
+    Unicode could turn one into a dot or a slash.
+    """
+    if (
+        not value.strip(".")
+        or not value.isascii()
+        or _has_control_character(value)
+        or any(char in value for char in "/\\;")
+    ):
+        msg = (
+            f"{label} must not be empty, made only of dots, or hold '/', '\\', ';',"
+            " a control character or a non-ASCII character"
+        )
+        raise ValueError(msg)
+    return quote(value, safe="")
+
+
+def pool_renewal_path(pool_name: str) -> str | None:
+    """The lease renewal path for ``pool_name``, or ``None``, after an error log, if it cannot be sent.
+
+    A renewal loop stops on ``None`` rather than dying on the ``ValueError``
+    of :func:`path_segment` at its first renewal.
+    """
+    try:
+        return f"/v1/pools/{path_segment(pool_name, 'pool name')}/renew"
+    except ValueError:
+        _logger.error("Lease renewal for pool '%s' stopped: the pool name cannot be sent", safe_label(pool_name))
+        return None
+
+
+def url_cannot_be_sent(url: str) -> bool:
+    """Whether ``url`` holds an ASCII control character or a surrogate.
+
+    httpx refuses either with an error of its own. yarl drops a surrogate and
+    strips a tab, CR or LF, so the URL fetched would not be the one given.
+    """
+    return _has_control_character(url) or _has_surrogate(url)
+
+
+def url_is_not_valid(url: str) -> bool:
+    """Whether ``url`` does not parse, has an invalid port, or has a host that cannot be IDNA-encoded.
+
+    httpx and aiohttp raise errors of their own for these, some only when they
+    resolve the host, such as ``UnicodeError`` for an empty label or one
+    longer than 63 characters.
+    """
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+        host = parts.hostname
+        if not host:
+            return True
+        host.encode("idna")
+    except (ValueError, UnicodeError):
+        return True
+    return False
+
+
+def request_under_base_url(base_url: str, request_url: str) -> bool:
+    """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
+
+    The path must meet the rules a continuation path meets (see
+    :func:`_path_under_base_url`). A payload-store ref gets the edge headers
+    only then. The ref is fetched as written, so its prefix must match with
+    only the case of escapes set aside: a proxy that does not decode an
+    escape of an unreserved character, as in ``/team%2Dblue``, would route
+    it away from ``/team-blue``.
+    """
+    if not request_matches_base_url_origin(base_url, request_url):
+        return False
+    path = urlsplit(urljoin(f"{base_url.rstrip('/')}/", request_url)).path
+    return _path_under_base_url(base_url, path or "/", decode_unreserved=False) is not None
+
+
+def split_base_url_credentials(base_url: str) -> tuple[str, tuple[str, str] | None]:
+    """``base_url`` without its userinfo, and that userinfo as a decoded login and password.
+
+    The async client sends each request to a URL without the userinfo, and the
+    userinfo as Basic auth, as aiohttp did with it in the URL. An error that
+    quotes a request URL then cannot carry it.
+    """
+    parts = urlsplit(base_url)
+    if parts.username is None:
+        return base_url, None
+    netloc = parts.netloc.rpartition("@")[2]
+    return urlunsplit(parts._replace(netloc=netloc)), (unquote(parts.username), unquote(parts.password or ""))
+
+
+def basic_auth_header(credentials: tuple[str, str]) -> str:
+    """The ``Authorization`` value for a login and password, encoded as UTF-8 as httpx encodes it."""
+    login, password = credentials
+    return "Basic " + base64.b64encode(f"{login}:{password}".encode()).decode("ascii")
 
 
 def validate_base_url(base_url: str) -> None:
@@ -141,20 +464,64 @@ def validate_base_url(base_url: str) -> None:
     A hostless URL such as ``"http:///v1"`` parses with a valid scheme but an
     empty host, which cannot be connected to; reject it here too. A textual or
     out-of-range port (``"http://host:notaport"``, ``"http://host:99999"``)
-    likewise fails here rather than at request time.
+    likewise fails here rather than at request time. A URL with a query or a
+    fragment is refused too, without showing either: neither client can send
+    a query, and the async client would put its request path in a fragment.
+    So is a path with a ``.`` or ``..`` segment, raw or percent-encoded.
     """
-    parts = urlsplit(base_url)
+    shown = url_origin_for_message(base_url)
     msg = (
         "base_url must be an absolute http:// or https:// URL with a host "
-        f"(e.g. 'http://localhost:8080'), got {base_url!r}"
+        f"(e.g. 'http://localhost:8080'), got {f'{shown!r}' if shown else 'a value that is not shown'}"
     )
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise ValueError(msg)
     try:
+        parts = urlsplit(base_url)
         # ``urlsplit`` validates the port lazily, on access.
         _ = parts.port
-    except ValueError as exc:
-        raise ValueError(msg) from exc
+    except ValueError:
+        # The parser's own message quotes the netloc, userinfo included, so it
+        # is neither shown nor chained.
+        raise ValueError(msg) from None
+    if parts.scheme not in {"http", "https"} or not parts.hostname or _has_at_after_host(parts):
+        raise ValueError(msg)
+    # httpx would send the query in place of each request's path, and aiohttp
+    # drops it or refuses the URL, so a token in it would never reach the
+    # server. The message names only the origin.
+    if "?" in base_url or "#" in base_url:
+        raise ValueError(
+            "base_url must not have a query or a fragment, "
+            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
+        )
+    # httpx and yarl remove a "." or ".." segment, so requests would go to
+    # another path than the one continuations and refs are checked against,
+    # and ".." would move them up. As for request paths, a part after an
+    # encoded slash counts, since a proxy may decode it. The message names
+    # only the origin.
+    if any(part in {".", ".."} for segment in parts.path.split("/") for part in unquote(segment).split("/")):
+        raise ValueError(
+            "base_url path must not have a '.' or '..' segment, "
+            f"got {f'{shown!r}' if shown else 'a value that is not shown'}"
+        )
+
+
+def validate_base_url_credentials(base_url: str, api_key: str | None) -> None:
+    """Refuse userinfo in ``base_url`` together with an API key, or with a ``:`` in its login.
+
+    httpx sends the userinfo as Basic auth in place of the key's Bearer
+    header, and aiohttp refuses the pair at each request. The message names
+    only the origin.
+    """
+    username = urlsplit(base_url).username
+    if username is None:
+        return
+    shown = url_origin_for_message(base_url)
+    shown = f"{shown!r}" if shown else "a value that is not shown"
+    if api_key:
+        raise ValueError(f"base_url must not carry credentials when an API key is set, got {shown}")
+    # Basic auth ends the login at the first ":". httpx would send the rest as
+    # part of the password, and aiohttp refuses it at the first request.
+    if ":" in unquote(username):
+        raise ValueError(f"base_url userinfo must not have a ':' in its login, got {shown}")
 
 
 SIE_BASE_URL_ENV = "SIE_BASE_URL"
@@ -195,35 +562,41 @@ def _url_origin(url: str) -> tuple[str, str, int] | None:
     except ValueError:
         return None
     scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"} or not parts.hostname:
+    host = _transport_host(parts.hostname) if parts.hostname else None
+    if scheme not in {"http", "https"} or host is None:
         return None
-    return scheme, parts.hostname.lower(), port or (443 if scheme == "https" else 80)
+    return scheme, host, port or (443 if scheme == "https" else 80)
 
 
-def resolve_api_key(api_key: str | None, base_url: str, control_plane_url: str | None = None) -> str | None:
+def resolve_api_key(api_key: str | None, base_url: str) -> str | None:
     """Return ``api_key``, or ``SIE_API_KEY`` when it is omitted and ``base_url`` is the ``SIE_BASE_URL`` origin.
 
     An explicit value, including an empty string, always wins, so a caller can
     opt out of the environment credential. The environment key is scoped to
     the origin named by ``SIE_BASE_URL``, or to SIE Serverless while
     ``SIE_BASE_URL`` is unset: a client built for any other URL does not
-    select it, and a client whose ``control_plane_url`` names another origin
-    must pass its key explicitly, because connection requests reuse the
-    client's key.
+    select it.
     """
     if api_key is not None:
+        _validate_api_key(api_key)
         return api_key
     env_api_key = os.environ.get(SIE_API_KEY_ENV, "").strip()
     env_origin = _url_origin(os.environ.get(SIE_BASE_URL_ENV, "").strip() or SIE_SERVERLESS_BASE_URL)
     if not env_api_key or env_origin is None or _url_origin(base_url) != env_origin:
         return None
-    if control_plane_url and _url_origin(control_plane_url) != env_origin:
-        msg = (
-            f"{SIE_API_KEY_ENV} is scoped to the {SIE_BASE_URL_ENV} origin (SIE Serverless when unset) "
-            "and is not sent to control_plane_url on another origin; pass api_key explicitly"
-        )
-        raise ValueError(msg)
+    _validate_api_key(env_api_key)
     return env_api_key
+
+
+def _validate_api_key(api_key: str) -> None:
+    """Reject a key that cannot be sent as a header, without echoing it.
+
+    httpx and aiohttp quote an illegal header value in their own error, so a
+    key with a newline would otherwise reach an exception message. httpx
+    sends header values as ASCII, and its ``UnicodeEncodeError`` for any
+    other character holds the whole ``Bearer`` value.
+    """
+    check_header_value(api_key, "api_key")
 
 
 def url_origin_for_logging(url: str) -> str:
@@ -233,11 +606,10 @@ def url_origin_for_logging(url: str) -> str:
     a ``base_url`` carrying embedded credentials or a token query parameter
     never reaches a log line. The value is
     for logging only — callers still issue requests against the real URL.
+    See :func:`url_origin_for_message`. A value without a host that can be
+    shown is logged as ``<URL not shown>``.
     """
-    parts = urlsplit(url)
-    host = parts.hostname or ""
-    netloc = f"{host}:{parts.port}" if parts.port is not None else host
-    return f"{parts.scheme}://{netloc}" if parts.scheme else netloc
+    return url_origin_for_message(url) or URL_NOT_SHOWN
 
 
 def request_matches_base_url_origin(base_url: str, request_url: str) -> bool:
@@ -245,7 +617,12 @@ def request_matches_base_url_origin(base_url: str, request_url: str) -> bool:
     base_origin = _http_origin(base_url)
     if base_origin is None:
         return False
-    resolved = urljoin(f"{base_url.rstrip('/')}/", request_url)
+    try:
+        resolved = urljoin(f"{base_url.rstrip('/')}/", request_url)
+    except ValueError:
+        # A server-supplied URL whose netloc NFKC normalization changes, or a
+        # malformed IPv6 host. The parser's message quotes the netloc.
+        return False
     return _http_origin(resolved) == base_origin
 
 
@@ -256,18 +633,38 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     ``Location`` identifies the *same in-flight request*. Following that
     result URL with GET consumes the original response; it does not replay the
     non-idempotent POST. Only the documented attempt-token shape on the exact
-    configured origin is accepted so SDK credentials can never cross an
-    origin boundary.
+    configured origin, under the base URL's own path, is accepted so SDK
+    credentials can never cross an origin boundary. The path returned is
+    relative to the base URL. A relative ``Location`` is read against the
+    base URL as written, so an empty segment of its path is kept.
+
+    A base URL's userinfo is set aside for the match: the client sends it as
+    Basic auth with each request to that origin, the continuation included.
+    Scheme, host and port must still match exactly, and a ``Location`` that
+    carries userinfo of its own never matches.
     """
     if response.status_code != 303:
         return None
+    base_url = split_base_url_credentials(base_url)[0]
     location = _header_value(response.headers, "Location")
     if not isinstance(location, str) or not location or len(location) > 8192:
         return None
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in location):
+    # aiohttp keeps a header byte that is not UTF-8 as a surrogate, which no
+    # URL can carry.
+    if any(ord(char) < 0x20 or ord(char) == 0x7F or 0xD800 <= ord(char) <= 0xDFFF for char in location):
         return None
 
-    resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+    try:
+        reference = urlsplit(location)
+        if reference.scheme or reference.netloc or location.startswith("/"):
+            resolved = urljoin(f"{base_url.rstrip('/')}/", location)
+        else:
+            # urljoin drops an empty segment of the base URL's own path, so a
+            # relative reference is joined to it as written. A dot segment
+            # in it is then refused with the rest of the path checks.
+            resolved = f"{base_url.rstrip('/')}/{location}"
+    except ValueError:
+        return None
     if not request_matches_base_url_origin(base_url, resolved):
         return None
     try:
@@ -279,13 +676,86 @@ def modal_continuation_path(base_url: str, response: _HttpResponse) -> str | Non
     if parsed.fragment or len(tokens) != 1 or not tokens[0]:
         return None
 
-    path = parsed.path or "/"
+    path = _path_under_base_url(base_url, parsed.path or "/")
+    if path is None:
+        return None
     return f"{path}?{parsed.query}" if parsed.query else path
+
+
+# The characters a continuation path may hold after one percent-decoding: an
+# RFC 3986 path character other than ``;`` and ``%``, all ASCII.
+_CONTINUATION_PATH_CHARACTERS = frozenset(string.ascii_letters + string.digits + "-._~!$&'()*+,=:@/")
+
+# The characters one quoting of a path leaves as they are, beyond letters,
+# digits and "_.-~": the other RFC 3986 path characters, "/" and "%".
+_QUOTED_PATH_SAFE = "!$&'()*+,;=:@/%"
+_PERCENT_ESCAPE = re.compile("%[0-9A-Fa-f]{2}")
+# The characters an escape names in any URL, so an escape of one is that character.
+_UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
+
+
+def _path_under_base_url(base_url: str, path: str, *, decode_unreserved: bool = True) -> str | None:
+    """``path``, from the origin, as a path relative to ``base_url``, or ``None`` outside it.
+
+    Both clients join the returned path to ``base_url`` (see
+    :func:`join_base_url`). A path outside the base URL's own path is refused.
+    So is one whose part under it, after one percent-decoding, holds a
+    character outside :data:`_CONTINUATION_PATH_CHARACTERS`, such as a
+    backslash, ``;``, ``%`` or any non-ASCII character, or an empty segment or
+    one made only of dots. A server could resolve any of those to somewhere
+    else. One literal trailing slash is allowed on a part that is not empty.
+
+    Both the base URL's path and ``path`` are quoted once before the prefix
+    match, so a literal ``/café`` and an encoded ``/caf%C3%A9`` match each
+    other. The match is made segment by segment, with an escape of a letter,
+    a digit or ``-._~`` read as that character and every other escape in
+    upper case, so ``/team%2Dblue`` matches ``/team-blue`` and ``/caf%c3%a9``
+    matches too. Any other existing escape is kept as it is, so a different
+    prefix, such as ``/a%2Fb`` for ``/a/b``, still never matches. The
+    returned path keeps ``path``'s own escapes. With ``decode_unreserved``
+    false, escapes of unreserved characters are compared like any other.
+
+    Under a base URL without a path, the origin root ``/`` is accepted. A
+    path with a surrogate, which a JSON string or an aiohttp header can
+    carry, cannot be quoted and is refused.
+    """
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in path):
+        return None
+    prefix = _normal_escapes(quote(urlsplit(base_url).path.rstrip("/"), safe=_QUOTED_PATH_SAFE), decode_unreserved)
+    quoted = quote(path, safe=_QUOTED_PATH_SAFE)
+    # As many segments of ``quoted`` as the prefix has, each with its "/".
+    head = "/".join(quoted.split("/")[: prefix.count("/") + 1])
+    if prefix and _normal_escapes(head, decode_unreserved) != prefix:
+        return None
+    relative = quoted[len(head) :]
+    if not prefix and relative == "/":
+        return relative
+    # A result URL may end in one literal slash, which moves nothing.
+    decoded = unquote(relative[:-1] if len(relative) > 1 and relative.endswith("/") else relative)
+    segments = decoded.split("/")[1:]
+    if not segments or not all(segment.strip(".") for segment in segments):
+        return None
+    if not set(decoded) <= _CONTINUATION_PATH_CHARACTERS:
+        return None
+    return relative
+
+
+def _normal_escapes(path: str, decode_unreserved: bool) -> str:
+    """``path`` with each escape of an unreserved character decoded, if asked, and every other escape in upper case."""
+
+    def normal(match: re.Match[str]) -> str:
+        char = chr(int(match.group(0)[1:], 16))
+        return char if decode_unreserved and char in _UNRESERVED else match.group(0).upper()
+
+    return _PERCENT_ESCAPE.sub(normal, path)
 
 
 def websocket_matches_base_url_origin(base_url: str, websocket_url: str) -> bool:
     """Whether a ws(s) URL is the WebSocket counterpart of ``base_url``'s origin."""
-    parsed = urlsplit(websocket_url)
+    try:
+        parsed = urlsplit(websocket_url)
+    except ValueError:
+        return False
     if parsed.scheme not in {"ws", "wss"}:
         return False
     http_scheme = "https" if parsed.scheme == "wss" else "http"
@@ -339,6 +809,7 @@ from .errors import (
     RequestError,
     ResourceExhaustedError,
     ServerError,
+    SIEConnectionError,
     SpendLimitError,
 )
 
@@ -427,9 +898,14 @@ DEFAULT_RETRY_DELAY_S = 5.0  # Retry every 5 seconds if no Retry-After header
 
 # Per-attempt transport timeouts. The read timeout must outlast the gateway's
 # default 120 s request deadline so its typed 504 reaches the caller before
-# the client gives up on a request the server is still running.
+# the client gives up on a request the server is still running. It must also
+# outlast the 150 s after which the server answers a request still running
+# with a 303 to its result (see :func:`modal_continuation_path`). The server
+# counts from when it receives the request and the client from when it sends
+# it, so that 303 arrives a little after 150 s, and a result fetch that runs
+# as long is redirected the same way.
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
-DEFAULT_READ_TIMEOUT_S = 150.0
+DEFAULT_READ_TIMEOUT_S = 180.0
 
 
 def resolve_timeouts(
@@ -450,21 +926,26 @@ def resolve_timeouts(
     return connect, read
 
 
-def attempt_timeout_cap(remaining: float) -> float:
+def attempt_timeout_cap(remaining: float, *, final_attempt: bool = False) -> float:
     """Seconds that cap the timeouts of one attempt.
 
-    Attempts are capped by the remaining provisioning budget. The final
-    attempt, made after a capacity wait that used up the budget, is not capped
-    and runs with the client's own timeouts.
+    Attempts are capped by the remaining provisioning budget. An attempt made
+    right after a capacity wait (``final_attempt``) is not capped and runs
+    with the client's own timeouts, however much of the budget is left. The
+    server may accept it and bill it, so its answer keeps the whole read
+    timeout. It is sent before the end of the budget, so that answer still
+    comes by one read timeout past it.
     """
-    return remaining if remaining > 0 else math.inf
+    if remaining <= 0 or final_attempt:
+        return math.inf
+    return remaining
 
 
 # Pool settings
 DEFAULT_LEASE_RENEWAL_INTERVAL_S = 60.0  # Renew lease every 60s (lease is 1200s)
 
 # LoRA loading retry settings
-LORA_LOADING_MAX_RETRIES = 10  # Max retries for LoRA loading (usually completes in 1-2s)
+LORA_LOADING_MAX_RETRIES = 60  # About a minute of 1 s Retry-After hints for a LoRA load
 LORA_LOADING_DEFAULT_DELAY_S = 1.0  # Default retry delay if no Retry-After header
 LORA_LOADING_ERROR_CODE = "LORA_LOADING"  # Error code from server
 
@@ -476,6 +957,14 @@ PROVISIONING_ERROR_CODE = "PROVISIONING"  # Gateway scale-from-zero / worker pro
 SIE_ERROR_CODE_HEADER = "X-SIE-Error-Code"
 _MALFORMED_EXTRACT_ERROR_CODE = "INTERNAL_ERROR"
 _MALFORMED_EXTRACT_ERROR_MESSAGE = "Malformed extraction item error"
+# Required keys of each extract result row, as the server and gateway
+# OpenAPI schemas and the DetectedObject response type declare them.
+_EXTRACT_REQUIRED_KEYS = {
+    "entities": ("entity", ("text", "label", "score")),
+    "relations": ("relation", ("head", "tail", "relation", "score")),
+    "classifications": ("classification", ("label", "score")),
+    "objects": ("object", ("label", "score", "bbox")),
+}
 
 # Terminal load failure (non-retryable). Server returns this with HTTP 502
 # and *no* Retry-After header so the SDK can short-circuit immediately
@@ -553,7 +1042,7 @@ def raise_if_estimate_unroutable(response: _HttpResponse) -> None:
     if isinstance(detail, Mapping):
         message = detail.get("message")
     raise EstimateUnroutableError(
-        str(message or "the active rate book cannot price this request"),
+        server_text(message or "the active rate book cannot price this request"),
         code=code,
         param=get_error_param(response),
         request=parse_request_metadata(response.headers),
@@ -581,6 +1070,10 @@ RESOURCE_EXHAUSTED_MAX_RETRIES = 3
 RESOURCE_EXHAUSTED_DEFAULT_DELAY_S = 5.0
 RESOURCE_EXHAUSTED_MAX_DELAY_S = 30.0
 RESOURCE_EXHAUSTED_ERROR_CODE = "RESOURCE_EXHAUSTED"
+# A MODEL_LOADING or RESOURCE_EXHAUSTED wait never passes the end of
+# ``provision_timeout_s``: it is clamped, and one final attempt follows. With
+# no more than this left, the SDK raises instead of making that attempt.
+CAPACITY_FINAL_ATTEMPT_MIN_S = 0.05
 
 # ── Pre-execution admission backpressure / billing signals (pass-2 audit) ──
 # All of these are emitted BEFORE any work is published to the queue, so
@@ -620,6 +1113,16 @@ KEY_STATE_UNAVAILABLE_ERROR_CODE = "KEY_STATE_UNAVAILABLE"
 RETRY_AFTER_GATED_503_ERROR_CODES = frozenset(
     {QUEUE_UNAVAILABLE_ERROR_CODE, OPENAI_TRANSPORT_FAILURE_ERROR_CODE, KEY_STATE_UNAVAILABLE_ERROR_CODE}
 )
+# ``jobs.submit`` and ``batches.create`` start new work on every accepted POST,
+# so they retry fewer codes than the inference calls: only those that, with a
+# ``Retry-After``, refuse the request before it is accepted. ``QUEUE_FULL`` can
+# also report a worker's answer to work already queued, ``transport_failure``
+# also stands in for codes without an OpenAI equivalent, and
+# ``BILLING_CAPACITY_UNAVAILABLE`` does not by itself say that no job was created,
+# so a submit raises all three.
+SUBMIT_RETRY_503_ERROR_CODES = frozenset({QUEUE_UNAVAILABLE_ERROR_CODE, KEY_STATE_UNAVAILABLE_ERROR_CODE})
+# Shortest timeout of one submit, and of the window in which it may be retried.
+SUBMIT_TIMEOUT_FLOOR_S = 120.0
 
 # ── Terminal credit / account errors (pass-2 audit B3) — NEVER retried ──
 # 402/403 credit/account failures are mapped to typed exceptions in
@@ -724,6 +1227,9 @@ REQUEST_USAGE_HEADERS = {
 }
 _MAX_REQUEST_ID_LENGTH = 256
 _MAX_METER_VALUE = (1 << 64) - 1
+# int() refuses a decimal string of more than 4300 digits, so a meter header is
+# length-checked first. No longer value can be in range.
+_MAX_METER_DIGITS = len(str(_MAX_METER_VALUE))
 
 
 def get_sdk_version() -> str:
@@ -775,9 +1281,13 @@ def parse_gpu_param(gpu: str) -> tuple[str | None, str]:
         >>> parse_gpu_param("l4")
         (None, "l4")
     """
+    # Both parts are sent as headers. The value is not repeated.
+    check_header_value(gpu, "gpu")
     if "/" in gpu:
-        parts = gpu.split("/", 1)
-        return parts[0], parts[1]
+        pool_name, gpu_type = gpu.split("/", 1)
+        check_header_value(pool_name, "gpu pool name")
+        check_header_value(gpu_type, "gpu type")
+        return pool_name, gpu_type
     return None, gpu
 
 
@@ -822,12 +1332,54 @@ def is_transient_connect_error(exc: BaseException) -> bool:
     return True
 
 
-def read_timeout_message(error: BaseException) -> str:
+def read_timeout_message(error: BaseException, method: str, base_url: str, path: str) -> str:
     """Message for a timeout after the request was sent, which is never retried."""
-    return (
-        f"Request timed out waiting for the response ({type(error).__name__}). Not retried because the "
-        f"server may already be processing the request; increase the read timeout for slow calls: {error}"
+    return transport_failure_message(
+        error,
+        method,
+        base_url,
+        path,
+        summary="Request timed out waiting for the response",
+        hint="Not retried because the server may already be processing the request. "
+        "Increase the read timeout for slow calls.",
     )
+
+
+PAYLOAD_REF_TARGET = "<payload ref>"
+URL_NOT_SHOWN = "<URL not shown>"
+
+
+def transport_failure_message(
+    error: BaseException,
+    method: str,
+    base_url: str,
+    path: str | None,
+    *,
+    summary: str = "Request failed",
+    hint: str = "",
+) -> str:
+    """Describe a failed request without the exception's own text.
+
+    The one formatter for transport-error messages in both clients. A
+    transport error's own text can quote request headers (an illegal header
+    value is echoed verbatim, credential included) or the full URL. So the
+    message names only the exception type, the method, the ``scheme://host[:port]``
+    of ``base_url`` (or of ``path`` when it is absolute) and the URL path.
+    Userinfo, query and fragment never appear. ``path=None`` marks a
+    payload-ref fetch, whose URL is a caller's signed reference and is shown as
+    ``<payload ref>``. Callers keep the raw exception as ``__cause__``.
+    """
+    if path is None:
+        target = PAYLOAD_REF_TARGET
+    else:
+        try:
+            parts = urlsplit(path)
+            origin = url_origin_for_logging(path if parts.netloc else base_url)
+            target = f"{origin}{safe_label(parts.path) or '/'}"
+        except ValueError:
+            target = "<unparsable URL>"
+    message = f"{summary} ({type(error).__name__}) for {method} {target}"
+    return f"{message}. {hint}" if hint else message
 
 
 def compute_retry_delay(
@@ -862,25 +1414,25 @@ def compute_retry_delay(
     log_fn = _logger.warning if attempt == 0 else _logger.info
     # Log only the origin: drops path/query/fragment and any embedded
     # credentials before the URL reaches the log.
-    safe_target = url_origin_for_logging(target) if target else None
     log_fn(
-        "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs): %s",
-        error_label,
+        "%s (%s)%s, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
+        safe_label(error_label),
         type(error).__name__,
-        f" contacting {safe_target}" if safe_target else "",
+        f" contacting {url_origin_for_logging(target)}" if target else "",
         actual_delay,
         elapsed,
         timeout,
-        error,
     )
     return actual_delay
 
 
-def get_retry_after(response: _HttpResponse) -> float | None:
+def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> float | None:
     """Extract Retry-After header value from response.
 
     Args:
         response: HTTP response that may contain Retry-After header.
+        now: Timezone-aware current time to measure an HTTP-date against.
+            When omitted, the current UTC time is read.
 
     Returns:
         Retry delay in seconds, or None if the header is absent OR carries
@@ -908,13 +1460,12 @@ def get_retry_after(response: _HttpResponse) -> float | None:
         if when is None:
             return None
         # RFC 7231 HTTP-dates are GMT, so ``parsedate_to_datetime`` normally
-        # returns an aware datetime; tolerate a naive one (compare against a
-        # naive UTC ``now``) so the subtraction never raises ``TypeError``.
-        if when.tzinfo is not None:
-            now = datetime.now(when.tzinfo)
-        else:
-            now = datetime.now(UTC).replace(tzinfo=None)
-        delta = (when - now).total_seconds()
+        # returns an aware datetime; read a naive one as UTC so the
+        # subtraction never raises ``TypeError``.
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        current = now if now is not None else datetime.now(timezone.utc)
+        delta = (when - current).total_seconds()
         return max(delta, 0.0)
     if not math.isfinite(value) or value < 0:
         return None
@@ -924,6 +1475,25 @@ def get_retry_after(response: _HttpResponse) -> float | None:
 def retry_after_or_default(retry_after: float | None, default: float) -> float:
     """Return a parsed ``Retry-After`` hint, preserving explicit zero."""
     return retry_after if retry_after is not None else default
+
+
+def capacity_retry_delay(delay: float, remaining: float) -> float | None:
+    """Clamp a MODEL_LOADING or RESOURCE_EXHAUSTED wait to the remaining budget.
+
+    One final attempt follows a clamped wait. ``None`` means no more than
+    :data:`CAPACITY_FINAL_ATTEMPT_MIN_S` is left, and the caller raises now.
+    """
+    if remaining <= CAPACITY_FINAL_ATTEMPT_MIN_S:
+        return None
+    return min(delay, remaining)
+
+
+def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoadingError:
+    """The error for MODEL_LOADING when the caller passed ``wait_for_capacity=False``."""
+    msg = f"Model '{safe_label(model)}' is loading; not waiting because wait_for_capacity is False"
+    return ModelLoadingError(
+        msg, model=model, request=parse_request_metadata(response.headers), retry_after=get_retry_after(response)
+    )
 
 
 def compute_oom_backoff(
@@ -1002,6 +1572,7 @@ def _parse_nonnegative_meter_header(headers: Any, name: str) -> int | None:
     value = _header_value(headers, name)
     if (
         not isinstance(value, str)
+        or len(value) > _MAX_METER_DIGITS
         or not value.isascii()
         or not value.isdigit()
         or (len(value) > 1 and value.startswith("0"))
@@ -1096,6 +1667,23 @@ def cached_prompt_tokens_from_usage(usage: Any) -> int | None:
     if not isinstance(cached, int) or isinstance(cached, bool) or cached < 0:
         return None
     return cached
+
+
+def reasoning_tokens_from_usage(usage: Any) -> int | None:
+    """Completion tokens the model spent on reasoning, or ``None``.
+
+    Reads ``usage.completion_tokens_details.reasoning_tokens``. Anything
+    malformed is treated as absent.
+    """
+    if not isinstance(usage, Mapping):
+        return None
+    details = usage.get("completion_tokens_details")
+    if not isinstance(details, Mapping):
+        return None
+    reasoning = details.get("reasoning_tokens")
+    if not isinstance(reasoning, int) or isinstance(reasoning, bool) or reasoning < 0:
+        return None
+    return reasoning
 
 
 def _settled_charge_from_body(body: Any) -> tuple[int, str] | None:
@@ -1259,10 +1847,11 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
     malformed = False
     try:
         data = response.json()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         # Raise only after the parser exception context has been cleared. JSON
         # decoder exceptions can retain the raw response body (for example in
-        # JSONDecodeError.doc), which must never escape through chaining.
+        # JSONDecodeError.doc), which must never escape through chaining. JSON
+        # nested too deeply to decode raises RecursionError.
         malformed = True
         data = None
     if malformed:
@@ -1272,6 +1861,42 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
         msg = f"Unexpected {owner} response shape: {type(data).__name__} ({diagnostic})"
         raise RequestError(msg, status_code=response.status_code, request=request)
     return data
+
+
+def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
+    """A successful reply's JSON body, of any shape.
+
+    A body that is not JSON, or is nested too deeply to decode, raises
+    :class:`RequestError` as :func:`parse_terminal_json_object` does. The
+    decoder's error, which can hold the body, is neither chained nor kept as
+    the context.
+    """
+    malformed = False
+    try:
+        data = response.json()
+    except (TypeError, ValueError, RecursionError):
+        malformed = True
+        data = None
+    if malformed:
+        msg = f"Malformed {owner} JSON response ({_terminal_response_diagnostic(response)})"
+        raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
+    return data
+
+
+def watch_message_data(message: str | bytes, base_url: str, websocket_url: str) -> Any:
+    """A ``watch()`` message decoded as UTF-8 JSON.
+
+    A message that is not UTF-8, not JSON or nested too deeply to decode
+    raises :class:`SIEConnectionError`. The decoder's error, which can hold
+    the message, is neither chained nor kept as the context.
+    """
+    try:
+        return json.loads(message.decode("utf-8") if isinstance(message, bytes) else message)
+    except (ValueError, RecursionError) as e:
+        failure = e
+    raise SIEConnectionError(
+        transport_failure_message(failure, "GET", base_url, websocket_url, summary="WebSocket error")
+    )
 
 
 def parse_terminal_msgpack_object(response: _HttpResponse, *, owner: str) -> dict[str, Any]:
@@ -1334,14 +1959,50 @@ def get_error_code(response: _HttpResponse) -> str | None:
         Error code string, or None if not found.
     """
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
-    if isinstance(header_code, str) and header_code:
-        return header_code
+    if isinstance(header_code, str) and safe_label(header_code):
+        return safe_label(header_code)
 
     detail = get_error_detail(response)
     if detail is None:
         return None
     code = detail.get("code")
-    return normalize_error_code(code) if isinstance(code, str) else None
+    return normalize_error_code(safe_label(code)) if isinstance(code, str) else None
+
+
+def pool_error_message(response: _HttpResponse) -> str:
+    """The message of a pool error reply.
+
+    That is ``detail`` when it is a string, as FastAPI sends it, or its
+    ``message`` when it is an object. Any other JSON body is shown whole, and
+    a body that is not JSON, or nested too deeply to decode, as text. The
+    message is cleaned and capped by ``server_text``.
+    """
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        return server_text(response.text)
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if isinstance(detail, str):
+        return server_text(detail)
+    if isinstance(detail, dict) and "message" in detail:
+        return server_text(detail["message"])
+    return server_text(data)
+
+
+def pool_reply(response: _HttpResponse) -> dict[str, Any] | None:
+    """A pool success reply, or ``None`` when its body is not a JSON object or is nested too deeply to decode."""
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def pool_state(reply: dict[str, Any]) -> str:
+    """The pool state in a success reply, or ``"unknown"`` when it has none."""
+    status = reply.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    return "unknown" if state is None else str(state)
 
 
 def get_error_detail(response: _HttpResponse) -> dict[str, Any] | None:
@@ -1369,8 +2030,9 @@ def get_error_detail(response: _HttpResponse) -> dict[str, Any] | None:
             detail = data["detail"]
             if isinstance(detail, dict):
                 return detail
-    except (ValueError, KeyError, TypeError, UnpackException):
-        # Malformed error body — caller treats as "no detail" and falls back.
+    except (ValueError, KeyError, TypeError, UnpackException, RecursionError):
+        # Malformed error body, or JSON nested too deeply to decode — caller
+        # treats as "no detail" and falls back.
         pass
     return None
 
@@ -1381,7 +2043,7 @@ def get_error_param(response: _HttpResponse) -> str | None:
     if detail is None:
         return None
     param = detail.get("param")
-    return param if isinstance(param, str) else None
+    return safe_label(param) if isinstance(param, str) else None
 
 
 def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None) -> None:
@@ -1424,11 +2086,11 @@ def raise_if_model_load_failed(response: _HttpResponse, model: str | None = None
     except (TypeError, ValueError, OverflowError):
         attempts = 1
     attempts = max(attempts, 1)
-    message = str(detail.get("message") or f"Model '{model}' failed to load")
+    message = server_text(detail.get("message") or f"Model '{safe_label(str(model))}' failed to load")
     raise ModelLoadFailedError(
         message,
         model=model,
-        error_class=str(error_class) if error_class is not None else None,
+        error_class=safe_label(str(error_class)) if error_class is not None else None,
         permanent=permanent,
         attempts=attempts,
         param=get_error_param(response),
@@ -1459,7 +2121,7 @@ def raise_if_input_too_long(response: _HttpResponse, model: str | None = None) -
         return
     if detail.get("code") != INPUT_TOO_LONG_ERROR_CODE:
         return
-    message = str(detail.get("message") or "Input exceeds the model's maximum token capacity")
+    message = server_text(detail.get("message") or "Input exceeds the model's maximum token capacity")
     raise InputTooLongError(
         message,
         model=model,
@@ -1521,15 +2183,19 @@ def handle_error(response: _HttpResponse) -> NoReturn:
                 param = detail_param if isinstance(detail_param, str) else None
             else:
                 message = str(detail)
-    except (ValueError, KeyError, TypeError, UnpackException):
-        # Fall back to raw text
+    except (ValueError, KeyError, TypeError, UnpackException, RecursionError):
+        # Fall back to raw text, also for JSON nested too deeply to decode
         message = response.text or message
+    message = server_text(message)
 
+    # The code and the param are server text too, kept as their types.
     header_code = _header_value(response.headers, SIE_ERROR_CODE_HEADER)
-    if isinstance(header_code, str) and header_code:
-        code = header_code
+    if isinstance(header_code, str) and safe_label(header_code):
+        code = safe_label(header_code)
     else:
-        code = normalize_error_code(code)
+        code = normalize_error_code(safe_label(code) if isinstance(code, str) else code)
+    if param is not None:
+        param = safe_label(param)
 
     request = parse_request_metadata(response.headers)
 
@@ -1564,8 +2230,8 @@ def handle_error(response: _HttpResponse) -> NoReturn:
         raise RelayUnavailableError(
             message,
             code=code,
-            key_region=key_region if isinstance(key_region, str) else None,
-            deployment_region=deployment_region if isinstance(deployment_region, str) else None,
+            key_region=safe_label(key_region) if isinstance(key_region, str) else None,
+            deployment_region=safe_label(deployment_region) if isinstance(deployment_region, str) else None,
             param=param,
             request=request,
         )
@@ -1581,6 +2247,100 @@ def handle_error(response: _HttpResponse) -> NoReturn:
             retry_after=get_retry_after(response),
         )
     raise RequestError(message, code=code, status_code=response.status_code, param=param, request=request)
+
+
+@dataclass(frozen=True)
+class AcceptedRequest:
+    """A non-idempotent request the server accepted, as its errors name it.
+
+    ``oom_retries`` is the number of ``RESOURCE_EXHAUSTED`` retries the call
+    has made so far.
+    """
+
+    model: str
+    gpu: str | None
+    oom_retries: int
+
+
+def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedRequest) -> None:
+    """Raise the typed error for an error answer to a request the server accepted.
+
+    A response that came back through a Modal continuation answers a request
+    the server already accepted. For a non-idempotent request a refusal in it,
+    even a ``503 PROVISIONING`` or a ``429`` with ``Retry-After``, is final:
+    sending the POST again could run it twice. The error carries what the
+    retry ladder's own error would carry. Success and redirects return
+    unchanged.
+    """
+    if response.status_code < HTTP_CLIENT_ERROR:
+        return
+    model = accepted.model
+    raise_if_model_load_failed(response, model=model)
+    code = get_error_code(response)
+    request = parse_request_metadata(response.headers)
+    label = safe_label(model)
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == PROVISIONING_ERROR_CODE:
+        gpu_label = safe_label(str(accepted.gpu))
+        msg = f"No capacity for GPU '{gpu_label}' when the accepted request answered; it is not sent again"
+        raise ProvisioningError(
+            msg,
+            gpu=accepted.gpu,
+            retry_after=get_retry_after(response),
+            param=get_error_param(response),
+            request=request,
+        )
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == MODEL_LOADING_ERROR_CODE:
+        msg = f"Model '{label}' was still loading when the accepted request answered; it is not sent again"
+        raise ModelLoadingError(msg, model=model, request=request, retry_after=get_retry_after(response))
+    if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == RESOURCE_EXHAUSTED_ERROR_CODE:
+        msg = f"Server out of memory for '{label}' when the accepted request answered; it is not sent again"
+        raise ResourceExhaustedError(
+            msg,
+            model=model,
+            retries=accepted.oom_retries,
+            param=get_error_param(response),
+            request=request,
+            retry_after=get_retry_after(response),
+        )
+    try:
+        handle_error(response)
+    except InputTooLongError as exc:
+        # INPUT_TOO_LONG comes in the body or, on the OpenAI-compatible
+        # routes, only in X-SIE-Error-Code. handle_error reads both but does
+        # not know the model.
+        exc.model = model
+        raise
+
+
+def continuation_deadline(
+    *, start_time: float, budget_s: float, redirected_at: float, read_s: float, final_attempt: bool
+) -> float:
+    """The monotonic time after which no continuation fetch is made or waited for.
+
+    Before any capacity wait this is the end of the budget. The attempt sent
+    after a capacity wait has its result fetched until one read timeout after
+    the later of the end of the budget and ``redirected_at``, when the 303
+    that started the continuation arrived. That is never before the attempt
+    was sent. The server sends that 303 about 150 s after it receives the
+    request, so counting from the send could leave little time to fetch the
+    result. A result
+    that keeps redirecting does not move the deadline.
+    """
+    budget_end = start_time + budget_s
+    if not final_attempt:
+        return budget_end
+    return max(budget_end, redirected_at) + read_s
+
+
+def continuation_timeout(budget_s: float, read_s: float, *, final_attempt: bool) -> ProvisioningError:
+    """The error for a continuation deadline that ran out, between fetches or during one."""
+    if not final_attempt:
+        return ProvisioningError(f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result")
+    msg = (
+        f"Provision timeout ({budget_s:.1f}s) exceeded, and the accepted request's result did not arrive "
+        f"within one read timeout ({read_s:.1f}s) after the later of its first redirect and the end of the budget"
+    )
+    return ProvisioningError(msg)
 
 
 def provisioning_retry_delay(
@@ -1659,7 +2419,7 @@ def admission_retry_delay(
 
     Retry timing mirrors :func:`provisioning_retry_delay`: the server-supplied
     ``Retry-After`` is honored verbatim, and only the SDK's own fallback default
-    is jittered. Give-up mirrors :func:`_handle_oom_retry`: when the budget is
+    is jittered. Give-up mirrors ``next_oom_retry_delay``: when the budget is
     spent OR the next wait would consume the rest of it (leaving no room for the
     retried request to run), the typed root cause is surfaced NOW instead of
     sleeping the budget away and letting the outer loop's ``remaining <= 0``
@@ -1698,6 +2458,24 @@ def admission_retry_delay(
             handle_error(response)
         return delay
     return None
+
+
+def submit_retry_delay(response: _HttpResponse, *, start_time: float, timeout: float) -> float | None:
+    """Delay before sending a refused job or batch submit again, or ``None``.
+
+    A submit is not idempotent. Only a 503 with a code in
+    :data:`SUBMIT_RETRY_503_ERROR_CODES` and a usable ``Retry-After`` is
+    retried, because the gateway sends that before it accepts anything. The wait
+    and the give-up are those of :func:`admission_retry_delay`: once the next
+    wait does not fit in ``timeout``, the response is raised as it is.
+    """
+    if (
+        response.status_code != HTTP_SERVICE_UNAVAILABLE
+        or get_error_code(response) not in SUBMIT_RETRY_503_ERROR_CODES
+        or get_retry_after(response) is None
+    ):
+        return None
+    return admission_retry_delay(response, start_time=start_time, timeout=timeout)
 
 
 def next_stream_retry_delay(
@@ -1747,15 +2525,23 @@ def next_stream_retry_delay(
             )
             return delay, oom_retries
         if code == MODEL_LOADING_ERROR_CODE:
-            if elapsed >= timeout:
-                msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+            if not wait_for_capacity:
+                raise model_loading_not_waited(response, model=model)
             retry_after = get_retry_after(response)
-            delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-            return min(delay, timeout - elapsed), oom_retries
+            delay = capacity_retry_delay(
+                retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S), timeout - elapsed
+            )
+            if delay is None:
+                msg = f"Model loading timeout after {elapsed:.1f}s for '{safe_label(model)}'"
+                raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+            return delay, oom_retries
         if code == RESOURCE_EXHAUSTED_ERROR_CODE:
-            if not wait_for_capacity or oom_retries >= max_oom_retries or elapsed >= timeout:
-                msg = f"Server out of memory after {oom_retries} retries for '{model}'"
+            delay: float | None = None
+            if wait_for_capacity and oom_retries < max_oom_retries:
+                backoff = compute_oom_backoff(get_retry_after(response), oom_retries)
+                delay = capacity_retry_delay(backoff, timeout - elapsed)
+            if delay is None:
+                msg = f"Server out of memory after {oom_retries} retries for '{safe_label(model)}'"
                 raise ResourceExhaustedError(
                     msg,
                     model=model,
@@ -1764,8 +2550,7 @@ def next_stream_retry_delay(
                     request=parse_request_metadata(response.headers),
                     retry_after=get_retry_after(response),
                 )
-            delay = compute_oom_backoff(get_retry_after(response), oom_retries)
-            return min(delay, timeout - elapsed), oom_retries + 1
+            return delay, oom_retries + 1
 
     admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
     if admission_delay is not None:
@@ -1956,6 +2741,28 @@ def sse_headers(resolved_gpu: str | None, pool_name: str | None) -> dict[str, st
     return headers
 
 
+def _sse_error_object(chunk: dict[str, Any]) -> dict[str, Any] | None:
+    """The error object of an SSE error chunk, or ``None`` for any other chunk."""
+    err = chunk.get("error")
+    if chunk.get("type") == "response.failed":
+        response = chunk.get("response")
+        err = response.get("error") if isinstance(response, dict) else None
+        if not isinstance(err, dict):
+            err = {}
+    return err if isinstance(err, dict) else None
+
+
+def sse_chunk_raw_message(chunk: dict[str, Any]) -> str:
+    """The message of an SSE error chunk as the server sent it.
+
+    An error in the first event is raised through ``handle_error``, which
+    cleans and caps it once, so its marker counts the characters the server
+    sent. ``sse_chunk_error`` gives the cleaned and capped text.
+    """
+    err = _sse_error_object(chunk) or {}
+    return str(err.get("message") or "stream error")
+
+
 def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | None] | None:
     """Return ``(code, message, param, retry_after_s)`` for a typed SSE error.
 
@@ -1967,14 +2774,10 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
     engine config's integer ``1..=60`` domain; booleans are integers in
     Python, so exclude them explicitly.
     """
-    err = chunk.get("error")
-    if chunk.get("type") == "response.failed":
-        response = chunk.get("response")
-        err = response.get("error") if isinstance(response, dict) else None
-        if not isinstance(err, dict):
-            err = {}
-    if isinstance(err, dict):
-        code = str(err.get("code") or "error")
+    err = _sse_error_object(chunk)
+    if err is not None:
+        # A code made only of control characters is no code.
+        code = safe_label(str(err.get("code") or "error")) or "error"
         param = err.get("param")
         retry_after_s = err.get("retry_after_s")
         validated_retry_after_s = (
@@ -1987,8 +2790,8 @@ def sse_chunk_error(chunk: dict[str, Any]) -> tuple[str, str, str | None, int | 
         )
         return (
             code,
-            str(err.get("message") or "stream error"),
-            param if isinstance(param, str) else None,
+            server_text(sse_chunk_raw_message(chunk)),
+            safe_label(param) if isinstance(param, str) else None,
             validated_retry_after_s,
         )
     return None
@@ -2190,11 +2993,42 @@ def parse_score_result(data: dict[str, Any]) -> ScoreResult:
     return result
 
 
-def parse_extract_results(items: list[dict[str, Any]]) -> list[ExtractResult]:
-    """Parse extract response items into ExtractResult TypedDicts."""
+def _check_extract_rows(item: Mapping[str, Any], request: RequestMetadata | None, status_code: int | None) -> None:
+    """Raise RequestError when an item's result rows lack a required key.
+
+    Only containers and key presence are checked; values pass through.
+    """
+    for kind, (singular, required) in _EXTRACT_REQUIRED_KEYS.items():
+        rows = item.get(kind, [])
+        if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+            msg = f"Malformed extract response: {kind} is not a list of objects"
+            raise RequestError(msg, status_code=status_code, request=request)
+        for row in rows:
+            for key in required:
+                if key not in row:
+                    msg = f"Malformed extract response: {singular} {key} is missing"
+                    raise RequestError(msg, status_code=status_code, request=request)
+
+
+def parse_extract_results(
+    items: Any, *, request: RequestMetadata | None = None, status_code: int | None = None
+) -> list[ExtractResult]:
+    """Parse extract response items into ExtractResult TypedDicts.
+
+    Raises:
+        RequestError: ``items`` is not a list of objects, or a result row is
+            not an object or lacks a required key. The error carries the
+            given ``request`` metadata and ``status_code``.
+    """
+    malformed_items = "Malformed extract response: items is not a list of objects"
+    if not isinstance(items, list):
+        raise RequestError(malformed_items, status_code=status_code, request=request)
     results: list[ExtractResult] = []
 
     for item in items:
+        if not isinstance(item, Mapping):
+            raise RequestError(malformed_items, status_code=status_code, request=request)
+        _check_extract_rows(item, request, status_code)
         result: ExtractResult = {
             "entities": [
                 EntityResult(

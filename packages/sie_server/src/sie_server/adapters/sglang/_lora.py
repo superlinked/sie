@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import re
+import secrets
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
@@ -24,8 +25,27 @@ from sie_server.adapters._generation_base import (
 from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.peft_lora_mixin import is_lora_weight_key
+from sie_server.config.model import is_immutable_revision
 
 _FILES = ["adapter_config.json", "adapter_model.safetensors"]
+
+
+def _engine_applies(weight_name: str, target_modules: list[str]) -> bool:
+    """Whether SGLang loads ``weight_name`` rather than skipping it without an error.
+
+    SGLang keeps a LoRA weight only on a ``layers.<n>.`` decoder layer, or on
+    ``embed_tokens`` / ``lm_head`` when ``target_modules`` declares them; it
+    drops any other weight without an error. It checks only the declared
+    ``target_modules`` against what the engine can apply, so a weight outside
+    them is refused here as well.
+    """
+    module = weight_name.rsplit(".", 2)[0]
+    if not any(module == target or module.endswith(f".{target}") for target in target_modules):
+        return False
+    return re.search(r"(^|\.)layers\.\d+\.", module) is not None or module.rsplit(".", 1)[-1] in (
+        "embed_tokens",
+        "lm_head",
+    )
 
 
 def leased_generation(
@@ -47,11 +67,11 @@ def leased_generation(
 
 
 def leased_encode(method: Callable[..., Any]) -> Callable[..., Any]:
-    """Keep an embedding request's selected adapter resident until its backend call returns."""
+    """Keep the adapter a call selects in ``options["lora"]`` resident until its backend call returns."""
 
     @functools.wraps(method)
     def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with self._lora.lease(self._active_lora):
+        with self._lora.lease((kwargs.get("options") or {}).get("lora")):
             return method(self, *args, **kwargs)
 
     return wrapped
@@ -79,6 +99,19 @@ class SGLangLoraMixin:
 
     def supports_lora(self) -> bool:
         return bool(self._lora.aliases)
+
+    def max_loras_per_batch(self) -> int:
+        return self._lora.max_per_batch
+
+    def set_active_lora(self, lora_name: str | None) -> None:
+        """Check that ``lora_name`` can be selected now; each call carries its own selection.
+
+        Raises:
+            ValueError: ``lora_name`` is not declared for the loaded profile.
+            LoraUnavailableError: the declared LoRA is loading or draining.
+        """
+        with self._lora.lease(lora_name):
+            pass
 
     def supports_hot_lora_reload(self) -> bool:
         return True
@@ -148,6 +181,11 @@ class SGLangLoraManager:
         if any(alias in self.aliases.values() and alias != source for alias, source in self.aliases.items()):
             raise ValueError("A LoRA served name cannot shadow another declared source id")
         self.revisions = revisions or {}
+        if any(
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
+            for pin in self.revisions.values()
+        ):
+            raise ValueError("LoRA revisions must be immutable 40-hex commits")
         self.preloaded = frozenset(self.aliases[name] for name in (self.aliases if preload is None else preload))
         self.deferred = set(self.aliases.values()) - self.preloaded
         configured = max_loaded if max_loaded is not None else int(os.environ.get("SIE_MAX_LORAS_PER_MODEL", "10"))
@@ -181,6 +219,7 @@ class SGLangLoraManager:
         self.max_per_batch = max_per_batch
         self._server_url = server_url
         self._timeout = mutation_timeout_s
+        self._admin_key: str | None = None
         self._names = {source: name for name, source in reversed(list(self.aliases.items()))}
         self._condition = threading.Condition()
         self._mutation_lock = threading.Lock()
@@ -212,17 +251,21 @@ class SGLangLoraManager:
                 if source in self._loaded and source not in self._draining and source not in self._uncertain
             ]
 
+    def _check_revision(self, source: str, revision: str | None) -> str | None:
+        declared_revision = self.revisions.get(source)
+        if revision is not None and revision != declared_revision:
+            raise ValueError("LoRA revision does not match the declared immutable revision")
+        return declared_revision
+
     def fetch(self, name: str, revision: str | None = None) -> str:
         source = self.source(name)
-        declared_revision = self.revisions.get(source)
-        if declared_revision is not None and revision not in (None, declared_revision):
-            raise ValueError("LoRA revision does not match the declared immutable revision")
+        declared_revision = self._check_revision(source, revision)
         with self._condition:
             if self._closed:
                 raise RuntimeError("The LoRA engine was unloaded during fetch")
             if source in self._snapshots:
                 return self._snapshots[source].name
-        directory = resolve_lora_source(source, declared_revision or revision)
+        directory = resolve_lora_source(source, declared_revision)
         config = json.loads((directory / _FILES[0]).read_text())
         if not isinstance(config, dict) or config.get("peft_type") != "LORA":
             raise ValueError("SGLang requires a PEFT LoRA adapter")
@@ -262,6 +305,11 @@ class SGLangLoraManager:
                 not is_lora_weight_key(name) or not name.endswith(("lora_A.weight", "lora_B.weight")) for name in names
             ):
                 raise ValueError("LoRA weights contain parameters outside the adapter")
+            if any(not _engine_applies(name, modules) for name in names):
+                raise ValueError(
+                    "LoRA weights target modules that SGLang would not apply: every weight must belong to one of "
+                    "the adapter's target_modules, on a numbered decoder layer, embed_tokens or lm_head"
+                )
         # SGLang's generic loader globs the whole directory. A Hub cache or
         # operator directory can also contain unrelated weights. Expose only
         # the validated pair, and keep it alive until confirmed engine removal.
@@ -298,9 +346,22 @@ class SGLangLoraManager:
         if snapshot is not None:
             snapshot.cleanup()
 
+    def issue_admin_key(self, *, required: bool) -> str | None:
+        """A fresh key for the engine about to launch, when its LoRA routes need one.
+
+        Only an engine that loads adapters after launch calls those routes, so
+        no other engine gets a key.
+        """
+        self._admin_key = secrets.token_urlsafe(32) if required and self.deferred else None
+        return self._admin_key
+
+    def admin_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._admin_key}"} if self._admin_key else {}
+
     def close(self) -> None:
         """Release validated source views after the engine process has stopped."""
         self.stop_mutations()
+        self._admin_key = None
         with self._condition:
             snapshots = list(self._snapshots.values())
             self._snapshots.clear()
@@ -356,7 +417,9 @@ class SGLangLoraManager:
             url = self._server_url()
             if url is None:
                 raise RuntimeError("SGLang is not running")
-            response = requests.post(f"{url}/{endpoint}", json=payload, timeout=self._timeout)
+            response = requests.post(
+                f"{url}/{endpoint}", json=payload, headers=self.admin_headers(), timeout=self._timeout
+            )
             response.raise_for_status()
             body = response.json()
             if not isinstance(body, dict) or body.get("success") is not True:
@@ -365,12 +428,16 @@ class SGLangLoraManager:
 
     def load(self, name: str, revision: str | None = None, *, source: str | None = None) -> int:
         declared = self.source(name)
-        directory = source or self.fetch(declared, revision)
+        self._check_revision(declared, revision)
+        directory = source if source is not None else self.fetch(declared, revision)
         with self._condition:
             if declared in self._uncertain:
                 raise LoraStateUncertainError("LoRA state requires a model reload")
             if declared in self._loaded:
                 return 0
+            snapshot = self._snapshots.get(declared)
+            if snapshot is None or snapshot.name != directory:
+                raise LoraUnavailableError("LoRA source must be this declaration's validated snapshot")
         try:
             self._mutate("load_lora_adapter", {"lora_name": self._names[declared], "lora_path": directory})
         except Exception:

@@ -15,16 +15,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import gc
 import hashlib
 import json
 import logging
 import math
 import threading
 import time
+import traceback
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from sie_sdk.storage import is_cloud_path
 
@@ -36,6 +36,7 @@ from sie_server.config.engine import EngineConfig
 from sie_server.config.model import ModelConfig
 from sie_server.config.routing import validate_model_routing
 from sie_server.config.upstreams import validate_profile_upstreams
+from sie_server.core import gc_heap
 from sie_server.core.disk_cache import DiskCacheConfig, ModelDiskCacheManager
 from sie_server.core.hot_reload import HotReloader
 from sie_server.core.load_errors import (
@@ -46,6 +47,7 @@ from sie_server.core.load_errors import (
     ModelConfigurationError,
     ModelLoadTimeoutError,
     classify_load_error,
+    permanent_lora_failure,
 )
 from sie_server.core.loader import (
     expand_profile_variants,
@@ -65,7 +67,7 @@ from sie_server.core.postprocessor_registry import PostprocessorRegistry
 from sie_server.core.preprocessor_registry import PreprocessorRegistry
 from sie_server.core.residency import EvictionResult, select_eviction_candidate
 from sie_server.core.worker import ModelWorker
-from sie_server.core.worker.types import AdaptiveBatchingParams
+from sie_server.core.worker.types import AdaptiveBatchingParams, LoraLoadFailedError
 from sie_server.observability.worker_telemetry import refresh_worker_metric_context, worker_telemetry
 
 logger = logging.getLogger(__name__)
@@ -175,6 +177,23 @@ def _adapter_has_releasable_memory(adapter: ModelAdapter) -> bool:
         return False
 
 
+def _raise_after_release(error: RuntimeError, release: Callable[[], object]) -> NoReturn:
+    """Release a failed load outside its except clause, then raise its error.
+
+    The error's traceback frames hold what the attempt allocated; clearing them first
+    lets the release's collection reclaim it at once.
+    """
+    traceback.clear_frames(error.__traceback__)
+    release()
+    raise error
+
+
+def _released(teardown: Callable[[], None]) -> None:
+    """Run ``teardown`` as a release, during which no load freezes the heap."""
+    with gc_heap.releasing():
+        teardown()
+
+
 def _collect_then_unload(adapter: ModelAdapter) -> None:
     """Release a failed load: collect garbage, then ``unload()``.
 
@@ -184,8 +203,9 @@ def _collect_then_unload(adapter: ModelAdapter) -> None:
     clause and, on the event loop, ended the task step that delivered it;
     the loader keeps the thread that ran the load from holding it.
     """
-    gc.collect()
-    adapter.unload()
+    with gc_heap.releasing():
+        gc_heap.collect()
+        adapter.unload()
 
 
 def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryManager) -> int | None:
@@ -1562,6 +1582,7 @@ class ModelRegistry:
 
             while True:
                 attempt_free_bytes = memory_manager.get_stats().available_bytes
+                final: RuntimeError | None = None
                 try:
                     loaded = self._loader.load_and_register(name, load_device, adapter, config)
                     break
@@ -1570,9 +1591,10 @@ class ModelRegistry:
                         raise
                     if memory_manager.get_lru_model(exclude=self._pinned_models) is None:
                         logger.error("OOM loading '%s' but no non-pinned models to evict", name)
-                        self._release_failed_load_sync(adapter, name)
-                        raise
+                        final = exc
                     oom_message = str(exc)
+                if final is not None:
+                    _raise_after_release(final, lambda: self._release_failed_load_sync(adapter, name))
                 # The failed attempt's traceback holds what it allocated,
                 # so it is released only once the except clause has ended.
                 if not self._release_failed_load_sync(adapter, name):
@@ -1690,7 +1712,8 @@ class ModelRegistry:
                     )
                     async with self._get_config_update_lock(), lock:
                         if not _model_configs_semantically_equal(self._configs.get(name), config):
-                            loaded.adapter.unload()
+                            with gc_heap.releasing():
+                                loaded.adapter.unload()
                             self._loader.unregister(name, loaded.device)
                             msg = f"Model '{name}' config changed while it was loading; retry"
                             raise _ConfigChangedDuringLoadError(msg)
@@ -1792,6 +1815,7 @@ class ModelRegistry:
                         await self._wait_for_unloads()
                         attempt_free_bytes = memory_manager.get_stats().available_bytes
                         attempt_residents = frozenset(memory_manager.loaded_models)
+                        final: RuntimeError | None = None
                         try:
                             loaded = await self._loader.load_and_register_async(name, load_device, adapter, config)
                             break
@@ -1803,9 +1827,14 @@ class ModelRegistry:
                                 resident_left = bool(attempt_residents.difference(memory_manager.loaded_models))
                             if lru_model is None and not resident_left:
                                 logger.error("OOM loading '%s' but no non-pinned models to evict", name)
-                                await self._release_failed_load(adapter, name)
-                                raise
+                                final = e
                             oom_message = str(e)
+                        if final is not None:
+                            # Outside the except clause, with the error's frames cleared, the
+                            # release's collection reclaims what the failed attempt allocated.
+                            traceback.clear_frames(final.__traceback__)
+                            await self._release_failed_load(adapter, name)
+                            raise final
                         # The failed attempt's traceback holds what it allocated,
                         # so it is released only once the except clause has ended.
                         if not await self._release_failed_load(adapter, name):
@@ -1827,12 +1856,7 @@ class ModelRegistry:
 
                     load_duration = time.monotonic() - load_start
                     if load_duration > 300:
-                        logger.warning(
-                            "Model '%s' took %.0fs to load (>300s) — may indicate a gated model "
-                            "missing HF_TOKEN or network issues",
-                            name,
-                            load_duration,
-                        )
+                        logger.warning("Model '%s' loaded, but took %.0fs (>300s)", name, load_duration)
 
                     load_outcome = "success"
                     return loaded.adapter
@@ -2165,7 +2189,8 @@ class ModelRegistry:
 
         try:
             # Adapter.unload() handles gc.collect + empty_cache
-            loaded.adapter.unload()
+            with gc_heap.releasing():
+                loaded.adapter.unload()
 
             # Unregister tokenizer, preprocessor, and clear metrics
             self._loader.unregister(name, device)
@@ -2216,7 +2241,7 @@ class ModelRegistry:
         every adapter and is safe off the loop.
         """
         loop = asyncio.get_running_loop()
-        unload_future = loop.run_in_executor(None, teardown or adapter.unload)
+        unload_future = loop.run_in_executor(None, _released, teardown or adapter.unload)
         try:
             await asyncio.shield(unload_future)
         except asyncio.CancelledError:
@@ -3559,6 +3584,8 @@ class ModelRegistry:
 
         Raises:
             KeyError: If model not found or not loaded.
+            LoraLoadFailedError: If its last load failed for a reason a retry
+                does not fix, until the backoff allows another load.
             ValueError: If model doesn't support LoRA.
         """
         from sie_server.core.model_loader import LoadedLora
@@ -3583,7 +3610,7 @@ class ModelRegistry:
             msg = f"Model '{model}' cannot load a LoRA adapter at runtime"
             raise ValueError(msg)
 
-        lora = self._lora_source(loaded_model, lora)
+        requested, lora = lora, self._lora_source(loaded_model, lora)
         declared = (
             set(loaded_model.lora_runtime.aliases.values())
             if loaded_model.lora_runtime is not None
@@ -3613,6 +3640,7 @@ class ModelRegistry:
                 loaded_model.loras.move_to_end(lora)
                 return (True, False)
 
+            self._raise_if_lora_broken(loaded_model, model, requested)
             if self._lora_backoff_s(loaded_model, lora) is not None:
                 return (False, True)
 
@@ -3656,6 +3684,7 @@ class ModelRegistry:
 
         # Blocking load - load synchronously
         await self._load_lora(model, lora, loaded_model=loaded_model, victim=victim)
+        self._raise_if_lora_broken(loaded_model, model, requested)
         return (self.is_lora_loaded(model, lora), self.lora_load_failed(model, lora))
 
     async def _load_lora(
@@ -3746,7 +3775,9 @@ class ModelRegistry:
                 attempts = previous.attempts + 1 if previous is not None else 1
                 delay_s = min(_LORA_RETRY_BASE_S * 2 ** (attempts - 1), _LORA_RETRY_MAX_S)
                 loaded_model.lora_failures[lora] = LoraLoadFailure(
-                    attempts=attempts, retry_at=time.monotonic() + delay_s
+                    attempts=attempts,
+                    retry_at=time.monotonic() + delay_s,
+                    permanent_reason=permanent_lora_failure(error),
                 )
 
     @staticmethod
@@ -3756,6 +3787,19 @@ class ModelRegistry:
             return None
         remaining = failure.retry_at - time.monotonic()
         return math.ceil(remaining) if remaining > 0 else None
+
+    @classmethod
+    def _raise_if_lora_broken(cls, loaded_model: LoadedModel, model: str, lora: str) -> None:
+        """Raise while ``lora``'s last load failed for good and its backoff has not passed.
+
+        The next load after the backoff picks up an adapter that was fixed or
+        published since, without reloading the model.
+        """
+        source = cls._lora_source(loaded_model, lora)
+        failure = loaded_model.lora_failures.get(source)
+        if failure is None or failure.permanent_reason is None or cls._lora_backoff_s(loaded_model, source) is None:
+            return
+        raise LoraLoadFailedError(lora, model=model, reason=failure.permanent_reason)
 
     def lora_retry_after_s(self, model: str, lora: str) -> int:
         """Seconds a caller should wait before asking for ``lora`` again: the rest of a failed load's backoff, else 1."""
@@ -3780,7 +3824,11 @@ class ModelRegistry:
         before retrying, or ``None`` when no load can make ``lora`` available:
         the model is not loaded, does not support LoRA, or does not declare
         ``lora`` as a LoRA to load.
+
+        Raises:
+            LoraLoadFailedError: As :meth:`ensure_lora_loaded_async`.
         """
+        requested = lora
         loaded_model = self._loaded.get(model)
         if loaded_model is not None:
             lora = self._lora_source(loaded_model, lora)
@@ -3795,6 +3843,7 @@ class ModelRegistry:
             )
         ):
             return None
+        self._raise_if_lora_broken(loaded_model, model, requested)
         lora_state = loaded_model.loras.get(lora)
         if lora_state is not None and not lora_state.loading and not lora_state.unloading:
             loaded_model.loras.pop(lora)

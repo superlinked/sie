@@ -31,40 +31,42 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import json
 import logging
+import sys
 import time
 import warnings
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
-from typing import IO, Any, Literal, Self, cast, overload
-from urllib.parse import quote, urlencode
+from typing import IO, Any, Literal, cast, overload
+from urllib.parse import urlencode, urlsplit
 
 import aiohttp
 from aiohttp.http_exceptions import LineTooLong
+from typing_extensions import Self
 
 from sie_sdk._msgpack import packb as pack_msgpack
 from sie_sdk.audio import convert_item_audio
 from sie_sdk.client._lora import (
     LORA_UNSET,
     UnsetLora,
-    lora_selection,
-    merge_lora_extra_body,
     merge_runtime_lora_options,
 )
+from sie_sdk.decisions import build_decisions_body, check_decisions_response
 from sie_sdk.documents import convert_item_document
 from sie_sdk.files import resolve_upload
-from sie_sdk.images import ImageLike, convert_images_for_json, convert_item_images
+from sie_sdk.images import ImageLike, convert_item_images
 from sie_sdk.jobs import (
     TERMINAL_JOB_STATES,
     MalformedChunkError,
     build_job_body,
     decode_chunk_bytes,
     job_chunks,
-    require_connection_name,
-    require_connection_schema_policy,
-    require_connector_idempotency_key,
 )
 from sie_sdk.systemone import SYSTEM_ONE_OPTIONS, system_one_request, system_one_result
 from sie_sdk.types import (
@@ -74,10 +76,11 @@ from sie_sdk.types import (
     ChatCompletion,
     ChatCompletionChunk,
     ChatMessage,
-    Connection,
-    ConnectionCreated,
-    ConnectionRevoked,
     CostEstimate,
+    DecisionBatchResult,
+    DecisionInput,
+    DecisionQuestion,
+    DecisionResult,
     EncodeResult,
     ExtractResult,
     File,
@@ -87,7 +90,6 @@ from sie_sdk.types import (
     GenerateGrammar,
     GenerateImage,
     GenerateResult,
-    GenerationUsage,
     Item,
     JobResults,
     JobStatus,
@@ -97,7 +99,6 @@ from sie_sdk.types import (
     PoolInfo,
     PoolSpec,
     Recommendation,
-    RequestMetadata,
     ResponseInputItem,
     ResponseReasoning,
     ResponseResult,
@@ -112,94 +113,107 @@ from sie_sdk.types import (
     parse_credits_decimal,
 )
 
+from ._generate_body import build_generate_body
+from ._retry import (
+    GenerationRetryState,
+    IdempotentRetryState,
+    next_generation_retry_delay,
+    next_idempotent_retry_delay,
+    parse_generate_result,
+)
 from ._shared import (
     DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
     ESTIMATE_PATH,
     HTTP_CLIENT_ERROR,
-    HTTP_GATEWAY_TIMEOUT,
     HTTP_SERVICE_UNAVAILABLE,
     JOB_NOT_TERMINAL_ERROR_CODE,
     JOB_RESULT_NOT_FOUND_ERROR_CODE,
     JOB_RESULT_REF_MAX_REFRESHES,
     JSON_CONTENT_TYPE,
-    LORA_LOADING_DEFAULT_DELAY_S,
-    LORA_LOADING_ERROR_CODE,
-    LORA_LOADING_MAX_RETRIES,
     MODAL_CONTINUATION_MAX_HOPS,
-    MODEL_LOADING_DEFAULT_DELAY_S,
-    MODEL_LOADING_ERROR_CODE,
+    MODEL_REVISION_HEADER,
     MSGPACK_CONTENT_TYPE,
-    PROVISIONING_ERROR_CODE,
     RECOMMEND_PATH,
     REMOTE_HEADER,
     REQUEST_ID_HEADER,
-    RESOURCE_EXHAUSTED_ERROR_CODE,
     RESOURCE_EXHAUSTED_MAX_RETRIES,
     SDK_VERSION_HEADER,
     SERVER_VERSION_HEADER,
-    _coerce_token_count,
-    admission_retry_delay,
+    SUBMIT_TIMEOUT_FLOOR_S,
+    AcceptedRequest,
     attach_gateway_timing,
     attach_request_metadata,
     attempt_timeout_cap,
-    base_url_accepts_origin_credentials,
+    basic_auth_header,
     build_chat_body,
     build_estimate_envelope,
     build_recommend_body,
     build_responses_body,
-    cached_prompt_tokens_from_usage,
+    check_base_url_headers_origin,
+    check_header_value,
+    check_request_path,
     check_version_skew,
-    compute_oom_backoff,
     compute_retry_delay,
+    continuation_deadline,
+    continuation_timeout,
     convert_score_images_for_wire,
     copy_base_url_headers,
-    get_error_code,
-    get_error_param,
-    get_retry_after,
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
+    join_base_url,
     modal_continuation_path,
+    model_path,
     next_stream_retry_delay,
     parse_cost_estimate,
     parse_encode_results,
     parse_extract_results,
     parse_gpu_param,
+    parse_json_reply,
     parse_request_metadata,
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
-    provisioning_retry_delay,
+    path_segment,
+    pool_error_message,
+    pool_renewal_path,
+    pool_reply,
+    pool_state,
+    raise_for_accepted_response,
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
     read_timeout_message,
     request_matches_base_url_origin,
+    request_under_base_url,
     resolve_api_key,
     resolve_base_url,
     resolve_timeouts,
-    retry_after_or_default,
-    settled_charge_from_usage,
+    safe_label,
+    split_base_url_credentials,
     sse_chunk_error,
+    sse_chunk_raw_message,
     sse_headers,
+    submit_retry_delay,
+    transport_failure_message,
+    url_cannot_be_sent,
+    url_is_not_valid,
     valid_stream_request_id,
     validate_base_url,
+    validate_base_url_credentials,
     validate_batch_result_count,
     validate_encode_traceparent,
     validate_generate_grammar,
-    validate_generate_request_body,
+    watch_message_data,
     websocket_matches_base_url_origin,
 )
 from ._sse import SSE_MAX_LINE_BYTES, SSECompletion, aiter_sse_payloads
 from .errors import (
     JobFailedError,
-    LoraLoadingError,
-    ModelLoadingError,
     PoolError,
     ProvisioningError,
     RequestError,
-    ResourceExhaustedError,
     ServerError,
     SIEConnectionError,
 )
@@ -210,9 +224,23 @@ logger = logging.getLogger(__name__)
 class _PoolCreationInFlight:
     def __init__(self, future: asyncio.Future[None]) -> None:
         self.future = future
+        # The lease renewal task that replaces this entry once the pool exists.
+        self.renewal: asyncio.Task[None] | None = None
 
 
 _PoolTaskEntry = asyncio.Task[None] | _PoolCreationInFlight
+
+
+def _caller_cancelling() -> bool:
+    """Whether a cancellation of the current task is pending.
+
+    Python 3.11 and later count them with ``Task.cancelling()``. Python 3.10
+    cannot tell, and this is always ``False`` there.
+    """
+    if sys.version_info >= (3, 11):
+        task = asyncio.current_task()
+        return task is not None and task.cancelling() > 0
+    return False
 
 
 def _complete_pool_creation(future: asyncio.Future[None]) -> None:
@@ -231,6 +259,47 @@ def _fail_pool_creation(future: asyncio.Future[None], exc: BaseException) -> Non
     # caller awaits the shared future, consume it here to avoid loop warnings.
     with contextlib.suppress(asyncio.CancelledError):
         future.exception()
+
+
+# aiohttp raises `asyncio.TimeoutError`, which Python 3.10 keeps apart from the
+# builtin `TimeoutError`; from 3.11 the two are the same class.
+_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (TimeoutError, asyncio.TimeoutError)
+
+
+class _RetryTooLateError(Exception):
+    """A retry was not sent because its time limit passed first."""
+
+
+@dataclass(frozen=True)
+class _FinalAttempt:
+    """The attempt sent after a capacity wait, which the server may accept and bill.
+
+    Its waits for a concurrency slot and for a connection share one connect
+    timeout (``connect_s``). Its answer then has one read timeout (``read_s``)
+    after the later of the end of the budget and the moment it holds the
+    slot, so no wait before sending shortens it.
+    """
+
+    budget_end: float
+    connect_s: float
+    read_s: float
+    gpu: str | None
+
+    def timeout(self, timeout: aiohttp.ClientTimeout, *, waited_s: float) -> aiohttp.ClientTimeout:
+        """``timeout`` for the attempt once it holds the slot, after ``waited_s`` waiting for it.
+
+        aiohttp reads a limit of 0 as no limit, so the connect phase keeps at
+        least 1 ms.
+        """
+        connect_s = max(self.connect_s - waited_s, 0.001)
+        answer_s = max(self.budget_end - time.monotonic(), 0.0) + self.read_s
+        sock_connect = connect_s if timeout.sock_connect is None else min(timeout.sock_connect, connect_s)
+        return aiohttp.ClientTimeout(
+            total=connect_s + answer_s,
+            connect=connect_s,
+            sock_connect=sock_connect,
+            sock_read=timeout.sock_read,
+        )
 
 
 # Failures before the request reached the server; retried under
@@ -256,148 +325,24 @@ _RETRYABLE_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
 # `_RETRYABLE_TRANSPORT_ERRORS` → `_SENT_REQUEST_TIMEOUT_ERRORS` →
 # `(ClientError, OSError)` (first-match routing requires most-specific first).
 _SENT_REQUEST_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = (
-    TimeoutError,
+    *_TIMEOUT_ERRORS,
     aiohttp.ServerTimeoutError,
 )
 
 _LEASE_RENEWAL_MAX_RETRIES = 5
 
-# Per-task retry counts keyed by client id. Each update stores a new dict, so
-# a task spawned from this context never shares counts with its parent.
-_LAST_RETRY_COUNTS: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
-    "sie_sdk_async_last_retry_counts", default=None
+# Per-task retry counts keyed by client. Each update stores a new mapping, so
+# a task spawned from this context never shares counts with its parent. The
+# mapping holds each client weakly: a collected client's entry goes away with
+# it, in every copy, so it neither accumulates nor reaches a later client that
+# Python gives the same `id`.
+_LAST_RETRY_COUNTS: contextvars.ContextVar[weakref.WeakKeyDictionary[SIEAsyncClient, int] | None] = (
+    contextvars.ContextVar("sie_sdk_async_last_retry_counts", default=None)
 )
-
-
-def _parse_generate_result_async(
-    data: dict[str, Any],
-    *,
-    request: RequestMetadata | None = None,
-) -> GenerateResult:
-    """Build a :class:`GenerateResult` from the gateway's JSON envelope.
-
-    ``model`` and ``text`` are required strings; missing or null values are
-    surfaced as :class:`RequestError` so silent data loss does not look
-    like an empty completion.
-    """
-    model = data.get("model")
-    if not isinstance(model, str):
-        msg = f"Generate response missing string 'model' field: got {type(model).__name__}"
-        raise RequestError(msg, request=request)
-    text = data.get("text")
-    if not isinstance(text, str):
-        msg = f"Generate response missing string 'text' field: got {type(text).__name__}"
-        raise RequestError(msg, request=request)
-    result: GenerateResult = {
-        "model": model,
-        "text": text,
-    }
-    finish = data.get("finish_reason")
-    if isinstance(finish, str):
-        result["finish_reason"] = finish  # type: ignore[typeddict-item]
-    usage = data.get("usage")
-    if isinstance(usage, dict):
-        parsed_usage: GenerationUsage = {
-            "prompt_tokens": _coerce_token_count(usage.get("prompt_tokens")),
-            "completion_tokens": _coerce_token_count(usage.get("completion_tokens")),
-            "total_tokens": _coerce_token_count(usage.get("total_tokens")),
-        }
-        images = usage.get("images")
-        if isinstance(images, int) and not isinstance(images, bool) and 0 < images <= 2**32 - 1:
-            parsed_usage["images"] = images
-        cached = cached_prompt_tokens_from_usage(usage)
-        if cached is not None:
-            parsed_usage["prompt_tokens_details"] = {"cached_tokens": cached}
-        settled = settled_charge_from_usage(usage)
-        if settled is not None:
-            parsed_usage["credits_charged"], parsed_usage["rate_book_version"] = settled
-            credits_decimal = parse_credits_decimal(usage.get("credits_charged_decimal"))
-            if credits_decimal is not None:
-                parsed_usage["credits_charged_decimal"] = credits_decimal
-        result["usage"] = parsed_usage
-    attempt_id = data.get("attempt_id")
-    if isinstance(attempt_id, str):
-        result["attempt_id"] = attempt_id
-    ttft = data.get("ttft_ms")
-    if isinstance(ttft, (int, float)):
-        result["ttft_ms"] = float(ttft)
-    tpot = data.get("tpot_ms")
-    if isinstance(tpot, (int, float)):
-        result["tpot_ms"] = float(tpot)
-    return result
-
-
-async def _handle_oom_retry(
-    response: _AioResponse,
-    *,
-    start_time: float,
-    oom_retries: int,
-    max_oom_retries: int,
-    timeout: float,  # noqa: ASYNC109 — provision_timeout_s budget, not a per-call timeout
-    model: str,
-) -> int:
-    """Async sibling of sync ``_handle_oom_retry``.
-
-    Sleeps through one ``RESOURCE_EXHAUSTED`` retry and returns the next
-    ``oom_retries`` counter, or raises ``ResourceExhaustedError`` when the
-    retry budget / ``provision_timeout_s`` budget is exhausted, *or* when
-    the next backoff would consume the rest of the budget without
-    leaving room for the retried request to run. The latter guard
-    surfaces sustained OOM as ``ResourceExhaustedError`` rather than
-    letting the outer loop's ``remaining <= 0`` branch raise
-    ``ProvisioningError`` and mask the root cause.
-
-    See ``sync._handle_oom_retry`` for full rationale.
-    """
-    elapsed = time.monotonic() - start_time
-    if oom_retries >= max_oom_retries or elapsed >= timeout:
-        msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{model}'"
-        raise ResourceExhaustedError(
-            msg,
-            model=model,
-            retries=oom_retries,
-            param=get_error_param(response),
-            request=parse_request_metadata(response.headers),
-            retry_after=get_retry_after(response),
-        )
-    retry_after = get_retry_after(response)
-    raw_delay = compute_oom_backoff(retry_after, oom_retries)
-    remaining = timeout - elapsed
-    if raw_delay >= remaining:
-        logger.warning(
-            "Server resource exhausted; remaining budget %.1fs < next backoff %.1fs (attempt %d/%d, elapsed: %.1fs, timeout: %.1fs)",
-            remaining,
-            raw_delay,
-            oom_retries + 1,
-            max_oom_retries,
-            elapsed,
-            timeout,
-        )
-        msg = f"Server resource exhausted after {oom_retries} retry attempt(s) for model '{model}'"
-        raise ResourceExhaustedError(
-            msg,
-            model=model,
-            retries=oom_retries,
-            param=get_error_param(response),
-            request=parse_request_metadata(response.headers),
-            retry_after=get_retry_after(response),
-        )
-    delay = raw_delay
-    # First retry surfaces at WARNING so a user with default log level
-    # can see "the SDK is retrying you" — without this they may spend
-    # hours debugging "slow inference" not realising auto-retry is in
-    # flight. Subsequent retries stay at INFO to avoid log spam at scale.
-    log_fn = logger.warning if oom_retries == 0 else logger.info
-    log_fn(
-        "Server resource exhausted, retrying in %.1fs (attempt %d/%d, elapsed: %.1fs, timeout: %.1fs)",
-        delay,
-        oom_retries + 1,
-        max_oom_retries,
-        elapsed,
-        timeout,
-    )
-    await asyncio.sleep(delay)
-    return oom_retries + 1
+# Per-task model revisions keyed by client, stored like the retry counts.
+_LAST_MODEL_REVISIONS: contextvars.ContextVar[weakref.WeakKeyDictionary[SIEAsyncClient, str | None] | None] = (
+    contextvars.ContextVar("sie_sdk_async_last_model_revisions", default=None)
+)
 
 
 async def _aiter_text_lines(content: aiohttp.StreamReader) -> AsyncIterator[str]:
@@ -459,6 +404,11 @@ class SIEAsyncClient:
 
     Args:
         base_url: Base URL of the SIE server (e.g., "http://localhost:8080").
+            A path in it is kept: with ``"https://host/sie"`` requests go to
+            ``https://host/sie/v1/...``. A base URL with a query or a fragment
+            is refused. Userinfo in it, as in ``https://user:pass@host``, is
+            sent as Basic auth to that origin. It cannot be combined with an
+            API key, and a login that holds ``:`` is refused.
             When omitted, the ``SIE_BASE_URL`` environment variable is used;
             without it, SIE Serverless (``https://api.superlinked.com``) is
             used when an API key is available (``api_key`` or ``SIE_API_KEY``).
@@ -470,24 +420,27 @@ class SIEAsyncClient:
             When omitted, the ``SIE_API_KEY`` environment variable is used only if
             ``base_url`` has the same origin as ``SIE_BASE_URL`` (including when
             ``base_url`` itself comes from ``SIE_BASE_URL``), or the SIE
-            Serverless origin while ``SIE_BASE_URL`` is unset; with a
-            ``control_plane_url`` on another origin the key must be passed
-            explicitly. Pass ``""`` to send no credential.
+            Serverless origin while ``SIE_BASE_URL`` is unset. Pass ``""`` to send
+            no API key, which also turns off ``SIE_API_KEY``. Userinfo in
+            ``base_url`` is still sent as Basic auth. With userinfo in
+            ``base_url`` and ``api_key`` omitted, a ``SIE_API_KEY`` that
+            applies to its origin is refused at construction.
         gpu: GPU type for requests (e.g., "l4", "a100-80gb"). Can be overridden per-call.
         options: Options dict for requests. Merged with per-call options (per-call wins).
         pool: Resource pool spec for isolated capacity. Created lazily on first request.
             Format: {"name": "pool-name", "gpus": {"l4": 2, "a100-40gb": 1}}.
         base_url_headers: Optional additional headers for the configured gateway
-            origin. Values are copied at construction and never forwarded to a
-            control-plane URL, external payload-store reference, or redirect
-            target. Same-origin capability refs receive only these edge headers.
+            origin. Values are copied at construction and never forwarded to an
+            external payload-store reference or redirect target. Same-origin
+            capability refs receive only these edge headers.
         connect_timeout_s: Seconds allowed to establish a connection (default:
             10). A connection that cannot be established is retried under
             ``wait_for_capacity``.
         read_timeout_s: Seconds to wait for response data once a request is
-            sent (default: 150, longer than the gateway's default 120 s
-            request deadline). A read timeout is never retried, because the
-            server may still be processing the request.
+            sent (default: 180, longer than the gateway's default 120 s
+            request deadline and than the 150 s after which the server
+            redirects a long request to its result). A read timeout is never
+            retried, because the server may still be processing the request.
         remote: ``"forbid"`` sends ``X-SIE-Remote: forbid`` with every request, so
             no request is served through a remote upstream. A model served
             locally answers from local capacity, including ``503 MODEL_LOADING``
@@ -530,30 +483,33 @@ class SIEAsyncClient:
         pool: PoolSpec | None = None,
         max_connections: int | None = None,
         max_concurrency: int | None = None,
-        control_plane_url: str | None = None,
-        org: str | None = None,
         base_url_headers: Mapping[str, str] | None = None,
         connect_timeout_s: float | None = None,
         read_timeout_s: float | None = None,
         remote: Literal["forbid"] | None = None,
     ) -> None:
         base_url = resolve_base_url(base_url, api_key)
-        api_key = resolve_api_key(api_key, base_url, control_plane_url)
+        api_key = resolve_api_key(api_key, base_url)
         # Normalize base_url (remove trailing slash)
         validate_base_url(base_url)
+        validate_base_url_credentials(base_url, api_key)
+        # The spec is copied before it is checked, and the copy is kept, so a
+        # later change to the caller's dict cannot reach the server.
+        pool = copy.deepcopy(pool)
+        # A spec without a name is refused below, with its own message.
+        if pool is not None and "name" in pool:
+            path_segment(pool["name"], "pool name")
+            # The name is also sent as the X-SIE-Pool header.
+            check_header_value(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
+        self._request_base_url, self._base_url_auth = split_base_url_credentials(self._base_url)
         self._base_url_headers = copy_base_url_headers(base_url_headers)
-        if self._base_url_headers and not base_url_accepts_origin_credentials(self._base_url):
-            msg = "base_url_headers require an absolute https base_url without embedded credentials"
-            raise ValueError(msg)
+        if self._base_url_headers:
+            check_base_url_headers_origin(self._base_url)
         self._connect_timeout, self._timeout = resolve_timeouts(timeout_s, connect_timeout_s, read_timeout_s)
         self._default_gpu = gpu
         self._default_options = options
         self._api_key = api_key
-        # Control-plane base URL + org for the connections namespace (connector
-        # auth lives on the control plane, not the keyed gateway).
-        self._control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
-        self._org = org
 
         # Multi-pool state: track in-flight creations and lease renewal tasks
         self._pools: dict[str, _PoolTaskEntry] = {}
@@ -593,9 +549,8 @@ class SIEAsyncClient:
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
 
-        # First-class batch + connector surface.
+        # First-class batch surface.
         self.jobs = _AsyncJobs(self)
-        self.connections = _AsyncConnections(self)
         # OpenAI-compatible Files + Batches surface — a
         # `base_url` swap makes an `openai` batch caller work unchanged.
         self.files = _AsyncFiles(self)
@@ -610,13 +565,27 @@ class SIEAsyncClient:
                 keepalive_timeout=90,
                 enable_cleanup_closed=True,
             )
+            # No session base_url: aiohttp before 3.11 refuses one with a path,
+            # and later releases drop that path. Requests are joined by
+            # :meth:`_url` instead.
             self._session = aiohttp.ClientSession(
-                base_url=self._base_url,
                 connector=connector,
+                # UTF-8, as httpx encodes the sync client's Basic auth.
+                auth=aiohttp.BasicAuth(*self._base_url_auth, encoding="utf-8") if self._base_url_auth else None,
                 timeout=aiohttp.ClientTimeout(total=self._timeout, sock_connect=self._connect_timeout),
                 headers=self._headers,
             )
         return self._session
+
+    def _url(self, path: str) -> str:
+        """The URL a request for ``path`` goes to (see :func:`join_base_url`).
+
+        It never holds the base URL's userinfo, which the session sends as
+        Basic auth, and a relative path must pass :func:`check_request_path`.
+        """
+        if not urlsplit(path).scheme:
+            check_request_path(path)
+        return join_base_url(self._request_base_url, path)
 
     def __del__(self) -> None:
         """Warn if the client was not closed explicitly."""
@@ -642,26 +611,48 @@ class SIEAsyncClient:
         through ``asyncio.gather``) records its count in that task only.
         """
         counts = _LAST_RETRY_COUNTS.get()
-        return counts.get(id(self), 0) if counts else 0
+        return counts.get(self, 0) if counts else 0
+
+    @property
+    def last_model_revision(self) -> str | None:
+        """Return the deployed execution revision observed on the latest call awaited in this task.
+
+        Tracked per asyncio context, like :attr:`last_retry_count`. The value
+        is the ``X-SIE-Model-Revision`` header, with the same meaning as the
+        sync client's property: on a gateway buffered response it is the
+        lowercase 64-hex executed bundle/config SHA-256, not the catalog's
+        weights revision. It is ``None`` when the header is absent, including
+        gateway SSE, whose headers precede the terminal execution evidence.
+        """
+        revisions = _LAST_MODEL_REVISIONS.get()
+        return revisions.get(self) if revisions else None
+
+    def _set_model_revision(self, value: str | None) -> None:
+        revisions = weakref.WeakKeyDictionary(_LAST_MODEL_REVISIONS.get() or {})
+        revisions[self] = value
+        _LAST_MODEL_REVISIONS.set(revisions)
 
     def _set_retry_count(self, value: int) -> None:
-        counts = dict(_LAST_RETRY_COUNTS.get() or {})
-        counts[id(self)] = value
+        counts = weakref.WeakKeyDictionary(_LAST_RETRY_COUNTS.get() or {})
+        counts[self] = value
         _LAST_RETRY_COUNTS.set(counts)
 
     def _reset_retry_count(self) -> None:
         self._set_retry_count(0)
+        self._set_model_revision(None)
 
     def _record_retry(self) -> None:
         self._set_retry_count(self.last_retry_count + 1)
 
-    def _attempt_timeout(self, remaining: float, read_timeout_s: float | None = None) -> aiohttp.ClientTimeout:
+    def _attempt_timeout(
+        self, remaining: float, read_timeout_s: float | None = None, *, final_attempt: bool = False
+    ) -> aiohttp.ClientTimeout:
         """Timeouts for one attempt, capped by the remaining provision budget.
 
         An explicit per-call ``read_timeout_s`` is honoured as given. See
         :func:`attempt_timeout_cap` for the final attempt.
         """
-        cap = attempt_timeout_cap(remaining)
+        cap = attempt_timeout_cap(remaining, final_attempt=final_attempt)
         read = read_timeout_s if read_timeout_s is not None else min(self._timeout, cap)
         return aiohttp.ClientTimeout(
             total=max(remaining, read),
@@ -683,6 +674,93 @@ class SIEAsyncClient:
         else:
             yield
 
+    async def _acquire_slot(self, timeout_s: float) -> bool:
+        """Take a concurrency slot, if configured; ``False`` when none frees in time.
+
+        ``asyncio.wait_for`` is not used: before Python 3.12 it drops a
+        cancellation that arrives just as the slot is taken, and the request
+        would still be sent.
+        """
+        semaphore = self._semaphore
+        if semaphore is None:
+            return True
+        acquired = asyncio.ensure_future(semaphore.acquire())
+        try:
+            await asyncio.wait({acquired}, timeout=timeout_s)
+        except asyncio.CancelledError:
+            if not acquired.cancel():
+                semaphore.release()
+            raise
+        return not acquired.cancel()
+
+    def _release_slot(self) -> None:
+        if self._semaphore is not None:
+            self._semaphore.release()
+
+    @contextlib.asynccontextmanager
+    async def _retry_slot(self, retry_by: float) -> AsyncIterator[None]:
+        """Hold a concurrency slot for a retry, and count the retry.
+
+        Raises :class:`_RetryTooLateError`, so that nothing is sent, when no slot
+        frees by ``retry_by`` or that time has passed.
+        """
+        if not await self._acquire_slot(retry_by - time.monotonic()):
+            raise _RetryTooLateError
+        try:
+            if time.monotonic() > retry_by:
+                raise _RetryTooLateError
+            self._record_retry()
+            yield
+        finally:
+            self._release_slot()
+
+    @contextlib.asynccontextmanager
+    async def _attempt_slot(
+        self, timeout: aiohttp.ClientTimeout, final: _FinalAttempt | None
+    ) -> AsyncIterator[aiohttp.ClientTimeout]:
+        """Hold a concurrency slot for one attempt, and yield the attempt's timeouts.
+
+        A final attempt (see :class:`_FinalAttempt`) waits for the slot only
+        within its connect timeout. If none frees it raises
+        :class:`ProvisioningError` without sending. Its timeouts are measured
+        once it holds the slot. Any other attempt waits as long as it takes and
+        keeps ``timeout``.
+        """
+        if final is None:
+            async with self._throttle():
+                yield timeout
+            return
+        started = time.monotonic()
+        if not await self._acquire_slot(final.connect_s):
+            msg = (
+                f"No concurrency slot became free within the connect timeout ({final.connect_s:.1f}s), "
+                "so the final attempt was not sent"
+            )
+            raise ProvisioningError(msg, gpu=final.gpu)
+        try:
+            yield final.timeout(timeout, waited_s=time.monotonic() - started)
+        finally:
+            self._release_slot()
+
+    def _final_attempt(
+        self,
+        start_time: float,
+        budget_s: float,
+        read_timeout_s: float | None = None,
+        *,
+        gpu: str | None,
+        final_attempt: bool,
+    ) -> _FinalAttempt | None:
+        """The attempt's limits if it is the final one (see :class:`_FinalAttempt`), else ``None``."""
+        if not final_attempt:
+            return None
+        return _FinalAttempt(
+            budget_end=start_time + budget_s,
+            connect_s=self._connect_timeout,
+            read_s=read_timeout_s if read_timeout_s is not None else self._timeout,
+            gpu=gpu,
+        )
+
     async def _post(
         self,
         url: str,
@@ -691,18 +769,21 @@ class SIEAsyncClient:
         json_data: Any = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
-        include_base_url_headers: bool = True,
         client_timeout: aiohttp.ClientTimeout | None = None,
         traceparent: str | None = None,
+        final: _FinalAttempt | None = None,
+        retry_by: float | None = None,
     ) -> _AioResponse:
+        """``POST`` once. ``retry_by`` marks a retry that must be sent by that
+        ``time.monotonic()`` value (see :meth:`_retry_slot`); it cannot be
+        combined with ``final``.
+        """
         kw: dict[str, Any] = {}
         if data is not None:
             kw["data"] = data
         if json_data is not None:
             kw["json"] = json_data
-        request_headers = self._headers_for_request(
-            url, headers, include_base_url_headers=include_base_url_headers, traceparent=traceparent
-        )
+        request_headers = self._headers_for_request(url, headers, traceparent=traceparent)
         if request_headers:
             kw["headers"] = request_headers
         if client_timeout is not None:
@@ -710,7 +791,15 @@ class SIEAsyncClient:
         elif timeout_s is not None:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().post(url, **kw) as resp:
+        if final is None or "timeout" not in kw:
+            slot = self._throttle() if retry_by is None else self._retry_slot(retry_by)
+            async with slot, self._ensure_session().post(self._url(url), **kw) as resp:
+                body = await resp.read()
+                return _AioResponse(resp.status, body, resp.headers)
+        async with (
+            self._attempt_slot(kw.pop("timeout"), final) as attempt_timeout,
+            self._ensure_session().post(self._url(url), timeout=attempt_timeout, **kw) as resp,
+        ):
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -719,14 +808,13 @@ class SIEAsyncClient:
         url: str,
         *,
         headers: dict[str, str] | None = None,
-        include_base_url_headers: bool = True,
     ) -> _AioResponse:
         kw: dict[str, Any] = {}
-        request_headers = self._headers_for_request(url, headers, include_base_url_headers=include_base_url_headers)
+        request_headers = self._headers_for_request(url, headers)
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().get(url, **kw) as resp:
+        async with self._throttle(), self._ensure_session().get(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -735,14 +823,13 @@ class SIEAsyncClient:
         url: str,
         *,
         headers: dict[str, str] | None = None,
-        include_base_url_headers: bool = True,
     ) -> _AioResponse:
         kw: dict[str, Any] = {}
-        request_headers = self._headers_for_request(url, headers, include_base_url_headers=include_base_url_headers)
+        request_headers = self._headers_for_request(url, headers)
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
-        async with self._throttle(), self._ensure_session().delete(url, **kw) as resp:
+        async with self._throttle(), self._ensure_session().delete(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
 
@@ -751,18 +838,13 @@ class SIEAsyncClient:
         url: str,
         headers: Mapping[str, str] | None,
         *,
-        include_base_url_headers: bool = True,
         traceparent: str | None = None,
     ) -> dict[str, str]:
         """Build detached request headers with exact-origin edge credentials."""
         merged = dict(headers or {})
-        if include_base_url_headers and self._base_url_headers and request_matches_base_url_origin(self._base_url, url):
+        if self._base_url_headers and request_matches_base_url_origin(self._base_url, url):
             merged.update(self._base_url_headers)
-        if (
-            traceparent is not None
-            and include_base_url_headers
-            and request_matches_base_url_origin(self._base_url, url)
-        ):
+        if traceparent is not None and request_matches_base_url_origin(self._base_url, url):
             merged = {
                 name: value for name, value in merged.items() if name.lower() not in {"traceparent", "tracestate"}
             }
@@ -770,6 +852,8 @@ class SIEAsyncClient:
         return merged
 
     def _check_server_version(self, response: _AioResponse) -> None:
+        revision = response.headers.get(MODEL_REVISION_HEADER)
+        self._set_model_revision(revision if isinstance(revision, str) and revision else None)
         if SIEAsyncClient._version_warning_logged:
             return
         server_version = response.headers.get(SERVER_VERSION_HEADER)
@@ -778,7 +862,8 @@ class SIEAsyncClient:
         sdk_version = self._headers.get(SDK_VERSION_HEADER, "unknown")
         warning = check_version_skew(sdk_version, server_version)
         if warning:
-            logger.warning(warning)
+            # The warning quotes the server's version header.
+            logger.warning("%s", safe_label(warning))
             SIEAsyncClient._version_warning_logged = True
 
     async def _follow_modal_continuations(
@@ -789,34 +874,89 @@ class SIEAsyncClient:
         budget_s: float,
         accept: str = JSON_CONTENT_TYPE,
         traceparent: str | None = None,
+        read_timeout_s: float | None = None,
+        final_attempt: bool = False,
+        accepted: AcceptedRequest | None,
     ) -> _AioResponse:
-        """Consume bounded same-origin Modal 303 result URLs without replaying POST."""
+        """Consume bounded same-origin Modal 303 result URLs without replaying POST.
+
+        Each fetch uses GET with the attempt's read timeout (``read_timeout_s``,
+        else the client's), for at most :data:`MODAL_CONTINUATION_MAX_HOPS`
+        hops, and no fetch is made or waited for past one deadline (see
+        :func:`continuation_deadline`). Before any capacity wait that deadline
+        is the end of the budget. ``final_attempt`` marks the attempt sent
+        right after a capacity wait: the server has accepted it, so its result
+        is fetched until one read timeout after the later of the end of the
+        budget and the arrival of the 303 that started the continuation. A
+        deadline that runs out, between fetches, while a fetch waits for a
+        concurrency slot or during a fetch, raises :class:`ProvisioningError`.
+        Any other timeout raises :class:`SIEConnectionError`.
+
+        ``accepted`` describes a non-idempotent request. An error in a
+        response that came back through a continuation is then raised as
+        final (see :func:`raise_for_accepted_response`), so no retry ladder
+        sends the POST again. An idempotent call passes ``None``, and the
+        response goes back to its ladder, which may send the request again.
+        The argument has no default, so a new caller has to choose.
+        """
+        read_s = read_timeout_s if read_timeout_s is not None else self._timeout
+        # Set by the first redirect, so a response that is not one reads no clock.
+        deadline: float | None = None
+        continued = False
         for _ in range(MODAL_CONTINUATION_MAX_HOPS):
             path = modal_continuation_path(self._base_url, response)
             if path is None:
+                if continued and accepted is not None:
+                    raise_for_accepted_response(response, accepted)
                 return response
-            remaining = budget_s - (time.monotonic() - start_time)
-            if remaining <= 0:
-                msg = f"Provision timeout ({budget_s:.1f}s) exceeded while awaiting request result"
-                raise ProvisioningError(msg)
+            now = time.monotonic()
+            if deadline is None:
+                deadline = continuation_deadline(
+                    start_time=start_time,
+                    budget_s=budget_s,
+                    redirected_at=now,
+                    read_s=read_s,
+                    final_attempt=final_attempt,
+                )
+            left = deadline - now
+            if left <= 0:
+                raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+            semaphore = self._semaphore
+            if semaphore is not None:
+                # Waiting for a concurrency slot counts against the deadline.
+                try:
+                    await asyncio.wait_for(semaphore.acquire(), timeout=left)
+                except _TIMEOUT_ERRORS as exc:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
             try:
-                async with (
-                    self._throttle(),
-                    self._ensure_session().get(
-                        path,
-                        headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
-                        timeout=self._attempt_timeout(remaining),
-                        allow_redirects=False,
-                    ) as raw,
-                ):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt)
+                async with self._ensure_session().get(
+                    self._url(path),
+                    headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
+                    timeout=self._attempt_timeout(left, min(read_s, left)),
+                    allow_redirects=False,
+                ) as raw:
                     content = await raw.read()
                     response = _AioResponse(raw.status, content, raw.headers)
+            except _TIMEOUT_ERRORS as exc:
+                if time.monotonic() >= deadline:
+                    raise continuation_timeout(budget_s, read_s, final_attempt=final_attempt) from exc
+                msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
+                raise SIEConnectionError(msg) from exc
             except (aiohttp.ClientError, OSError) as exc:
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
+            continued = True
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
             raise ProvisioningError(msg)
+        if accepted is not None:
+            raise_for_accepted_response(response, accepted)
         return response
 
     def _resolve_gpu(self, gpu: str | None) -> str | None:
@@ -866,7 +1006,7 @@ class SIEAsyncClient:
                 return
 
             pool_name = self._pool_spec["name"]
-            logger.info("Creating pool '%s'", pool_name)
+            logger.info("Creating pool '%s'", safe_label(pool_name))
 
             # Build pool creation request
             request_body: dict[str, Any] = {"name": pool_name}
@@ -890,22 +1030,27 @@ class SIEAsyncClient:
                     headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
                 )
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to create pool '{pool_name}': connection error: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/pools",
+                    summary=f"Failed to create pool '{safe_label(pool_name)}': connection error",
+                )
                 raise SIEConnectionError(msg) from e
 
             if response.status_code >= HTTP_CLIENT_ERROR:
-                try:
-                    data = response.json()
-                    error_msg = data.get("detail", {}).get("message", str(data))
-                except (ValueError, KeyError):
-                    error_msg = response.text
-                msg = f"Failed to create pool '{pool_name}': {error_msg}"
+                error_msg = pool_error_message(response)
+                msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
                 raise PoolError(msg, pool_name=pool_name)
 
             # Pool created successfully
-            data = response.json()
-            state = data.get("status", {}).get("state", "unknown")
-            logger.info("Pool '%s' created with state '%s'", pool_name, state)
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(pool_name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=pool_name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created with state '%s'", safe_label(pool_name), safe_label(state))
 
             self._pool_created = True
 
@@ -921,7 +1066,7 @@ class SIEAsyncClient:
             self._lease_renewal_loop(),
             name=f"pool-lease-{self._pool_spec['name']}",
         )
-        logger.debug("Started lease renewal task for pool '%s'", self._pool_spec["name"])
+        logger.debug("Started lease renewal task for pool '%s'", safe_label(self._pool_spec["name"]))
 
     async def _lease_renewal_loop(self) -> None:
         """Async task loop to renew pool lease."""
@@ -929,40 +1074,43 @@ class SIEAsyncClient:
             return
 
         pool_name = self._pool_spec["name"]
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
 
         while True:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
             except asyncio.CancelledError:
-                logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                 return
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = await self._post(
-                        f"/v1/pools/{pool_name}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except asyncio.CancelledError:
-                    logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                    logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                     return
                 except (aiohttp.ClientError, OSError) as e:
                     last_error = e
                     logger.warning(
                         "Error renewing lease for pool '%s': %s (attempt %d/%d)",
-                        pool_name,
-                        e,
+                        safe_label(pool_name),
+                        type(e).__name__,
                         attempt + 1,
                         _LEASE_RENEWAL_MAX_RETRIES,
                     )
@@ -975,8 +1123,8 @@ class SIEAsyncClient:
                     logger.error(
                         "All %d lease renewal attempts failed for pool '%s': %s",
                         _LEASE_RENEWAL_MAX_RETRIES,
-                        pool_name,
-                        last_error,
+                        safe_label(pool_name),
+                        type(last_error).__name__,
                     )
 
     async def _cleanup_pool(self) -> None:
@@ -1045,6 +1193,8 @@ class SIEAsyncClient:
             PoolError: If pool creation fails (e.g., invalid machine profile).
             SIEConnectionError: If unable to connect to the server.
         """
+        self._reset_retry_count()
+        path_segment(name, "pool name")
         if minimum_worker_count is not None and minimum_worker_count < 0:
             msg = "minimum_worker_count must be >= 0"
             raise ValueError(msg)
@@ -1056,7 +1206,7 @@ class SIEAsyncClient:
         async with self._pools_lock:
             existing_entry = self._pools.get(name)
             if isinstance(existing_entry, _PoolCreationInFlight):
-                logger.debug("Pool '%s' creation already in flight", name)
+                logger.debug("Pool '%s' creation already in flight", safe_label(name))
                 wait_for_creation = existing_entry.future
             else:
                 already_tracking = existing_entry is not None
@@ -1071,82 +1221,73 @@ class SIEAsyncClient:
 
         assert creation is not None or not reserved_slot
 
-        logger.info(
-            "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
-            name,
-            gpus,
-            gpu_caps,
-            bundle,
-        )
-
-        request_body: dict[str, Any] = {"name": name}
-        if gpus is not None:
-            request_body["gpus"] = gpus
-        if gpu_caps is not None:
-            request_body["gpu_caps"] = gpu_caps
-        if queue_pool:
-            request_body["queue_pool"] = queue_pool
-        if bundle:
-            request_body["bundle"] = bundle
-        if minimum_worker_count is not None:
-            request_body["minimum_worker_count"] = minimum_worker_count
-        if pinned_models is not None:
-            request_body["pinned_models"] = pinned_models
-
         try:
-            response = await self._post(
-                "/v1/pools",
-                json_data=request_body,
-                headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
+            logger.info(
+                "Creating/updating pool '%s' with gpus=%s, gpu_caps=%s, bundle=%s",
+                safe_label(name),
+                safe_label(str(gpus)),
+                safe_label(str(gpu_caps)),
+                safe_label(str(bundle)),
             )
-        except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to create pool '{name}': connection error: {e}"
-            error = SIEConnectionError(msg)
+
+            request_body: dict[str, Any] = {"name": name}
+            if gpus is not None:
+                request_body["gpus"] = gpus
+            if gpu_caps is not None:
+                request_body["gpu_caps"] = gpu_caps
+            if queue_pool:
+                request_body["queue_pool"] = queue_pool
+            if bundle:
+                request_body["bundle"] = bundle
+            if minimum_worker_count is not None:
+                request_body["minimum_worker_count"] = minimum_worker_count
+            if pinned_models is not None:
+                request_body["pinned_models"] = pinned_models
+
+            try:
+                response = await self._post(
+                    "/v1/pools",
+                    json_data=request_body,
+                    headers={"Content-Type": JSON_CONTENT_TYPE, "Accept": JSON_CONTENT_TYPE},
+                )
+            except (aiohttp.ClientError, OSError) as e:
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/pools",
+                    summary=f"Failed to create pool '{safe_label(name)}': connection error",
+                )
+                raise SIEConnectionError(msg) from e
+
+            if response.status_code >= HTTP_CLIENT_ERROR:
+                msg = f"Failed to create pool '{safe_label(name)}': {pool_error_message(response)}"
+                raise PoolError(msg, pool_name=name)
+
+            data = pool_reply(response)
+            if data is None:
+                msg = f"Failed to create pool '{safe_label(name)}': the reply is not a JSON object"
+                raise PoolError(msg, pool_name=name)
+            state = pool_state(data)
+            logger.info("Pool '%s' created/updated with state '%s'", safe_label(name), safe_label(state))
+
+            # Start lease renewal task for this pool if this client is not
+            # already tracking it. Repeated create_pool calls intentionally still
+            # POST so callers can update gpus/gpu_caps on the gateway.
             if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, error)
-            raise error from e
-        except asyncio.CancelledError as e:
+                await self._start_pool_lease_renewal(name, creation)
+        except BaseException as e:
+            # Once the slot is reserved, any error, cancellation included,
+            # clears it and fails the callers waiting on it, so none of them
+            # and no later create_pool or delete_pool waits forever. Nothing
+            # awaits between the check and the pop, so the lock is not taken:
+            # waiting for it could be cancelled before the callers are failed.
             if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
+                if self._pools.get(name) is creation:
+                    self._pools.pop(name, None)
                 _fail_pool_creation(creation.future, e)
             raise
-
-        if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
-            msg = f"Failed to create pool '{name}': {error_msg}"
-            error = PoolError(msg, pool_name=name)
-            if reserved_slot and creation is not None:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, error)
-            raise error
-
-        data = response.json()
-        state = data.get("status", {}).get("state", "unknown")
-        logger.info("Pool '%s' created/updated with state '%s'", name, state)
-
-        # Start lease renewal task for this pool if this client is not
-        # already tracking it. Repeated create_pool calls intentionally still
-        # POST so callers can update gpus/gpu_caps on the gateway.
         if reserved_slot and creation is not None:
-            try:
-                await self._start_pool_lease_renewal(name, creation)
-            except asyncio.CancelledError as e:
-                async with self._pools_lock:
-                    if self._pools.get(name) is creation:
-                        self._pools.pop(name, None)
-                _fail_pool_creation(creation.future, e)
-                raise
             _complete_pool_creation(creation.future)
 
     async def _start_pool_lease_renewal(self, pool_name: str, creation: _PoolCreationInFlight) -> None:
@@ -1158,45 +1299,49 @@ class SIEAsyncClient:
                     name=f"pool-lease-{pool_name}",
                 )
                 self._pools[pool_name] = task
+                creation.renewal = task
             else:
                 return
-        logger.debug("Started lease renewal task for pool '%s'", pool_name)
+        logger.debug("Started lease renewal task for pool '%s'", safe_label(pool_name))
 
     async def _pool_lease_renewal_loop(self, pool_name: str) -> None:
         """Async task loop to renew pool lease."""
+        renew_path = pool_renewal_path(pool_name)
+        if renew_path is None:
+            return
         while True:
             try:
                 await asyncio.sleep(DEFAULT_LEASE_RENEWAL_INTERVAL_S)
             except asyncio.CancelledError:
-                logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                 return
             last_error: Exception | None = None
             for attempt in range(_LEASE_RENEWAL_MAX_RETRIES):
                 try:
                     response = await self._post(
-                        f"/v1/pools/{pool_name}/renew",
+                        renew_path,
                         headers={"Accept": JSON_CONTENT_TYPE},
                     )
                     if response.status_code >= HTTP_CLIENT_ERROR:
                         logger.warning(
                             "Failed to renew lease for pool '%s': HTTP %d (attempt %d/%d)",
-                            pool_name,
+                            safe_label(pool_name),
                             response.status_code,
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
                     else:
-                        logger.debug("Renewed lease for pool '%s'", pool_name)
+                        logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
                 except asyncio.CancelledError:
-                    logger.debug("Lease renewal task cancelled for pool '%s'", pool_name)
+                    logger.debug("Lease renewal task cancelled for pool '%s'", safe_label(pool_name))
                     return
                 except (aiohttp.ClientError, OSError) as e:
                     last_error = e
                     logger.warning(
                         "Error renewing lease for pool '%s': %s (attempt %d/%d)",
-                        pool_name,
-                        e,
+                        safe_label(pool_name),
+                        type(e).__name__,
                         attempt + 1,
                         _LEASE_RENEWAL_MAX_RETRIES,
                     )
@@ -1209,8 +1354,8 @@ class SIEAsyncClient:
                     logger.error(
                         "All %d lease renewal attempts failed for pool '%s': %s",
                         _LEASE_RENEWAL_MAX_RETRIES,
-                        pool_name,
-                        last_error,
+                        safe_label(pool_name),
+                        type(last_error).__name__,
                     )
 
     async def get_pool(self, name: str | None = None) -> PoolInfo | None:
@@ -1223,6 +1368,7 @@ class SIEAsyncClient:
             PoolInfo if pool exists, None otherwise.
         """
         # Determine pool name (new API or legacy)
+        self._reset_retry_count()
         if name is not None:
             pool_name = name
         elif self._pool_spec is not None:
@@ -1232,32 +1378,31 @@ class SIEAsyncClient:
 
         try:
             response = await self._get(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to get pool '{pool_name}': connection error: {e}"
+            msg = transport_failure_message(
+                e,
+                "GET",
+                self._base_url,
+                f"/v1/pools/{pool_name}",
+                summary=f"Failed to get pool '{safe_label(pool_name)}': connection error",
+            )
             raise SIEConnectionError(msg) from e
 
         if response.status_code == 404:
             return None
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                detail = data.get("detail", {})
-                if isinstance(detail, str):
-                    error_msg = detail
-                elif isinstance(detail, dict):
-                    error_msg = detail.get("message", str(data))
-                else:
-                    error_msg = str(data)
-            except (ValueError, KeyError):
-                error_msg = response.text
-            msg = f"Failed to get pool '{pool_name}': {error_msg}"
+            error_msg = pool_error_message(response)
+            msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
-        data = response.json()
+        data = pool_reply(response)
+        if data is None:
+            msg = f"Failed to get pool '{safe_label(pool_name)}': the reply is not a JSON object"
+            raise PoolError(msg, pool_name=pool_name)
         return PoolInfo(
             name=data.get("name", pool_name),
             spec=data.get("spec", {}),
@@ -1274,6 +1419,7 @@ class SIEAsyncClient:
             True if pool was deleted, False if pool didn't exist.
         """
         # Determine pool name (new API or legacy)
+        self._reset_retry_count()
         if name is not None:
             pool_name = name
         elif self._pool_spec is not None:
@@ -1293,10 +1439,32 @@ class SIEAsyncClient:
                 entry = self._pools.pop(pool_name, None)
 
         if isinstance(entry, _PoolCreationInFlight):
-            with contextlib.suppress(asyncio.CancelledError, PoolError, SIEConnectionError):
+            try:
                 await asyncio.shield(entry.future)
+            except asyncio.CancelledError:
+                # A cancelled caller sends no DELETE. Python 3.11 and later
+                # count the cancellations requested for this task. On 3.10,
+                # the shield keeps the creation running, so its future is
+                # cancelled only when the creation was, but a caller
+                # cancelled in the same step as the creation cannot be told
+                # apart.
+                if sys.version_info >= (3, 11):
+                    if _caller_cancelling():
+                        raise
+                elif not entry.future.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001, S110 - a creation's own failure, of any type, does not stop the delete
+                pass
+            # Only the entry of the creation waited on is removed: the
+            # creation itself or the renewal task it started. A creation that
+            # began once that one settled keeps its entry.
             async with self._pools_lock:
-                entry = self._pools.pop(pool_name, None)
+                current_entry = self._pools.get(pool_name)
+                if current_entry is not None and (current_entry is entry or current_entry is entry.renewal):
+                    self._pools.pop(pool_name)
+                    entry = current_entry
+                else:
+                    entry = None
 
         if isinstance(entry, asyncio.Task):
             entry.cancel()
@@ -1309,13 +1477,27 @@ class SIEAsyncClient:
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
             await self._cleanup_pool()
 
+        # A lease renewal task returns when cancelled, so a cancellation of
+        # this caller while it stopped one, for this pool or the legacy pool,
+        # can come back as a normal return. A cancelled caller sends no
+        # DELETE. A stale count, from a cancellation suppressed without
+        # Task.uncancel(), fails closed: no DELETE, and the lease expires.
+        if _caller_cancelling():
+            raise asyncio.CancelledError
+
         try:
             response = await self._delete(
-                f"/v1/pools/{pool_name}",
+                f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to delete pool '{pool_name}': connection error: {e}"
+            msg = transport_failure_message(
+                e,
+                "DELETE",
+                self._base_url,
+                f"/v1/pools/{pool_name}",
+                summary=f"Failed to delete pool '{safe_label(pool_name)}': connection error",
+            )
             raise SIEConnectionError(msg) from e
 
         if response.status_code == 404:
@@ -1324,17 +1506,13 @@ class SIEAsyncClient:
             return False
 
         if response.status_code >= HTTP_CLIENT_ERROR:
-            try:
-                data = response.json()
-                error_msg = data.get("detail", {}).get("message", str(data))
-            except (ValueError, KeyError):
-                error_msg = response.text
-            msg = f"Failed to delete pool '{pool_name}': {error_msg}"
+            error_msg = pool_error_message(response)
+            msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
 
         if self._pool_spec is not None and pool_name == self._pool_spec.get("name"):
             self._pool_created = False
-        logger.info("Deleted pool '%s'", pool_name)
+        logger.info("Deleted pool '%s'", safe_label(pool_name))
         return True
 
     async def close(self) -> None:
@@ -1406,8 +1584,8 @@ class SIEAsyncClient:
         traceparent: str | None = None,
     ) -> EncodeResult | list[EncodeResult]:
         """Async version of encode(). See SIEClient.encode() for details."""
-        validate_encode_traceparent(traceparent)
         self._reset_retry_count()
+        validate_encode_traceparent(traceparent)
         # Track if single item was passed
         single_item = not isinstance(items, list)
         items_list = [items] if single_item else items
@@ -1423,6 +1601,8 @@ class SIEAsyncClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/encode/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -1460,12 +1640,8 @@ class SIEAsyncClient:
         timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
-        # Local retry counter for LoRA loading (model loading uses time-based timeout only)
-        lora_retries = 0
-        # Retry counter for server-side OOM (RESOURCE_EXHAUSTED).
-        oom_retries = 0
+        ladder = IdempotentRetryState(start_time=start_time, timeout=timeout)
         connect_retries = 0
-        after_capacity_wait = False
 
         # Retry loop for retryable provisioning/capacity responses.
         while True:
@@ -1473,18 +1649,20 @@ class SIEAsyncClient:
             # This ensures a single hanging request can't exceed the overall timeout
             elapsed = time.monotonic() - start_time
             remaining = timeout - elapsed
-            if remaining <= 0 and not after_capacity_wait:
+            if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
-            after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            final_attempt = ladder.after_capacity_wait
+            ladder.after_capacity_wait = False
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = await self._post(
-                    f"/v1/encode/{model}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                     traceparent=traceparent,
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
@@ -1499,9 +1677,13 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = (
-                    f"Connection lost mid-request ({type(e).__name__}); "
-                    f"the peer closed the connection before sending a complete response: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    f"/v1/encode/{model}",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
                 )
                 raise SIEConnectionError(msg) from e
             except _CONNECT_PHASE_ERRORS as e:
@@ -1519,18 +1701,24 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/encode/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except _SENT_REQUEST_TIMEOUT_ERRORS as e:
-                raise SIEConnectionError(read_timeout_message(e)) from e
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, f"/v1/encode/{model}")) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/encode/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
                 traceparent=traceparent,
             )
@@ -1538,135 +1726,24 @@ class SIEAsyncClient:
             # Short-circuit terminal load failures.
             raise_if_model_load_failed(response, model=model)
 
-            # Handle 503 with LORA_LOADING or MODEL_LOADING - auto-retry
-            if response.status_code == 503:
-                error_code = get_error_code(response)
-                if error_code == PROVISIONING_ERROR_CODE:
-                    actual_delay = provisioning_retry_delay(
-                        response,
-                        gpu=resolved_gpu,
-                        wait_for_capacity=wait_for_capacity,
-                        start_time=start_time,
-                        timeout=timeout,
-                    )
-                    logger.debug(
-                        "Provisioning in progress, retrying in %.1fs (timeout: %.1fs)",
-                        actual_delay,
-                        timeout,
-                    )
+            delay = next_idempotent_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                options=resolved_options,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == LORA_LOADING_ERROR_CODE:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
-
-                    lora_retries += 1
-
-                    if lora_retries > LORA_LOADING_MAX_RETRIES:
-                        # Extract lora from options for error message
-                        selected_lora = lora_selection(resolved_options)
-                        lora_name = None if selected_lora is LORA_UNSET else selected_lora
-                        msg = f"LoRA loading timeout after {lora_retries} retries"
-                        raise LoraLoadingError(
-                            msg,
-                            lora=str(lora_name) if lora_name else None,
-                            model=model,
-                            request=parse_request_metadata(response.headers),
-                        )
-
-                    # Wait and retry
-                    retry_after = get_retry_after(response)
-                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
-                    logger.debug(
-                        "LoRA loading, retrying in %.1fs (attempt %d/%d)",
-                        delay,
-                        lora_retries,
-                        LORA_LOADING_MAX_RETRIES,
-                    )
+                await asyncio.sleep(delay)
+                if ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == MODEL_LOADING_ERROR_CODE:
-                    # Check if we've exceeded the provision timeout
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-
-                    # Wait and retry, respecting remaining time
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Model loading in progress, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
-                    oom_retries = await _handle_oom_retry(
-                        response,
-                        start_time=start_time,
-                        oom_retries=oom_retries,
-                        max_oom_retries=max_oom_retries,
-                        timeout=timeout,
-                        model=model,
-                    )
-                    self._record_retry()
-                    continue
-
-            # Retryable pre-execution admission backpressure (pass-2 audit
-            # B1/B2/B7): a 429 RATE_LIMIT, or a retryable 503
-            # (BILLING_CAPACITY_UNAVAILABLE / QUEUE_FULL) the ladder above did
-            # not match. No work was published, so retry within the
-            # provision-timeout budget honoring Retry-After; a give-up raises a
-            # typed RateLimitError (429) or the server's terminal 503.
-            # 402/403 credit/account errors are terminal and NOT handled here.
-            admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
-            if admission_delay is not None:
-                logger.info(
-                    "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
-                    response.status_code,
-                    admission_delay,
-                    timeout,
-                )
-                self._record_retry()
-                await asyncio.sleep(admission_delay)
                 continue
-
-            # Handle 504 (gateway timeout): queued work was published, but the
-            # gateway did not receive a worker result before its deadline.
-            # Encode/score/extract are idempotent, so callers that opted into
-            # wait_for_capacity can retry within provision_timeout_s.
-            if response.status_code == HTTP_GATEWAY_TIMEOUT and wait_for_capacity:
-                elapsed = time.monotonic() - start_time
-                if elapsed < timeout:
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Gateway timeout (504), retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    continue
 
             # Handle errors
             if response.status_code >= HTTP_CLIENT_ERROR:
@@ -1685,6 +1762,10 @@ class SIEAsyncClient:
 
         # Parse results and inject timing into each
         results = parse_encode_results(response_data["items"])
+        response_model = response_data.get("model")
+        if isinstance(response_model, str) and response_model:
+            for result in results:
+                result["model"] = response_model
         if timing:
             for result in results:
                 result["timing"] = timing
@@ -1709,22 +1790,23 @@ class SIEAsyncClient:
 
     async def list_models(self) -> list[ModelInfo]:
         """Async version of list_models(). See SIEClient.list_models() for details."""
+        self._reset_retry_count()
         try:
             response = await self._get(
                 "/v1/models",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(e, "GET", self._base_url, "/v1/models", summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "GET", self._base_url, "/v1/models", summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="models")
         return data["models"]
 
     async def recommend(
@@ -1734,7 +1816,7 @@ class SIEAsyncClient:
         target_language: str | None = None,
         # Same rationale as `estimate`: this is the per-call HTTP budget, not a
         # caller-supplied cancellation budget.
-        timeout: float | None = None,  # noqa: ASYNC109
+        timeout: float | None = None,
     ) -> Recommendation:
         """Async version of recommend(). See SIEClient.recommend() for details."""
         self._reset_retry_count()
@@ -1748,17 +1830,17 @@ class SIEAsyncClient:
                 },
                 timeout_s=timeout if timeout is not None else self._timeout,
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(e, "POST", self._base_url, RECOMMEND_PATH, summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "POST", self._base_url, RECOMMEND_PATH, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return cast("Recommendation", response.json())
+        return cast("Recommendation", parse_json_reply(response, owner="recommendation"))
 
     async def system_one(
         self,
@@ -1808,6 +1890,7 @@ class SIEAsyncClient:
             >>> sorted(result["answers"]["spam"])
             ['answer', 'confidence', 'noul', 'type']
         """
+        self._reset_retry_count()
         item, output_schema = system_one_request(state, questions)
         result = await self.extract(
             model,
@@ -1820,6 +1903,233 @@ class SIEAsyncClient:
         )
         return system_one_result(model, result, output_schema)
 
+    @overload
+    async def decisions(
+        self,
+        model: str,
+        input: str | Sequence[Mapping[str, Any]],
+        *,
+        inputs: None = None,
+        questions: Sequence[DecisionQuestion] | None = None,
+        segment: str | None = None,
+        lora_adapter: str | None | UnsetLora = LORA_UNSET,
+        safety_identifier: str | None = None,
+        gpu: str | None = None,
+        wait_for_capacity: bool = True,
+        provision_timeout_s: float | None = None,
+        max_oom_retries: int = RESOURCE_EXHAUSTED_MAX_RETRIES,
+    ) -> DecisionResult: ...
+
+    @overload
+    async def decisions(
+        self,
+        model: str,
+        input: None = None,
+        *,
+        inputs: Sequence[DecisionInput],
+        questions: Sequence[DecisionQuestion] | None = None,
+        lora_adapter: str | None | UnsetLora = LORA_UNSET,
+        safety_identifier: str | None = None,
+        gpu: str | None = None,
+        wait_for_capacity: bool = True,
+        provision_timeout_s: float | None = None,
+        max_oom_retries: int = RESOURCE_EXHAUSTED_MAX_RETRIES,
+    ) -> DecisionBatchResult: ...
+
+    async def decisions(
+        self,
+        model: str,
+        input: str | Sequence[Mapping[str, Any]] | None = None,
+        *,
+        inputs: Sequence[DecisionInput] | None = None,
+        questions: Sequence[DecisionQuestion] | None = None,
+        segment: str | None = None,
+        lora_adapter: str | None | UnsetLora = LORA_UNSET,
+        safety_identifier: str | None = None,
+        gpu: str | None = None,
+        wait_for_capacity: bool = True,
+        provision_timeout_s: float | None = None,
+        max_oom_retries: int = RESOURCE_EXHAUSTED_MAX_RETRIES,
+    ) -> DecisionResult | DecisionBatchResult:
+        """Answer typed questions about one text or many (``POST /v1/decisions``).
+
+        A free-question model reads each question's ``instructions``. A
+        fixed-question model answers its own labels: a question then needs only
+        ``type`` and ``name``, and omitted ``questions`` mean every label that
+        applies. Scoring is idempotent, so retries follow :meth:`extract`.
+
+        Args:
+            model: A decision model id.
+            input: The text to judge, or text-only messages in conversation
+                order for a free-question model.
+            inputs: Fixed-question models only, instead of ``input``: texts
+                scored in one request, each ``{"input", "segment"?}``.
+            questions: ``predicate``, ``choice`` or ``score`` questions.
+            segment: The kind of content of ``input``, for a model that defines
+                segments. With ``inputs``, set it on each entry.
+            lora_adapter: Declared LoRA name or source. ``None`` selects the
+                base weights; omitted keeps the profile's default.
+            safety_identifier: Optional opaque privacy-preserving safety id.
+            gpu: Target GPU type or pool spec, as for :meth:`extract`.
+            wait_for_capacity: As for :meth:`extract`.
+            provision_timeout_s: As for :meth:`extract`.
+            max_oom_retries: As for :meth:`extract`.
+
+        Returns:
+            For ``input``, ``answers`` in question order. For ``inputs``,
+            ``results`` in input order; an input the model could not read has an
+            ``error`` in its entry and does not fail the others.
+
+        Raises:
+            RequestError: The request was refused, including a single ``input``
+                the model could not read. Otherwise as :meth:`extract`.
+
+        Example:
+            >>> batch = await client.decisions(
+            ...     "acme/policy-classifier",
+            ...     inputs=[{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
+            ...     questions=[{"type": "predicate", "name": "spam"}],
+            ... )
+            >>> [entry["answers"][0]["probability"] for entry in batch["results"] if "answers" in entry]
+            [0.95, 0.02]
+        """
+        self._reset_retry_count()
+        request_body = build_decisions_body(
+            model,
+            input,
+            inputs=inputs,
+            questions=questions,
+            segment=segment,
+            lora_adapter=lora_adapter,
+            safety_identifier=safety_identifier,
+        )
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
+        body = json.dumps(request_body).encode("utf-8")
+
+        # Build headers with optional GPU and pool routing
+        headers: dict[str, str] = {"content-type": JSON_CONTENT_TYPE, "accept": JSON_CONTENT_TYPE}
+        if resolved_gpu:
+            headers["X-SIE-MACHINE-PROFILE"] = resolved_gpu
+        if pool_name:
+            headers["X-SIE-Pool"] = pool_name
+
+        # Set up provisioning timeout
+        timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
+        start_time = time.monotonic()
+
+        ladder = IdempotentRetryState(start_time=start_time, timeout=timeout)
+        connect_retries = 0
+
+        # Retry loop for retryable provisioning/capacity responses.
+        while True:
+            # Compute per-request timeout: cap to remaining provision time
+            # This ensures a single hanging request can't exceed the overall timeout
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0 and not ladder.after_capacity_wait:
+                msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
+                raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = ladder.after_capacity_wait
+            ladder.after_capacity_wait = False
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
+
+            try:
+                response = await self._post(
+                    "/v1/decisions",
+                    data=body,
+                    headers=headers,
+                    client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
+                )
+            except _RETRYABLE_TRANSPORT_ERRORS as e:
+                if wait_for_capacity:
+                    delay_s = compute_retry_delay(
+                        start_time=start_time,
+                        timeout=timeout,
+                        error_label="Transient transport error",
+                        error=e,
+                    )
+                    if delay_s is not None:
+                        self._record_retry()
+                        await asyncio.sleep(delay_s)
+                        continue
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    "/v1/decisions",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
+                )
+                raise SIEConnectionError(msg) from e
+            except _CONNECT_PHASE_ERRORS as e:
+                if wait_for_capacity and is_transient_connect_error(e):
+                    delay_s = compute_retry_delay(
+                        start_time=start_time,
+                        timeout=timeout,
+                        error_label="Connect error",
+                        error=e,
+                        attempt=connect_retries,
+                        target=self._base_url,
+                    )
+                    if delay_s is not None:
+                        connect_retries += 1
+                        self._record_retry()
+                        await asyncio.sleep(delay_s)
+                        continue
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/decisions", summary="Failed to connect")
+                raise SIEConnectionError(msg) from e
+            except _SENT_REQUEST_TIMEOUT_ERRORS as e:
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, "/v1/decisions")) from e
+            except (aiohttp.ClientError, OSError) as e:
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/decisions", summary="Failed to connect")
+                raise SIEConnectionError(msg) from e
+
+            response = await self._follow_modal_continuations(
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                final_attempt=final_attempt,
+                accepted=None,
+                accept=JSON_CONTENT_TYPE,
+            )
+
+            # Short-circuit terminal load failures.
+            raise_if_model_load_failed(response, model=model)
+
+            # Short-circuit token-budget overruns (#849).
+            raise_if_input_too_long(response, model=model)
+
+            delay = next_idempotent_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                options=request_body,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
+                    self._record_retry()
+                await asyncio.sleep(delay)
+                if ladder.count_after_wait:
+                    self._record_retry()
+                continue
+
+            if response.status_code >= HTTP_CLIENT_ERROR:
+                handle_error(response)
+
+            break
+
+        self._check_server_version(response)
+        data = parse_terminal_json_object(response, owner="decisions")
+        check_decisions_response(data, request_body, request=parse_request_metadata(response.headers))
+        attach_request_metadata([data], response.headers, data)
+        return cast("DecisionResult | DecisionBatchResult", data)
+
     async def estimate(
         self,
         endpoint: str,
@@ -1828,7 +2138,7 @@ class SIEAsyncClient:
         # ASYNC109: the transport's own per-call timeout (aiohttp
         # ClientTimeout), mirroring the sync twin's `timeout` keyword; not a
         # caller-supplied cancellation budget.
-        timeout: float | None = None,  # noqa: ASYNC109
+        timeout: float | None = None,
     ) -> CostEstimate:
         """Async version of estimate(). See SIEClient.estimate() for details."""
         self._reset_retry_count()
@@ -1843,37 +2153,42 @@ class SIEAsyncClient:
                 },
                 timeout_s=timeout if timeout is not None else self._timeout,
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(e, "POST", self._base_url, ESTIMATE_PATH, summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "POST", self._base_url, ESTIMATE_PATH, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             raise_if_estimate_unroutable(response)
             handle_error(response)
 
-        return parse_cost_estimate(response.json())
+        return parse_cost_estimate(parse_json_reply(response, owner="estimate"))
 
     async def get_model(self, model: str) -> ModelInfo:
         """Async version of get_model(). See SIEClient.get_model() for details."""
+        self._reset_retry_count()
         try:
             response = await self._get(
-                f"/v1/models/{model}",
+                f"/v1/models/{model_path(model)}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(
+                e, "GET", self._base_url, f"/v1/models/{model}", summary="Request timed out"
+            )
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(
+                e, "GET", self._base_url, f"/v1/models/{model}", summary="Failed to connect"
+            )
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return response.json()
+        return parse_json_reply(response, owner="model")
 
     async def _detect_endpoint_type(self) -> Literal["cluster", "worker"]:
         """Detect whether base_url is a gateway (cluster) or worker endpoint."""
@@ -1888,30 +2203,35 @@ class SIEAsyncClient:
         if response.status_code == 200:
             try:
                 payload = response.json()
-            except ValueError:
+            except (ValueError, RecursionError):
                 return "worker"
             if isinstance(payload, dict) and payload.get("type") == "gateway":
                 return "cluster"
         return "worker"
 
     def _ws_url(self, path: str) -> str:
-        """Build websocket URL from base_url."""
-        if self._base_url.startswith("https://"):
+        """Build websocket URL from base_url, without its userinfo, which is sent as a header."""
+        base_url = split_base_url_credentials(self._base_url)[0]
+        if base_url.startswith("https://"):
             scheme = "wss://"
-            rest = self._base_url[len("https://") :]
-        elif self._base_url.startswith("http://"):
+            rest = base_url[len("https://") :]
+        elif base_url.startswith("http://"):
             scheme = "ws://"
-            rest = self._base_url[len("http://") :]
+            rest = base_url[len("http://") :]
         else:
             scheme = "ws://"
-            rest = self._base_url
+            rest = base_url
         return f"{scheme}{rest}{path}"
 
     def _websocket_headers(self, websocket_url: str) -> dict[str, str]:
         """Build edge-confined headers for one WebSocket handshake."""
         headers: dict[str, str] = {}
+        request_base_url, credentials = split_base_url_credentials(self._base_url)
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        elif credentials is not None and websocket_matches_base_url_origin(request_base_url, websocket_url):
+            # Userinfo in the base URL, which is kept out of the WebSocket URL.
+            headers["Authorization"] = basic_auth_header(credentials)
         if self._base_url_headers and websocket_matches_base_url_origin(self._base_url, websocket_url):
             headers.update(self._base_url_headers)
         return headers
@@ -1922,6 +2242,7 @@ class SIEAsyncClient:
         mode: Literal["auto", "cluster", "worker"] = "auto",
     ) -> AsyncIterator[StatusMessage]:
         """Stream real-time status updates from the server or gateway."""
+        self._reset_retry_count()
         import websockets
 
         class _NoRedirectConnect(websockets.connect):
@@ -1952,36 +2273,34 @@ class SIEAsyncClient:
                     **proxy_options,
                 ) as ws:
                     async for message in ws:
-                        if isinstance(message, bytes):
-                            payload = message.decode("utf-8")
-                        else:
-                            payload = message
-                        data = json.loads(payload)
-                        yield data
+                        yield watch_message_data(message, self._base_url, ws_url)
                 return
             except websockets.exceptions.InvalidStatus as e:
                 raise RequestError(f"WebSocket connection failed: {e.response.status_code}") from e
-            except (websockets.WebSocketException, OSError, json.JSONDecodeError) as e:
-                raise SIEConnectionError(f"WebSocket error: {e}") from e
+            except (websockets.WebSocketException, OSError) as e:
+                raise SIEConnectionError(
+                    transport_failure_message(e, "GET", self._base_url, ws_url, summary="WebSocket error")
+                ) from e
 
     async def get_capacity(self, *, gpu: str | None = None) -> CapacityInfo:
         """Async version of get_capacity(). See SIEClient.get_capacity() for details."""
+        self._reset_retry_count()
         try:
             response = await self._get(
                 "/health",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(e, "GET", self._base_url, "/health", summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._base_url}: {e}"
+            msg = transport_failure_message(e, "GET", self._base_url, "/health", summary="Failed to connect")
             raise SIEConnectionError(msg) from e
 
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = response.json()
+        data = parse_json_reply(response, owner="capacity")
 
         # Check if this is a gateway (has 'type': 'gateway') or worker
         if data.get("type") != "gateway":
@@ -2039,6 +2358,7 @@ class SIEAsyncClient:
         poll_interval_s: float = 5.0,
     ) -> CapacityInfo:
         """Async version of wait_for_capacity(). See SIEClient.wait_for_capacity() for details."""
+        self._reset_retry_count()
         timeout = timeout_s if timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
@@ -2094,6 +2414,8 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/score/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
         query_for_wire, items_for_wire = convert_score_images_for_wire(query, items)
@@ -2122,12 +2444,8 @@ class SIEAsyncClient:
         timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
-        # Local retry counter for LoRA loading (model loading uses time-based timeout only)
-        lora_retries = 0
-        # OOM retry counter (RESOURCE_EXHAUSTED) — bounded with exponential backoff.
-        oom_retries = 0
+        ladder = IdempotentRetryState(start_time=start_time, timeout=timeout)
         connect_retries = 0
-        after_capacity_wait = False
 
         # Retry loop for retryable provisioning/capacity responses.
         while True:
@@ -2135,18 +2453,20 @@ class SIEAsyncClient:
             # This ensures a single hanging request can't exceed the overall timeout
             elapsed = time.monotonic() - start_time
             remaining = timeout - elapsed
-            if remaining <= 0 and not after_capacity_wait:
+            if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
-            after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            final_attempt = ladder.after_capacity_wait
+            ladder.after_capacity_wait = False
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = await self._post(
-                    f"/v1/score/{model}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
                 if wait_for_capacity:
@@ -2160,9 +2480,13 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = (
-                    f"Connection lost mid-request ({type(e).__name__}); "
-                    f"the peer closed the connection before sending a complete response: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    f"/v1/score/{model}",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
                 )
                 raise SIEConnectionError(msg) from e
             except _CONNECT_PHASE_ERRORS as e:
@@ -2180,148 +2504,48 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/score/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except _SENT_REQUEST_TIMEOUT_ERRORS as e:
-                raise SIEConnectionError(read_timeout_message(e)) from e
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, f"/v1/score/{model}")) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/score/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
             # Short-circuit terminal load failures.
             raise_if_model_load_failed(response, model=model)
 
-            # Handle 503 with LORA_LOADING or MODEL_LOADING - auto-retry
-            if response.status_code == 503:
-                error_code = get_error_code(response)
-                if error_code == PROVISIONING_ERROR_CODE:
-                    actual_delay = provisioning_retry_delay(
-                        response,
-                        gpu=resolved_gpu,
-                        wait_for_capacity=wait_for_capacity,
-                        start_time=start_time,
-                        timeout=timeout,
-                    )
-                    logger.debug(
-                        "Provisioning in progress, retrying in %.1fs (timeout: %.1fs)",
-                        actual_delay,
-                        timeout,
-                    )
+            delay = next_idempotent_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                options=resolved_options,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == LORA_LOADING_ERROR_CODE:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
-
-                    lora_retries += 1
-
-                    if lora_retries > LORA_LOADING_MAX_RETRIES:
-                        # Extract lora from options for error message
-                        selected_lora = lora_selection(resolved_options)
-                        lora_name = None if selected_lora is LORA_UNSET else selected_lora
-                        msg = f"LoRA loading timeout after {lora_retries} retries"
-                        raise LoraLoadingError(
-                            msg,
-                            lora=str(lora_name) if lora_name else None,
-                            model=model,
-                            request=parse_request_metadata(response.headers),
-                        )
-
-                    # Wait and retry
-                    retry_after = get_retry_after(response)
-                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
-                    logger.debug(
-                        "LoRA loading, retrying in %.1fs (attempt %d/%d)",
-                        delay,
-                        lora_retries,
-                        LORA_LOADING_MAX_RETRIES,
-                    )
+                await asyncio.sleep(delay)
+                if ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == MODEL_LOADING_ERROR_CODE:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Model loading in progress, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
-                    oom_retries = await _handle_oom_retry(
-                        response,
-                        start_time=start_time,
-                        oom_retries=oom_retries,
-                        max_oom_retries=max_oom_retries,
-                        timeout=timeout,
-                        model=model,
-                    )
-                    self._record_retry()
-                    continue
-
-            # Retryable pre-execution admission backpressure (pass-2 audit
-            # B1/B2/B7): a 429 RATE_LIMIT, or a retryable 503
-            # (BILLING_CAPACITY_UNAVAILABLE / QUEUE_FULL) the ladder above did
-            # not match. No work was published, so retry within the
-            # provision-timeout budget honoring Retry-After; a give-up raises a
-            # typed RateLimitError (429) or the server's terminal 503.
-            # 402/403 credit/account errors are terminal and NOT handled here.
-            admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
-            if admission_delay is not None:
-                logger.info(
-                    "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
-                    response.status_code,
-                    admission_delay,
-                    timeout,
-                )
-                self._record_retry()
-                await asyncio.sleep(admission_delay)
                 continue
-
-            # Handle 504 (gateway timeout). See encode() above for rationale.
-            if response.status_code == HTTP_GATEWAY_TIMEOUT and wait_for_capacity:
-                elapsed = time.monotonic() - start_time
-                if elapsed < timeout:
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Gateway timeout (504), retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    continue
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 handle_error(response)
@@ -2370,37 +2594,30 @@ class SIEAsyncClient:
         """
         self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
+        # The model is checked before a legacy pool can be created for it.
+        safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
 
-        safe_model = model.replace("/", "__")
-
         resolved_options = self._resolve_options(options)
-        request_body: dict[str, Any] = {
-            "prompt": prompt,
-            "max_new_tokens": max_new_tokens,
-        }
-        if images is not None:
-            request_body["images"] = convert_images_for_json(images)
-        if stop is not None:
-            request_body["stop"] = stop
-        optional_fields = {
-            "temperature": temperature,
-            "top_p": top_p,
-            "options": resolved_options,
-            "frequency_penalty": frequency_penalty,
-            "presence_penalty": presence_penalty,
-            "grammar": resolved_grammar,
-            "seed": seed,
-            "logit_bias": logit_bias,
-            "routing_key": routing_key,
-            "prompt_cache_key": prompt_cache_key,
-            "safety_identifier": safety_identifier,
-        }
-        request_body.update({key: value for key, value in optional_fields.items() if value is not None})
-        if lora_adapter is not LORA_UNSET:
-            request_body["lora_adapter"] = lora_adapter
-        lora_selection(request_body)
-        validate_generate_request_body(request_body)
+        request_body = build_generate_body(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            images=images,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            grammar=resolved_grammar,
+            seed=seed,
+            logit_bias=logit_bias,
+            routing_key=routing_key,
+            prompt_cache_key=prompt_cache_key,
+            safety_identifier=safety_identifier,
+            lora_adapter=lora_adapter,
+            options=resolved_options,
+        )
 
         body = json.dumps(request_body).encode("utf-8")
         headers: dict[str, str] = {"content-type": JSON_CONTENT_TYPE, "accept": JSON_CONTENT_TYPE}
@@ -2411,27 +2628,30 @@ class SIEAsyncClient:
 
         timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
-        oom_retries = 0
+        ladder = GenerationRetryState(start_time=start_time, timeout=timeout)
         connect_retries = 0
-        after_capacity_wait = False
 
         while True:
             elapsed = time.monotonic() - start_time
             remaining = timeout - elapsed
-            if remaining <= 0 and not after_capacity_wait:
+            if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
-            after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining, read_timeout_s)
+            final_attempt = ladder.after_capacity_wait
+            ladder.after_capacity_wait = False
+            request_timeout = self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt)
 
             try:
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
+                )
                 async with (
-                    self._throttle(),
+                    self._attempt_slot(request_timeout, final) as attempt_timeout,
                     self._ensure_session().post(
-                        f"/v1/generate/{safe_model}",
+                        self._url(request_path),
                         data=body,
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
-                        timeout=request_timeout,
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2454,116 +2674,48 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/generate/{safe_model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Every other transport failure, including read timeouts and
                 # peer resets, can fire after the request body was sent, so the
                 # worker may already be — or have finished — generating.
                 # Generation is NOT idempotent and carries no dedup key, so
                 # surface the error instead of re-running it.
-                msg = f"Request failed: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/generate/{safe_model}", summary="Request failed"
+                )
                 raise SIEConnectionError(msg) from e
 
-            response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = await self._follow_modal_continuations(
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=ladder.oom_retries),
+            )
             raise_if_model_load_failed(response, model=model)
 
-            if response.status_code == 503:
-                error_code = get_error_code(response)
-                if error_code == PROVISIONING_ERROR_CODE:
-                    delay = provisioning_retry_delay(
-                        response,
-                        gpu=resolved_gpu,
-                        wait_for_capacity=wait_for_capacity,
-                        start_time=start_time,
-                        timeout=timeout,
-                    )
+            delay = next_generation_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == MODEL_LOADING_ERROR_CODE:
-                    # Retried regardless of ``wait_for_capacity``, matching
-                    # encode/score/extract/chat/responses/streaming: the worker
-                    # has already accepted the request and is loading the model,
-                    # so this is a pre-execution signal, not a capacity wait.
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    if delay >= remaining:
-                        # Sleeping through the rest of the budget would make
-                        # the NEXT loop iteration raise a generic
-                        # ProvisioningError; surface the typed root cause now.
-                        msg = (
-                            f"Model loading retry delay ({delay:.1f}s) would exceed the "
-                            f"provision timeout ({timeout:.1f}s, {elapsed:.1f}s elapsed) for '{model}'"
-                        )
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
+                await asyncio.sleep(delay)
+                if ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(delay)
-                    continue
-                if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
-                    oom_retries = await _handle_oom_retry(
-                        response,
-                        start_time=start_time,
-                        oom_retries=oom_retries,
-                        max_oom_retries=max_oom_retries,
-                        timeout=timeout,
-                        model=model,
-                    )
-                    self._record_retry()
-                    continue
-
-            # Retryable pre-execution admission backpressure (pass-2 audit
-            # B1/B2/B7): a 429 RATE_LIMIT, or a retryable 503
-            # (BILLING_CAPACITY_UNAVAILABLE / QUEUE_FULL) the ladder above did
-            # not match. No work was published, so retry within the
-            # provision-timeout budget honoring Retry-After; a give-up raises a
-            # typed RateLimitError (429) or the server's terminal 503.
-            # 402/403 credit/account errors are terminal and NOT handled here.
-            admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
-            if admission_delay is not None:
-                logger.info(
-                    "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
-                    response.status_code,
-                    admission_delay,
-                    timeout,
-                )
-                self._record_retry()
-                await asyncio.sleep(admission_delay)
                 continue
-
-            # Do NOT retry 504 here. Unlike the idempotent encode/score/extract
-            # paths (which keep the 504 retry block), generation is NOT
-            # idempotent and carries no dedup key. A 504 GATEWAY_TIMEOUT is a
-            # *post-publish* timeout: the work item is already on the queue and
-            # a worker may be — or have finished — generating. Retrying would
-            # issue a SECOND billable generation with a different completion, so
-            # surface it as a terminal ServerError instead (same reasoning as
-            # the mid-flight transport-error block above). The pre-execution
-            # 503 MODEL_LOADING / PROVISIONING retries above remain because
-            # those fire *before* any generation can have started
-            # (MODEL_LOADING unconditionally; PROVISIONING when the caller
-            # has opted into capacity waiting).
-            if response.status_code == HTTP_GATEWAY_TIMEOUT:
-                msg = (
-                    "Gateway timed out (504) after the generate request was published to the "
-                    "queue; a worker may already be generating. Not retried because generation "
-                    "is non-idempotent (retrying could double-bill). Re-issue manually if needed."
-                )
-                raise ServerError(
-                    msg,
-                    code=get_error_code(response),
-                    status_code=response.status_code,
-                    param=get_error_param(response),
-                    request=parse_request_metadata(response.headers),
-                    retry_after=get_retry_after(response),
-                )
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 handle_error(response)
@@ -2572,7 +2724,7 @@ class SIEAsyncClient:
         self._check_server_version(response)
 
         data = parse_terminal_json_object(response, owner="generate")
-        result = _parse_generate_result_async(data, request=parse_request_metadata(response.headers, data))
+        result = parse_generate_result(data, request=parse_request_metadata(response.headers, data))
         attach_request_metadata([result], response.headers, data)
         return result
 
@@ -2649,15 +2801,21 @@ class SIEAsyncClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
+                )
                 async with (
-                    self._throttle(),
+                    self._attempt_slot(
+                        self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
+                    ) as attempt_timeout,
                     self._ensure_session().post(
-                        "/v1/responses",
+                        self._url("/v1/responses"),
                         data=body,
                         headers=self._headers_for_request("/v1/responses", headers),
-                        timeout=self._attempt_timeout(remaining, read_timeout_s),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2678,13 +2836,20 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Failed to connect")
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError) as e:
-                msg = f"Request failed: {e}"
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
+                msg = transport_failure_message(e, "POST", self._base_url, "/v1/responses", summary="Request failed")
                 raise SIEConnectionError(msg) from e
 
-            response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = await self._follow_modal_continuations(
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -2737,6 +2902,7 @@ class SIEAsyncClient:
         ``response.failed`` or error event. Breaking out of the iterator early
         closes the stream so the worker stops generating.
         """
+        self._reset_retry_count()
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         body = json.dumps(
             build_responses_body(
@@ -2873,15 +3039,21 @@ class SIEAsyncClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             try:
+                final = self._final_attempt(
+                    start_time, timeout, read_timeout_s, gpu=resolved_gpu, final_attempt=final_attempt
+                )
                 async with (
-                    self._throttle(),
+                    self._attempt_slot(
+                        self._attempt_timeout(remaining, read_timeout_s, final_attempt=final_attempt), final
+                    ) as attempt_timeout,
                     self._ensure_session().post(
-                        "/v1/chat/completions",
+                        self._url("/v1/chat/completions"),
                         data=body,
                         headers=self._headers_for_request("/v1/chat/completions", headers),
-                        timeout=self._attempt_timeout(remaining, read_timeout_s),
+                        timeout=attempt_timeout,
                         allow_redirects=False,
                     ) as raw,
                 ):
@@ -2902,15 +3074,26 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, "/v1/chat/completions", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Non-idempotent: a mid-flight failure may already have started
                 # a generation, so surface it instead of silently re-running.
-                msg = f"Request failed: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, "/v1/chat/completions", summary="Request failed"
+                )
                 raise SIEConnectionError(msg) from e
 
-            response = await self._follow_modal_continuations(response, start_time=start_time, budget_s=timeout)
+            response = await self._follow_modal_continuations(
+                response,
+                start_time=start_time,
+                budget_s=timeout,
+                read_timeout_s=read_timeout_s,
+                final_attempt=final_attempt,
+                accepted=AcceptedRequest(model=model, gpu=resolved_gpu, oom_retries=oom_retries),
+            )
             if response.status_code == 200:
                 break
             delay, oom_retries = next_stream_retry_delay(
@@ -2976,6 +3159,7 @@ class SIEAsyncClient:
         ``best_of`` is intentionally not exposed on the streaming surface —
         the gateway rejects ``best_of`` together with ``stream: true``.
         """
+        self._reset_retry_count()
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         body = json.dumps(
             build_chat_body(
@@ -3056,49 +3240,40 @@ class SIEAsyncClient:
 
         Async counterpart of :meth:`SIEClient.stream_generate`.
         """
+        self._reset_retry_count()
         resolved_grammar = validate_generate_grammar(grammar) if grammar is not None else None
-        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
+        # The model is checked before a legacy pool can be created for it.
         safe_model = model.replace("/", "__")
+        request_path = f"/v1/generate/{model_path(safe_model)}"
+        pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
-        req: dict[str, Any] = {
-            "prompt": prompt,
-            "max_new_tokens": max_new_tokens,
-            "stream": True,
-        }
-        if images is not None:
-            req["images"] = convert_images_for_json(images)
-        if stop is not None:
-            req["stop"] = stop
-        optional_fields = {
-            "frequency_penalty": frequency_penalty,
-            "temperature": temperature,
-            "top_p": top_p,
-            "options": resolved_options,
-            "presence_penalty": presence_penalty,
-            "grammar": resolved_grammar,
-            "seed": seed,
-            "logit_bias": logit_bias,
-            "routing_key": routing_key,
-            "prompt_cache_key": prompt_cache_key,
-            "safety_identifier": safety_identifier,
-        }
-        req.update({key: value for key, value in optional_fields.items() if value is not None})
-        if lora_adapter is not LORA_UNSET:
-            req["lora_adapter"] = lora_adapter
-        if logprobs:
-            req["logprobs"] = True
-            if top_logprobs is not None:
-                req["top_logprobs"] = top_logprobs
-        req = merge_lora_extra_body(req, extra_body)
-        validate_generate_request_body(req)
-        if not req.get("logprobs"):
-            req.pop("top_logprobs", None)
-        req.update(prompt=prompt, max_new_tokens=max_new_tokens, stream=True)
+        req = build_generate_body(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            images=images,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            grammar=resolved_grammar,
+            seed=seed,
+            logit_bias=logit_bias,
+            routing_key=routing_key,
+            prompt_cache_key=prompt_cache_key,
+            safety_identifier=safety_identifier,
+            lora_adapter=lora_adapter,
+            options=resolved_options,
+            stream=True,
+            logprobs=logprobs,
+            top_logprobs=top_logprobs,
+            extra_body=extra_body,
+        )
         body = json.dumps(req).encode("utf-8")
         headers = sse_headers(resolved_gpu, pool_name)
         async with contextlib.aclosing(
             self._stream_sse_chunks(
-                f"/v1/generate/{safe_model}",
+                request_path,
                 body,
                 headers,
                 model=model,
@@ -3145,13 +3320,14 @@ class SIEAsyncClient:
             if remaining <= 0 and not after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
+            final_attempt = after_capacity_wait
             after_capacity_wait = False
             retry_delay: float | None = None
             try:
                 async with (
                     self._throttle(),
                     self._ensure_session().post(
-                        url,
+                        self._url(url),
                         data=body,
                         headers=self._headers_for_request(url, headers),
                         # No ``total`` timeout: it would cover the entire SSE
@@ -3167,8 +3343,10 @@ class SIEAsyncClient:
                         # (per socket read), not total.
                         timeout=aiohttp.ClientTimeout(
                             total=None,
-                            connect=min(self._timeout, attempt_timeout_cap(remaining)),
-                            sock_connect=min(self._connect_timeout, attempt_timeout_cap(remaining)),
+                            connect=min(self._timeout, attempt_timeout_cap(remaining, final_attempt=final_attempt)),
+                            sock_connect=min(
+                                self._connect_timeout, attempt_timeout_cap(remaining, final_attempt=final_attempt)
+                            ),
                             sock_read=self._timeout,
                         ),
                         # aiohttp refuses a line longer than twice ``read_bufsize``.
@@ -3199,11 +3377,17 @@ class SIEAsyncClient:
                                 chat_choices = 1
                         completion = SSECompletion(chat_choices=chat_choices, responses=url == "/v1/responses")
                         async for payload in aiter_sse_payloads(_aiter_text_lines(raw.content), completion=completion):
+                            malformed = None
                             try:
                                 chunk = json.loads(payload)
-                            except json.JSONDecodeError as e:
-                                msg = f"Malformed SSE chunk from server: {e}"
-                                raise RequestError(msg) from e
+                            except (json.JSONDecodeError, RecursionError) as e:
+                                # RecursionError: a chunk nested too deeply to decode.
+                                where = f" at char {e.pos}" if isinstance(e, json.JSONDecodeError) else ""
+                                malformed = f"Malformed SSE chunk from server ({type(e).__name__}{where})"
+                                chunk = None
+                            if malformed is not None:
+                                # Raised here, so the decoder's error, which holds the chunk, is not the context.
+                                raise RequestError(malformed)
                             if isinstance(chunk, dict):
                                 err = sse_chunk_error(chunk)
                                 if err is not None:
@@ -3228,7 +3412,8 @@ class SIEAsyncClient:
                                                 {
                                                     "error": {
                                                         "code": code,
-                                                        "message": message,
+                                                        # Capped once, by handle_error.
+                                                        "message": sse_chunk_raw_message(chunk),
                                                         "param": param,
                                                         "retry_after_s": retry_after_s,
                                                     }
@@ -3275,11 +3460,11 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, url, summary="Failed to connect")
                 raise SIEConnectionError(msg) from e
-            except (aiohttp.ClientError, OSError, TimeoutError) as e:
+            except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
                 # Mid-stream/transport failure: non-idempotent, do not retry.
-                msg = f"Connection lost during stream ({type(e).__name__}): {e}"
+                msg = transport_failure_message(e, "POST", self._base_url, url, summary="Connection lost during stream")
                 raise SIEConnectionError(msg) from e
             # Reached only on the non-200 pre-stream retry path.
             if retry_delay is not None:
@@ -3356,6 +3541,8 @@ class SIEAsyncClient:
         request_body: dict[str, Any] = {"items": items_for_wire}
 
         # Resolve defaults and pool
+        # The model is checked before a legacy pool can be created for it.
+        request_path = f"/v1/extract/{model_path(model)}"
         pool_name, resolved_gpu = await self._resolve_pool_and_gpu(gpu)
         resolved_options = self._resolve_options(options)
 
@@ -3386,12 +3573,8 @@ class SIEAsyncClient:
         timeout = provision_timeout_s if provision_timeout_s is not None else DEFAULT_PROVISION_TIMEOUT_S
         start_time = time.monotonic()
 
-        # Local retry counter for LoRA loading (model loading uses time-based timeout only)
-        lora_retries = 0
-        # OOM retry counter (RESOURCE_EXHAUSTED) — bounded with exponential backoff.
-        oom_retries = 0
+        ladder = IdempotentRetryState(start_time=start_time, timeout=timeout)
         connect_retries = 0
-        after_capacity_wait = False
 
         # Retry loop for retryable provisioning/capacity responses.
         while True:
@@ -3399,18 +3582,20 @@ class SIEAsyncClient:
             # This ensures a single hanging request can't exceed the overall timeout
             elapsed = time.monotonic() - start_time
             remaining = timeout - elapsed
-            if remaining <= 0 and not after_capacity_wait:
+            if remaining <= 0 and not ladder.after_capacity_wait:
                 msg = f"Provision timeout ({timeout:.1f}s) exceeded before request could be sent"
                 raise ProvisioningError(msg, gpu=resolved_gpu)
-            after_capacity_wait = False
-            request_timeout = self._attempt_timeout(remaining)
+            final_attempt = ladder.after_capacity_wait
+            ladder.after_capacity_wait = False
+            request_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
 
             try:
                 response = await self._post(
-                    f"/v1/extract/{model}",
+                    request_path,
                     data=body,
                     headers=headers,
                     client_timeout=request_timeout,
+                    final=self._final_attempt(start_time, timeout, gpu=resolved_gpu, final_attempt=final_attempt),
                 )
             except _RETRYABLE_TRANSPORT_ERRORS as e:
                 if wait_for_capacity:
@@ -3424,9 +3609,13 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = (
-                    f"Connection lost mid-request ({type(e).__name__}); "
-                    f"the peer closed the connection before sending a complete response: {e}"
+                msg = transport_failure_message(
+                    e,
+                    "POST",
+                    self._base_url,
+                    f"/v1/extract/{model}",
+                    summary="Connection lost mid-request",
+                    hint="The peer closed the connection before sending a complete response.",
                 )
                 raise SIEConnectionError(msg) from e
             except _CONNECT_PHASE_ERRORS as e:
@@ -3444,18 +3633,24 @@ class SIEAsyncClient:
                         self._record_retry()
                         await asyncio.sleep(delay_s)
                         continue
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/extract/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
             except _SENT_REQUEST_TIMEOUT_ERRORS as e:
-                raise SIEConnectionError(read_timeout_message(e)) from e
+                raise SIEConnectionError(read_timeout_message(e, "POST", self._base_url, f"/v1/extract/{model}")) from e
             except (aiohttp.ClientError, OSError) as e:
-                msg = f"Failed to connect to {self._base_url}: {e}"
+                msg = transport_failure_message(
+                    e, "POST", self._base_url, f"/v1/extract/{model}", summary="Failed to connect"
+                )
                 raise SIEConnectionError(msg) from e
 
             response = await self._follow_modal_continuations(
                 response,
                 start_time=start_time,
                 budget_s=timeout,
+                final_attempt=final_attempt,
+                accepted=None,
                 accept=MSGPACK_CONTENT_TYPE,
             )
 
@@ -3465,130 +3660,24 @@ class SIEAsyncClient:
             # Short-circuit token-budget overruns (#849).
             raise_if_input_too_long(response, model=model)
 
-            # Handle 503 with LORA_LOADING or MODEL_LOADING - auto-retry
-            if response.status_code == 503:
-                error_code = get_error_code(response)
-                if error_code == PROVISIONING_ERROR_CODE:
-                    actual_delay = provisioning_retry_delay(
-                        response,
-                        gpu=resolved_gpu,
-                        wait_for_capacity=wait_for_capacity,
-                        start_time=start_time,
-                        timeout=timeout,
-                    )
-                    logger.debug(
-                        "Provisioning in progress, retrying in %.1fs (timeout: %.1fs)",
-                        actual_delay,
-                        timeout,
-                    )
+            delay = next_idempotent_retry_delay(
+                response,
+                ladder,
+                monotonic=time.monotonic,
+                model=model,
+                gpu=resolved_gpu,
+                options=resolved_options,
+                wait_for_capacity=wait_for_capacity,
+                max_oom_retries=max_oom_retries,
+                now=datetime.now(timezone.utc),
+            )
+            if delay is not None:
+                if not ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == LORA_LOADING_ERROR_CODE:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Provision timeout ({timeout:.1f}s) exceeded while a LoRA for '{model}' was loading"
-                        raise ProvisioningError(msg, gpu=resolved_gpu, request=parse_request_metadata(response.headers))
-
-                    lora_retries += 1
-
-                    if lora_retries > LORA_LOADING_MAX_RETRIES:
-                        # Extract lora from options for error message
-                        selected_lora = lora_selection(resolved_options)
-                        lora_name = None if selected_lora is LORA_UNSET else selected_lora
-                        msg = f"LoRA loading timeout after {lora_retries} retries"
-                        raise LoraLoadingError(
-                            msg,
-                            lora=str(lora_name) if lora_name else None,
-                            model=model,
-                            request=parse_request_metadata(response.headers),
-                        )
-
-                    # Wait and retry
-                    retry_after = get_retry_after(response)
-                    delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
-                    logger.debug(
-                        "LoRA loading, retrying in %.1fs (attempt %d/%d)",
-                        delay,
-                        lora_retries,
-                        LORA_LOADING_MAX_RETRIES,
-                    )
+                await asyncio.sleep(delay)
+                if ladder.count_after_wait:
                     self._record_retry()
-                    await asyncio.sleep(delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == MODEL_LOADING_ERROR_CODE:
-                    elapsed = time.monotonic() - start_time
-                    if elapsed >= timeout:
-                        msg = f"Model loading timeout after {elapsed:.1f}s for '{model}'"
-                        raise ModelLoadingError(msg, model=model, request=parse_request_metadata(response.headers))
-
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Model loading in progress, retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    after_capacity_wait = True
-                    continue
-
-                if error_code == RESOURCE_EXHAUSTED_ERROR_CODE:
-                    oom_retries = await _handle_oom_retry(
-                        response,
-                        start_time=start_time,
-                        oom_retries=oom_retries,
-                        max_oom_retries=max_oom_retries,
-                        timeout=timeout,
-                        model=model,
-                    )
-                    self._record_retry()
-                    continue
-
-            # Retryable pre-execution admission backpressure (pass-2 audit
-            # B1/B2/B7): a 429 RATE_LIMIT, or a retryable 503
-            # (BILLING_CAPACITY_UNAVAILABLE / QUEUE_FULL) the ladder above did
-            # not match. No work was published, so retry within the
-            # provision-timeout budget honoring Retry-After; a give-up raises a
-            # typed RateLimitError (429) or the server's terminal 503.
-            # 402/403 credit/account errors are terminal and NOT handled here.
-            admission_delay = admission_retry_delay(response, start_time=start_time, timeout=timeout)
-            if admission_delay is not None:
-                logger.info(
-                    "Admission backpressure (HTTP %d), retrying in %.1fs (timeout: %.1fs)",
-                    response.status_code,
-                    admission_delay,
-                    timeout,
-                )
-                self._record_retry()
-                await asyncio.sleep(admission_delay)
                 continue
-
-            # Handle 504 (gateway timeout). See encode() above for rationale.
-            if response.status_code == HTTP_GATEWAY_TIMEOUT and wait_for_capacity:
-                elapsed = time.monotonic() - start_time
-                if elapsed < timeout:
-                    retry_after = get_retry_after(response)
-                    delay = retry_after_or_default(retry_after, MODEL_LOADING_DEFAULT_DELAY_S)
-                    remaining = timeout - elapsed
-                    actual_delay = min(delay, remaining)
-                    logger.info(
-                        "Gateway timeout (504), retrying in %.1fs (elapsed: %.1fs, timeout: %.1fs)",
-                        actual_delay,
-                        elapsed,
-                        timeout,
-                    )
-                    self._record_retry()
-                    await asyncio.sleep(actual_delay)
-                    continue
 
             if response.status_code >= HTTP_CLIENT_ERROR:
                 handle_error(response)
@@ -3599,7 +3688,15 @@ class SIEAsyncClient:
 
         response_data = parse_terminal_msgpack_object(response, owner="extract")
 
-        results = parse_extract_results(response_data["items"])
+        results = parse_extract_results(
+            response_data.get("items"),
+            request=parse_request_metadata(response.headers),
+            status_code=response.status_code,
+        )
+        response_model = response_data.get("model")
+        if isinstance(response_model, str) and response_model:
+            for result in results:
+                result["model"] = response_model
         attach_request_metadata(results, response.headers, response_data)
         # Same positional contract as encode: ``results[0]`` below and
         # index-based reassembly in batch callers both assume one result per
@@ -3616,69 +3713,94 @@ class SIEAsyncClient:
 
 
 # ---------------------------------------------------------------------------
-# Jobs + connections namespaces — async variants of the sync
-# namespaces; reuse the client's aiohttp session and bearer auth.
+# Jobs namespace — async variant of the sync namespace; reuses the client's
+# aiohttp session and bearer auth.
 # ---------------------------------------------------------------------------
 
 
 class _AsyncNamespace:
-    """Shared JSON transport for the async jobs/connections namespaces."""
+    """Shared JSON transport for the async namespaces."""
 
     def __init__(self, client: SIEAsyncClient) -> None:
         self._c = client
 
-    async def _request_json(
+    async def _request_json(self, method: str, url: str) -> Any:
+        """One JSON request over the client's aiohttp session (bearer auth reused)."""
+        # A POST without a body sends JSON ``null``.
+        return self._read_json(await self._send_json(method, url, data=b"null"))
+
+    async def _submit_json(self, url: str, json_body: Any) -> Any:
+        """``POST`` new work, sending it again while the gateway refuses it as busy.
+
+        :func:`submit_retry_delay` decides what is retried. Each attempt has the
+        whole submit timeout, because a shorter one could give up on a submit the
+        server accepts. No retry starts later than one submit timeout after the
+        first attempt.
+        """
+        # Serialized once, so a caller that changes its items during a wait
+        # does not change the job.
+        data = json.dumps(json_body).encode("utf-8")
+        timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
+        start_time = time.monotonic()
+        response = await self._send_json("POST", url, data=data, timeout_s=timeout_s)
+        while True:
+            delay = submit_retry_delay(response, start_time=start_time, timeout=timeout_s)
+            if delay is None:
+                return self._read_json(response)
+            await asyncio.sleep(delay)
+            try:
+                response = await self._send_json(
+                    "POST", url, data=data, timeout_s=timeout_s, retry_by=start_time + timeout_s
+                )
+            except _RetryTooLateError:
+                return self._read_json(response)
+
+    async def _send_json(
         self,
         method: str,
         url: str,
         *,
-        json_body: Any = None,
-        request_headers: Mapping[str, str] | None = None,
+        data: bytes,
         timeout_s: float | None = None,
-        include_base_url_headers: bool = True,
-    ) -> Any:
-        """One JSON request over the client's aiohttp session (bearer auth reused).
-
-        ``timeout_s`` overrides the session default for a single call — long-running
-        POSTs (jobs.submit / batches.create) floor it to 120s so a large preflight
-        does not abort while the server keeps working.
-        """
-        headers = {"Accept": JSON_CONTENT_TYPE, **dict(request_headers or {})}
+        retry_by: float | None = None,
+    ) -> _AioResponse:
+        headers = {"Accept": JSON_CONTENT_TYPE}
         try:
             if method == "GET":
                 response = await self._c._get(
                     url,
                     headers=headers,
-                    include_base_url_headers=include_base_url_headers,
                 )
             elif method == "DELETE":
                 response = await self._c._delete(
                     url,
                     headers=headers,
-                    include_base_url_headers=include_base_url_headers,
                 )
             else:
                 # Pre-serialize so the Content-Type is unambiguously application/json.
                 headers["Content-Type"] = JSON_CONTENT_TYPE
                 response = await self._c._post(
                     url,
-                    data=json.dumps(json_body).encode("utf-8"),
+                    data=data,
                     headers=headers,
                     timeout_s=timeout_s,
-                    include_base_url_headers=include_base_url_headers,
+                    retry_by=retry_by,
                 )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(e, method, self._c._base_url, url, summary="Request timed out")
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {url}: {e}"
+            msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
+        return response
+
+    def _read_json(self, response: _AioResponse) -> Any:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
         if not response.content:
             return {}
-        return response.json()
+        return parse_json_reply(response, owner="gateway")
 
 
 class _AsyncJobs(_AsyncNamespace):
@@ -3691,51 +3813,31 @@ class _AsyncJobs(_AsyncNamespace):
         model: str,
         operation: str = "encode",
         sink: Any = None,
-        connection: str | None = None,
-        sink_connection: str | None = None,
-        field_map: Mapping[str, Any] | None = None,
-        output_field: str | None = None,
-        execution: Literal["plan", "run"] | None = None,
         when: Any = None,
         output_types: Sequence[str] | None = None,
         options: Mapping[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> JobSubmitResult | JobStatus:
+    ) -> JobSubmitResult:
         """Async ``jobs.submit``. See :class:`SIEClient` ``.jobs.submit`` for details."""
+        self._c._reset_retry_count()
         body = build_job_body(
             source=source,
             operation=operation,
             model=model,
             sink=sink,
-            connection=connection,
-            sink_connection=sink_connection,
-            field_map=field_map,
-            output_field=output_field,
-            execution=execution,
             when=when,
             output_types=output_types,
             options=options,
         )
-        request_headers = None
-        if "src" in body:
-            request_headers = {"Idempotency-Key": require_connector_idempotency_key(idempotency_key)}
-        elif idempotency_key is not None:
-            msg = "idempotency_key applies only to connector-src jobs; inline items must omit it"
-            raise ValueError(msg)
-        return await self._request_json(
-            "POST",
-            "/v1/jobs",
-            json_body=body,
-            request_headers=request_headers,
-            timeout_s=max(self._c._timeout, 120.0),
-        )
+        return await self._submit_json("/v1/jobs", body)
 
     async def get(self, job_id: str) -> JobStatus:
         """Async ``jobs.get``."""
-        return await self._request_json("GET", f"/v1/jobs/{quote(job_id, safe='')}")
+        self._c._reset_retry_count()
+        return await self._request_json("GET", f"/v1/jobs/{path_segment(job_id, 'job id')}")
 
     async def list(self) -> Sequence[JobStatus]:
         """Async ``jobs.list``."""
+        self._c._reset_retry_count()
         data = await self._request_json("GET", "/v1/jobs")
         if isinstance(data, dict):
             return data.get("data", [])
@@ -3743,34 +3845,8 @@ class _AsyncJobs(_AsyncNamespace):
 
     async def cancel(self, job_id: str) -> JobStatus:
         """Async ``jobs.cancel``."""
-        return await self._request_json("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
-
-    async def execute(self, job_id: str, plan_revision: int, idempotency_key: str) -> JobStatus:
-        """Async ``jobs.execute`` — confirm one exact connector plan revision."""
-        return await self._request_json(
-            "POST",
-            f"/v1/jobs/{quote(job_id, safe='')}/execute",
-            json_body={"plan_revision": plan_revision},
-            request_headers={"Idempotency-Key": require_connector_idempotency_key(idempotency_key)},
-        )
-
-    async def repair(
-        self,
-        job_id: str,
-        plan_revision: int,
-        recovery_attempt_ordinal: int,
-        idempotency_key: str,
-    ) -> JobStatus:
-        """Async ``jobs.repair`` — repair one exact recovery-required attempt."""
-        return await self._request_json(
-            "POST",
-            f"/v1/jobs/{quote(job_id, safe='')}/repair",
-            json_body={
-                "plan_revision": plan_revision,
-                "recovery_attempt_ordinal": recovery_attempt_ordinal,
-            },
-            request_headers={"Idempotency-Key": require_connector_idempotency_key(idempotency_key)},
-        )
+        self._c._reset_retry_count()
+        return await self._request_json("POST", f"/v1/jobs/{path_segment(job_id, 'job id')}/cancel")
 
     async def results(self, job_id: str) -> JobResults:
         """Async ``jobs.results`` — read + decode a terminal job's chunk refs.
@@ -3783,6 +3859,7 @@ class _AsyncJobs(_AsyncNamespace):
         when a chunk ref could not be decoded. See the sync
         :meth:`SIEClient.jobs.results` for the full contract.
         """
+        self._c._reset_retry_count()
         refreshes = 0
         while True:
             job = await self.get(job_id)
@@ -3846,18 +3923,17 @@ class _AsyncJobs(_AsyncNamespace):
         poll_s: float = 2.0,
         raise_on_failure: bool = False,
     ) -> JobStatus:
-        """Poll until terminal, or return a connector plan at its stable planned phase.
+        """Poll until the job reaches a terminal state.
 
         With ``raise_on_failure=True`` a non-successful terminal
         (``failed``/``suspended``/``cancelled``) raises :class:`JobFailedError`
         carrying the status doc's ``outcome``/``error_code``. The default is
         unchanged and back-compatible (see the sync :meth:`SIEClient.jobs.wait`).
         """
+        self._c._reset_retry_count()
         deadline = time.monotonic() + timeout_s
         while True:
             job = await self.get(job_id)
-            if job.get("phase") == "planned":
-                return job
             state = job.get("state")
             if state in TERMINAL_JOB_STATES:
                 if raise_on_failure and state != "succeeded":
@@ -3879,74 +3955,49 @@ class _AsyncJobs(_AsyncNamespace):
             await asyncio.sleep(poll_s)
 
     async def _read_ref(self, ref: str) -> bytes:
-        """Retrieve a chunk's payload-store ref (local path or http(s) URL, POC).
+        """Retrieve a chunk's payload-store ref, which must be an http(s) URL.
 
-        http(s) refs are fetched without the client's ``Authorization`` header.
-        An exact gateway-origin capability ref receives the configured edge
-        headers (for example Modal proxy auth); external refs remain bare. Ref
+        The server chooses the ref, so any other value is refused: a path would
+        make the client open a local file of the server's choosing. Refs are
+        fetched without the client's ``Authorization`` header.
+        A capability ref on the exact gateway origin and under the base URL's
+        path receives the configured edge headers (for example Modal proxy
+        auth); any other ref remains bare. Ref
         redirects are never followed, so neither credential can reach a redirect
         target.
         """
-        if ref.startswith(("http://", "https://")):
-            timeout = aiohttp.ClientTimeout(total=self._c._timeout)
-            headers = {"Accept": "application/octet-stream"}
-            if self._c._base_url_headers and request_matches_base_url_origin(self._c._base_url, ref):
-                headers.update(self._c._base_url_headers)
+        if not ref.startswith(("http://", "https://")):
+            msg = "cannot retrieve a payload-store ref that is not an http(s) URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_cannot_be_sent(ref):
+            msg = "cannot retrieve a payload-store ref that holds a control character or a surrogate"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if url_is_not_valid(ref):
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        timeout = aiohttp.ClientTimeout(total=self._c._timeout)
+        headers = {"Accept": "application/octet-stream"}
+        if self._c._base_url_headers and request_under_base_url(self._c._base_url, ref):
+            headers.update(self._c._base_url_headers)
+        response = None
+        try:
             async with (
                 aiohttp.ClientSession(timeout=timeout) as session,
                 session.get(ref, headers=headers, allow_redirects=False) as resp,
             ):
                 response = _AioResponse(resp.status, await resp.read(), resp.headers)
-            if response.status_code >= HTTP_CLIENT_ERROR:
-                handle_error(response)
-            return response.content
-        path = Path(ref)
-        if await asyncio.to_thread(path.exists):
-            return await asyncio.to_thread(path.read_bytes)
-        msg = f"cannot retrieve payload-store ref {ref!r} (POC reads local-path and http(s) refs)"
-        raise RequestError(msg, code="bad_ref", status_code=400)
-
-
-class _AsyncConnections(_AsyncNamespace):
-    """Async org-scoped connections — see :class:`SIEClient` ``.connections``."""
-
-    def _base(self) -> str:
-        if not self._c._control_plane_url:
-            msg = "connections require control_plane_url on the client: SIEAsyncClient(..., control_plane_url=..., org=...)"
-            raise ValueError(msg)
-        if not self._c._org:
-            msg = "connections require org on the client: SIEAsyncClient(..., org=...)"
-            raise ValueError(msg)
-        return f"{self._c._control_plane_url}/internal/orgs/{self._c._org}/connections"
-
-    async def add(
-        self,
-        name: str,
-        type: str,
-        secret: str,
-        *,
-        source_schema: str | None = None,
-        sink_schema: str | None = None,
-    ) -> ConnectionCreated:
-        """Async ``connections.add`` with optional PostgreSQL schema policy."""
-        require_connection_name(name)
-        body: dict[str, Any] = {"type": type, "name": name, "secret": secret}
-        schema_policy = require_connection_schema_policy(type, source_schema, sink_schema)
-        if schema_policy is not None:
-            body["source_schema"], body["sink_schema"] = schema_policy
-        return await self._request_json("POST", self._base(), json_body=body, include_base_url_headers=False)
-
-    async def list(self) -> Sequence[Connection]:
-        """Async ``connections.list`` (secrets redacted)."""
-        data = await self._request_json("GET", self._base(), include_base_url_headers=False)
-        if isinstance(data, dict):
-            return data.get("connections", [])
-        return data if isinstance(data, list) else []
-
-    async def revoke(self, name: str) -> ConnectionRevoked:
-        """Async ``connections.revoke``."""
-        canonical_name = require_connection_name(name)
-        return await self._request_json("DELETE", f"{self._base()}/{canonical_name}", include_base_url_headers=False)
+        except (aiohttp.InvalidURL, UnicodeError):
+            # A URL the check above let through. Its error quotes the ref, so
+            # the refusal is raised below, without it as the context.
+            pass
+        except (aiohttp.ClientError, OSError, *_TIMEOUT_ERRORS) as e:
+            raise SIEConnectionError(transport_failure_message(e, "GET", self._c._base_url, None)) from e
+        if response is None:
+            msg = "cannot retrieve a payload-store ref that is not a valid URL"
+            raise RequestError(msg, code="bad_ref", status_code=400)
+        if response.status_code >= HTTP_CLIENT_ERROR:
+            handle_error(response)
+        return response.content
 
 
 # ---------------------------------------------------------------------------
@@ -3969,6 +4020,7 @@ class _AsyncFiles(_AsyncNamespace):
         """Async ``files.upload`` (``POST /v1/files``)."""
         # resolve_upload does blocking path/file-like reads; off-load it so a
         # large upload does not stall the event loop.
+        self._c._reset_retry_count()
         content, name = await asyncio.to_thread(resolve_upload, file, filename)
         query = urlencode({"purpose": purpose, "filename": name})
         try:
@@ -3978,16 +4030,20 @@ class _AsyncFiles(_AsyncNamespace):
                 headers={"Accept": JSON_CONTENT_TYPE, "Content-Type": "application/jsonl"},
                 timeout_s=max(self._c._timeout, 120.0),
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(
+                e, "POST", self._c._base_url, f"/v1/files?{query}", summary="Request timed out"
+            )
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._c._base_url}: {e}"
+            msg = transport_failure_message(
+                e, "POST", self._c._base_url, f"/v1/files?{query}", summary="Failed to connect"
+            )
             raise SIEConnectionError(msg) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
-        return response.json()
+        return parse_json_reply(response, owner="file")
 
     async def create(
         self,
@@ -3996,11 +4052,13 @@ class _AsyncFiles(_AsyncNamespace):
         purpose: str = "batch",
     ) -> File:
         """OpenAI-exact alias for :meth:`upload` (``files.create(file=, purpose=)``)."""
+        self._c._reset_retry_count()
         return await self.upload(file, purpose=purpose)
 
     async def retrieve(self, file_id: str) -> File:
         """Async ``files.retrieve`` (``GET /v1/files/{id}``)."""
-        return await self._request_json("GET", f"/v1/files/{file_id}")
+        self._c._reset_retry_count()
+        return await self._request_json("GET", f"/v1/files/{path_segment(file_id, 'file id')}")
 
     async def list(
         self,
@@ -4011,6 +4069,7 @@ class _AsyncFiles(_AsyncNamespace):
         purpose: str | None = None,
     ) -> Sequence[File]:
         """List the org's live files with OpenAI cursor/filter arguments."""
+        self._c._reset_retry_count()
         page = await self.list_page(after=after, limit=limit, order=order, purpose=purpose)
         return page.get("data", [])
 
@@ -4023,6 +4082,7 @@ class _AsyncFiles(_AsyncNamespace):
         purpose: str | None = None,
     ) -> FileList:
         """Return one file cursor page, including pagination metadata."""
+        self._c._reset_retry_count()
         params = {
             key: value
             for key, value in {
@@ -4048,16 +4108,21 @@ class _AsyncFiles(_AsyncNamespace):
 
     async def content(self, file_id: str) -> bytes:
         """Async ``files.content`` — download a file's raw bytes (``GET /v1/files/{id}/content``)."""
+        self._c._reset_retry_count()
         try:
             response = await self._c._get(
-                f"/v1/files/{file_id}/content",
+                f"/v1/files/{path_segment(file_id, 'file id')}/content",
                 headers={"Accept": "application/jsonl"},
             )
-        except TimeoutError as e:
-            msg = f"Request timed out: {e}"
+        except _TIMEOUT_ERRORS as e:
+            msg = transport_failure_message(
+                e, "GET", self._c._base_url, f"/v1/files/{file_id}/content", summary="Request timed out"
+            )
             raise SIEConnectionError(msg) from e
         except (aiohttp.ClientError, OSError) as e:
-            msg = f"Failed to connect to {self._c._base_url}: {e}"
+            msg = transport_failure_message(
+                e, "GET", self._c._base_url, f"/v1/files/{file_id}/content", summary="Failed to connect"
+            )
             raise SIEConnectionError(msg) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
@@ -4065,7 +4130,8 @@ class _AsyncFiles(_AsyncNamespace):
 
     async def delete(self, file_id: str) -> FileDeleted:
         """Async ``files.delete`` (``DELETE /v1/files/{id}``; additive OpenAI-parity)."""
-        return await self._request_json("DELETE", f"/v1/files/{file_id}")
+        self._c._reset_retry_count()
+        return await self._request_json("DELETE", f"/v1/files/{path_segment(file_id, 'file id')}")
 
 
 class _AsyncBatches(_AsyncNamespace):
@@ -4080,6 +4146,7 @@ class _AsyncBatches(_AsyncNamespace):
         metadata: dict[str, Any] | None = None,
     ) -> Batch:
         """Async ``batches.create`` (``POST /v1/batches``)."""
+        self._c._reset_retry_count()
         body: dict[str, Any] = {
             "input_file_id": input_file_id,
             "endpoint": endpoint,
@@ -4087,19 +4154,22 @@ class _AsyncBatches(_AsyncNamespace):
         }
         if metadata is not None:
             body["metadata"] = metadata
-        return await self._request_json("POST", "/v1/batches", json_body=body, timeout_s=max(self._c._timeout, 120.0))
+        return await self._submit_json("/v1/batches", body)
 
     async def retrieve(self, batch_id: str) -> Batch:
         """Async ``batches.retrieve`` (``GET /v1/batches/{id}``)."""
-        return await self._request_json("GET", f"/v1/batches/{batch_id}")
+        self._c._reset_retry_count()
+        return await self._request_json("GET", f"/v1/batches/{path_segment(batch_id, 'batch id')}")
 
     async def list(self, *, after: str | None = None, limit: int | None = None) -> Sequence[Batch]:
         """List the org's batches while preserving the historical sequence return."""
+        self._c._reset_retry_count()
         page = await self.list_page(after=after, limit=limit)
         return page.get("data", [])
 
     async def list_page(self, *, after: str | None = None, limit: int | None = None) -> BatchList:
         """Return one batch cursor page, including pagination metadata."""
+        self._c._reset_retry_count()
         params = {key: value for key, value in {"after": after, "limit": limit}.items() if value is not None}
         path = f"/v1/batches?{urlencode(params)}" if params else "/v1/batches"
         data = await self._request_json("GET", path)
@@ -4116,4 +4186,5 @@ class _AsyncBatches(_AsyncNamespace):
 
     async def cancel(self, batch_id: str) -> Batch:
         """Async ``batches.cancel`` (``POST /v1/batches/{id}/cancel``; additive OpenAI-parity)."""
-        return await self._request_json("POST", f"/v1/batches/{batch_id}/cancel")
+        self._c._reset_retry_count()
+        return await self._request_json("POST", f"/v1/batches/{path_segment(batch_id, 'batch id')}/cancel")

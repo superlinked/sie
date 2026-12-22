@@ -1276,6 +1276,11 @@
           "expr": "max by (transport) (sie_config_messaging_ready_ratio{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-config\"})",
           "legendFormat": "messaging {{transport}} ready",
           "refId": "G"
+        },
+        {
+          "expr": "sum(rate(sie_config_export_nonfinite_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-config\"}[$rate_window]))",
+          "legendFormat": "export non-finite written as null",
+          "refId": "H"
         }
       ]
     },
@@ -1326,6 +1331,11 @@
           "expr": "sum by (reason) (rate(sie_gateway_queue_result_chunk_rejections_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-gateway\"}[$rate_window]))",
           "legendFormat": "rejections/sec {{reason}}",
           "refId": "C"
+        },
+        {
+          "expr": "sum(rate(sie_gateway_queue_result_decode_failures_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-gateway\"}[$rate_window]))",
+          "legendFormat": "single-result decode failures/sec",
+          "refId": "J"
         },
         {
           "expr": "sum(rate(sie_gateway_queue_result_chunk_transfers_completed_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-gateway\"}[$rate_window]))",

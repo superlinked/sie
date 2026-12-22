@@ -13,6 +13,7 @@ from types import FunctionType, MethodType, ModuleType
 from typing import Any
 
 import sentence_transformers
+from huggingface_hub import constants
 from sentence_transformers import CrossEncoder, SentenceTransformer, SparseEncoder
 
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
@@ -139,9 +140,12 @@ def load_sentence_transformer[T: (SentenceTransformer, SparseEncoder, CrossEncod
 
     This compatibility helper intentionally supports only the inspected 5.x
     releases. An unknown version fails before an untrusted model is loaded.
-    Explicit True preserves the original constructor path exactly.
+    Explicit True preserves the native constructor path. Offline Hub policy
+    is passed explicitly so checkpoint modules inherit cache-only loading.
     """
     install_transformers_security_fixes()
+    if constants.HF_HUB_OFFLINE:
+        kwargs["local_files_only"] = True
     if trust_remote_code is True:
         return model_class(model_name_or_path, trust_remote_code=True, **kwargs)
     if trust_remote_code is not False and trust_remote_code is not None:

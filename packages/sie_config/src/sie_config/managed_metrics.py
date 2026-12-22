@@ -43,6 +43,7 @@ EPOCH_METRIC_NAME: Final = "sie.config.epoch"
 MODELS_METRIC_NAME: Final = "sie.config.models"
 PUBLISH_METRIC_NAME: Final = "sie.config.publish"
 STORE_WRITES_METRIC_NAME: Final = "sie.config.store.writes"
+EXPORT_NON_FINITE_METRIC_NAME: Final = "sie.config.export.nonfinite"
 MESSAGING_READY_METRIC_NAME: Final = "sie.config.messaging.ready"
 
 
@@ -74,6 +75,8 @@ _HTTP_ROUTES: Final = frozenset(
         "/readyz",
         "/v1/configs/models",
         "/v1/configs/models/{model_id:path}",
+        "/v1/configs/aliases",
+        "/v1/configs/aliases/{alias:path}",
         "/v1/configs/resolve",
         "/v1/configs/bundles",
         "/v1/configs/bundles/{bundle_id}",
@@ -262,6 +265,11 @@ class ManagedConfigMetrics:
             unit="{operation}",
             description="Config-store write attempts",
         )
+        self.export_non_finite = meter.create_counter(
+            EXPORT_NON_FINITE_METRIC_NAME,
+            unit="{model}",
+            description="Exported models whose non-finite values were written as null",
+        )
         self.messaging_ready = meter.create_gauge(
             MESSAGING_READY_METRIC_NAME,
             unit="1",
@@ -301,6 +309,9 @@ class ManagedConfigMetrics:
             },
         )
 
+    def record_export_non_finite(self) -> None:
+        self.export_non_finite.add(1)
+
     def set_messaging_ready(self, ready: bool) -> None:
         self.messaging_ready.set(1 if ready else 0, {"transport": "nats"})
 
@@ -317,6 +328,8 @@ class ConfigMetrics(Protocol):
     def record_publish(self, *, operation: str, outcome: str) -> None: ...
 
     def record_store_write(self, *, operation: str, outcome: str) -> None: ...
+
+    def record_export_non_finite(self) -> None: ...
 
     def set_messaging_ready(self, ready: bool) -> None: ...
 
@@ -347,6 +360,9 @@ class _DisabledConfigMetrics:
 
     def record_store_write(self, *, operation: str, outcome: str) -> None:
         del operation, outcome
+
+    def record_export_non_finite(self) -> None:
+        pass
 
     def set_messaging_ready(self, ready: bool) -> None:
         del ready
@@ -427,5 +443,6 @@ def metric_names() -> Mapping[str, str]:
         "models": MODELS_METRIC_NAME,
         "publish": PUBLISH_METRIC_NAME,
         "store_writes": STORE_WRITES_METRIC_NAME,
+        "export_non_finite": EXPORT_NON_FINITE_METRIC_NAME,
         "messaging_ready": MESSAGING_READY_METRIC_NAME,
     }

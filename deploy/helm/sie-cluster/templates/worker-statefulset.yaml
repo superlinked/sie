@@ -33,7 +33,7 @@ fast at render time.
 {{- fail (printf "workers.common.modelReadyTimeoutSec=%d must be lower than the adapter worker liveness budget (%d * %d = %ds); increase workers.common.probes.liveness.failureThreshold/periodSeconds or lower modelReadyTimeoutSec" $modelReadyTimeoutS $workerLivenessFailures $workerLivenessPeriodS $workerLivenessBudgetS) }}
 {{- end }}
 {{- $reservedOtelEnv := include "sie-cluster.otel.reservedEnvNames" $root | fromJsonArray -}}
-{{- $reservedWorkerEnv := concat $reservedOtelEnv (list "SIE_BUNDLE" "SIE_GPU_TYPE" "SIE_MACHINE_PROFILE" "SIE_POOL" "SIE_REMOTE_SERVING" "SIE_SGLANG_KERNEL_CACHE_ROOT" "SIE_UPSTREAMS_FILE" "SIE_WORKER_ID" "SIE_THRESHOLD_ROUTING_ENABLED") -}}
+{{- $reservedWorkerEnv := concat $reservedOtelEnv (list "SIE_BUNDLE" "SIE_GPU_TYPE" "SIE_KERNEL_CACHE_ROOT" "SIE_MACHINE_PROFILE" "SIE_POOL" "SIE_REMOTE_SERVING" "SIE_SGLANG_KERNEL_CACHE_ROOT" "SIE_UPSTREAMS_FILE" "SIE_WORKER_ID" "SIE_THRESHOLD_ROUTING_ENABLED") -}}
 {{- range $upstreamName, $_ := (default dict $root.Values.upstreams) -}}
 {{- $reservedWorkerEnv = append $reservedWorkerEnv (include "sie-cluster.upstream.keyEnvName" $upstreamName) -}}
 {{- end -}}
@@ -50,7 +50,8 @@ fast at render time.
      sie-config credential comes only from config.auth, so SIE_ADMIN_TOKEN and
      SIE_CONFIG_SERVICE_TOKEN are reserved too. */}}
 {{- $reservedSidecarEnv := concat $reservedOtelEnv (list "SIE_ADMIN_TOKEN" "SIE_BUNDLE" "SIE_CONFIG_SERVICE_TOKEN" "SIE_GPU_COUNT" "SIE_HEALTH_PUBLISH_ENABLED" "SIE_HEALTH_PUBLISH_INTERVAL_MS" "SIE_MACHINE_PROFILE" "SIE_NATS_PASSWORD" "SIE_NATS_USER" "SIE_OTEL_LANE" "SIE_POOL" "SIE_STREAM_MAX_AGE_S" "SIE_STREAM_REPLICAS" "SIE_STREAM_STORAGE" "SIE_WORKER_ID") -}}
-{{- if include "sie-cluster.gateway.tokenSecretName" $root -}}
+{{- $sidecarGatewayTokenRef := include "sie-cluster.workerSidecar.gatewayTokenRef" $root -}}
+{{- if $sidecarGatewayTokenRef -}}
 {{- $reservedSidecarEnv = append $reservedSidecarEnv "SIE_GATEWAY_API_KEY" -}}
 {{- end -}}
 {{- include "sie-cluster.env.assertNoReserved" (dict "path" "workers.common.extraEnv" "entries" $root.Values.workers.common.extraEnv "reserved" $reservedWorkerEnv) -}}
@@ -65,6 +66,7 @@ fast at render time.
 {{- if not $pool.bundles }}
 {{- fail (printf "workers.pools.%s: missing required `bundles:` map. Define at least one bundle under the pool (e.g. `bundles: { default: { minReplicas: 0, maxReplicas: 1 } }`)." $poolName) }}
 {{- end }}
+{{- include "sie-cluster.workerSidecar.refuseLaneGatewayToken" (dict "path" (printf "workers.pools.%s" $poolName) "sidecar" $pool.workerSidecar) }}
 {{- $platform := default $root.Values.workers.common.platform $pool.platform }}
 {{- $shmSize := default (dig "shmSize" "" $root.Values.workers.common) (dig "shmSize" "" $pool) | toString | trim }}
 {{- if eq $shmSize "" }}
@@ -85,6 +87,7 @@ fast at render time.
 {{- $extraEnvSetsWorkerAuth = true -}}
 {{- end -}}
 {{- end -}}
+{{- include "sie-cluster.workerSidecar.refuseLaneGatewayToken" (dict "path" (printf "workers.pools.%s.bundles.%s" $poolName $bundleName) "sidecar" $bundleCfg.workerSidecar) }}
 {{- if not (hasKey $bundleCfg "minReplicas") }}
 {{- fail (printf "workers.pools.%s.bundles.%s: missing required `minReplicas`." $poolName $bundleName) }}
 {{- end }}
@@ -433,6 +436,11 @@ spec:
             # this per-child root before setting upstream compiler cache vars.
             - name: SIE_SGLANG_KERNEL_CACHE_ROOT
               value: {{ printf "/var/cache/sie-kernels/%s" $workerContainerName | quote }}
+            {{- else if and (eq $engine "pytorch") (gt $containerGpuCount 0) }}
+            # In-process adapters check every file they read back, so their
+            # kernels can stay on the pod's volume across container restarts.
+            - name: SIE_KERNEL_CACHE_ROOT
+              value: {{ printf "/models/sie-kernels/%s" $workerContainerName | quote }}
             {{- end }}
             - name: SIE_POOL
               value: {{ $queuePool | quote }}
@@ -633,12 +641,11 @@ spec:
               value: {{ $workerLivenessBudgetS | quote }}
             - name: SIE_GATEWAY_URL
               value: {{ include "sie-cluster.gateway.internalUrl" $root | quote }}
-            {{- with include "sie-cluster.gateway.tokenSecretName" $root }}
+            {{- with $sidecarGatewayTokenRef }}
             - name: SIE_GATEWAY_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ . }}
-                  key: {{ include "sie-cluster.gateway.tokenSecretKey" $root }}
+                  {{- . | nindent 18 }}
             {{- end }}
             - name: SIE_WORKER_ID
               valueFrom:
@@ -775,19 +782,29 @@ spec:
             - name: SIE_RUST_PIPELINE_DEPTH
               value: {{ $rs.pipelineDepth | quote }}
             {{- end }}
-            {{- if $rs.batcher }}
-            {{- if $rs.batcher.coalesceMs }}
+            {{- $batcher := deepCopy (default (dict) $rs.batcher) }}
+            {{- range $key, $value := (dig "workerSidecar" "batcher" (dict) $bundleCfg) }}
+            {{- $_ := set $batcher $key $value }}
+            {{- end }}
+            {{- if and (hasKey $batcher "coalesceMs") (not (kindIs "invalid" (index $batcher "coalesceMs"))) }}
+            {{- $coalesceMs := toString $batcher.coalesceMs }}
+            {{- if not (regexMatch "^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$" $coalesceMs) }}
+            {{- fail (printf "workers.pools.%s.bundles.%s: workerSidecar.batcher.coalesceMs must be a non-negative number, got %q" $poolName $bundleName $coalesceMs) }}
+            {{- end }}
             - name: SIE_BATCHER_COALESCE_MS
-              value: {{ $rs.batcher.coalesceMs | quote }}
+              value: {{ $coalesceMs | quote }}
             {{- end }}
-            {{- if $rs.batcher.maxBatchRequests }}
+            {{- if and (hasKey $batcher "maxBatchRequests") (not (kindIs "invalid" (index $batcher "maxBatchRequests"))) }}
+            {{- $maxBatchRequests := toString $batcher.maxBatchRequests }}
+            {{- if not (regexMatch "^[+]?0*[1-9][0-9]*$" $maxBatchRequests) }}
+            {{- fail (printf "workers.pools.%s.bundles.%s: workerSidecar.batcher.maxBatchRequests must be a whole number of at least 1, got %q" $poolName $bundleName $maxBatchRequests) }}
+            {{- end }}
             - name: SIE_BATCHER_MAX_BATCH_REQUESTS
-              value: {{ $rs.batcher.maxBatchRequests | quote }}
+              value: {{ $maxBatchRequests | quote }}
             {{- end }}
-            {{- if hasKey $rs.batcher "idleBypassEnabled" }}
+            {{- if hasKey $batcher "idleBypassEnabled" }}
             - name: SIE_BATCHER_IDLE_BYPASS_ENABLED
-              value: {{ $rs.batcher.idleBypassEnabled | quote }}
-            {{- end }}
+              value: {{ $batcher.idleBypassEnabled | quote }}
             {{- end }}
             {{- if $rs.adaptive }}
             {{- if $rs.adaptive.minQuantumMs }}

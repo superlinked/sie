@@ -46,8 +46,9 @@ Key terms used throughout this document:
    - `POST /v1/score/{*model}`
    - `POST /v1/extract/{*model}`
    - `POST /v1/embeddings` — OpenAI-compatible JSON surface; the gateway accepts **string** or **list of strings** for `input`, supports `encoding_format=float` (default) or `base64`, translates to an internal **`POST /v1/encode/{model}`** with `items[].text` and `params.output_types=["dense"]`, then maps encode `items[].dense` vectors into OpenAI `data[].embedding` plus a rough `usage` estimate. Token-id / nested-array inputs are rejected with **`400`**. `dimensions` is accepted only when it equals the model's native dense width and otherwise rejected with **`400 unsupported_field`**, the same rule as the single-node server. The wrapper must buffer the whole encode reply before reshaping it, and that reply is an *amplification* of the request (N short texts in, N × `dim` floats out), so the buffer is bounded by its own **response**-specific cap, `MAX_COMPAT_RESPONSE_BODY` (16 MiB) — deliberately a separate constant from the request cap it used to be derived from, since the two quantities are unrelated and a change to ingress must not silently move this bound. The value holds today's effective bound rather than raising it: at the queue's item ceiling a float reply reaches ~90 MB at 1024 dims and ~224 MB at 2560 dims (`Qwen/Qwen3-Embedding-4B`, served here), the handler holds ~4 copies at once, and the deployed gateway is a 1 GiB container running 4 requests concurrently — so no bound both admits the largest real reply and fits. **Consequence, stated plainly: a batch above roughly 760 inputs at 1024 dims cannot be served on this surface.** The cure is an ingress item cap (terminal `400` before any GPU work), streaming assembly, or a larger container — each its own change. Over the cap the surface answers a **terminal `413`** naming the one remedy that works (fewer inputs — `encoding_format=base64` is inert here, because the field is never forwarded to `/v1/encode` and base64 is applied afterwards to the outer response), never a retryable `503`. Both that `413` and the unreadable-body `500` carry `GatewayOwnedFault`: the worker has already run and reported its units, so a metered composition must release the hold rather than bill for a response carrying zero embeddings.
-   - `POST /v1/messages` — Anthropic Messages compatibility surface (`handlers::messages`). The handler validates the body in Anthropic terms, translates it into a `/v1/chat/completions` body, awaits `proxy_chat` in process on the same task, and translates the answer back: a chat completion into a Message, chat SSE chunks into Messages events, and every error into the Anthropic envelope `{"type":"error","error":{"type","message"},"request_id"}` with the status the chat route chose. Every chat gate, profile limit, timeout, serving disclosure and metering point therefore applies unchanged. Unknown fields fail with `400 <field>: Extra inputs are not permitted`; `metadata`, every `cache_control`, `thinking.display: "summarized"`, tool `eager_input_streaming` and the `anthropic-beta` header are accepted and have no effect, and `metadata` is never logged or forwarded. `thinking` `enabled` or `adaptive` sets the chat request's `include_reasoning`, and reasoning comes back as `thinking` blocks with an opaque signature. `output_config.effort` sets the chat request's `reasoning_effort`, and a model that does not accept the value answers `400 output_config.effort: Extra inputs are not permitted`, the wording clients that drop the field recover from. Usage reports `prompt_tokens - cached_tokens` as `input_tokens` and the cached part as `cache_read_input_tokens`, so the two add up to the chat route's prompt tokens. A stream sends `message_start` with zero usage when the chat stream opens, the authoritative usage on `message_delta`, a `ping` whenever nothing was sent for 10 seconds, and a mid-stream failure as an `error` event without `message_stop`. Dropping the response body drops the chat body, so a client disconnect cancels the generation as on chat. The Anthropic error envelope is also an outer middleware, `anthropic_error_envelope`, applied to `/v1/messages` and every path below it, so auth refusals, unknown sub-paths such as `/v1/messages/count_tokens` (not served) and the method check take the same shape; a composition that adds admission layers applies it outermost, and the envelope keeps the `X-SIE-RateLimit-RPS`, `X-SIE-RateLimit-Concurrency`, `X-SIE-RateLimit-Scope` and `X-SIE-RateLimit-Dimension` headers such a layer sets on a `429`. `messages_dispatch_inputs` composes the translation with `chat_completions_dispatch_inputs` for estimates and admission checks. Shared vectors under `conformance/anthropic_messages/` pin the request translation, the buffered answer, the event sequence, the error mapping, and the tool-calling and image-input refusals both chat routes give before any engine runs.
+   - `POST /v1/messages` — Anthropic Messages compatibility surface (`handlers::messages`). The handler validates the body in Anthropic terms, translates it into a `/v1/chat/completions` body, awaits `proxy_chat` in process on the same task, and translates the answer back: a chat completion into a Message, chat SSE chunks into Messages events, and every error into the Anthropic envelope `{"type":"error","error":{"type","message"},"request_id"}` with the status the chat route chose. Every chat gate, profile limit, timeout, serving disclosure and metering point therefore applies unchanged. Unknown fields fail with `400 <field>: Extra inputs are not permitted`; `metadata`, every `cache_control`, `thinking.display: "summarized"`, tool `eager_input_streaming` and the `anthropic-beta` header are accepted and have no effect, and `metadata` is never logged or forwarded. The `anthropic-version` header must be absent, `2023-06-01` or `2026-10-21`, and any other value gets `400`. On `2026-10-21`, `temperature`, `top_p` and `top_k` get `400`, because that version removed them. `thinking` `enabled` or `adaptive` sets the chat request's `include_reasoning`, and reasoning comes back as `thinking` blocks with an opaque signature. `output_config.effort` sets the chat request's `reasoning_effort`, and a model that does not accept the value answers `400 output_config.effort: Extra inputs are not permitted`, the wording clients that drop the field recover from. Usage reports `prompt_tokens - cached_tokens` as `input_tokens` and the cached part as `cache_read_input_tokens`, so the two add up to the chat route's prompt tokens. A stream sends `message_start` with zero usage when the chat stream opens, the authoritative usage on `message_delta`, a `ping` whenever nothing was sent for 10 seconds, and a mid-stream failure as an `error` event without `message_stop`. Dropping the response body drops the chat body, so a client disconnect cancels the generation as on chat. The Anthropic error envelope is also an outer middleware, `anthropic_error_envelope`, applied to `/v1/messages` and every path below it, so auth refusals, unknown sub-paths such as `/v1/messages/count_tokens` (not served) and the method check take the same shape; a composition that adds admission layers applies it outermost, and the envelope keeps the `X-SIE-RateLimit-RPS`, `X-SIE-RateLimit-Concurrency`, `X-SIE-RateLimit-Scope` and `X-SIE-RateLimit-Dimension` headers such a layer sets on a `429`. `messages_dispatch_inputs` composes the translation with `chat_completions_dispatch_inputs` for estimates and admission checks. Shared vectors under `conformance/anthropic_messages/` pin the request translation, the buffered answer, the event sequence, the error mapping, and the tool-calling and image-input refusals both chat routes give before any engine runs.
    - `POST /v1/responses` — OpenAI Responses compatibility surface (`handlers::responses`), built the same way as `/v1/messages`: the handler validates the body in Responses terms, translates it into a `/v1/chat/completions` body, awaits `proxy_chat` in process on the same task, and translates the answer back: a chat completion into a Response, chat SSE chunks into Responses events, and a chat error into the same OpenAI error envelope, keeping its status, `Retry-After` and `X-SIE-Error-Code` and renaming `error.param` to the Responses field (`tools[i].function.name` to `tools[i].name`, `max_completion_tokens` to `max_output_tokens`, `reasoning_effort` to `reasoning.effort`, `response_format` to `text.format`). Every chat gate, profile limit, timeout, serving disclosure and metering point therefore applies unchanged. `instructions` and the leading `system` and `developer` messages form one system message; `function_call` and `custom_tool_call` items join the adjacent assistant text in one chat assistant message, their outputs become `tool` messages, and `reasoning` items are dropped. Function tools pass through; a custom tool becomes a function with one string `input`, and calls to it come back as `custom_tool_call` items. `text.format` becomes `response_format` and `reasoning.effort` becomes `reasoning_effort`; reasoning is not returned. Responses are not stored: `store: true`, `previous_response_id`, `conversation` and `background: true` are refused with `400 unsupported_field`, as are hosted tools and item types, and the `/v1/responses/{id}` routes are not served. Unknown fields fail with `400 <field>: Extra inputs are not permitted`. A stream sends `response.created` and `response.in_progress` when the chat stream opens, then item, content-part, text and argument events, each with a `sequence_number`, then `response.completed` or `response.incomplete` with the full Response; a mid-stream failure is `response.failed` and ends the stream. The chat route's SSE comment heartbeats pass through until the terminal event, and dropping the response body drops the chat body. `handlers::proxy::responses_dispatch_inputs` composes the translation with `chat_completions_dispatch_inputs` for estimates and admission checks. Shared vectors under `conformance/openai_responses/` pin the request translation, the buffered answer, the event sequence and the error mapping.
+   - `POST /v1/moderations`: OpenAI moderations compatibility surface (`handlers::moderations`) over `extract`. See [2.1](#21-openai-moderations).
 2. Gateway resolves the request to a model, a bundle, a machine profile, a logical API pool, and the backing queue pool using its in-memory registry.
 3. Gateway ordinarily publishes work to JetStream on the backing queue subject `sie.work.{pool}.{machine_profile}.{bundle}.{model}` and carries the logical pool as `admission_pool` in the work item. A capped logical batch pool instead targets one assigned worker on `sie.work.{pool}.{machine_profile}.{bundle}.{model}.{worker_id}`.
 4. A matching worker consumes the work item, verifies its logical pool assignment when `admission_pool` differs from its physical queue pool, and executes inference.
@@ -64,9 +65,9 @@ Rules enforced on the inference path:
 - On scale-from-zero — i.e. no healthy worker registered for the `(bundle, machine_profile)` tuple and the caller did not pin an explicit pool — the gateway records pending demand for KEDA and returns a retryable `503` provisioning response with `Retry-After`, `X-SIE-Error-Code: PROVISIONING`, and gateway version headers. `Retry-After` is 60 seconds unless the dispatch transport estimates when the lane can accept work (see [Lanes a transport reports cold](#lanes-a-transport-reports-cold)). The message names the model as the caller sent it, before alias, case or `__` resolution, and not its machine profile or bundle, for example `Capacity for model 'BAAI/bge-m3' is starting. Retry after the number of seconds in Retry-After.` SIE-native surfaces use the SDK retry envelope (`{"error":{"code","message"}}`); OpenAI-compatible surfaces (`/v1/generate`, `/v1/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`) use the OpenAI error envelope, because standard OpenAI clients parse 2xx as successful model output. The Anthropic-compatible `/v1/messages` uses the Anthropic error envelope with type `overloaded_error`, keeping the `503`, `Retry-After` (capped at 60 seconds) and `X-SIE-Error-Code`. This applies whether or not the caller set `X-SIE-MACHINE-PROFILE`; default-routing clients get the same contract as profile-pinned clients.
 - On no-consumer conditions for the JetStream publish, the gateway treats the miss as the same pre-execution provisioning state and returns the same retryable `503 PROVISIONING` contract (the same `Retry-After` and message, `X-SIE-Error-Code: PROVISIONING`, and surface-specific error envelope). On backpressure conditions the gateway returns `503` with `Retry-After: 5`. Backpressure is evaluated twice: pool-wide against the `WORK_POOL_{pool}` stream's pending count (`SIE_GATEWAY_MAX_STREAM_PENDING`), and per lane (`pool`/`machine_profile`/`bundle`) against a gateway-local in-flight work-item count (`SIE_GATEWAY_MAX_LANE_IN_FLIGHT_ITEMS`). The per-lane decision is always computed and recorded on `sie.gateway.queue.lane_admission.decisions`, but it only sheds when `SIE_GATEWAY_LANE_BACKPRESSURE_ENFORCE` is set; with the flag off (the default) the pool-wide check is the sole gate. Both sheds produce the same `503` contract and both record pending demand for the exact physical lane so KEDA scales it.
 - On queue result timeouts the gateway returns `504` with `X-SIE-Error-Code: GATEWAY_TIMEOUT` and `Retry-After: 5`. This means the gateway accepted and published the work item, but no worker result reached the gateway before `SIE_GATEWAY_REQUEST_TIMEOUT`; it must not be collapsed into worker-emitted `MODEL_LOADING`, which remains a separate retryable `503 MODEL_LOADING` signal.
-- When workers report failure on every item of a batch with the **same retryable error code** in `WorkResult.error_code`, the gateway translates that into a `503` with the SDK-expected envelope (`error.code`, `Retry-After`, `X-SIE-Error-Code`) so the SDK auto-retries. Currently recognised codes: `RESOURCE_EXHAUSTED`, `MODEL_LOADING`, `LORA_LOADING`, and `QUEUE_FULL` (a worker that cannot serve the item now, such as a remote profile whose upstream is busy, unreachable, rate capped or behind an open circuit breaker; a remote profile whose upstream model is not ready answers `MODEL_LOADING`). A remote worker answers these upstream refusals at once with the upstream's wait rather than redelivering the item. Generation workers attach the operator's validated `oom_recovery.retry_after_s` value to a `RESOURCE_EXHAUSTED` terminal chunk, and a worker may set `WorkResult.retry_after_s` on a failed item; for `RESOURCE_EXHAUSTED`, `QUEUE_FULL` and `MODEL_LOADING` failures, the gateway uses the longest worker hint that qualifies as an integer in `1..=60` seconds, ignoring other hints. If no hint qualifies, or the code is `LORA_LOADING` even when a worker provides a hint, it uses the current five-second default compiled into the gateway. **Mixed batches** (different codes per item) keep going through the compatibility `500 all_items_failed` path with per-item `code` fields exposed in `details[]`, so callers can see exactly which items hit which failure mode. Workers reporting `RESOURCE_EXHAUSTED` are **not** marked unhealthy — losing an allocation race is not a worker-health signal.
+- When workers report failure on every item of a batch with the **same retryable error code** in `WorkResult.error_code`, the gateway translates that into a `503` with the SDK-expected envelope (`error.code`, `Retry-After`, `X-SIE-Error-Code`) so the SDK auto-retries. Currently recognised codes: `RESOURCE_EXHAUSTED`, `MODEL_LOADING`, `LORA_LOADING`, and `QUEUE_FULL` (a worker that cannot serve the item now, such as a remote profile whose upstream is busy, unreachable, rate capped or behind an open circuit breaker; a remote profile whose upstream model is not ready answers `MODEL_LOADING`). A remote worker answers these upstream refusals at once with the upstream's wait rather than redelivering the item. Generation workers attach the operator's validated `oom_recovery.retry_after_s` value to a `RESOURCE_EXHAUSTED` terminal chunk, and a worker may set `WorkResult.retry_after_s` on a failed item; for these four codes the gateway uses the longest worker hint that qualifies as an integer in `1..=60` seconds, ignoring other hints. A server answering `LORA_LOADING` hints one second while the load runs, or the rest of a failed load's backoff. If no hint qualifies, the gateway uses the current five-second default compiled into it. **Mixed batches** (every item failed, with different codes) keep going through the compatibility `500 all_items_failed` path with per-item `code` fields exposed in `details[]`, so callers can see exactly which items hit which failure mode. The exception is `LORA_LOADING`: if any item of such a batch carries it, the gateway returns the retryable `503 LORA_LOADING`, because another worker may refuse a LoRA while this one still loads it. When every **failed** item carries `invalid_request`, or every one carries `unsupported_field`, the gateway returns one `400 INVALID_REQUEST` for the whole request, without `X-SIE-Error-Code`, even when other items succeeded. The worker uses these codes for a refused LoRA and for audio that does not decode; when other items succeeded, the message names the index of the first refused item. Workers reporting `RESOURCE_EXHAUSTED` are **not** marked unhealthy — losing an allocation race is not a worker-health signal.
 - When **every** failed item carries **`MODEL_LOAD_FAILED`**, the gateway returns **`502 Bad Gateway`** with the SDK-style **`error`** object (`code`, `message`, `error_class`, `attempts`, `permanent`) — matching the terminal model-load contract consumed by SDK retry logic (no `Retry-After`; the SDK must not burn the `MODEL_LOADING` retry budget). The gateway synthesises conservative `attempts` / `permanent` fields on this queue path when the worker payload does not carry registry-shaped failure metadata.
-- Every successful response and every `5xx` of an inference route carries `X-SIE-Served-By` (`local` or `remote`) once routing has resolved the dispatched model, and `X-SIE-Upstream` with the upstream's name when that model's default profile uses a remote adapter (`handlers::serving_disclosure`). The value is read from the dispatched route's configuration, as `sie_server.api.helpers.serving_disclosure_headers` reads it on the single server, so a `model:remote` variant or a remote-backed model reports `remote` and the model's local profile reports `local`. Client errors carry neither header. The compatibility routes (`/v1/embeddings`, `/v1/rerank`, `/v2/rerank`, `/v1/audio/transcriptions`, `/v1/messages`) forward both through `is_openai_compat_forwarded_header`.
+- Every successful response and every `5xx` of an inference route carries `X-SIE-Served-By` (`local` or `remote`) once routing has resolved the dispatched model, and `X-SIE-Upstream` with the upstream's name when that model's default profile uses a remote adapter (`handlers::serving_disclosure`). The value is read from the dispatched route's configuration, as `sie_server.api.helpers.serving_disclosure_headers` reads it on the single server, so a `model:remote` variant or a remote-backed model reports `remote` and the model's local profile reports `local`. Client errors carry neither header. The compatibility routes (`/v1/embeddings`, `/v1/moderations`, `/v1/rerank`, `/v2/rerank`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/messages`) forward both through `is_openai_compat_forwarded_header`.
 
 Encode / extract tuning fields (`output_types`, `instruction`, `options`, `labels`, `output_schema`, `is_query`) are read **only** from the nested JSON **`params`** object (and the msgpack analogue: a top-level **`params`** map). The score path continues to read `query` / `instruction` / `options` at the top level of the request body, matching `sie_server`.
 
@@ -78,7 +79,162 @@ before the gateway publishes the worker item, preserving the worker-side typed
 
 Gateway-generated **JSON error** bodies (validation, routing, auth, config read, pools) use a FastAPI-like envelope **`{"detail":{"code":"<STABLE_CODE>","message":"…", …}}`**. Extra diagnostic keys (e.g. `compatible_bundles`, `gpu`, `model`) live **inside** `detail` when present. This is intentionally **not** the same shape as SDK retry contracts, which remain **`{"error":{"code","message"}}`** for **503** retryable worker signals, SIE-native provisioning, and **`502`** **`MODEL_LOAD_FAILED`**. OpenAI-compatible provisioning uses the OpenAI error envelope. **200** success payloads keep their existing top-level shapes.
 
-On the OpenAI-compatible routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions`, `/v1/moderations`, and every path below them) every error body uses the OpenAI envelope **`{"error":{"message","type","param","code"}}`**. The handlers build it themselves; refusals made outside them, such as the auth middleware's `401` and `500 GATEWAY_AUTH_MISCONFIGURED`, are re-rendered by the outer middleware `http_error::openai_error_envelope`, the twin of `anthropic_error_envelope` on `/v1/messages`. It turns a 4xx or 5xx JSON `detail` body into the OpenAI envelope: `message` is `detail.message` (or the `detail` string), `code` is `detail.code` verbatim (a string `detail` gets its status's SIE code: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `PAYLOAD_TOO_LARGE`, `RATE_LIMIT`, `INVALID_REQUEST` or `INTERNAL_SERVER_ERROR`), `type` follows the status (`authentication_error` for 401, `permission_error` for 403, `rate_limit_error` for 429, `invalid_request_error` for other 4xx, `server_error` for 5xx), `param` is `detail.param` when it is a string and otherwise `null`, and every other `detail` field stays in `error`. The status, the headers (`WWW-Authenticate`, `Retry-After`, `X-SIE-Error-Code`, `X-SIE-RateLimit-*`) and the response extensions are kept. Bodies already in the OpenAI envelope, other bodies such as a validation list, answers without a body such as an unrouted `405`, non-JSON, encoded or chunked bodies, bodies of unknown length or over 1 MiB, and successes pass through; a body that fails while it is read still fails. The SIE-native routes keep `detail`. A composition that adds admission layers around the gateway's routes applies both envelope layers outermost so its refusals take the same shapes; the two never apply to the same path, and applying one twice changes nothing.
+On the OpenAI-compatible routes (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/moderations`, and every path below them) every error body uses the OpenAI envelope **`{"error":{"message","type","param","code"}}`**. The handlers build it themselves; refusals made outside them, such as the auth middleware's `401` and `500 GATEWAY_AUTH_MISCONFIGURED`, are re-rendered by the outer middleware `http_error::openai_error_envelope`, the twin of `anthropic_error_envelope` on `/v1/messages`. It turns a 4xx or 5xx JSON `detail` body into the OpenAI envelope: `message` is `detail.message` (or the `detail` string), `code` is `detail.code` verbatim (a string `detail` gets its status's SIE code: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `PAYLOAD_TOO_LARGE`, `RATE_LIMIT`, `INVALID_REQUEST` or `INTERNAL_SERVER_ERROR`), `type` follows the status (`authentication_error` for 401, `permission_error` for 403, `rate_limit_error` for 429, `invalid_request_error` for other 4xx, `server_error` for 5xx), `param` is `detail.param` when it is a string and otherwise `null`, and every other `detail` field stays in `error`. The status, the headers (`WWW-Authenticate`, `Retry-After`, `X-SIE-Error-Code`, `X-SIE-RateLimit-*`) and the response extensions are kept. Bodies already in the OpenAI envelope, other bodies such as a validation list, answers without a body such as an unrouted `405`, non-JSON, encoded or chunked bodies, bodies of unknown length or over 1 MiB, and successes pass through; a body that fails while it is read still fails. The SIE-native routes keep `detail`. A composition that adds admission layers around the gateway's routes applies both envelope layers outermost so its refusals take the same shapes; the two never apply to the same path, and applying one twice changes nothing.
+
+### 2.1 OpenAI moderations
+
+`POST /v1/moderations` translates one OpenAI moderations request into one native
+`extract` call on a guard model, and the classifications back into moderation
+results. It is built as `/v1/embeddings` is over `encode`: the handler awaits
+`proxy_request` in process, so authentication, model visibility, admission,
+queueing, timeouts, metering and error statuses are those of
+`/v1/extract/{*model}`. It stores nothing and has no policy of its own. The
+OpenAI clients call it as they are, so the SIE SDKs have no method for it.
+
+```json
+{
+  "id": "modr-019b0c5e2f7a7c41a8d3b6e0f1925c77",
+  "model": "fastino/gliguard-LLMGuardrails-300M",
+  "results": [
+    {
+      "flagged": true,
+      "categories": {"unsafe": true},
+      "category_scores": {"unsafe": 0.98},
+      "category_applied_input_types": {"unsafe": ["text"]}
+    }
+  ],
+  "usage": {"input_tokens": 12}
+}
+```
+
+`model` is the caller's string. `usage` is a SIE addition, present when the
+worker reports it.
+
+**Which models are served.** The route never invents a score, so it serves a
+model only when the model's answer fixes the score of every label. The gateway
+reads that from the model config it already holds. There is no list of model
+ids and no new config field. The default profile's `adapter_path` must be the
+GLiNER2 adapter, `sie_server.adapters.gliner2.adapter:GLiNER2Adapter`, or its
+classification seam, `GLiNER2ClassificationAdapter` in
+`sie_server.adapters.gliner2.classification`. Another adapter can accept the
+same options and score each label with its own sigmoid, as GLiFormer does. The
+profile's adapter options are read as the GLiNER2 adapter reads them: a
+`runtime` option overrides a `loadtime` one, and `default_labels` count only
+under `loadtime`, because the adapter reads them only when it loads. Labels are
+compared after removing the surrounding white space, as the adapter does. The
+options must:
+
+- name a `classification_task` that is not blank,
+- list exactly two distinct, non-blank `default_labels` under `loadtime`,
+- name one of them as `positive_label`, the label that means a violation,
+- leave `multi_label` unset or `false`,
+- leave `threshold` unset (the adapter's default is 0.5) or at most 0.5.
+
+Write `threshold` as a decimal such as `0.5`, and booleans as `true` or
+`false`. The workers load model configs with PyYAML, which follows YAML 1.1 and
+reads `5e-1` and `n` as strings. The gateway's parser reads them as `0.5` and
+`false`. Such a model would be served here, and the adapter would refuse each
+request.
+
+Such a classification returns one label, the more probable one, and its
+probability. The two probabilities sum to one (the adapter takes a softmax over
+the labels), so the score of the other label is one minus the returned score,
+exactly. `pool_window_classifications` in `sie_server` uses the same rule. An
+adapter that accepts `positive_label` must keep to it. The adapter drops a
+label whose probability is below `threshold`. The more probable of two labels
+can have a probability of 0.5, so a higher threshold could leave a text with no
+label and fail the whole request. With three or more labels the remaining
+scores are unknown, so the model is not served. Neither is a generative guard
+such as Qwen3Guard, which answers in text. In the shipped catalog
+`fastino/gliguard-LLMGuardrails-300M` qualifies.
+
+No model config field marks an extract model as a guard. The one guard marker,
+`tasks.generate.capabilities.guard`, is a capability of the generate task, for
+a generative guard. An extract-only model such as GLiGuard has no generate task
+to carry it. `positive_label` is therefore what puts a two-label classifier on
+this route. Set it only on a guard model whose positive label means a policy
+violation. A two-label spam or topic classifier must not set it, or this route
+serves it and `flagged` means spam or a topic.
+
+Any other model gets `400` with `param: "model"`. The message names the models
+that work, limited to those this caller can see and use, and says that a client
+must read `flagged`. It repeats at most the first 64 characters of the
+caller's model string. An unknown or hidden model gets the usual `404`.
+
+A guard model can also score named harms, through a multi-label task that the
+caller of `/v1/extract` spells out. This route does not use such a task. The
+model config names neither the task nor its labels, and nothing defines which
+of those scores make a text flagged. If one is adopted later, its labels and
+its rule belong in the model config, not in the handler.
+
+**`flagged`** is the field a client must read. It is the adapter's own verdict:
+`true` when the returned label is `positive_label`. For a text longer than one
+model window, the adapter returns `positive_label` when any window takes it.
+The gateway applies no threshold of its own, because a second one could
+contradict the answer the same model gives on `/v1/extract`.
+
+**`categories` and `category_scores`** hold one key, the positive label under
+its own name. `category_scores` holds its probability.
+
+- The label is not mapped onto an OpenAI category. `unsafe` does not say which
+  harm it means, so filling in `violence` or `hate` would state something the
+  model did not.
+- OpenAI's categories are left out, not sent as `false` or `0`, which would say
+  the model had judged them.
+- The negative label is left out. A client that takes the highest score, or any
+  true category, as a violation would otherwise flag safe text.
+
+OpenAI's clients accept this. The Python client (2.30.0) keeps an unknown
+category as an attribute and in `model_dump()`, and reads a missing one as
+`None`. The Node client (4.104.0) keeps the unknown key and leaves a missing one
+`undefined`. Code that tests one OpenAI category, such as `categories.violence`,
+therefore always sees a falsy value. Clients must read `flagged`. The Python
+client's strict response validation, off by default, rejects the answer.
+
+A successful answer cannot carry this warning. OpenAI's response has no text
+field to hold it, and the OpenAI clients return only the parsed body unless the
+caller asks for the raw response, so a header would not reach the code that
+reads `categories`. The
+warning is in the OpenAPI description of the route and of `flagged` and
+`categories`, in this section, and in the `400` for a model that is not served.
+In the answer itself, `categories` names only the guard model's own label.
+
+**Request.** `model` is required. `input` is a string or an array of 1 to 4,096
+strings, and the results keep its order. Image and multimodal input gets `400`
+with `param: "input"`. Every other field gets `400 unsupported_field`, so a
+field meant to change a verdict is never silently ignored. The refusal repeats
+at most the first 64 characters of the field's name. The body is limited
+to 16 MiB, as on `/v1/embeddings`, and each text to the limits of
+`/v1/extract`. An empty or whitespace-only text gets `400` with `param` naming
+it (`input` for a string, `input[i]` for an array), before anything is
+dispatched. The GLiNER2 adapter has no check for a blank text. gliner2 appends
+`.` to a text without a sentence end and classifies that, so a verdict would
+not be about the caller's text.
+
+**Failures.** On a compatibility route, `proxy_request` answers a failed input
+in its slot as its error, as it does for a whole batch, instead of a shorter
+`200`. When the worker fails some inputs and scores the others, the request
+fails as the first failed input. It gets `400 invalid_request_error` with
+`param` naming that input, or the retryable status and `Retry-After` when the
+worker asks for a retry. The message repeats the worker's own only for a
+refused input (`INVALID_INPUT`, `INPUT_TOO_LONG`) or a retryable code, and
+`X-SIE-Error-Code` carries the worker's code. The exception is a request whose
+failed inputs all carry `invalid_request`, or all `unsupported_field`, such as a
+refused LoRA. It gets one request-wide `400` with the worker's message, without
+`param` and without `X-SIE-Error-Code`. The worker ran the other inputs
+and produced no result for this one, so the failure is not marked
+`GatewayOwnedFault`. When every input fails with `INVALID_INPUT`, the request
+gets one request-wide `400` without `param`. A native route answers that way
+whenever all of its failed items carry `INVALID_INPUT`, even if others
+succeeded. `/v1/embeddings` and
+`/v1/audio/transcriptions` (where the input is `file`) answer a failed input
+the same way.
+
+A reply that answers every input but not with exactly one scored label each,
+or that holds a result the gateway could not decode, fails the whole request
+with `500`, because a missing result could be read as "not flagged". That
+failure is marked `GatewayOwnedFault`, so a metered composition does not charge
+for it. Input text is never logged.
 
 ## 3. Configuration Write Path
 
@@ -124,6 +280,14 @@ Model-ID validation (`_validate_model_id`):
 - Rejects IDs equal to `status` or ending in `/status`, because the gateway's `GET /v1/configs/models/{*id}` uses a `/status` suffix for worker-ack reporting and an overlapping model ID would make that URL ambiguous.
 
 The gateway does not serve `POST /v1/configs/models`. The route is not registered. Axum returns `405 Method Not Allowed`. There is no `410 Gone` shim and no redirect body.
+
+### 3.1 Model aliases
+
+`PUT /v1/configs/aliases/{alias}` (body `{"target": "<model spec>"}`) and `DELETE /v1/configs/aliases/{alias}` set and remove model aliases, with the same admin auth as model writes. Under the same write lock, `sie-config` refuses an alias that names an existing model (`409`) or whose target does not resolve in its registry (`422`), persists the whole alias map to `ConfigStore` (`aliases.yaml`) when a store is configured, installs it in the registry, and bumps the epoch when a store is configured. Rewriting the current target is a no-op. Aliases are restored from the store on startup with `SIE_CONFIG_RESTORE=true`, like models. `DELETE /v1/configs/models/{id}` refuses (`409 model_aliased`) a model an alias targets.
+
+A target may end in `?lora=<name>`, a LoRA that its profile declares. It stays part of the one target string in the API, the store, the export and the fingerprint, so a gateway that predates it installs the export and settles as before. `?` cannot occur in a model id, so such a gateway treats the alias as an unknown model. A gateway that knows it resolves the model and the LoRA from one alias entry, selects the LoRA in the published work (by its source for encode, score and extract, by its served name for generation) and refuses a caller who selects another (`400`). The access policy, admission and usage see the model id without the LoRA. `PUT /v1/configs/models/{id}` refuses (`409 model_aliased`) a config that drops a LoRA an alias selects.
+
+Aliases have no NATS delta. They reach gateways through the export (`model_aliases`) and the `model_aliases_hash` fingerprint on `/epoch` (§4.2), and the gateway installs them together with the models of the same export, so an alias never names a model that snapshot lacks. A gateway resolves a request's model through the built-in aliases and `SIE_GATEWAY_MODEL_ALIASES`, overlaid by the `sie-config` aliases, and lists a `sie-config` alias in the `aliases` of its target on `GET /v1/models`, with the LoRA it selects in `alias_loras`. Workers do not consume aliases. The rollout procedure built on this is in [Publish a model version and roll it back](../../../docs/model-version-rollout.md).
 
 ## 4. Gateway Bootstrap and Recovery
 
@@ -188,17 +352,19 @@ During the bootstrap-retry window (before the first successful fetch):
 
 ### 4.2 Epoch poll
 
-`state::config_poller::spawn` runs independently of bootstrap with `DEFAULT_POLL_INTERVAL = 30s`. It skips its first tick (to let the initial bootstrap attempt run without contention), then on every tick calls `GET /v1/configs/epoch` on `sie-config` (sending the same `SIE_CONFIG_SERVICE_TOKEN` bearer; `/epoch`, like every sie-config read route, accepts `SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN`, or `SIE_ADMIN_TOKEN`). The `/epoch` response carries three drift signals:
+`state::config_poller::spawn` runs independently of bootstrap with `DEFAULT_POLL_INTERVAL = 30s`. It skips its first tick (to let the initial bootstrap attempt run without contention), then on every tick calls `GET /v1/configs/epoch` on `sie-config` (sending the same `SIE_CONFIG_SERVICE_TOKEN` bearer; `/epoch`, like every sie-config read route, accepts `SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN`, or `SIE_ADMIN_TOKEN`). The `/epoch` response carries four drift signals:
 
 - `epoch` — monotonic counter bumped on every model-config write.
 - `bundles_hash` — sha256 fingerprint over `sie-config`'s loaded bundle set. Bundles are filesystem artifacts inside the `sie-config` image, so their effective "version" is redeploy time, which the model-write counter does not observe.
 - `bundle_config_hashes_hash` — sha256 fingerprint over the per-bundle `bundle_config_hash` map from `sie-config` plus model-level pool ownership. This catches no-store/filesystem-baseline redeploys where the epoch and bundle set stay unchanged but the expected routing hashes or model pool assignment move.
+- `model_aliases_hash` — sha256 over the compact, key-sorted JSON of `sie-config`'s model aliases. Unlike the other hashes, the gateway does not store the value it last saw: it compares the remote value with the same digest of the aliases it installed, so an alias change is caught in no-store deployments whose epoch stays at 0, and matching aliases never trigger a fetch.
+- `adapter_surfaces_hash` — sha256 over `sie-config`'s adapter surfaces manifest (§7.1), or `compiled-fallback` when it has none, so a later restart that loads one changes the value. The gateway stores the value read before each export it installs and re-fetches the export when the remote value differs, so a redeploy that changes only the manifest, or the first upgraded `sie-config` after an older one, reaches running gateways with the epoch at 0.
 
 All signals funnel into the same `bootstrap_once` call — that function re-fetches bundles and models together, which is the correct blanket response to any control-plane drift.
 
 Per-tick decisions:
 
-- If `remote_epoch > local_epoch`, `remote_bundles_hash != stored_bundles_hash`, or `remote_bundle_config_hashes_hash != stored_bundle_config_hashes_hash` (with empty-string sentinels skipped), the poller calls `bootstrap_once`. On success, `ConfigEpoch`, `BundlesHash`, and `BundleConfigHashesHash` are updated.
+- If `remote_epoch > local_epoch`, `remote_bundles_hash != stored_bundles_hash`, `remote_bundle_config_hashes_hash != stored_bundle_config_hashes_hash`, `remote_model_aliases_hash` differs from the digest of the installed aliases, or `remote_adapter_surfaces_hash` differs from the value installed with the last export (with empty-string sentinels skipped), the poller calls `bootstrap_once`. On success, `ConfigEpoch`, `BundlesHash`, and `BundleConfigHashesHash` are updated.
 - If `remote_epoch < local_epoch`, the local counter has run ahead of authority. Most innocent cause: `sie-config` lost its persisted epoch file and restarted at a lower value. Most worrying cause: a forged/untrusted NATS delta wedged the gateway ahead of authority (this is defense-in-depth alongside the producer allowlist — see §4.3). The poller refetches the full export first and only calls `ConfigEpoch::force_set(remote)` if the export succeeded; a failed recovery export keeps `local > remote`, so the next tick re-enters this branch and retries. Successful recovery replaces the gateway model set with the authority's export, including removals. Logged at ERROR.
 - A remote hash of `""` is the documented "sie-config registry unavailable" / legacy-field sentinel. The poller skips that hash-mismatch branch rather than thrash fetching against a degraded control plane. The epoch branch still runs normally.
 - Transient `/epoch` failures are logged and swallowed. The next tick retries. Neither the local epoch nor the stored hashes are reset on poll failure.
@@ -211,7 +377,7 @@ Operational consequence: adding or changing a bundle in `sie-config` propagates 
 Independently of bootstrap and polling, `NatsManager` subscribes to `sie.config.models._all` (Core pub/sub) as soon as the NATS client is ready. For each incoming `ConfigNotification`:
 
 - **Transport check first.** A notification with a reply subject or any `Nats-` header is dropped and counted as `rejected_untrusted`. `sie-config` publishes plain core messages, while a NATS user that can manage JetStream streams or consumers can make the server itself deliver stored bytes to any subject past its publish permissions (stream republish and direct-get replies carry `Nats-Stream`/`Nats-Sequence` headers, consumer deliveries carry a `$JS.ACK` reply subject). With the Helm chart's NATS users, only `sie-config` may publish on `sie.config.models.>`, so this check closes the remaining server-side path.
-- **Producer-trust check next.** The `producer_id` (wire key `router_id`) must be in the trusted-producer allowlist. Default allowlist is `["sie-config"]`, configurable via `SIE_NATS_CONFIG_TRUSTED_PRODUCERS=a,b,c`; Helm sets it to the rendered config Deployment name (for example `sie-sie-cluster-config`) so Kubernetes pod names from that Deployment match. Matching is exact equality OR K8s pod-name prefix (`sie-config` also matches `sie-config-5f7b6d8c-kxwvr` and `sie-config-0`, but not `sie-configuration`). Untrusted notifications are dropped before any registry mutation or epoch advance; a log warning names the rejected producer. Set `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER=true` to disable validation (dev/local only — `main.rs` emits a startup warning when this is on).
+- **Producer-trust check next.** The `producer_id` (wire key `router_id`) must be in the trusted-producer allowlist. Default allowlist is `["sie-config"]`, configurable via `SIE_NATS_CONFIG_TRUSTED_PRODUCERS=a,b,c`; Helm sets it to the rendered config Deployment name (for example `sie-sie-cluster-config`) so Kubernetes pod names from that Deployment match. Matching is exact equality OR K8s pod-name prefix (`sie-config` also matches `sie-config-5f7b6d8c-kxwvr` and `sie-config-0`, but not `sie-configuration`). Untrusted notifications are dropped before any registry mutation or epoch advance; a log warning names the rejected producer. Set `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER=true` to disable validation (dev/local only — `run.rs` emits a startup warning when this is on).
 - An **empty-or-whitespace `model_config` body** (pure epoch bump) advances `ConfigEpoch` via `set_max(notification.epoch)` and returns.
 - A non-empty body is parsed as `ModelConfig` YAML. If the parse fails, the epoch is NOT advanced and the event is logged. The poller will catch up.
 - On successful parse, `ModelRegistry.add_model_config` is called. If it returns `Ok`, the epoch is advanced. If it returns `Err` (e.g. append-only conflict, unroutable adapter), the epoch is NOT advanced.
@@ -230,6 +396,8 @@ The gateway serves these endpoints directly out of its in-memory `ModelRegistry`
 - `GET /v1/configs/bundles` — lists every bundle the gateway knows about with its `priority`, `adapter_count`, and `connected_workers`.
 - `GET /v1/configs/bundles/{id}` — YAML document describing the bundle.
 - `POST /v1/configs/resolve` — resolves a `bundle:/model`-style spec to a specific bundle and returns its compatible bundles and profile names.
+
+When a deployment installs a model access policy, the three model reads answer a caller only about the models that policy lets the caller see, as `/v1/models` does. A hidden model is left out of the list, and reading its config or its status answers exactly what an unknown id answers. `GET /v1/pools` and `GET /v1/pools/{name}` likewise leave hidden models out of `pinned_models`. They judge each pin as the model it resolves to, so a pin that names a hidden model by an alias or another spelling is left out too. A pin that resolves to no registered model is left out as well, so pins are hidden while the registry loads. `POST /v1/configs/resolve` takes the admin token when authentication is on, and an admin sees every model. When authentication is off (`SIE_AUTH_MODE` is neither `token` nor `static`), the gateway lets the request through without a token. Resolve then judges it as an anonymous caller with no request extensions, and a model the policy hides from that caller resolves as an id the registry does not hold.
 
 `sie-config` serves the same shapes (`GET /v1/configs/models`, `/models/{id}`, `/bundles`, `/bundles/{id}`, `POST /v1/configs/resolve`) backed by its authoritative store. In a healthy steady state the two views match.
 
@@ -286,7 +454,7 @@ A model belongs to a bundle's hash when one of its profiles resolves to an adapt
 
 Hash equality therefore no longer implies that the worker can serve every model it covers. The worker reports the routable ids it cannot serve as `unsupported_models`: those whose adapter module is in the control-plane list but not in its image's bundle file, and those whose export entry its schema rejected when the config it retains differs in hashed fields (or it has none). The sidecar commits the list together with the hash, publishes it in its heartbeat (omitted when empty), and NAKs work for a listed model before backend IPC. The gateway routes a model to a worker only when the hash matches and the model is not listed (§2). A worker that sends no list serves every model its hash covers: before this field existed, workers hashed with their image's adapter list, so a matching hash already implied that the image contains every covered adapter. The same holds for a hash that reaches a heartbeat without a list today. Backend IPC `Ping` carries no list, so the Python worker's `Ping` hash stays scoped by its image's bundle file, and a sidecar adopts it only while it has committed no config (at startup, including a sidecar restart next to a running worker). The gateway accepts at most 1024 ids per heartbeat. A worker that reports more counts as unable to serve any model until it reports fewer, because a dropped id would otherwise read as supported. A lane is eligible only when every hash-matching worker in it can serve the model (§2), so the whole lane of an overflowing worker is routed no model while it overflows. The Candle worker reports no list. It echoes the control-plane hash only after it has parsed and applied every entry of the export or delta, so an echoed hash implies full support. An entry it cannot parse fails the whole apply: the worker keeps its previous hash and the sidecar does not advance, so the bundle is held on that worker as before.
 
-The hash is a SHA-256 over a JSON-serialized, sort-keys representation of a structured object. The outer shape is an array of models, each with `sie_id`, `revision`, and `profiles: [{name, config: {...4 fields...}}]`. `revision` is the immutable `hf_revision` commit SHA, or null for package-backed/unpinned development models. The inner `config` for each profile is strictly the four routable-profile fields: `adapter_path`, `max_batch_tokens`, `compute_precision`, `adapter_options`. Any field outside that whitelist is excluded from the hash so that non-routable edits (e.g. comments, description-style metadata) cannot unnecessarily invalidate worker acks. Python uses `orjson.dumps(..., OPT_SORT_KEYS)`; Rust mirrors this via `serde_json::to_vec` over `BTreeMap`-backed canonical types.
+The hash is a SHA-256 over a JSON-serialized, sort-keys representation of a structured object. The outer shape is an array of models, each with `sie_id`, `revision`, and `profiles: [{name, config: {...4 fields...}}]`. `revision` is the immutable `hf_revision` commit SHA, or null for package-backed/unpinned development models. The inner `config` for each profile is strictly the four routable-profile fields: `adapter_path`, `max_batch_tokens`, `compute_precision`, `adapter_options`. Any field outside that whitelist is excluded from the hash so that non-routable edits (e.g. comments, description-style metadata) cannot unnecessarily invalidate worker acks. Python uses `meteorjson.dumps(..., OPT_SORT_KEYS)`; Rust mirrors this via `serde_json::to_vec` over `BTreeMap`-backed canonical types.
 
 `adapter_options` is canonicalized before hashing:
 
@@ -300,6 +468,18 @@ The hash is a SHA-256 over a JSON-serialized, sort-keys representation of a stru
 - Rust (`CanonicalProfile::from_profile` → `canonicalize_adapter_options`): if `adapter_options` is an object and every value is Python-falsy (`null`, `false`, `0`, `0.0`, `""`, `[]`, `{}`), it is replaced with `None`; otherwise the value is preserved as-is.
 
 The Rust predicate is intentionally a mirror of Python's `not any(values)`. Any divergence here would make the gateway's `expected_bundle_config_hash` in §6 disagree with every worker's advertised hash, and workers would sit in `pending_workers` indefinitely for any model whose config contained a value like `{"flag": 0}`.
+
+### 7.1 Adapter surfaces
+
+`/v1/decisions` and `/v1/systemone` serve a model only when one of its profiles runs on an adapter class that answers typed questions. An adapter class declares the question surfaces it answers in `AdapterSpec.surfaces`: `decisions` (typed questions as an `output_schema` mapping) and `fixed_questions` (questions fixed by its weights, where a question's `name` selects one of the profile's `labels`). Neither `sie-config` nor the gateway imports adapters, so `packages/sie_server/bundles/adapter_surfaces.json` records the declarations: adapter class path (`module:Class`) to surfaces. It is generated from the specs with `mise run adapter-surfaces`, and a `sie_server` test fails when it is stale. It ships in the `sie-config` image and the `sie_server` wheel beside the bundles, in the chart's embedded bundle ConfigMap, and compiled into the gateway binary.
+
+- `sie-config` reads the manifest beside its bundles and stamps `surfaces` on every model of `GET /v1/configs/export` and on every live delta (§8.3): the manifest entries of exactly the adapter classes the model's profiles name. Without a readable manifest it sends `surfaces: null`. `GET /v1/configs/epoch` carries `adapter_surfaces_hash`, a fingerprint of the manifest (§4.2).
+- A model whose `surfaces` is present takes `sie-config`'s answer, even an empty one. A model whose `surfaces` is absent or `null`, from a `sie-config` that predates the field or has no manifest, takes the compiled-in manifest's entries for its classes. `sie-config`'s manifest therefore wins over the compiled-in one, and a manifest newer than the worker image can route a typed question to an adapter that ignores `output_schema`, the same risk the hand-kept adapter lists carried. `packages/wire-fixtures/adapter_surfaces.json` pins the per-model selection on both sides.
+- Each export replaces the installed surfaces with those of its models. Each delta sets, for every class its profiles name, the delta's surfaces, and removes a class it lists with none, so a class that loses a surface stops routing. A delta that changes the installed surfaces also clears the hash recorded with the last export, so a delta published before a manifest change is replaced by the export at the next poll. The epoch poller re-reads the export when `adapter_surfaces_hash` changes, so a manifest change needs no gateway restart.
+- A standalone gateway reads the manifest beside its bundles on every filesystem load, and uses the compiled-in one when there is none. In ConfigMap mode (`gateway.configMap.bundles`) the manifest key is optional for the same reason.
+- The gateway keys the installed surfaces by adapter class and routes a model to the decision routes when a profile's class answers `decisions`. A class no manifest lists, such as a custom adapter, answers no surface.
+
+The field is additive. A gateway that predates it ignores it, as it ignores any unknown field, and keeps its own adapter lists. A newer gateway on an older `sie-config` answers from its compiled-in manifest, so the two services can be upgraded in either order. Once an upgraded `sie-config` publishes a manifest hash, the poller installs its stamps.
 
 ## 8. Messaging Layers
 
@@ -418,6 +598,7 @@ The `ConfigNotification` JSON payload carries the following fields, verified aga
 - `bundle_pool_config_hashes` — nested `bundle_id -> pool -> hash` map used by gateways and sidecars to compare worker acks against the same pool-scoped bundle projection the worker applied.
 - `profiles_added` — list of profile names created by this write.
 - `model_config` — raw YAML string of the full model config.
+- `surfaces` — `adapter class path -> [surface]` for the classes the model's profiles name, from the adapter surfaces manifest (§7.1), or `null` when `sie-config` has no manifest. The export snapshot carries the same field on each model. Older `sie-config` versions omit it, and the gateway then uses its compiled-in manifest.
 - `bundle_adapters` — `bundle_id -> [adapter module]` for the affected bundles: the lists the hashes in this message were scoped by (§7). The export snapshot carries the same map for every bundle. Older `sie-config` versions omit it.
 - `affected_bundles` — list of every bundle affected by this write. Each affected bundle receives its own message, so a `_all` subscriber sees N messages per write with their respective `bundle_id` / `bundle_config_hash` populated.
 
@@ -425,7 +606,7 @@ The `ConfigNotification` JSON payload carries the following fields, verified aga
 
 The hot path is always **msgpack** (`rmp_serde` on the gateway, `msgpack-python` / `msgpack-numpy` on workers). Specifically:
 
-- `WorkItem` (gateway → worker on JetStream): msgpack. `model_id` is the route the work runs on. When routing dispatched the request to another route of the requested model (a profile variant), `display_model` carries the model id the caller asked for, so logs and accounting downstream can report it; it is omitted otherwise. `WorkDispatcher::publish_work` takes the same `display_model`. A remote attempt that stands in for a local refusal the gateway holds carries `fallback_reason`, the trigger of that refusal (`provisioning`, `model_loading`, `saturated` or `unhealthy`), on every fallback bridge and on a threshold bridge while local capacity wakes. The remote worker answers such an item it cannot serve now with a retryable error instead of redelivering it, so the gateway restores the local refusal at once. Other work, including a low-demand threshold route, omits the field. An admitted numerical remote attempt also carries `numerical_admission_sha256` (see [Numerical bridges](#numerical-bridges)), and the remote worker answers it at once in the same way, even on a threshold route.
+- `WorkItem` (gateway → worker on JetStream): msgpack. `model_id` is the route the work runs on. When routing dispatched the request to another route of the requested model (a profile variant), `display_model` carries the model id the caller asked for, so logs and accounting downstream can report it; it is omitted otherwise. The field is gateway-only: no worker reads it, because the work runs on `model_id` and the gateway names the requested model in its response from its own state. The sidecar's work item fixture test lists it as not read. `WorkDispatcher::publish_work` takes the same `display_model`. A remote attempt that stands in for a local refusal the gateway holds carries `fallback_reason`, the trigger of that refusal (`provisioning`, `model_loading`, `saturated` or `unhealthy`), on every fallback bridge and on a threshold bridge while local capacity wakes. The remote worker answers such an item it cannot serve now with a retryable error instead of redelivering it, so the gateway restores the local refusal at once. Other work, including a low-demand threshold route, omits the field. An admitted numerical remote attempt also carries `numerical_admission_sha256` (see [Numerical bridges](#numerical-bridges)), and the remote worker answers it at once in the same way, even on a threshold route.
 - `WorkResult` (worker → gateway on the inbox subject): msgpack. Numpy arrays use `msgpack-numpy`'s extension-free encoding (maps with a `nd: true` sentinel + `type`, `shape`, `data`). When the gateway advertises `WorkItem.accepts_result_chunks: true`, a result that does not fit one NATS message may instead arrive as named-msgpack `result_chunk_v1` envelopes. This boolean negotiates v1 only; a future envelope version requires a new capability rather than reinterpreting the existing field. The gateway reassembles v1 transfers within the pending request lifetime, with a SHA-256 digest and fixed item/chunk/request/process memory limits, then decodes the reconstructed bytes as the same `WorkResult`. The gateway transcodes to native JSON arrays only when the client's `Accept` header asks for JSON.
 
 JSON (`serde_json`) is used where payloads are low-frequency or human-oriented:
@@ -465,7 +646,9 @@ The gateway has no persistent config store. `SIE_CONFIG_STORE_DIR` and `SIE_CONF
 - `sie-gateway` scales horizontally. Each replica maintains its own in-memory `ModelRegistry` and its own `ConfigEpoch`. They all converge on the same state via a combination of bootstrap, deltas, and the poller; they do not coordinate with each other.
 - Bundles live on `sie-config`'s filesystem at `SIE_BUNDLES_DIR` (default `/app/bundles`, set via `sharedPaths.bundlesDir`) and are baked into its image. `sie-config` reads them at startup, validates writes against them, and re-serves them over HTTP at `GET /v1/configs/bundles{,/{id}}`. The gateway fetches that surface during `state::config_bootstrap::bootstrap` and installs it via `ModelRegistry::install_bundles` — there is no second copy. The `gateway.embeddedConfigs` / `gateway.configMap` overlays still exist for the rare case of running the gateway without `sie-config` (e.g., self-contained smoke tests); they mount a ConfigMap at `/configs/bundles` which the registry's filesystem reload picks up before the (no-op) bootstrap runs. In all cases, updating bundles is a `sie-config` redeploy and the gateway picks up the change on its next bootstrap or poller-driven reconcile, not via a runtime API call.
 - Pools are stored in Kubernetes `ConfigMap`s and `Lease`s read/written by the gateway. `sie-config` is not involved in pool management.
-- NATS / JetStream runs as its own workload. The gateway's `NatsManager` builds `async_nats::ConnectOptions` with `retry_on_initial_connect()` so the process does not fail to start if NATS is briefly unavailable; reconnect behavior after initial connect relies on `async-nats`'s default policy (indefinite reconnect with backoff). With `SIE_NATS_USER` / `SIE_NATS_PASSWORD` set it authenticates with `user_and_password`; an authentication failure surfaces as a NATS server-error event in the log while the client keeps retrying.
+- NATS / JetStream runs as its own workload. The gateway's `NatsManager` builds `async_nats::ConnectOptions` with `retry_on_initial_connect()` so the process does not fail to start if NATS is briefly unavailable; after the initial connect `async-nats` reconnects indefinitely: at once, then after 100 ms, doubling to 2 seconds. An attempt that gets no answer ends after 1 second. The gateway and the worker sidecars send a PING every second on an idle connection and drop it at the third interval in a row without an answer, so a server that vanished without closing its connections (a lost machine, for example) is noticed after 3 seconds and replaced by the first attempt that reaches a live one. `sie-config`, which is not on the request path, takes 6 seconds. The price is paid when a gateway's server only stalls, for 3 to 6 seconds, and then recovers: it is replaced too, and results on their way through it can be lost. Their requests end in `504` at the request timeout, where a gateway that waited 6 seconds would have received them late. The next bullet covers work published to the lost server, and the one after it covers results. With `SIE_NATS_USER` / `SIE_NATS_PASSWORD` set it authenticates with `user_and_password`; an authentication failure surfaces as a NATS server-error event in the log while the client keeps retrying.
+- Unacknowledged work is resent only on replicated streams (`queue/publish_retry.rs`). With `SIE_STREAM_STORAGE=file` and `SIE_STREAM_REPLICAS` of at least 3, the first publish of every inference work item carries a `Nats-Msg-Id`. When its JetStream acknowledgement is missing after 1 second or the stream has no leader, the gateway asks the stream for its configuration until a leader answers, and again as soon as a lost connection is replaced. Then it sends the same bytes with the same id, so the stream drops the copy if it already had the item. The first acknowledgement still counts for 5 seconds, also when nothing may be resent. Directly dispatched work waits for it that long unless the connection was replaced, because a resend on a stream that is only slow would rule out the fallback to the pool. The gateway resends for up to 20 seconds after the request started, or until 1 second before `SIE_GATEWAY_REQUEST_TIMEOUT` if that is sooner, and only while the stream is expected to know the id: it is file-backed with at least 3 replicas, is older than the item, and its duplicate window (2 minutes by default) outlasts the item's age by 90 seconds, which leaves time for a first copy that is held up in a paused server. After a reconnect, new requests also wait for the pool stream to have a leader before their first publish, directly dispatched ones included. That wait comes out of the same budget, so a request that starts just after a reconnect is confirmed no later than one that started just before, and resends only for what is left. Otherwise the request fails with the same error as without a resend, unless a shorter generation timeout set by the caller ends it first with `504`. A directly dispatched request is either resent or moved to the pool stream by a timed fallback, never both, because the pool stream cannot recognise the copy. The resend claims the request when it sends the first copy, or when the first acknowledgement has timed out and the gateway kept the payload. From then on the fallbacks are off for that request, and a generation waits for its overall deadline. If a fallback claimed the request first, nothing is resent. A restarted server knows only the ids of items still in the stream, so an item could run twice if it was consumed while its acknowledgement was lost and any replica then restarts and leads the stream before the resend. It could also run twice if the connection drops again before a queued resend is written and returns only after the duplicate window: the NATS client keeps queued messages across reconnects, with no expiry, and the stream then stores the copy as new. A gateway keeps at most 128 MiB of payload copies for resends; requests above that are published without a resend. That bound does not include the fallback copies of directly dispatched work or the bodies of requests that wait for a leader. NATS servers remember one id per item for the duplicate window: on one 2.12.6 server, 600,000 items raised memory by about 140 MB with ids, against about 22 MB without. With any other stream configuration (the chart's default is one memory replica), nothing is resent, and only generation items carry a `Nats-Msg-Id`.
+- Results are Core NATS messages, which no server confirms. After its own connection is replaced, a worker sidecar repeats the recent encode, score, and extract results of at most 64 KiB for about 30 seconds, so that they also reach a gateway that reconnects later (the sidecar's architecture guide lists the bounds). The gateway keeps the first result of an item and ignores copies. Some cases are not covered. A result that is published while the gateway is disconnected and not repeated later is lost, and its request ends in `504` unless JetStream redelivers the work item. Generation chunks are not sent again. A missing content chunk ends the stream with `transport_failure` when the next content chunk arrives, and a missing terminal chunk ends it with `inter_chunk_timeout`. Once a chunk from the attempt has been applied, a terminal whose sequence skips ahead of the last applied chunk also ends the stream with `transport_failure`, so content lost directly before the terminal is not silently dropped; before any chunk is applied there is no watermark, so a lost initial content chunk is still not detected.
 - NATS authentication: the Helm chart gives `sie-config`, the gateway, and the worker sidecars separate NATS users and limits each to the subjects in §8 (permission matrix in the chart README, "NATS authentication"). The gateway user publishes work, DLQ entries, and cancels, manages the `WORK_POOL_*` and `DEAD_LETTERS` streams (`$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`), reads consumer info for backlog metrics, and subscribes to `sie.config.models._all`, `sie.health.>`, `_INBOX.>`, and the max-deliveries advisory. It cannot publish config deltas or delete streams. Worker sidecars use the inbox prefix `_INBOX_WORKER`, so the worker user can publish results into `_INBOX.{router_id}.{request_id}` without subscribing to the gateway's inboxes. The worker user keeps JetStream stream and consumer management, and the server does not check stream subjects against subscribe permissions, so worker credentials can still capture gateway inboxes into a stream; the chart README lists what the worker user can still do. Only gateway pods mount a Kubernetes API token.
 
 ## 11. Known Operational Caveats
@@ -510,6 +693,33 @@ The gateway has no persistent config store. `SIE_CONFIG_STORE_DIR` and `SIE_CONF
 - The gateway's `ConfigEpoch` is not a source of truth; it is a local caching counter advanced by bootstrap, deltas, and the poller. `sie-config`'s `/epoch` endpoint is authoritative.
 - `GET /v1/configs/export` is not an optimization. It is the only way a gateway can realign with `sie-config` after missed deltas.
 
+### Embedding the gateway in another binary
+
+The crate also builds a library, so another binary can embed the gateway. Such
+a binary is called a composition. It builds the router with
+`create_router_core`, implements the extension traits it needs
+(`WorkDispatcher`, `ModelAccessPolicy`, `GenerationRoutePolicy`), and adds its
+own routes and layers around the core.
+
+- **Import from `sie_gateway::composition`.** This module is the supported
+  surface for compositions. It re-exports each item from the module that
+  defines it, in one submodule per area: `config`, `handlers`, `http_error`,
+  `middleware`, `observability`, `queue`, `server`, `state` and `types`.
+- **Build types from their constructor.** Use `new` or `Default`, and struct
+  update syntax for the other fields, so a new field does not break the
+  composition. `new` takes the fields that have no safe default. A struct with
+  neither, such as `GovernedGenerationRoute` or `UpstreamTokenUsage`, is built
+  with every field named, so a new field fails to compile until it is set.
+- **It may change between minor releases,** with a changelog entry.
+- **No other path compiles outside the crate.** Besides `composition`, the crate
+  exports only `run()`, which the `sie-gateway` binary calls. To support
+  another item, export it from the module, with the types its signature and
+  public fields name.
+- **The contract is compiled.** `tests/composition_contract/` uses the module
+  from outside the crate. An item that leaves the module, a changed trait
+  signature or a new field in a struct built field by field fails to compile
+  there. A test there also fails if the crate root exports anything else.
+
 ## 13. Environment Variables
 
 Gateway (`sie-gateway`):
@@ -522,7 +732,7 @@ Gateway (`sie-gateway`):
 - `SIE_AUTH_MODE` — `token` (alias: `static`) enforces auth; `none` (default) disables it. A typo refuses every request with `500` except the probes and the API description (`/healthz`, `/readyz`, `/openapi.json`, `/docs`), and `audit_auth` logs a startup error naming the bad value so operators see it in `kubectl logs`. Requests present a token as `Authorization: Bearer` or `x-api-key`. The first `Authorization` value decides when it carries a token, and `x-api-key` is then ignored. When that value is empty or blank, `x-api-key` decides. An unreadable first value is refused, and `Bearer` alone counts as the token `Bearer`. Later `Authorization` values are ignored; a request that passes authentication with a repeated `Authorization` header whose values carry different tokens, include one that cannot be read, or carry a token only after the first value logs a warning once per process (a refused request never logs it), and such a request is refused from 0.13.0. Repeated `x-api-key` values that disagree are refused.
 - `SIE_AUTH_EXEMPT_OPERATIONAL` — when `true`, `/`, `/health`, and `/ws/*` are exempt from auth (they expose worker URLs, bundle assignments, queue depth, GPU inventory — treat as sensitive). Default `false`. **`/healthz` and `/readyz` are always exempt from auth** so kubelet probes never fail with **`401`/`403`** because of a missing bearer token. `/readyz` reports only process readiness and, when `SIE_CONFIG_SERVICE_URL` is set, first-bootstrap completion; worker health remains visible through `/health` and inference responses.
 - `SIE_NATS_CONFIG_TRUSTED_PRODUCERS` — comma-separated producer allowlist for `sie.config.models._all`. Binary default is `sie-config`; Helm sets the release-scoped config Deployment name. Matching is exact OR K8s pod-name prefix (see §4.3). Untrusted notifications are dropped; the `config_poller` still closes the gap.
-- `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER` — `true` disables producer validation entirely. Intended for local/dev. `main.rs` emits a startup warning when on.
+- `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER` — `true` disables producer validation entirely. Intended for local/dev. `run.rs` emits a startup warning when on.
 - `SIE_NATS_URL` — NATS broker URL. Credentials in the URL are not used and are redacted in logs and `Config` debug output.
 - `SIE_NATS_USER` / `SIE_NATS_PASSWORD` — NATS credentials. Both or neither; one alone fails startup. The password is redacted in `Config` debug output.
 
@@ -559,6 +769,7 @@ Inference (queue-only):
 - `POST /v1/embeddings` — OpenAI JSON compatibility layer over encode (string or list of strings); see §2.
 - `POST /v1/messages` — Anthropic Messages compatibility layer over chat completions; see §2. `POST /v1/messages/count_tokens` is not served (`404 not_found_error`).
 - `POST /v1/responses` — OpenAI Responses compatibility layer over chat completions; see §2. The `/v1/responses/{id}` routes are not served (`404`).
+- `POST /v1/moderations`: OpenAI moderations compatibility layer over extract. See §2.1.
 
 Config (read-side only):
 
@@ -585,11 +796,14 @@ Config writes (admin auth: `SIE_ADMIN_TOKEN`):
 - `POST /v1/configs/models`
 - `PUT /v1/configs/models/{model_id:path}`
 - `DELETE /v1/configs/models/{model_id:path}`
+- `PUT /v1/configs/aliases/{alias:path}`
+- `DELETE /v1/configs/aliases/{alias:path}`
 
 Config reads (read auth: `SIE_CONFIG_READ_TOKEN`, `SIE_AUTH_TOKEN`, or `SIE_ADMIN_TOKEN`):
 
 - `GET /v1/configs/models`
 - `GET /v1/configs/models/{model_id:path}`
+- `GET /v1/configs/aliases`
 - `GET /v1/configs/bundles`
 - `GET /v1/configs/bundles/{bundle_id}`
 - `POST /v1/configs/resolve`
@@ -686,6 +900,8 @@ optional client traceparent
 ```
 
 Streaming generation goes through the worker-sidecar. The gateway opens `gateway.proxy_generate` (the OTel-renamed export of the internal `gateway.proxy` tracing span) for native generation or `gateway.proxy_chat` for OpenAI-compatible chat, injects that context into the streaming work item, and publishes the item to the worker-direct generation stream. The sidecar receives the generation item, resolves any offloaded payload, selects the model's placed child GPU, forwards `ProcessGenerate` over that child's IPC socket, and publishes Python's streaming events back to the gateway reply subject. The Python worker extracts the gateway trace context before `worker.streaming_processor`.
+
+The gateway's SSE driver (`handlers::sse`) reads the worker's chunks from the request's chunk tap and writes client events to a channel; the response body (`sse_body`) reads that channel and adds an SSE comment line, `: keepalive`, whenever nothing was written for 15 seconds (`SSE_KEEP_ALIVE_INTERVAL`), so a proxy or client with an idle timeout does not close a stream while the model works silently, for example through hidden reasoning. The comments are added after the driver, so the first-chunk, inter-chunk and overall timeouts, which watch the worker's chunks, never see them. Sending `data: [DONE]` closes the channel, so no comment follows it.
 
 Multi-GPU caveat: one hot generation model is bound to one child at a time and is not replicated across children. Multiple generation models can be placed across children; the same model stays sticky to its child unless that child becomes unready or fails. Sharding happens inside a child: in a pool with `gpu.deviceGroup: true`, the single child owns every GPU in the pod, and a model whose profile declares `tensor_parallel_size` runs one engine across that many of them. The gateway and sidecar still see one child.
 
@@ -830,11 +1046,11 @@ WorkItem {
   operation:     "encode",
   model_id:      "BAAI/bge-m3",
   profile_id:    "default",
-  display_model: "…",                       // the model the caller asked for; only when it differs from model_id
+  display_model: "…",                       // the model the caller asked for; only when it differs from model_id; gateway-only, no worker reads it
   pool_name:     "default",
   admission_pool: "default",
   machine_profile: "default",
-  item:          { "text": "..." },       // or omitted + payload_ref if >1MB
+  item:          { "text": "..." },       // or omitted + payload_ref if the envelope exceeds 1 MiB - 1 KiB
   reply_subject: "_INBOX.gw-1.abc-123",
   timestamp:     1700000000.0,
   deadline:      1700000120.0,             // timestamp + request timeout; omitted when unknown
@@ -891,6 +1107,8 @@ X-Payload-Fetch-Time: 0.0    # optional; only when payload-ref indirection was u
 ```
 
 (HTTP header names are case-insensitive; the server emits them lowercase.)
+
+Every 4xx and 5xx answer also carries `X-SIE-Request-Id`. A refusal from dispatched work keeps the id of that work; any other error, such as an auth refusal, an unknown route or a request refused before it was queued, gets a new id that the gateway logs at `info` with the method, path and status (`http_error::request_id_on_error`).
 
 ### 16.3 Pools and capacity isolation
 
@@ -1114,8 +1332,8 @@ lane. It is `false` by default and is a non-publishing hint.
       wait for `Retry-After` within that budget. One hint cannot use up the
       budget, so the SDKs still retry after it.
     - On the OpenAI-compatible routes (`/v1/chat/completions`,
-      `/v1/completions`, `/v1/responses`, `/v1/embeddings`,
-      `/v1/audio/transcriptions`, `/v1/messages`) and the rerank routes (`/v1/rerank`,
+      `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/moderations`,
+      `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/messages`) and the rerank routes (`/v1/rerank`,
       `/v2/rerank`) the ceiling is 60 seconds. The OpenAI Python client
       honors `Retry-After` only when it is greater than 0 and at most 60
       seconds. Above that it ignores the header and retries on its own

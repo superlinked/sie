@@ -263,31 +263,6 @@ fn raw_logging_default_disabled() {
     assert!(!enabled);
 }
 
-#[cfg(feature = "raw-routing-logs")]
-#[test]
-fn raw_for_debug_is_none_when_flag_disabled() {
-    // If the test environment does not set the flag, raw_for_debug
-    // must be None even when the source has a real string.
-    if !log_raw_keys_enabled() {
-        let r = resolve(Some("secret-tenant-id"), None, None, None);
-        assert!(r.raw_for_debug.is_none());
-    }
-}
-
-#[cfg(not(feature = "raw-routing-logs"))]
-#[test]
-fn raw_for_debug_field_absent_without_feature() {
-    // Compile-time invariant: when the Cargo feature is off, the
-    // `raw_for_debug` field doesn't exist on the struct. This test
-    // exists primarily to document the contract; if anyone re-adds the
-    // field unconditionally, the cfg-gated test above will start
-    // compiling under default features and the project's CI matrix
-    // should flag it.
-    let r = resolve(Some("secret-tenant-id"), None, None, None);
-    // Hash still resolves; only the raw field is stripped.
-    assert!(r.hash.is_some());
-}
-
 // ── Cache-aware (prefix-hash) routing ───────────────
 
 const LONG_PREFIX: &str =

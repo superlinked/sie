@@ -1,12 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
+use async_nats::jetstream::context::{PublishAckFuture, PublishError};
+use async_nats::jetstream::publish::PublishAck;
+use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
+use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, oneshot};
@@ -21,6 +25,9 @@ use super::identity::canonical_work_item_id;
 use super::keyed_worker_pool::{KeyedWorkerPool, ShardKeyed};
 use super::lane_admission::{LaneAdmissionControl, LaneAdmissionOutcome, LaneKey, LaneReservation};
 use super::payload_store::PayloadStore;
+use super::publish_retry::{
+    may_resend, Delivery, DeliveryOwner, PublishRetrier, Resend, UnconfirmedItem, FIRST_ACK_WAIT,
+};
 use super::stream_durability;
 use super::streaming::{
     ChunkApplied, ChunkEnvelope, ChunkError, NakEnvelope, StreamCollector, StreamOutcome,
@@ -32,7 +39,9 @@ use crate::observability::metrics::{
 };
 use crate::types::model::FallbackTrigger;
 
-const PAYLOAD_OFFLOAD_THRESHOLD: usize = 1_024 * 1_024; // 1 MB
+/// The default NATS `max_payload`, 1 MiB, includes the message headers.
+const PAYLOAD_OFFLOAD_THRESHOLD: usize = 1_024 * 1_024 - HEADER_RESERVE;
+const HEADER_RESERVE: usize = 1_024;
 /// Public queue request contract. This is deliberately much larger than the
 /// worker's internal coalescing window while bounding per-request result/ACK
 /// state under the gateway's 16 MiB body limit.
@@ -255,6 +264,17 @@ pub struct ChatImage {
     /// Format hint parsed from the data-URI MIME subtype (e.g. ``"png"``).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+}
+
+impl ChatImage {
+    /// An image with no format hint, so the worker infers the format from the
+    /// bytes. A caller that knows it sets `format` with struct update syntax.
+    pub fn new(data: impl Into<String>) -> Self {
+        Self {
+            data: data.into(),
+            format: None,
+        }
+    }
 }
 
 /// One video attached to a chat message, extracted from an OpenAI
@@ -549,11 +569,27 @@ pub struct GenerateParams {
 ///
 /// The field names, order, and serde attributes are guarded by tests
 /// against an owned envelope shape so `rmp_serde::to_vec_named(&WorkItemRef)`
-/// keeps producing the msgpack map the Python worker consumes.
+/// keeps producing the msgpack map the Python worker consumes, and against
+/// `wire-fixtures/work_item.json` (the `work_item_fixture` tests), the
+/// message the worker readers check too.
 /// Deserialization is intentionally not supported; results arrive as
 /// `WorkResult`.
-#[derive(Debug, Serialize)]
-struct WorkItemRef<'a> {
+///
+/// `Default` lets code outside this crate name only the fields it sets. A
+/// literal that ends in `..Default::default()` still compiles when a field is
+/// added later, and does not set that field: check the changelog.
+///
+/// The default is not a valid item, and a worker does not report every field
+/// left at its default. Set:
+///
+/// - the ids, the counts, the operation, the model, the pool, the machine
+///   profile and the input;
+/// - `reply_subject`, when results return over NATS: with an empty one the
+///   work runs and its result is dropped;
+/// - `bundle_config_hash`: an empty one skips the worker's config check;
+/// - `timestamp`: without it a `deadline` is ignored.
+#[derive(Debug, Default, Serialize)]
+pub struct WorkItemRef<'a> {
     pub work_item_id: &'a str,
     pub request_id: &'a str,
     pub item_index: u32,
@@ -563,6 +599,8 @@ struct WorkItemRef<'a> {
     pub profile_id: &'a str,
     /// The model id the caller asked for, when routing dispatched the work to
     /// another route of it (a profile variant). Absent otherwise.
+    /// Gateway-only: no worker reads it. The work runs on `model_id`, and the
+    /// gateway names the requested model in its response from its own state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_model: Option<&'a str>,
     pub engine: &'a str,
@@ -616,6 +654,14 @@ struct WorkItemRef<'a> {
     pub traceparent: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracestate: Option<&'a str>,
+}
+
+/// Encode a batch of work items for a transport that hands a worker all of
+/// them in one message: a msgpack array of the maps the gateway publishes one
+/// by one. The maps carry field names, because the readers find a field by
+/// its name and a field may be added between releases.
+pub fn encode_work_items(items: &[WorkItemRef<'_>]) -> Result<Vec<u8>, String> {
+    rmp_serde::to_vec_named(items).map_err(|error| format!("msgpack encode: {error}"))
 }
 
 /// The requested model id a work item carries: present only when it differs
@@ -719,7 +765,13 @@ where
     deserializer.deserialize_any(OptBytesVisitor)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `Default` is the shape the decoder makes when a worker sends only
+/// `request_id`, as a legacy worker may. It is not a valid success:
+/// `success` is `false` and the result body is empty. Code outside this
+/// crate that builds a result with `..WorkResult::default()` silently gets
+/// `None` for any evidence field added later, such as `units` or
+/// `execution_binding_sha256`, so it must set each one it has.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkResult {
     #[serde(default)]
     pub work_item_id: String,
@@ -805,7 +857,17 @@ struct ResultChunkV1 {
 /// Typed unit counts on the result path (see [`WorkResult::units`]).
 /// Every field optional: a field is present only when the worker had an
 /// authoritative count for it.
+///
+/// Workers send a named map, and the gateway binds each count by its key.
+/// Declaration order is not a wire contract: the engine and the worker
+/// sidecar declare the fields after `pairs` in another order than this
+/// struct. Only the first [`POSITIONAL_UNIT_COUNTS`] fields are declared in
+/// the same order everywhere, so a positional array longer than that is
+/// refused rather than bound by index (see the `Deserialize` impl below).
+/// `remote = "Self"` turns the derives into inherent functions the
+/// hand-written impls below call.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct UnitCounts {
     #[serde(default)]
     pub input_tokens: Option<u64>,
@@ -816,14 +878,15 @@ pub struct UnitCounts {
     /// Exact duration of accepted audio input in integer milliseconds.
     #[serde(default)]
     pub audio_ms: Option<u64>,
-    /// Exact number of successfully scored query-document pairs. Appended to
-    /// preserve the legacy positional MessagePack field order.
+    /// Exact number of successfully scored query-document pairs. The last of
+    /// the fields every declaration puts in the same position.
     #[serde(default)]
     pub pairs: Option<u64>,
     /// Host-measured GPU-time share for sole-tenant sealed custom serving,
     /// in whole seconds (ceil, request minimum 1). Stamped by the trusted
     /// dispatcher — never by in-jail code — and only on sealed lanes;
-    /// catalog workers never emit it. Appended like `pairs`.
+    /// catalog workers never emit it, and the worker sidecar does not declare
+    /// it. Read by name only.
     #[serde(default)]
     pub gpu_second: Option<u64>,
     /// Generated tokens on the per-ITEM result path (#2432). The realtime
@@ -831,16 +894,115 @@ pub struct UnitCounts {
     /// ``UsageBlock`` instead; this field is how ONE buffered generation
     /// item's authoritative `completion_tokens` reaches the jobs/batch
     /// settle path, which rates every item from `WorkResult.units`.
-    /// Appended last, like `pairs`/`gpu_second`, so the legacy positional
-    /// MessagePack field order is preserved.
+    /// Read by name only.
     #[serde(default)]
     pub output_tokens: Option<u64>,
     /// Score only: the part of `input_tokens` that is the caller's own text
     /// (query, post-truncation document and any supplied instruction, each
     /// tokenized alone), excluding the adapter's prompt-template tokens.
-    /// Never above `input_tokens`. Appended last, like `output_tokens`.
+    /// Never above `input_tokens`. Read by name only.
     #[serde(default)]
     pub content_input_tokens: Option<u64>,
+}
+
+/// How many leading [`UnitCounts`] fields the engine, the worker sidecar and
+/// the gateway declare in the same order: `input_tokens`, `pages`, `images`,
+/// `audio_ms` and `pairs`.
+const POSITIONAL_UNIT_COUNTS: usize = 5;
+
+impl Serialize for UnitCounts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        UnitCounts::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UnitCounts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        struct UnitCountsVisitor;
+
+        impl<'de> Visitor<'de> for UnitCountsVisitor {
+            type Value = UnitCounts;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a map of unit counts, or an array of at most {POSITIONAL_UNIT_COUNTS}"
+                )
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                UnitCounts::deserialize(serde::de::value::MapAccessDeserializer::new(NamedKeys(
+                    map,
+                )))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut slots = [None; POSITIONAL_UNIT_COUNTS];
+                let mut len = 0;
+                while let Some(count) = seq.next_element::<Option<u64>>()? {
+                    if let Some(slot) = slots.get_mut(len) {
+                        *slot = count;
+                    }
+                    len += 1;
+                }
+                if len > POSITIONAL_UNIT_COUNTS {
+                    return Err(A::Error::invalid_length(
+                        len,
+                        &"at most 5 positional unit counts",
+                    ));
+                }
+                let [input_tokens, pages, images, audio_ms, pairs] = slots;
+                Ok(UnitCounts {
+                    input_tokens,
+                    pages,
+                    images,
+                    audio_ms,
+                    pairs,
+                    ..UnitCounts::default()
+                })
+            }
+        }
+
+        deserializer.deserialize_any(UnitCountsVisitor)
+    }
+}
+
+/// A map whose every key must be a string, handed on as that string.
+///
+/// serde-derive reads an integer key as the index of a declared field, so a
+/// derived decoder fed `{5: 6}` sets its sixth field. Wrapping the map in
+/// `NamedKeys` before it reaches a derived decoder binds every value by its
+/// field name and refuses any other key.
+pub(crate) struct NamedKeys<A>(pub(crate) A);
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for NamedKeys<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        match self.0.next_key::<String>()? {
+            Some(key) => seed
+                .deserialize(serde::de::value::StringDeserializer::new(key))
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed(seed)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.0.size_hint()
+    }
 }
 
 struct CachedStreamInfo {
@@ -860,6 +1022,27 @@ pub struct PendingGenerationGroup {
     pub oldest_request_age_ms: u64,
 }
 
+impl PendingGenerationGroup {
+    /// An empty group: no requests counted yet. The caller adds each request
+    /// to `count` and to the other counters it belongs to.
+    pub fn new(
+        model: impl Into<String>,
+        display_model: impl Into<String>,
+        pool: impl Into<String>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            display_model: display_model.into(),
+            pool: pool.into(),
+            count: 0,
+            waiting_first_chunk: 0,
+            active_streams: 0,
+            republished: 0,
+            oldest_request_age_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct PendingGenerationSnapshot {
     pub total: u64,
@@ -867,6 +1050,14 @@ pub struct PendingGenerationSnapshot {
 }
 
 impl PendingGenerationSnapshot {
+    /// A snapshot of `groups`, with `total` as the sum of their counts.
+    pub fn new(groups: Vec<PendingGenerationGroup>) -> Self {
+        Self {
+            total: groups.iter().map(|group| group.count).sum(),
+            groups,
+        }
+    }
+
     pub fn for_model(&self, model_id: &str) -> Self {
         let groups: Vec<PendingGenerationGroup> = self
             .groups
@@ -874,10 +1065,7 @@ impl PendingGenerationSnapshot {
             .filter(|group| group.display_model == model_id || group.model == model_id)
             .cloned()
             .collect();
-        Self {
-            total: groups.iter().map(|group| group.count).sum(),
-            groups,
-        }
+        Self::new(groups)
     }
 }
 
@@ -898,16 +1086,7 @@ fn accumulate_pending_generation_group(
 
     let group = grouped
         .entry(key.clone())
-        .or_insert_with(|| PendingGenerationGroup {
-            model: key.0,
-            display_model: key.1,
-            pool: key.2,
-            count: 0,
-            waiting_first_chunk: 0,
-            active_streams: 0,
-            republished: 0,
-            oldest_request_age_ms: 0,
-        });
+        .or_insert_with(|| PendingGenerationGroup::new(key.0, key.1, key.2));
     group.count += 1;
     if collector.first_chunk_at.is_some() {
         group.active_streams += 1;
@@ -948,6 +1127,7 @@ pub struct WorkPublisher {
     result_timeout: Duration,
     max_stream_pending: u64,
     stream: WorkStreamConfig,
+    retrier: Option<Arc<PublishRetrier>>,
     /// Pools we've already `get_or_create_stream`'d for, keyed by pool
     /// name so we skip the admin-API round trip on subsequent
     /// requests. The value is the pre-computed JetStream stream name
@@ -1011,6 +1191,14 @@ pub struct WorkPublisher {
     fallback_buckets: DashMap<String, std::sync::Mutex<TokenBucket>>,
     fallback_rate_per_sec: f64,
     fallback_burst: f64,
+}
+
+/// A stream republish whose send failed after its attempt began.
+struct RepublishFailed {
+    error: String,
+    /// The generation the rollback returned the stream to. `None` when the
+    /// stream had ended or moved past the failed attempt.
+    rewound_to: Option<u64>,
 }
 
 /// Owns a pending collector while `publish_work` may still yield during
@@ -1085,6 +1273,7 @@ struct ResultCollector {
     direct_fallback_republished_indices: BTreeSet<usize>,
     direct_fallback_payloads: Vec<Option<Vec<u8>>>,
     direct_fallback_republished: bool,
+    delivery: DeliveryOwner,
     /// Per-lane in-flight reservation, released when this collector drops.
     /// Every terminal path (completion, timeout, publish failure, the expiry
     /// sweep) drops the collector, so no path needs its own release call.
@@ -1638,8 +1827,24 @@ fn fail_pending_result_chunk_request(
 
 struct PublishedWorkItem {
     index: usize,
-    ack: Option<jetstream::context::PublishAckFuture>,
-    encoded: Vec<u8>,
+    message_id: Option<String>,
+    payload: Bytes,
+}
+
+/// What the broker answered to a group of publishes.
+#[derive(Default)]
+pub(super) struct PublishAcks {
+    pub(super) confirmed: Vec<usize>,
+    pub(super) first_error: Option<String>,
+    /// At least one publish was refused for a reason that a retry cannot fix.
+    pub(super) refused: bool,
+}
+
+impl PublishAcks {
+    pub(super) fn record_error(&mut self, error: &PublishError) {
+        self.refused |= !may_resend(error);
+        self.first_error.get_or_insert_with(|| error.to_string());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1670,11 +1875,29 @@ fn take_direct_fallback_payloads(
             }
         }
     }
-    if payloads.is_empty() {
+    if payloads.is_empty() || !collector.delivery.try_supersede() {
         return None;
     }
     collector.direct_fallback_republished = true;
     Some((subject, worker_id, payloads))
+}
+
+/// Why a result for item `idx` would not be stored, checked in store order.
+fn result_item_rejection(
+    collector: &ResultCollector,
+    idx: usize,
+    worker_direct: bool,
+) -> Option<StoreResultOutcome> {
+    if idx >= collector.results.len() {
+        return Some(StoreResultOutcome::OutOfRange);
+    }
+    if worker_direct && collector.direct_fallback_republished_indices.contains(&idx) {
+        return Some(StoreResultOutcome::StaleDirectFallback);
+    }
+    if collector.results[idx].is_some() {
+        return Some(StoreResultOutcome::Duplicate);
+    }
+    None
 }
 
 fn store_result_if_missing(
@@ -1682,16 +1905,11 @@ fn store_result_if_missing(
     result: WorkResult,
 ) -> StoreResultOutcome {
     let idx = result.item_index as usize;
-    if idx >= collector.results.len() {
-        return StoreResultOutcome::OutOfRange;
-    }
-    if result.worker_direct && collector.direct_fallback_republished_indices.contains(&idx) {
-        return StoreResultOutcome::StaleDirectFallback;
-    }
-    if collector.results[idx].is_some() {
-        return StoreResultOutcome::Duplicate;
+    if let Some(rejection) = result_item_rejection(collector, idx, result.worker_direct) {
+        return rejection;
     }
     collector.results[idx] = Some(result);
+    collector.delivery.mark_delivered(idx);
     StoreResultOutcome::Stored
 }
 
@@ -1722,104 +1940,218 @@ fn mark_direct_fallback_confirmed(
 ) {
     collector.direct_fallback_republished = true;
     mark_direct_fallback_republished_indices(collector, indices);
+    for index in &collector.direct_fallback_republished_indices {
+        collector.delivery.mark_delivered(*index);
+    }
 }
 
-fn take_ack_futures(items: &mut [PublishedWorkItem]) -> Vec<jetstream::context::PublishAckFuture> {
-    items
-        .iter_mut()
-        .filter_map(|item| item.ack.take())
-        .collect()
-}
+type PublishAckOutcome = (usize, Result<PublishAck, PublishError>);
 
-async fn await_batch_direct_fallback_acks(
-    request_id: &str,
-    acks: Vec<jetstream::context::PublishAckFuture>,
-) -> bool {
-    await_publish_acks(request_id, "batch direct fallback", acks)
-        .await
-        .is_ok()
-}
-
-async fn await_publish_acks(
-    request_id: &str,
+/// Acknowledgements of a group of publishes that belong together.
+///
+/// The NATS client limits the unacknowledged publishes of the whole gateway,
+/// and one counts until its acknowledgement is polled, even if the broker has
+/// answered. Code that sends more than one item must therefore send through
+/// [`Self::send_all`]: groups that only send would wait for each other forever.
+pub(super) struct PendingAcks {
+    request_id: String,
     context: &'static str,
-    acks: Vec<jetstream::context::PublishAckFuture>,
-) -> Result<(), String> {
-    let mut first_error = None;
-    let mut acknowledgements: FuturesUnordered<_> = acks
-        .into_iter()
-        .map(|ack| async move { ack.await })
-        .collect();
-    let deadline = tokio::time::Instant::now() + PUBLISH_ACK_COMPLETION_TIMEOUT;
-    while !acknowledgements.is_empty() {
-        match tokio::time::timeout_at(deadline, acknowledgements.next()).await {
-            Ok(Some(Ok(_))) => {
-                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success)
-            }
-            Ok(Some(Err(error))) => {
-                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
-                warn!(
-                    request_id = %request_id,
-                    error = %error,
-                    context,
-                    "JetStream publish acknowledgement failed"
-                );
-                first_error.get_or_insert_with(|| error.to_string());
-            }
-            Ok(None) => break,
-            Err(_) => {
-                let unresolved = acknowledgements.len();
-                for _ in 0..unresolved {
-                    telemetry::record_queue_event(
-                        QueueEvent::PublishAck,
-                        QueueEventOutcome::AckError,
-                    );
-                }
-                warn!(
-                    request_id = %request_id,
-                    context,
-                    unresolved,
-                    timeout_ms = PUBLISH_ACK_COMPLETION_TIMEOUT.as_millis(),
-                    "JetStream publish acknowledgement monitor timed out"
-                );
-                first_error.get_or_insert_with(|| {
-                    format!(
-                        "{unresolved} acknowledgements exceeded {} ms",
-                        PUBLISH_ACK_COMPLETION_TIMEOUT.as_millis()
-                    )
-                });
-                break;
+    missing: FuturesUnordered<BoxFuture<'static, PublishAckOutcome>>,
+    received: PublishAcks,
+    delivery: Option<Arc<Delivery>>,
+}
+
+impl PendingAcks {
+    pub(super) fn new(request_id: &str, context: &'static str) -> Self {
+        Self {
+            request_id: request_id.to_string(),
+            context,
+            missing: FuturesUnordered::new(),
+            received: PublishAcks::default(),
+            delivery: None,
+        }
+    }
+
+    /// Mark each item that is confirmed from now on as delivered.
+    pub(super) fn report_to(&mut self, delivery: Arc<Delivery>) {
+        self.delivery = Some(delivery);
+    }
+
+    fn push(&mut self, index: usize, ack: PublishAckFuture) {
+        self.missing.push(async move { (index, ack.await) }.boxed());
+    }
+
+    /// Run `sends` to the end or to the first error, and poll the
+    /// acknowledgements of the items already sent in the meantime.
+    pub(super) async fn send_all<E>(
+        &mut self,
+        sends: impl Stream<Item = Result<(usize, PublishAckFuture), E>>,
+    ) -> Result<(), E> {
+        let mut sends = std::pin::pin!(sends);
+        loop {
+            tokio::select! {
+                Some(outcome) = self.missing.next() => self.record(outcome),
+                sent = sends.next() => match sent {
+                    Some(sent) => {
+                        let (index, ack) = sent?;
+                        self.push(index, ack);
+                    }
+                    None => return Ok(()),
+                },
             }
         }
     }
 
-    match first_error {
-        Some(error) => Err(format!("{context} acknowledgement failed: {error}")),
-        None => Ok(()),
+    fn record(&mut self, (index, outcome): PublishAckOutcome) {
+        match outcome {
+            Ok(_) => {
+                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::Success);
+                self.received.confirmed.push(index);
+                if let Some(delivery) = &self.delivery {
+                    delivery.mark_delivered(index);
+                }
+            }
+            Err(error) => {
+                telemetry::record_queue_event(QueueEvent::PublishAck, QueueEventOutcome::AckError);
+                warn!(
+                    request_id = %self.request_id,
+                    error = %error,
+                    context = self.context,
+                    "JetStream publish acknowledgement failed"
+                );
+                self.received.record_error(&error);
+            }
+        }
+    }
+
+    /// Wait up to `timeout`, and keep the acknowledgements that are still
+    /// missing.
+    async fn settle(&mut self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while let Ok(Some(outcome)) = tokio::time::timeout_at(deadline, self.missing.next()).await {
+            self.record(outcome);
+        }
+    }
+
+    /// Wait until every missing acknowledgement has arrived or timed out.
+    /// Returns how many items were confirmed.
+    pub(super) async fn drain(&mut self) -> usize {
+        let confirmed = self.received.confirmed.len();
+        while let Some(outcome) = self.missing.next().await {
+            self.record(outcome);
+        }
+        self.received.confirmed.len() - confirmed
+    }
+
+    /// Wait up to `timeout` for the acknowledgements that are still missing.
+    pub(super) async fn finish(mut self, timeout: Duration) -> PublishAcks {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, self.missing.next()).await {
+                Ok(Some(outcome)) => self.record(outcome),
+                Ok(None) => break,
+                Err(_) => {
+                    let unresolved = self.missing.len();
+                    for _ in 0..unresolved {
+                        telemetry::record_queue_event(
+                            QueueEvent::PublishAck,
+                            QueueEventOutcome::AckError,
+                        );
+                    }
+                    warn!(
+                        request_id = %self.request_id,
+                        context = self.context,
+                        unresolved,
+                        timeout_ms = timeout.as_millis(),
+                        "JetStream publish acknowledgement monitor timed out"
+                    );
+                    self.received.first_error.get_or_insert_with(|| {
+                        format!(
+                            "{unresolved} acknowledgements exceeded {} ms",
+                            timeout.as_millis()
+                        )
+                    });
+                    break;
+                }
+            }
+        }
+        self.received
+    }
+
+    async fn confirm(self) -> Result<(), String> {
+        let context = self.context;
+        match self
+            .finish(PUBLISH_ACK_COMPLETION_TIMEOUT)
+            .await
+            .first_error
+        {
+            Some(error) => Err(publish_ack_error(context, &error)),
+            None => Ok(()),
+        }
     }
 }
 
+fn publish_ack_error(context: &'static str, error: &str) -> String {
+    format!("{context} acknowledgement failed: {error}")
+}
+
 fn monitor_publish_acks(
-    request_id: String,
-    context: &'static str,
-    acks: Vec<jetstream::context::PublishAckFuture>,
+    mut acks: PendingAcks,
+    items: Vec<PublishedWorkItem>,
+    resend: Option<Resend>,
 ) -> DispatchDurability {
-    DispatchDurability::from_future(
-        async move { await_publish_acks(&request_id, context, acks).await },
-    )
+    // Only a resend needs the payloads.
+    let items = if resend.is_some() { items } else { Vec::new() };
+    DispatchDurability::from_future(async move {
+        let (request_id, context) = (acks.request_id.clone(), acks.context);
+        let Some(mut resend) = resend else {
+            return acks.confirm().await;
+        };
+        let wait = if resend.has_fallback {
+            PUBLISH_ACK_COMPLETION_TIMEOUT
+        } else {
+            FIRST_ACK_WAIT
+        };
+        tokio::select! {
+            () = acks.settle(wait) => {}
+            Ok(()) = resend.reconnects.changed() => {}
+        }
+        let overdue = acks.missing.len();
+        let collected = &acks.received;
+        let error = match &collected.first_error {
+            Some(error) => error.clone(),
+            None if overdue == 0 => return Ok(()),
+            None => format!("{overdue} acknowledgements are missing"),
+        };
+        let error = publish_ack_error(context, &error);
+        let confirmed: HashSet<usize> = collected.confirmed.iter().copied().collect();
+        // `None` if one of them has no id, because it cannot be resent.
+        let unconfirmed: Option<Vec<_>> = items
+            .into_iter()
+            .filter(|item| !confirmed.contains(&item.index))
+            .map(|item| {
+                Some(UnconfirmedItem {
+                    index: item.index,
+                    message_id: item.message_id?,
+                    payload: item.payload,
+                })
+            })
+            .collect();
+        match unconfirmed {
+            Some(unconfirmed) if !collected.refused => {
+                resend
+                    .run(&request_id, context, unconfirmed, acks, error)
+                    .await
+            }
+            _ => acks.confirm().await,
+        }
+    })
 }
 
 /// The request's result wait as an absolute instant on the envelope clock.
 fn work_item_deadline(timestamp: f64, result_timeout: Duration) -> Option<f64> {
     let deadline = timestamp + result_timeout.as_secs_f64();
     (timestamp > 0.0 && deadline.is_finite()).then_some(deadline)
-}
-
-pub(crate) fn initial_publish_ack_count(endpoint: &str, request_items: usize) -> usize {
-    if endpoint == "score" || endpoint == "generate" {
-        return 1;
-    }
-    request_items
 }
 
 pub(crate) fn validate_queue_request_item_count(request_items: usize) -> Result<(), String> {
@@ -2016,6 +2348,30 @@ impl PublishTarget {
         }
     }
 
+    /// The JetStream stream that captures [`Self::subject`]. The worker streams
+    /// are created by the sidecar under these names.
+    fn stream(&self) -> String {
+        match self {
+            PublishTarget::Pool { pool, .. } => stream_name(pool),
+            PublishTarget::Worker { worker_id, .. } => {
+                format!("WORK_WORKER_{}", normalize_model_id(worker_id))
+            }
+            PublishTarget::VerifiedWorker {
+                worker_id,
+                numerical_admission,
+                ..
+            } => format!(
+                "WORK_{}_V1_{}",
+                if *numerical_admission {
+                    "ADMISSION"
+                } else {
+                    "AUTHORITY"
+                },
+                normalize_model_id(worker_id)
+            ),
+        }
+    }
+
     fn pool_fallback_subject(&self) -> Option<String> {
         (!matches!(self, Self::VerifiedWorker { .. })).then(|| self.as_pool_fallback().subject())
     }
@@ -2051,7 +2407,6 @@ impl PublishTarget {
     /// Stable metric label describing the target kind. Wired up to
     /// publish-side metrics in a follow-up; carried in the API
     /// surface now so future callers don't have to extend `PublishTarget`.
-    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             PublishTarget::Worker { .. } => "worker",
@@ -2063,7 +2418,6 @@ impl PublishTarget {
     /// Build the `Pool` fallback that corresponds to a `Worker` target.
     /// Carried in the API for admission-control use cases that may need to
     /// materialise the fallback target outside `republish_to_pool`.
-    #[allow(dead_code)]
     pub fn as_pool_fallback(&self) -> PublishTarget {
         match self {
             PublishTarget::VerifiedWorker { .. } => self.clone(),
@@ -2170,11 +2524,22 @@ fn envelope_kind(value: &rmpv::Value) -> Option<&str> {
 #[derive(Debug)]
 enum InboxWork {
     ResultChunk(Box<ResultChunkV1>),
-    /// A `result_chunk_v1` envelope that failed to decode. The request is
-    /// known (from the fast-path peek) and must be failed, and that failure
-    /// has to be ordered against the request's other inbox work.
-    ResultChunkDecodeFailure {
+    /// A result, or a `result_chunk_v1` envelope, that failed to decode. The
+    /// request is known (from the fast-path peek) and must be failed, and
+    /// that failure has to be ordered against the request's other inbox work.
+    ResultDecodeFailure {
         request_id: String,
+        /// The `item_index` and `worker_direct` of a single result, when they
+        /// could be read. `None` for a `result_chunk_v1` envelope or a payload
+        /// that is not valid msgpack.
+        item: Option<(usize, bool)>,
+    },
+    /// A terminal stream chunk that failed to decode. It fails its stream
+    /// unless it came from an attempt the stream has moved past.
+    ChunkDecodeFailure {
+        request_id: String,
+        /// Empty when the chunk had none, `None` when it was not a string.
+        attempt_id: Option<String>,
     },
     Chunk(Box<ChunkEnvelope>),
     Nak(Box<NakEnvelope>),
@@ -2187,7 +2552,8 @@ impl ShardKeyed for InboxWork {
     fn shard_key(&self) -> &str {
         match self {
             Self::ResultChunk(chunk) => &chunk.request_id,
-            Self::ResultChunkDecodeFailure { request_id } => request_id,
+            Self::ResultDecodeFailure { request_id, .. } => request_id,
+            Self::ChunkDecodeFailure { request_id, .. } => request_id,
             Self::Chunk(chunk) => &chunk.request_id,
             Self::Nak(nak) => &nak.request_id,
             Self::Result(result) => &result.request_id,
@@ -2225,56 +2591,124 @@ fn inbox_work_for_payload(payload: &[u8], is_tracked: impl Fn(&str) -> bool) -> 
         }
     }
 
+    // Decode errors are logged by a fixed reason, never by serde's message,
+    // which can repeat a value the worker sent. A payload whose request id was
+    // readable before the damage fails that request at once, like a result
+    // that decodes as msgpack but not as a result; one with no readable
+    // request id names no request and is dropped.
     let value: rmpv::Value = match rmp_serde::from_slice(payload) {
         Ok(value) => value,
         Err(e) => {
-            warn!(error = %e, "failed to decode inbox payload");
-            return None;
+            warn!(
+                kind = decode_error_kind(&e),
+                "failed to decode inbox payload"
+            );
+            return request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
+                request_id: request_id.to_string(),
+                item: None,
+            });
         }
     };
 
     match envelope_kind(&value) {
         Some(RESULT_CHUNK_KIND) => match rmpv::ext::from_value::<ResultChunkV1>(value) {
             Ok(chunk) => Some(InboxWork::ResultChunk(Box::new(chunk))),
-            Err(e) => {
+            Err(_) => {
                 telemetry::record_queue_result_chunk_received(None);
                 telemetry::record_queue_result_chunk_rejection(
                     telemetry::QueueResultChunkRejectionReason::Decode,
                 );
-                warn!(error = %e, "failed to decode result chunk envelope");
-                request_id_hint.map(|request_id| InboxWork::ResultChunkDecodeFailure {
+                warn!("failed to decode result chunk envelope");
+                request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
                     request_id: request_id.to_string(),
+                    item: None,
                 })
             }
         },
-        // Chunk envelopes feed the streaming aggregator.
-        Some("chunk") => match rmpv::ext::from_value::<ChunkEnvelope>(value) {
-            Ok(chunk) => Some(InboxWork::Chunk(Box::new(chunk))),
-            Err(e) => {
-                warn!(error = %e, "failed to decode chunk envelope");
-                None
+        // Chunk envelopes feed the streaming aggregator. A terminal chunk
+        // that fails to decode fails its stream at once; a lost non-terminal
+        // chunk shows up as a sequence gap at the next one.
+        Some("chunk") => {
+            let terminal = map_field(&value, "done").and_then(rmpv::Value::as_bool) == Some(true);
+            let attempt_id = terminal.then(|| match map_field(&value, "attempt_id") {
+                None => Some(String::new()),
+                Some(attempt_id) => attempt_id.as_str().map(str::to_string),
+            });
+            match rmpv::ext::from_value::<ChunkEnvelope>(value) {
+                Ok(chunk) => Some(InboxWork::Chunk(Box::new(chunk))),
+                Err(_) => {
+                    warn!(terminal, "failed to decode chunk envelope");
+                    request_id_hint
+                        .zip(attempt_id)
+                        .map(|(request_id, attempt_id)| InboxWork::ChunkDecodeFailure {
+                            request_id: request_id.to_string(),
+                            attempt_id,
+                        })
+                }
             }
-        },
+        }
         // Worker-emitted NAK. The publisher republishes the cached work item
         // to the pool subject; if the republish fails we surface a
         // transport-style terminal outcome to the HTTP handler.
         Some("nak") => match rmpv::ext::from_value::<NakEnvelope>(value) {
             Ok(nak) => Some(InboxWork::Nak(Box::new(nak))),
-            Err(e) => {
-                warn!(error = %e, "failed to decode nak envelope");
+            Err(_) => {
+                warn!("failed to decode nak envelope");
                 None
             }
         },
         // Anything else (encode/score/extract WorkResults — an array-shaped
         // payload, or a map with an unknown/absent `kind`) flows to the
-        // ResultCollector path.
-        _ => match rmpv::ext::from_value::<WorkResult>(value) {
-            Ok(result) => Some(InboxWork::Result(Box::new(result))),
-            Err(e) => {
-                warn!(error = %e, "failed to decode inbox result");
-                None
+        // ResultCollector path. A result that fails to decode fails its
+        // request at once instead of leaving it to time out, unless its item
+        // would not have been stored. Its item is read as the decoder reads
+        // a map: a missing `item_index` is 0, a missing `worker_direct` false.
+        _ => {
+            let item = value.as_map().and_then(|_| {
+                let index = match map_field(&value, "item_index") {
+                    None => 0,
+                    Some(index) => u32::try_from(index.as_u64()?).ok()?,
+                };
+                let worker_direct =
+                    map_field(&value, "worker_direct").and_then(rmpv::Value::as_bool) == Some(true);
+                Some((index as usize, worker_direct))
+            });
+            match rmpv::ext::from_value::<WorkResult>(value) {
+                Ok(result) => Some(InboxWork::Result(Box::new(result))),
+                Err(_) => {
+                    telemetry::record_queue_result_decode_failure();
+                    warn!("failed to decode inbox result");
+                    request_id_hint.map(|request_id| InboxWork::ResultDecodeFailure {
+                        request_id: request_id.to_string(),
+                        item,
+                    })
+                }
             }
-        },
+        }
+    }
+}
+
+/// One field of a decoded msgpack map, read before the typed decode.
+fn map_field<'a>(value: &'a rmpv::Value, key: &str) -> Option<&'a rmpv::Value> {
+    value
+        .as_map()?
+        .iter()
+        .find(|(field, _)| field.as_str() == Some(key))
+        .map(|(_, field_value)| field_value)
+}
+
+/// A fixed label for an inbox decode error: the error's own message can
+/// repeat bytes the worker sent.
+fn decode_error_kind(error: &rmp_serde::decode::Error) -> &'static str {
+    use rmp_serde::decode::Error;
+    match error {
+        Error::InvalidMarkerRead(_) | Error::InvalidDataRead(_) => "truncated",
+        Error::TypeMismatch(_) => "type_mismatch",
+        Error::OutOfRange => "out_of_range",
+        Error::LengthMismatch(_) => "length_mismatch",
+        Error::Utf8Error(_) => "utf8",
+        Error::DepthLimitExceeded => "depth_limit",
+        Error::Uncategorized(_) | Error::Syntax(_) => "syntax",
     }
 }
 
@@ -2328,6 +2762,14 @@ fn queue_cleanup(
     None
 }
 
+/// The deepest nesting the request-id peek walks, the outer map or array
+/// included. Every inbox envelope puts `request_id` among its first fields,
+/// after scalars, so this is far more than any of them needs and well inside
+/// the full decoder's limit of 1024. A payload nested deeper before
+/// `request_id` reads as having no id.
+const REQUEST_ID_PEEK_MAX_DEPTH: usize = 64;
+const _: () = assert!(REQUEST_ID_PEEK_MAX_DEPTH <= 1024);
+
 /// Fast-path extraction of `request_id` from raw msgpack bytes.
 /// Returns None on any parse failure (caller falls back to full deserialization).
 fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
@@ -2342,7 +2784,7 @@ fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
         // work_item_id, request_id, item_index, ...
         Marker::FixArray(n) if n >= 2 => {
             // Marker byte consumed 1 byte
-            let data = skip_msgpack_value(&payload[1..])?;
+            let data = skip_msgpack_value(&payload[1..], REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
             let (request_id, _) = read_str_from_slice(data).ok()?;
             Some(request_id)
         }
@@ -2355,7 +2797,7 @@ fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
             if len < 2 {
                 return None;
             }
-            let data = skip_msgpack_value(&payload[3..])?;
+            let data = skip_msgpack_value(&payload[3..], REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
             let (request_id, _) = read_str_from_slice(data).ok()?;
             Some(request_id)
         }
@@ -2368,7 +2810,7 @@ fn extract_request_id_fast(payload: &[u8]) -> Option<&str> {
             if len < 2 {
                 return None;
             }
-            let data = skip_msgpack_value(&payload[5..])?;
+            let data = skip_msgpack_value(&payload[5..], REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
             let (request_id, _) = read_str_from_slice(data).ok()?;
             Some(request_id)
         }
@@ -2406,19 +2848,22 @@ fn scan_map_for_request_id(mut data: &[u8], num_entries: u32) -> Option<&str> {
         }
 
         // Skip the value
-        data = skip_msgpack_value(data)?;
+        data = skip_msgpack_value(data, REQUEST_ID_PEEK_MAX_DEPTH - 1)?;
     }
     None
 }
 
 /// Skip one msgpack value in the byte slice, returning the remaining bytes.
-fn skip_msgpack_value(data: &[u8]) -> Option<&[u8]> {
+/// `depth` is how many levels of maps and arrays the value may open, itself
+/// included; a value nested deeper reads as unskippable.
+fn skip_msgpack_value(data: &[u8], depth: usize) -> Option<&[u8]> {
     if data.is_empty() {
         return None;
     }
 
     let marker = rmp::decode::read_marker(&mut &data[..]).ok()?;
     let rest = &data[1..]; // after marker byte
+    let inner = depth.checked_sub(1);
 
     match marker {
         Marker::Null | Marker::True | Marker::False => Some(rest),
@@ -2469,64 +2914,70 @@ fn skip_msgpack_value(data: &[u8]) -> Option<&[u8]> {
         }
 
         Marker::FixArray(n) => {
+            let inner = inner?;
             let mut d = rest;
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Array16 => {
+            let inner = inner?;
             if rest.len() < 2 {
                 return None;
             }
             let n = u16::from_be_bytes([rest[0], rest[1]]) as u32;
             let mut d = &rest[2..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Array32 => {
+            let inner = inner?;
             if rest.len() < 4 {
                 return None;
             }
             let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
             let mut d = &rest[4..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
 
         Marker::FixMap(n) => {
+            let inner = inner?;
             let mut d = rest;
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Map16 => {
+            let inner = inner?;
             if rest.len() < 2 {
                 return None;
             }
             let n = u16::from_be_bytes([rest[0], rest[1]]) as u32;
             let mut d = &rest[2..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
         Marker::Map32 => {
+            let inner = inner?;
             if rest.len() < 4 {
                 return None;
             }
             let n = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
             let mut d = &rest[4..];
             for _ in 0..n {
-                d = skip_msgpack_value(d)?;
-                d = skip_msgpack_value(d)?;
+                d = skip_msgpack_value(d, inner)?;
+                d = skip_msgpack_value(d, inner)?;
             }
             Some(d)
         }
@@ -2613,6 +3064,22 @@ fn nak_is_stale(
     match current_attempt_id {
         Some(current) => current != nak_attempt_id,
         None => abandoned_attempt_id.is_some_and(|abandoned| abandoned == nak_attempt_id),
+    }
+}
+
+/// Whether an undecodable stream chunk came from an attempt the stream has
+/// moved past, by the rule `StreamCollector::apply` drops a decodable chunk:
+/// once an attempt has latched, any other attempt id is stale, including one
+/// that could not be read (`None`); before that, only the recorded abandoned
+/// attempt is.
+fn undecodable_chunk_is_stale(
+    current_attempt_id: Option<&str>,
+    abandoned_attempt_id: Option<&str>,
+    attempt_id: Option<&str>,
+) -> bool {
+    match current_attempt_id {
+        Some(current) => attempt_id != Some(current),
+        None => attempt_id.is_some() && attempt_id == abandoned_attempt_id,
     }
 }
 
@@ -2733,6 +3200,7 @@ impl WorkPublisher {
         stream: WorkStreamConfig,
     ) -> Self {
         Self {
+            retrier: PublishRetrier::for_streams(&jetstream, &stream, result_timeout),
             jetstream,
             router_id,
             payload_store,
@@ -2797,11 +3265,6 @@ impl WorkPublisher {
         guard.try_take(Instant::now())
     }
 
-    #[allow(dead_code)]
-    pub fn router_id(&self) -> &str {
-        &self.router_id
-    }
-
     /// Ensure the stream exists for the given pool (cached — admin call happens once per pool).
     ///
     /// Returns the cached JetStream stream name as an `Arc<str>` so
@@ -2813,11 +3276,24 @@ impl WorkPublisher {
     /// `storage`: JetStream refuses an in-place storage-type change, so a
     /// mismatch is logged as a warning and the stream is left as-is.
     pub async fn ensure_stream(&self, pool: &str) -> Result<Arc<str>, String> {
+        self.ensure_stream_from(pool, Instant::now()).await
+    }
+
+    /// [`Self::ensure_stream`] for a request that `started` then. After a
+    /// reconnect, the wait for the stream's leader comes out of the request's
+    /// retry budget.
+    async fn ensure_stream_from(&self, pool: &str, started: Instant) -> Result<Arc<str>, String> {
         if let Some(existing) = self.ensured_streams.get(pool) {
             return Ok(Arc::clone(&existing));
         }
 
         let name = stream_name(pool);
+        if let Some(retrier) = &self.retrier {
+            retrier.wait_for_stream(&name, started).await?;
+            if let Some(existing) = self.ensured_streams.get(pool) {
+                return Ok(Arc::clone(&existing));
+            }
+        }
         let desired_subject = format!("sie.work.{}.*.*.*", pool);
         let subjects = vec![desired_subject.clone()];
 
@@ -2999,6 +3475,9 @@ impl WorkPublisher {
     pub fn clear_caches(&self) {
         self.ensured_streams.clear();
         self.stream_info_cache.clear();
+        if let Some(retrier) = &self.retrier {
+            retrier.mark_reconnected();
+        }
         info!("cleared ensured_streams and stream_info caches (NATS reconnect)");
     }
 
@@ -3053,7 +3532,6 @@ impl WorkPublisher {
     /// The sidecar ACKs `load` after readiness and emits no result. Durability
     /// here confirms only broker acceptance; worker health remains the source
     /// of readiness. No local-ingest transport is involved.
-    #[allow(dead_code)] // Called by the subsequent cluster fallback routing delivery.
     pub async fn publish_model_load(
         &self,
         target: PublishTarget,
@@ -3206,12 +3684,11 @@ impl WorkPublisher {
     > {
         target.validate_execution_contract(params, bundle_config_hash)?;
         validate_queue_request_item_count(items.len())?;
-        let ack_count = initial_publish_ack_count(endpoint, items.len());
         let pool = target.pool().to_string();
         let gpu = target.machine_profile().to_string();
 
         // Ensure stream exists (cached — first call per pool does admin API, subsequent are free)
-        self.ensure_stream(&pool).await?;
+        self.ensure_stream_from(&pool, started).await?;
 
         // Check backpressure (lock-free read from background-updated cache)
         self.check_backpressure(&pool)?;
@@ -3252,6 +3729,8 @@ impl WorkPublisher {
             None
         };
 
+        let delivery = DeliveryOwner::new(total_items as usize);
+        let shared_delivery = delivery.share();
         // Set up result collector (DashMap — lock-free per-key insert)
         let (tx, rx) = oneshot::channel();
         self.pending_results.insert(
@@ -3272,6 +3751,7 @@ impl WorkPublisher {
                 direct_fallback_republished_indices: BTreeSet::new(),
                 direct_fallback_payloads: vec![None; total_items as usize],
                 direct_fallback_republished: false,
+                delivery,
                 _lane_reservation: lane_reservation,
             },
         );
@@ -3319,11 +3799,19 @@ impl WorkPublisher {
         // and whatever payloads the successful siblings already
         // wrote to the offload store, otherwise both leak until
         // the result-timeout sweep kicks in.
+        let first_publish = Instant::now();
         let publish_outcome = self
-            .publish_batch_items(endpoint, Arc::clone(&shared), total_items, items, &subject)
+            .publish_batch_items(
+                endpoint,
+                Arc::clone(&shared),
+                total_items,
+                items,
+                &subject,
+                PendingAcks::new(&request_id, "initial work publish"),
+            )
             .await;
-        let published_items = match publish_outcome {
-            Ok(items) => items,
+        let (published_items, acks) = match publish_outcome {
+            Ok(published) => published,
             Err(e) => {
                 if let (Some(fallback_subject), Some(retry_items)) =
                     (direct_publish_fallback_subject, direct_publish_retry_items)
@@ -3342,20 +3830,14 @@ impl WorkPublisher {
                             total_items,
                             retry_items,
                             &fallback_subject,
+                            PendingAcks::new(&request_id, "initial pool fallback publish"),
                         )
                         .await
                     {
-                        Ok(mut items) => {
+                        Ok((items, acks)) => {
                             let fallback_indices: Vec<usize> =
                                 items.iter().map(|item| item.index).collect();
-                            let fallback_acks = take_ack_futures(&mut items);
-                            if let Err(ack_error) = await_publish_acks(
-                                &request_id,
-                                "initial pool fallback publish",
-                                fallback_acks,
-                            )
-                            .await
-                            {
+                            if let Err(ack_error) = acks.confirm().await {
                                 self.abort_pending_dispatch(
                                     &request_id,
                                     PendingDispatchKind::Result,
@@ -3370,7 +3852,7 @@ impl WorkPublisher {
                                 self.publish_batch_direct_cancel(worker_id, &request_id)
                                     .await;
                             }
-                            items
+                            (items, PendingAcks::new(&request_id, "initial work publish"))
                         }
                         Err(fallback_err) => {
                             return Err(format!(
@@ -3384,7 +3866,6 @@ impl WorkPublisher {
                 }
             }
         };
-        let mut ack_futures = Vec::with_capacity(ack_count);
         let should_cache_direct_fallback = self
             .pending_results
             .get(&request_id)
@@ -3393,22 +3874,24 @@ impl WorkPublisher {
             if let Some(mut entry) = self.pending_results.get_mut(&request_id) {
                 for item in &published_items {
                     if item.index < entry.direct_fallback_payloads.len() {
-                        entry.direct_fallback_payloads[item.index] = Some(item.encoded.clone());
+                        entry.direct_fallback_payloads[item.index] = Some(item.payload.to_vec());
                     }
                 }
-            }
-        }
-        for mut item in published_items {
-            if let Some(ack) = item.ack.take() {
-                ack_futures.push(ack);
             }
         }
 
         // Do not add a broker round trip to the request path. The handler
         // receives a transport-neutral completion and clears pending demand
         // only after this detached monitor confirms every durable ACK.
-        let durability =
-            monitor_publish_acks(request_id.clone(), "initial work publish", ack_futures);
+        let resend = self.resend(
+            &target,
+            subject,
+            &published_items,
+            shared_delivery,
+            started,
+            first_publish,
+        );
+        let durability = monitor_publish_acks(acks, published_items, resend);
 
         let elapsed = started.elapsed();
         debug!(
@@ -3433,27 +3916,16 @@ impl WorkPublisher {
         total_items: u32,
         items: Vec<rmpv::Value>,
         subject: &str,
-    ) -> Result<Vec<PublishedWorkItem>, String> {
-        if endpoint == "score" {
-            self.publish_score(shared.as_ref(), items, subject)
-                .await
-                .map(|(ack, encoded)| {
-                    vec![PublishedWorkItem {
-                        index: 0,
-                        ack: Some(ack),
-                        encoded,
-                    }]
-                })
-        } else if endpoint == "generate" {
-            self.publish_generate(shared.as_ref(), subject)
-                .await
-                .map(|(ack, encoded)| {
-                    vec![PublishedWorkItem {
-                        index: 0,
-                        ack: Some(ack),
-                        encoded,
-                    }]
-                })
+        mut acks: PendingAcks,
+    ) -> Result<(Vec<PublishedWorkItem>, PendingAcks), String> {
+        if endpoint == "score" || endpoint == "generate" {
+            let (item, ack) = if endpoint == "score" {
+                self.publish_score(shared.as_ref(), items, subject).await?
+            } else {
+                self.publish_generate(shared.as_ref(), subject).await?
+            };
+            acks.push(item.index, ack);
+            Ok((vec![item], acks))
         } else {
             // JetStream publishes issue the send-and-receive-ack cycle
             // asynchronously per message, so a batch of N items that
@@ -3473,23 +3945,22 @@ impl WorkPublisher {
                             &subject,
                         )
                         .await
-                        .map(|(ack, encoded)| PublishedWorkItem {
-                            index,
-                            ack: Some(ack),
-                            encoded,
-                        })
                     }
                 },
             ));
-            let mut publishes = publishes.buffer_unordered(MAX_CONCURRENT_INITIAL_PUBLISHES);
             let mut published = Vec::with_capacity(total_items as usize);
-            while let Some(item) = publishes.next().await {
-                published.push(item?);
-            }
+            let sends = publishes
+                .buffer_unordered(MAX_CONCURRENT_INITIAL_PUBLISHES)
+                .map_ok(|(item, ack)| {
+                    let index = item.index;
+                    published.push(item);
+                    (index, ack)
+                });
+            acks.send_all(sends).await?;
             // Completion order is intentionally unordered; restore request
             // order for deterministic fallback caching and diagnostics.
             published.sort_unstable_by_key(|item| item.index);
-            Ok(published)
+            Ok((published, acks))
         }
     }
 
@@ -3517,22 +3988,22 @@ impl WorkPublisher {
         };
 
         let fallback_indices: Vec<usize> = payloads.iter().map(|(index, _)| *index).collect();
-        let mut acks = Vec::with_capacity(payloads.len());
-        for (index, payload) in payloads {
-            let ack = self
-                .jetstream
-                .publish(subject.clone(), payload.into())
-                .await
-                .map_err(|e| {
+        let mut acks = PendingAcks::new(request_id, "batch direct fallback");
+        let sends = futures_util::stream::iter(payloads).then(|(index, payload)| {
+            let subject = subject.clone();
+            async move {
+                let ack = self.jetstream.publish(subject, payload.into()).await;
+                ack.map(|ack| (index, ack)).map_err(|e| {
                     format!(
                         "publish batch fallback item {} for {}: {}",
                         index, request_id, e
                     )
-                })?;
-            acks.push(ack);
-        }
+                })
+            }
+        });
+        acks.send_all(sends).await?;
 
-        let fallback_confirmed = await_batch_direct_fallback_acks(request_id, acks).await;
+        let fallback_confirmed = acks.confirm().await.is_ok();
         if fallback_confirmed {
             if let Some(mut entry) = self.pending_results.get_mut(request_id) {
                 mark_direct_fallback_confirmed(entry.value_mut(), fallback_indices);
@@ -3583,7 +4054,7 @@ impl WorkPublisher {
         shared: &WorkItemShared<'_>,
         score_items: Vec<rmpv::Value>,
         subject: &str,
-    ) -> Result<(jetstream::context::PublishAckFuture, Vec<u8>), String> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), String> {
         let query_item = shared
             .params
             .query_item
@@ -3650,12 +4121,11 @@ impl WorkPublisher {
             let score_payload = rmp_serde::to_vec_named(&score_payload_value)
                 .map_err(|e| format!("msgpack encode score payload: {}", e))?;
             let ref_key = format!("{}_score.bin", shared.request_id);
-            // Track before the store write (issue #1471 review): a future dropped
-            // mid-`put` may still have landed the blob, so it must stay eligible
-            // for cleanup.
-            record_offloaded_payload_key(&self.offloaded_payload_keys, shared.request_id, &ref_key);
-            match put_payload_for_plain_queue_key(
+            // Tracked before and after the store write (see `put_tracked_payload`).
+            match put_tracked_payload(
                 self.payload_store.as_ref(),
+                &self.offloaded_payload_keys,
+                shared.request_id,
                 &ref_key,
                 &score_payload,
             )
@@ -3685,12 +4155,9 @@ impl WorkPublisher {
             }
         }
 
-        let ack = self
-            .jetstream
-            .publish(subject.to_string(), encoded.clone().into())
+        self.send_work(subject, 0, self.retry_message_id(work_item_id), encoded)
             .await
-            .map_err(|e| format!("publish score work item: {}", e))?;
-        Ok((ack, encoded))
+            .map_err(|e| format!("publish score work item: {}", e))
     }
 
     /// Publish a generation work item and wire up a streaming collector.
@@ -3773,7 +4240,8 @@ impl WorkPublisher {
         let machine_profile = target.machine_profile().to_string();
         // Reuse the same JetStream stream + backpressure plumbing as
         // the batch path. The stream collector replaces ResultCollector.
-        self.ensure_stream(&pool).await?;
+        let started = Instant::now();
+        self.ensure_stream_from(&pool, started).await?;
         self.check_backpressure(&pool)?;
         // One streamed generation is one queued work item, so it reserves one
         // in-flight unit on its lane.
@@ -3801,6 +4269,7 @@ impl WorkPublisher {
         collector.display_model = display_model.to_string();
         collector.pool_fallback_subject = pool_fallback_subject.clone();
         collector.lane_reservation = lane_reservation;
+        let delivery = collector.delivery.share();
         // Capture the activity handle before the collector moves into
         // ``pending_streams`` so the caller never has to re-look it up
         // (eliminates the .expect() race window where an error path
@@ -3830,8 +4299,9 @@ impl WorkPublisher {
             tracestate: tracestate.as_deref(),
         };
 
-        let (ack, encoded) = match self.publish_generate(&shared, &subject).await {
-            Ok(pair) => pair,
+        let first_publish = Instant::now();
+        let (item, ack) = match self.publish_generate(&shared, &subject).await {
+            Ok(published) => published,
             Err(e) => {
                 self.pending_streams.remove(&request_id);
                 return Err(e);
@@ -3841,11 +4311,14 @@ impl WorkPublisher {
         // ``republish_to_pool`` can re-issue the same item without
         // re-running the full serialization pipeline.
         if let Some(mut entry) = self.pending_streams.get_mut(&request_id) {
-            entry.encoded_payload = Some(encoded);
+            entry.encoded_payload = Some(item.payload.to_vec());
         }
 
-        let durability =
-            monitor_publish_acks(request_id.clone(), "initial generate publish", vec![ack]);
+        let items = vec![item];
+        let resend = self.resend(&target, subject, &items, delivery, started, first_publish);
+        let mut acks = PendingAcks::new(&request_id, "initial generate publish");
+        acks.push(0, ack);
+        let durability = monitor_publish_acks(acks, items, resend);
 
         Ok((request_id, rx, activity, durability))
     }
@@ -3924,7 +4397,8 @@ impl WorkPublisher {
         let model = target.model().to_string();
         let pool = target.pool().to_string();
         let machine_profile = target.machine_profile().to_string();
-        self.ensure_stream(&pool).await?;
+        let started = Instant::now();
+        self.ensure_stream_from(&pool, started).await?;
         self.check_backpressure(&pool)?;
         // One streamed generation is one queued work item, so it reserves one
         // in-flight unit on its lane.
@@ -3953,6 +4427,7 @@ impl WorkPublisher {
         collector.display_model = display_model.to_string();
         collector.pool_fallback_subject = pool_fallback_subject.clone();
         collector.lane_reservation = lane_reservation;
+        let delivery = collector.delivery.share();
         let chunk_rx = collector.install_chunk_tap();
         self.pending_streams.insert(request_id.clone(), collector);
 
@@ -3978,21 +4453,22 @@ impl WorkPublisher {
             tracestate: tracestate.as_deref(),
         };
 
-        let (ack, encoded) = match self.publish_generate(&shared, &subject).await {
-            Ok(pair) => pair,
+        let first_publish = Instant::now();
+        let (item, ack) = match self.publish_generate(&shared, &subject).await {
+            Ok(published) => published,
             Err(e) => {
                 self.pending_streams.remove(&request_id);
                 return Err(e);
             }
         };
         if let Some(mut entry) = self.pending_streams.get_mut(&request_id) {
-            entry.encoded_payload = Some(encoded);
+            entry.encoded_payload = Some(item.payload.to_vec());
         }
-        let durability = monitor_publish_acks(
-            request_id.clone(),
-            "initial generate-sse publish",
-            vec![ack],
-        );
+        let items = vec![item];
+        let resend = self.resend(&target, subject, &items, delivery, started, first_publish);
+        let mut acks = PendingAcks::new(&request_id, "initial generate-sse publish");
+        acks.push(0, ack);
+        let durability = monitor_publish_acks(acks, items, resend);
 
         Ok((request_id, rx, chunk_rx, durability))
     }
@@ -4066,10 +4542,7 @@ impl WorkPublisher {
         }
 
         let groups: Vec<PendingGenerationGroup> = grouped.into_values().collect();
-        PendingGenerationSnapshot {
-            total: groups.iter().map(|group| group.count).sum(),
-            groups,
-        }
+        PendingGenerationSnapshot::new(groups)
     }
 
     pub fn pending_generation_for_model(&self, model_id: &str) -> PendingGenerationSnapshot {
@@ -4087,9 +4560,28 @@ impl WorkPublisher {
     /// The synthesised :class:`StreamOutcome` carries ``error =
     /// Some({code, message})``; the HTTP handler maps the code to
     /// the canonical OpenAI error envelope and HTTP status.
-    fn fail_pending_stream(&self, request_id: &str, code: &str, message: &str) {
-        let Some((_, mut collector)) = self.pending_streams.remove(request_id) else {
-            return;
+    ///
+    /// Only if `live` holds for the stream when it is removed. The check and
+    /// the removal hold the same map guard, so a republish cannot move the
+    /// stream to another attempt in between. `live` may update a stream it
+    /// spares.
+    /// `None` when there is no such stream, `Some(false)` when `live` refused.
+    fn fail_pending_stream_if(
+        &self,
+        request_id: &str,
+        code: &str,
+        message: &str,
+        live: impl FnOnce(&mut StreamCollector) -> bool,
+    ) -> Option<bool> {
+        let mut checked = false;
+        let removed = self
+            .pending_streams
+            .remove_if_mut(request_id, |_, collector| {
+                checked = true;
+                live(collector)
+            });
+        let Some((_, mut collector)) = removed else {
+            return checked.then_some(false);
         };
         let outcome = crate::queue::streaming::StreamOutcome {
             text: String::new(),
@@ -4122,6 +4614,7 @@ impl WorkPublisher {
                 );
             }
         }
+        Some(true)
     }
 
     /// Cancel signal. Publishes an empty message on the core
@@ -4131,6 +4624,9 @@ impl WorkPublisher {
     /// effort: silently no-ops if the core NATS client is not yet
     /// available (deployments without an active NATS connection).
     pub async fn publish_cancel(&self, request_id: &str) {
+        if let Some(entry) = self.pending_streams.get(request_id) {
+            entry.delivery.supersede();
+        }
         let client_opt = { self.nats_client.read().await.clone() };
         let Some(client) = client_opt else {
             return;
@@ -4219,7 +4715,7 @@ impl WorkPublisher {
         &self,
         shared: &WorkItemShared<'_>,
         subject: &str,
-    ) -> Result<(jetstream::context::PublishAckFuture, Vec<u8>), String> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), String> {
         if shared.params.generate.is_none() {
             return Err("generate request missing 'prompt' / 'max_new_tokens'".to_string());
         }
@@ -4318,17 +4814,9 @@ impl WorkPublisher {
         // request_id is the right identity; the pool-republish path uses
         // a generation-suffixed id (see `republish_to_pool`) precisely so
         // it is NOT swallowed as a duplicate of this publish.
-        let ack = self
-            .jetstream
-            .send_publish(
-                subject.to_string(),
-                jetstream::message::PublishMessage::build()
-                    .message_id(shared.request_id)
-                    .payload(encoded.clone().into()),
-            )
+        self.send_work(subject, 0, Some(shared.request_id.to_string()), encoded)
             .await
-            .map_err(|e| format!("publish generate work item: {}", e))?;
-        Ok((ack, encoded))
+            .map_err(|e| format!("publish generate work item: {}", e))
     }
 
     /// Re-issue a previously-published generation item to the
@@ -4362,25 +4850,11 @@ impl WorkPublisher {
         ))
     }
 
-    /// Three-state variant of [`Self::republish_to_pool`] for the
-    /// first-chunk-timeout call sites that need to distinguish "rate
-    /// limited" (surface a 504) from "nothing was republished" (surface
-    /// the underlying first_chunk timeout). Returns ``Ok(true)`` on a
-    /// successful republish, ``Ok(false)`` on any non-rate-limit
-    /// no-op, and ``Err(...)`` for the rate-limit refusal so the call
-    /// site doesn't have to introduce a new sentinel type. The error
-    /// string is wire-stable: ``"fallback_rate_limited"``.
-    #[allow(dead_code)] // reserved for future proxy.rs/sse.rs adoption (H9)
-    pub async fn republish_to_pool_or_rate_limited(
-        &self,
-        request_id: &str,
-        reason: &'static str,
-    ) -> Result<bool, String> {
-        match self.republish_to_pool_outcome(request_id, reason).await? {
-            RepublishOutcome::Republished => Ok(true),
-            RepublishOutcome::RateLimited => Err("fallback_rate_limited".to_string()),
-            RepublishOutcome::AlreadyRepublished | RepublishOutcome::NotPossible => Ok(false),
-        }
+    /// False when the stream may already hold a resent copy of the generation.
+    pub(super) fn claim_first_chunk_pool_republish(&self, request_id: &str) -> bool {
+        self.pending_streams
+            .get(request_id)
+            .is_none_or(|entry| entry.delivery.try_supersede())
     }
 
     /// Republish variant that distinguishes "already republished" from
@@ -4394,6 +4868,7 @@ impl WorkPublisher {
     ) -> Result<RepublishOutcome, String> {
         self.republish_to_pool_outcome_with_abandoned_attempt(request_id, reason, None)
             .await
+            .map_err(|failed| failed.error)
     }
 
     async fn republish_to_pool_outcome_with_abandoned_attempt(
@@ -4401,7 +4876,10 @@ impl WorkPublisher {
         request_id: &str,
         reason: &'static str,
         abandoned_attempt_id: Option<&str>,
-    ) -> Result<RepublishOutcome, String> {
+    ) -> Result<RepublishOutcome, RepublishFailed> {
+        if self.republish_refused_by_test_fault() {
+            return Ok(RepublishOutcome::RateLimited);
+        }
         // Take a short lock to: check + flip `republished`, copy out
         // the encoded bytes + the pool subject, bump the attempt
         // generation. We drop the entry lock before awaiting the
@@ -4419,6 +4897,9 @@ impl WorkPublisher {
             let Some(payload) = entry.encoded_payload.clone() else {
                 return Ok(RepublishOutcome::NotPossible);
             };
+            if reason == "first_chunk_timeout" && !entry.delivery.try_supersede() {
+                return Ok(RepublishOutcome::NotPossible);
+            }
             // H9 — gate the first-chunk-fallback path on a per-(model,
             // pool) token bucket. Skipped for the NAK-driven reasons
             // because that path is already self-throttled by the
@@ -4450,6 +4931,10 @@ impl WorkPublisher {
             "republishing generate item to pool"
         );
 
+        if let Some(failed) = self.republish_failed_by_test_fault(request_id, generation) {
+            return Err(failed);
+        }
+
         // Defense-in-depth dedup: stamp a generation-suffixed
         // `Nats-Msg-Id`. It must differ from the initial publish's
         // `request_id` (and from any earlier republish) so JetStream's
@@ -4476,12 +4961,19 @@ impl WorkPublisher {
                 // bounded JetStream ACK contract used by initial dispatch and
                 // report a prompt failure instead of waiting for a later
                 // first/inter-chunk timeout.
-                match await_publish_acks(request_id, "pool republish", vec![ack]).await {
-                    Ok(()) => Ok(RepublishOutcome::Republished),
-                    Err(error) => {
-                        self.rollback_republish_attempt(request_id, generation);
-                        Err(error)
+                let mut acks = PendingAcks::new(request_id, "pool republish");
+                acks.push(0, ack);
+                match acks.confirm().await {
+                    Ok(()) => {
+                        if let Some(entry) = self.pending_streams.get(request_id) {
+                            entry.delivery.mark_delivered(0);
+                        }
+                        Ok(RepublishOutcome::Republished)
                     }
+                    Err(error) => Err(RepublishFailed {
+                        error,
+                        rewound_to: self.rollback_republish_attempt(request_id, generation),
+                    }),
                 }
             }
             Err(e) => {
@@ -4492,22 +4984,58 @@ impl WorkPublisher {
                 // hit the `entry.republished` short-circuit at the top
                 // and return `AlreadyRepublished`, but the worker never
                 // received anything to begin with.
-                self.rollback_republish_attempt(request_id, generation);
-                Err(format!("republish to pool failed: {}", e))
+                Err(RepublishFailed {
+                    error: format!("republish to pool failed: {}", e),
+                    rewound_to: self.rollback_republish_attempt(request_id, generation),
+                })
             }
         }
     }
 
-    fn rollback_republish_attempt(&self, request_id: &str, generation: u64) {
-        if let Some(mut entry) = self.pending_streams.get_mut(request_id) {
-            // Only undo the attempt we initiated. This protects future code
-            // from rewinding a newer generation if another recovery action is
-            // ever allowed while an ACK is outstanding.
-            if entry.republished && entry.attempt_generation == generation {
-                entry.republished = false;
-                entry.rewind_attempt_generation();
-            }
+    /// Test seam: true when a test refuses this republish as the fallback
+    /// rate limiter would. Always false outside tests.
+    #[cfg(not(test))]
+    fn republish_refused_by_test_fault(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn republish_refused_by_test_fault(&self) -> bool {
+        tests::republish_fault_at_start(self)
+    }
+
+    /// Test seam: a send failure a test injects once the attempt has begun.
+    /// Always `None` outside tests.
+    #[cfg(not(test))]
+    fn republish_failed_by_test_fault(
+        &self,
+        _request_id: &str,
+        _generation: u64,
+    ) -> Option<RepublishFailed> {
+        None
+    }
+
+    #[cfg(test)]
+    fn republish_failed_by_test_fault(
+        &self,
+        request_id: &str,
+        generation: u64,
+    ) -> Option<RepublishFailed> {
+        tests::republish_fault_after_attempt(self, request_id, generation)
+    }
+
+    /// The generation the stream was rewound to, if it was.
+    fn rollback_republish_attempt(&self, request_id: &str, generation: u64) -> Option<u64> {
+        let mut entry = self.pending_streams.get_mut(request_id)?;
+        // Only undo the attempt we initiated. This protects future code
+        // from rewinding a newer generation if another recovery action is
+        // ever allowed while an ACK is outstanding.
+        if entry.republished && entry.attempt_generation == generation {
+            entry.republished = false;
+            entry.rewind_attempt_generation();
+            return Some(entry.attempt_generation);
         }
+        None
     }
 
     /// Publish one work item of an encode / extract / other fan-out
@@ -4520,7 +5048,7 @@ impl WorkPublisher {
         index: usize,
         item_value: rmpv::Value,
         subject: &str,
-    ) -> Result<(jetstream::context::PublishAckFuture, Vec<u8>), String> {
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), String> {
         let item_index = index as u32;
         let work_item_id = canonical_work_item_id(shared.request_id, item_index);
         let mut ref_item = WorkItemRef {
@@ -4575,18 +5103,11 @@ impl WorkPublisher {
             let item_msgpack = rmp_serde::to_vec_named(&item_value)
                 .map_err(|e| format!("msgpack encode offloaded item: {}", e))?;
             offload_key = format!("{}_{}.bin", shared.request_id, index);
-            // Track the request as offloaded BEFORE the store write: this future
-            // can be dropped mid-`put` when a concurrent sibling publish fails,
-            // yet the object-store write may still have landed.
-            // Recording the id first keeps the blob eligible for cleanup on the
-            // error/timeout unwind (issue #1471 review).
-            record_offloaded_payload_key(
+            // Tracked before and after the store write (see `put_tracked_payload`).
+            match put_tracked_payload(
+                self.payload_store.as_ref(),
                 &self.offloaded_payload_keys,
                 shared.request_id,
-                &offload_key,
-            );
-            match put_payload_for_plain_queue_key(
-                self.payload_store.as_ref(),
                 &offload_key,
                 &item_msgpack,
             )
@@ -4612,12 +5133,64 @@ impl WorkPublisher {
             }
         }
 
+        self.send_work(subject, index, self.retry_message_id(work_item_id), encoded)
+            .await
+            .map_err(|e| format!("publish work item {}/{}: {}", index, total_items, e))
+    }
+
+    /// The id that lets the stream recognise a second copy of a work item.
+    /// Absent when the streams do not allow a retry, so that they need not
+    /// remember ids nobody uses.
+    fn retry_message_id(&self, work_item_id: String) -> Option<String> {
+        self.retrier.is_some().then_some(work_item_id)
+    }
+
+    async fn send_work(
+        &self,
+        subject: &str,
+        index: usize,
+        message_id: Option<String>,
+        encoded: Vec<u8>,
+    ) -> Result<(PublishedWorkItem, PublishAckFuture), PublishError> {
+        let payload = Bytes::from(encoded);
+        let mut message = jetstream::message::PublishMessage::build().payload(payload.clone());
+        if let Some(message_id) = &message_id {
+            message = message.message_id(message_id);
+        }
         let ack = self
             .jetstream
-            .publish(subject.to_string(), encoded.clone().into())
-            .await
-            .map_err(|e| format!("publish work item {}/{}: {}", index, total_items, e))?;
-        Ok((ack, encoded))
+            .send_publish(subject.to_string(), message)
+            .await?;
+        let item = PublishedWorkItem {
+            index,
+            message_id,
+            payload,
+        };
+        Ok((item, ack))
+    }
+
+    fn resend(
+        &self,
+        target: &PublishTarget,
+        subject: String,
+        items: &[PublishedWorkItem],
+        delivery: Arc<Delivery>,
+        started: Instant,
+        first_publish: Instant,
+    ) -> Option<Resend> {
+        let retrier = self.retrier.as_ref()?;
+        let retained = retrier.retain(items.iter().map(|item| item.payload.len()).sum())?;
+        Some(Resend {
+            retrier: Arc::clone(retrier),
+            stream: target.stream(),
+            subject,
+            delivery,
+            started,
+            first_publish,
+            has_fallback: matches!(target, PublishTarget::Worker { .. }),
+            reconnects: retrier.reconnects(),
+            _retained: retained,
+        })
     }
 
     /// Fail a non-streaming request immediately after a malformed or
@@ -4632,7 +5205,12 @@ impl WorkPublisher {
         // Removing the collector drops all partial transfer buffers. Keep the
         // HTTP handler as the one result-wait telemetry authority, while the
         // transport still cancels queued work and releases retained payloads.
-        self.finish_abandoned_work(request_id).await;
+        // This runs on the request's inbox shard, so the cancel is published
+        // here, before the input is deleted, and the delete is queued on the
+        // cleanup pool rather than awaited (see `defer_cleanup`).
+        self.publish_work_cancel(request_id).await;
+        self.defer_cleanup(CleanupWork::Payloads(request_id.to_string()))
+            .await;
     }
 
     async fn handle_result_chunk(&self, chunk: ResultChunkV1) {
@@ -4849,8 +5427,42 @@ impl WorkPublisher {
     async fn apply_inbox_work(&self, work: InboxWork) {
         match work {
             InboxWork::ResultChunk(chunk) => self.handle_result_chunk(*chunk).await,
-            InboxWork::ResultChunkDecodeFailure { request_id } => {
-                self.fail_result_chunk_request(&request_id).await;
+            InboxWork::ResultDecodeFailure { request_id, item } => {
+                let rejection = item.and_then(|(idx, worker_direct)| {
+                    let entry = self.pending_results.get(&request_id)?;
+                    result_item_rejection(entry.value(), idx, worker_direct)
+                });
+                match rejection {
+                    Some(rejection) => warn!(
+                        request_id = %request_id,
+                        reason = ?rejection,
+                        "ignoring an undecodable result for an item that would not be stored"
+                    ),
+                    None => self.fail_result_chunk_request(&request_id).await,
+                }
+            }
+            InboxWork::ChunkDecodeFailure {
+                request_id,
+                attempt_id,
+            } => {
+                let failed = self.fail_pending_stream_if(
+                    &request_id,
+                    "transport_failure",
+                    "Worker result transport validation failed",
+                    |entry| {
+                        !undecodable_chunk_is_stale(
+                            entry.current_attempt_id.as_deref(),
+                            entry.abandoned_attempt_id.as_deref(),
+                            attempt_id.as_deref(),
+                        )
+                    },
+                );
+                if failed == Some(false) {
+                    warn!(
+                        request_id = %request_id,
+                        "dropping an undecodable chunk from a superseded attempt"
+                    );
+                }
             }
             InboxWork::Chunk(chunk) => self.handle_chunk(*chunk).await,
             InboxWork::Nak(nak) => self.handle_nak(*nak).await,
@@ -4891,8 +5503,9 @@ impl WorkPublisher {
         }
     }
 
-    /// Start the inbox subscription for result collection.
-    /// Aborts the previous inbox loop if one exists (prevents duplicates on NATS reconnect).
+    /// Start the inbox subscription for result collection, unless it is
+    /// running. The client restores a running one after a reconnect; replacing
+    /// it would drop the results it has received but not yet handled.
     pub async fn start_inbox_subscription(
         self: &Arc<Self>,
         client: &async_nats::Client,
@@ -4911,6 +5524,14 @@ impl WorkPublisher {
         self.inbox_pool().await;
         self.cleanup_pool().await;
 
+        let mut handle_guard = self.inbox_handle.lock().await;
+        if handle_guard
+            .as_ref()
+            .is_some_and(|inbox| !inbox.is_finished())
+        {
+            return Ok(());
+        }
+
         let inbox_subject = format!("_INBOX.{}.>", self.router_id);
 
         let subscriber = client
@@ -4919,17 +5540,9 @@ impl WorkPublisher {
             .map_err(|e| format!("subscribe inbox: {}", e))?;
 
         let publisher = Arc::clone(self);
-        let new_handle = tokio::spawn(async move {
+        *handle_guard = Some(tokio::spawn(async move {
             publisher.handle_inbox(subscriber).await;
-        });
-
-        // Abort previous inbox loop before storing the new handle
-        let mut handle_guard = self.inbox_handle.lock().await;
-        if let Some(old_handle) = handle_guard.take() {
-            old_handle.abort();
-            debug!("aborted previous inbox subscription");
-        }
-        *handle_guard = Some(new_handle);
+        }));
 
         info!(subject = %inbox_subject, "inbox subscription started");
         Ok(())
@@ -4988,7 +5601,7 @@ impl WorkPublisher {
         // earlier NAK) republishes to the pool, a healthy successor worker
         // relatches a newer `current_attempt_id` and streams. A late NAK from
         // the abandoned attempt would otherwise reach the `AlreadyRepublished`
-        // arm and `fail_pending_stream` the live successor with a spurious 429,
+        // arm and fail the live successor with a spurious 429,
         // dropping its already-produced terminal. If the collector has either
         // latched a different current_attempt_id or recorded this NAK's attempt
         // id as abandoned during a prior republish, it is a stale leftover —
@@ -4999,13 +5612,20 @@ impl WorkPublisher {
         // at the end of the closure — nothing is held across the `.inc()`.
         let collector_state = self.pending_streams.get(&nak.request_id).map(|e| {
             let collector = e.value();
+            collector.delivery.mark_delivered(0);
+            collector.delivery.supersede();
             (
                 collector.current_attempt_id.clone(),
                 collector.abandoned_attempt_id.clone(),
                 collector.display_model.clone(),
                 collector.pool.clone(),
+                collector.attempt_generation,
             )
         });
+        // Another republish (a first-chunk timeout's) may move the stream
+        // before a failure arm below runs. The arms end the stream only while
+        // it is still on the attempt the NAK's own republish left it on.
+        let arrival_generation = collector_state.as_ref().map(|state| state.4);
         let latched_attempt = collector_state
             .as_ref()
             .and_then(|(current, ..)| current.clone());
@@ -5065,7 +5685,8 @@ impl WorkPublisher {
                 "NAK observed, republished to pool"
             ),
             Ok(RepublishOutcome::AlreadyRepublished) => {
-                // Re-read under the collector lock before deciding. A
+                // Decide under the guard that removes the stream, so a
+                // republish cannot move it in between. A
                 // first-chunk-timeout fallback can set `republished` before
                 // any worker attempt id has latched; in that window, a late
                 // NAK from the abandoned direct attempt is indistinguishable
@@ -5074,30 +5695,31 @@ impl WorkPublisher {
                 // current attempt has latched, we can classify the NAK
                 // precisely and keep the immediate 429 for a live attempt
                 // that really NAKs after fallback.
-                let Some(decision) =
-                    self.pending_streams
-                        .get_mut(&nak.request_id)
-                        .map(|mut entry| {
-                            let decision = already_republished_nak_decision(
-                                entry.current_attempt_id.as_deref(),
-                                entry.abandoned_attempt_id.as_deref(),
-                                &nak.attempt_id,
-                            );
-                            if matches!(decision, AlreadyRepublishedNakDecision::WaitForSuccessor) {
-                                entry.record_abandoned_attempt_id(&nak.attempt_id);
-                            }
-                            decision
-                        })
-                else {
-                    debug!(
+                let mut decision = None;
+                self.fail_pending_stream_if(
+                    &nak.request_id,
+                    "rate_limit_exceeded",
+                    "KV cache saturated and request already retried on the pool",
+                    |entry| {
+                        let decided = already_republished_nak_decision(
+                            entry.current_attempt_id.as_deref(),
+                            entry.abandoned_attempt_id.as_deref(),
+                            &nak.attempt_id,
+                        );
+                        if decided == AlreadyRepublishedNakDecision::WaitForSuccessor {
+                            entry.record_abandoned_attempt_id(&nak.attempt_id);
+                        }
+                        decision = Some(decided);
+                        decided == AlreadyRepublishedNakDecision::Fail
+                    },
+                );
+                match decision {
+                    None => debug!(
                         request_id = %nak.request_id,
                         reason = %nak.reason,
                         "NAK on already-republished request after collector completed"
-                    );
-                    return;
-                };
-                match decision {
-                    AlreadyRepublishedNakDecision::DropStale => {
+                    ),
+                    Some(AlreadyRepublishedNakDecision::DropStale) => {
                         telemetry::record_generation_event(
                             telemetry::GenerationEvent::Nak,
                             telemetry::GenerationEventReason::StaleAttempt,
@@ -5108,29 +5730,19 @@ impl WorkPublisher {
                             nak_attempt_id = %nak.attempt_id,
                             "dropping stale NAK from an abandoned attempt"
                         );
-                        return;
                     }
-                    AlreadyRepublishedNakDecision::WaitForSuccessor => {
-                        debug!(
-                            request_id = %nak.request_id,
-                            nak_attempt_id = %nak.attempt_id,
-                            reason = %nak.reason,
-                            "ignoring ambiguous NAK on already-republished request before successor attempt latched"
-                        );
-                        return;
-                    }
-                    AlreadyRepublishedNakDecision::Fail => {}
+                    Some(AlreadyRepublishedNakDecision::WaitForSuccessor) => debug!(
+                        request_id = %nak.request_id,
+                        nak_attempt_id = %nak.attempt_id,
+                        reason = %nak.reason,
+                        "ignoring ambiguous NAK on already-republished request before successor attempt latched"
+                    ),
+                    Some(AlreadyRepublishedNakDecision::Fail) => warn!(
+                        request_id = %nak.request_id,
+                        reason = %nak.reason,
+                        "NAK on already-republished request — surfaced 429 to client"
+                    ),
                 }
-                warn!(
-                    request_id = %nak.request_id,
-                    reason = %nak.reason,
-                    "NAK on already-republished request — surfacing 429 to client"
-                );
-                self.fail_pending_stream(
-                    &nak.request_id,
-                    "rate_limit_exceeded",
-                    "KV cache saturated and request already retried on the pool",
-                );
             }
             Ok(RepublishOutcome::NotPossible) => debug!(
                 request_id = %nak.request_id,
@@ -5148,13 +5760,18 @@ impl WorkPublisher {
                     reason = %nak.reason,
                     "NAK republish unexpectedly rate-limited — surfacing 429 to client"
                 );
-                self.fail_pending_stream(
+                self.fail_pending_stream_if(
                     &nak.request_id,
                     "rate_limit_exceeded",
                     "fallback rate limit reached during NAK republish",
+                    // A refused republish bumped nothing.
+                    |entry| Some(entry.attempt_generation) == arrival_generation,
                 );
             }
-            Err(e) => {
+            Err(RepublishFailed {
+                error: e,
+                rewound_to,
+            }) => {
                 // Pool republish failed for an already-NAKed request:
                 // both the direct-dispatched worker and the pool target
                 // are unable to service the request. Surface a typed
@@ -5167,10 +5784,12 @@ impl WorkPublisher {
                     reason = %nak.reason,
                     "NAK republish to pool failed — surfacing 429 to client"
                 );
-                self.fail_pending_stream(
+                self.fail_pending_stream_if(
                     &nak.request_id,
                     "rate_limit_exceeded",
                     "KV cache saturated and pool republish failed",
+                    // The failed republish rolled its attempt back.
+                    |entry| Some(entry.attempt_generation) == rewound_to,
                 );
             }
         }
@@ -5178,22 +5797,30 @@ impl WorkPublisher {
 
     /// Apply a streaming chunk envelope to the per-request collector.
     /// On terminal chunks, fire the outcome sender and remove the entry.
+    ///
+    /// A terminal is applied and its collector removed under one map guard,
+    /// so a republish cannot move or clear a stream whose live attempt has
+    /// finished: the finished attempt wins, and its outcome (usage included)
+    /// is built from that attempt alone.
     async fn handle_chunk(&self, chunk: ChunkEnvelope) {
         let request_id = chunk.request_id.clone();
-        let applied = {
-            let mut entry = match self.pending_streams.get_mut(&request_id) {
-                Some(e) => e,
-                None => {
-                    debug!(request_id = %request_id, "stream chunk for unknown request");
-                    return;
-                }
-            };
-            entry.value_mut().apply(chunk)
+        let mut applied = None;
+        let finished = self
+            .pending_streams
+            .remove_if_mut(&request_id, |_, collector| {
+                let result = collector.apply(chunk);
+                let terminal = matches!(result, ChunkApplied::Terminal);
+                applied = Some((result, collector.attempt_generation));
+                terminal
+            });
+        let Some((applied, generation)) = applied else {
+            debug!(request_id = %request_id, "stream chunk for unknown request");
+            return;
         };
 
         match applied {
             ChunkApplied::Terminal => {
-                if let Some((_, mut collector)) = self.pending_streams.remove(&request_id) {
+                if let Some((_, mut collector)) = finished {
                     let outcome = collector.build_outcome();
                     // This remove-on-terminal branch is the single completion
                     // authority shared by native generate, chat, completions,
@@ -5248,15 +5875,25 @@ impl WorkPublisher {
                 // gateway side: fail the pending stream with
                 // ``transport_failure`` so the client sees an explicit
                 // error rather than a silently shortened completion.
-                warn!(
-                    request_id = %request_id,
-                    "streaming seq gap detected — failing pending stream as transport_failure"
-                );
-                self.fail_pending_stream(
+                // Only the attempt the gap was found in: a republish since
+                // then has moved the stream to a new one.
+                let failed = self.fail_pending_stream_if(
                     &request_id,
                     "transport_failure",
                     "streaming chunk sequence gap (missing chunk between worker and gateway)",
+                    |entry| entry.attempt_generation == generation,
                 );
+                if failed == Some(true) {
+                    warn!(
+                        request_id = %request_id,
+                        "streaming seq gap detected — failed pending stream as transport_failure"
+                    );
+                } else if failed == Some(false) {
+                    debug!(
+                        request_id = %request_id,
+                        "dropping a seq gap from an attempt a republish replaced"
+                    );
+                }
             }
             ChunkApplied::Delta | ChunkApplied::Stale | ChunkApplied::Duplicate => {}
         }
@@ -5336,7 +5973,7 @@ impl WorkPublisher {
         // Reconcile offloaded generate blobs: any tracked request whose stream
         // is no longer pending has terminated (success cleans up at the
         // terminal funnel; this is the backstop for failure/timeout paths,
-        // including the sync ``fail_pending_stream`` which can't await).
+        // including the sync ``fail_pending_stream_if`` which can't await).
         //
         // Check BOTH in-flight maps: ``publish_generate`` is shared with the
         // batch generate arm (``publish_work``), which tracks requests in
@@ -5469,6 +6106,47 @@ fn record_offloaded_payload_key(
         .insert(key.to_string());
 }
 
+/// Persist one offloaded payload of `request_id` under `key`, tracked for
+/// cleanup. The key is recorded before the write: the future can be dropped
+/// mid-`put` when a concurrent sibling publish fails, yet the write may still
+/// have landed (issue #1471 review). It is recorded again once the write ends,
+/// however it ends (success, error, panic or cancellation): a cleanup of the
+/// request that ran while the write was in flight (a malformed sibling result,
+/// a timeout) deleted the key and stopped tracking it, and the blob may have
+/// landed anyway. Tracked again, it is removed by the periodic reconcile once
+/// the request is no longer pending; deleting a missing object succeeds in
+/// every store. For a live request the second record changes nothing.
+async fn put_tracked_payload(
+    payload_store: &dyn PayloadStore,
+    offloaded: &DashMap<String, BTreeSet<String>>,
+    request_id: &str,
+    key: &str,
+    payload: &[u8],
+) -> Result<String, String> {
+    record_offloaded_payload_key(offloaded, request_id, key);
+    let _record_again = RecordPayloadKeyOnDrop {
+        offloaded,
+        request_id,
+        key,
+    };
+    put_payload_for_plain_queue_key(payload_store, key, payload).await
+}
+
+/// Records an offloaded payload key when dropped, so the record runs on every
+/// way out of the write, unwinding and cancellation included. It is a
+/// synchronous map insert.
+struct RecordPayloadKeyOnDrop<'a> {
+    offloaded: &'a DashMap<String, BTreeSet<String>>,
+    request_id: &'a str,
+    key: &'a str,
+}
+
+impl Drop for RecordPayloadKeyOnDrop<'_> {
+    fn drop(&mut self) {
+        record_offloaded_payload_key(self.offloaded, self.request_id, self.key);
+    }
+}
+
 /// Persist one payload while preserving the queue's plain-key wire contract.
 /// Cloud stores return a canonical full URL for operator visibility, but the
 /// publisher must queue the same safe key that cleanup later deletes.
@@ -5537,24 +6215,12 @@ pub fn wants_msgpack(headers: &axum::http::HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-/// Serialize response based on content negotiation.
-#[allow(dead_code)]
-pub fn encode_response(
-    data: &impl Serialize,
-    use_msgpack: bool,
-) -> Result<(String, Vec<u8>), String> {
-    if use_msgpack {
-        let bytes = rmp_serde::to_vec(data).map_err(|e| format!("msgpack encode: {}", e))?;
-        Ok(("application/msgpack".to_string(), bytes))
-    } else {
-        let bytes = serde_json::to_vec(data).map_err(|e| format!("json encode: {}", e))?;
-        Ok(("application/json".to_string(), bytes))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod work_item_fixture;
+    mod work_result_fixture;
 
     #[test]
     fn verified_target_keeps_both_fences_and_rejects_legacy_downgrade() {
@@ -5844,46 +6510,856 @@ mod tests {
         assert_eq!(decoded.output_tokens, None);
     }
 
-    /// `output_tokens` (#2432) is additive: a worker that already stamps
-    /// `pairs` and `gpu_second` positionally must keep decoding without a
-    /// field shift, and the new dimension must read as absent — never as a
-    /// fabricated zero the settle path would bill.
+    /// The first five unit counts are declared in the same order by the
+    /// engine, the worker sidecar and the gateway, so a positional array of
+    /// at most five slots binds each count to its own field.
     #[test]
-    fn unit_counts_output_tokens_is_wire_additive() {
-        let legacy = rmp_serde::to_vec(&(
+    fn unit_counts_accept_the_five_slots_every_declaration_shares() {
+        let positional = rmp_serde::to_vec(&(
+            Some(11_u64),
+            Some(2_u64),
+            Some(3_u64),
+            Some(4_000_u64),
+            Some(5_u64),
+        ))
+        .expect("positional units");
+        let decoded: UnitCounts = rmp_serde::from_slice(&positional).expect("five slots");
+        assert_eq!(
+            decoded,
+            UnitCounts {
+                input_tokens: Some(11),
+                pages: Some(2),
+                images: Some(3),
+                audio_ms: Some(4_000),
+                pairs: Some(5),
+                ..UnitCounts::default()
+            }
+        );
+
+        let named = rmp_serde::to_vec_named(&serde_json::json!({
+            "gpu_second": 6,
+            "content_input_tokens": 7,
+            "output_tokens": 8,
+        }))
+        .expect("named units");
+        let decoded: UnitCounts = rmp_serde::from_slice(&named).expect("named units");
+        assert_eq!(decoded.gpu_second, Some(6));
+        assert_eq!(decoded.content_input_tokens, Some(7));
+        assert_eq!(decoded.output_tokens, Some(8));
+        assert_eq!(decoded.input_tokens, None);
+    }
+
+    /// From the sixth slot on, the worker sidecar declares
+    /// `content_input_tokens, output_tokens` where the gateway declares
+    /// `gpu_second, output_tokens, content_input_tokens`. A longer positional
+    /// array would bill one count as another, so it is refused, and the error
+    /// names no count.
+    #[test]
+    fn unit_counts_reject_a_seven_slot_array_in_the_sidecar_order() {
+        let sidecar_order = rmp_serde::to_vec(&(
             Some(11_u64),
             Some(2_u64),
             Some(3_u64),
             Some(4_000_u64),
             Some(5_u64),
             Some(6_u64),
+            Some(7_u64),
         ))
-        .expect("legacy positional units through gpu_second");
-        let decoded: UnitCounts = rmp_serde::from_slice(&legacy).expect("additive decode");
-
-        assert_eq!(decoded.input_tokens, Some(11));
-        assert_eq!(decoded.pages, Some(2));
-        assert_eq!(decoded.images, Some(3));
-        assert_eq!(decoded.audio_ms, Some(4_000));
-        assert_eq!(decoded.pairs, Some(5));
-        assert_eq!(decoded.gpu_second, Some(6));
-        assert_eq!(decoded.output_tokens, None);
+        .expect("positional units in the sidecar order");
+        let error = rmp_serde::from_slice::<UnitCounts>(&sidecar_order)
+            .expect_err("a seven-slot array is refused")
+            .to_string();
+        assert!(error.contains("at most 5"), "{error}");
+        assert!(!error.contains("4000"), "{error}");
     }
 
+    /// The same refusal on the inbox: a result whose `units` is a long
+    /// positional array is not decoded, while five slots still are.
     #[test]
-    fn initial_durability_completion_preserves_the_existing_batch_contract() {
-        assert_eq!(initial_publish_ack_count("encode", 0), 0);
-        assert_eq!(initial_publish_ack_count("encode", 4_096), 4_096);
+    fn inbox_refuses_a_result_with_long_positional_units() {
+        let result = |slots: u64| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(
+                &mut bytes,
+                &rmpv::Value::Map(vec![
+                    ("work_item_id".into(), "req-1.0".into()),
+                    ("request_id".into(), "req-1".into()),
+                    ("item_index".into(), 0.into()),
+                    ("success".into(), true.into()),
+                    (
+                        "units".into(),
+                        rmpv::Value::Array((1..=slots).map(rmpv::Value::from).collect()),
+                    ),
+                ]),
+            )
+            .expect("encode result");
+            bytes
+        };
+        let Some(InboxWork::Result(decoded)) = inbox_work_for_payload(&result(5), |_| true) else {
+            panic!("a result with five positional unit counts decodes");
+        };
+        assert_eq!(decoded.units.and_then(|units| units.pairs), Some(5));
+        for slots in [6, 7, 8] {
+            assert!(
+                matches!(
+                    inbox_work_for_payload(&result(slots), |_| true),
+                    Some(InboxWork::ResultDecodeFailure { .. })
+                ),
+                "{slots} positional unit counts are refused"
+            );
+        }
+    }
+
+    /// serde-derive reads an integer map key as a field index, so `{5: 6}`
+    /// would set the sixth declared field. Keys must be field names.
+    #[test]
+    fn unit_counts_refuse_integer_keys() {
+        let encode = |fields: Vec<(rmpv::Value, rmpv::Value)>| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(fields)).expect("encode");
+            bytes
+        };
+        for fields in [
+            vec![(5.into(), 6.into())],
+            vec![(0.into(), 11.into())],
+            vec![("input_tokens".into(), 11.into()), (7.into(), 2.into())],
+        ] {
+            assert!(
+                rmp_serde::from_slice::<UnitCounts>(&encode(fields.clone())).is_err(),
+                "{fields:?} is refused"
+            );
+            let units = rmpv::Value::Map(fields);
+            let result = encode(vec![
+                ("work_item_id".into(), "req-1.0".into()),
+                ("request_id".into(), "req-1".into()),
+                ("success".into(), true.into()),
+                ("units".into(), units.clone()),
+            ]);
+            assert!(
+                matches!(
+                    inbox_work_for_payload(&result, |_| true),
+                    Some(InboxWork::ResultDecodeFailure { ref request_id, .. }) if request_id == "req-1"
+                ),
+                "a result with units {units} fails its request"
+            );
+        }
+        let named = encode(vec![("gpu_second".into(), 6.into())]);
+        let decoded: UnitCounts = rmp_serde::from_slice(&named).expect("named key");
+        assert_eq!(decoded.gpu_second, Some(6));
+    }
+
+    /// A single-message result that fails to decode fails its request at once,
+    /// rather than leaving it to time out. Without a request id there is no
+    /// request to fail, so it is dropped.
+    #[test]
+    fn inbox_work_turns_an_undecodable_result_into_keyed_failure_work() {
+        let payload = rmp_serde::to_vec_named(&serde_json::json!({
+            "request_id": "req-bad",
+            "success": "not-a-bool",
+        }))
+        .expect("encode malformed result");
+        match inbox_work_for_payload(&payload, |_| true) {
+            Some(work @ InboxWork::ResultDecodeFailure { .. }) => {
+                assert_eq!(work.shard_key(), "req-bad");
+            }
+            other => panic!("expected keyed failure work, got {other:?}"),
+        }
+        let anonymous =
+            rmp_serde::to_vec_named(&serde_json::json!({"success": "not-a-bool"})).unwrap();
+        assert!(inbox_work_for_payload(&anonymous, |_| true).is_none());
+    }
+
+    /// A payload that is not even valid msgpack fails its request the same way
+    /// when its request id was readable before the damage, and is dropped when
+    /// no request id can be read from it.
+    #[test]
+    fn inbox_work_turns_a_truncated_payload_into_keyed_failure_work() {
+        let whole = rmp_serde::to_vec_named(&serde_json::json!({
+            "request_id": "req-cut",
+            "success": true,
+            "error": "a message long enough to cut",
+        }))
+        .expect("encode result");
+        let truncated = &whole[..whole.len() - 4];
+        assert!(rmp_serde::from_slice::<rmpv::Value>(truncated).is_err());
+        match inbox_work_for_payload(truncated, |_| true) {
+            Some(work @ InboxWork::ResultDecodeFailure { .. }) => {
+                assert_eq!(work.shard_key(), "req-cut");
+            }
+            other => panic!("expected keyed failure work, got {other:?}"),
+        }
+        assert!(inbox_work_for_payload(truncated, |_| false).is_none());
+        let anonymous = rmp_serde::to_vec_named(&serde_json::json!({"success": true})).unwrap();
+        assert!(inbox_work_for_payload(&anonymous[..anonymous.len() - 1], |_| true).is_none());
+    }
+
+    /// Failing a request after a malformed result runs on its inbox shard, so it
+    /// must not await the object-store delete of the request's offloaded
+    /// payloads: it publishes the cancel and queues the delete on the cleanup
+    /// pool, as the other completion paths do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_result_queues_its_payload_cleanup_off_the_inbox_shard() {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let attempted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let publisher = Arc::new(WorkPublisher::new(
+            jetstream::new(client),
+            "router".to_string(),
+            Arc::new(HangingDeleteStore {
+                attempted: Arc::clone(&attempted),
+            }),
+            Duration::from_secs(60),
+            1024,
+            WorkStreamConfig {
+                max_age: Duration::from_secs(300),
+                storage: jetstream::stream::StorageType::Memory,
+                num_replicas: 1,
+            },
+        ));
+        publisher.cleanup_pool().await;
+        let (collector, rx) = result_collector(1);
+        publisher
+            .pending_results
+            .insert("req-bad".to_string(), collector);
+        record_offloaded_payload_key(
+            &publisher.offloaded_payload_keys,
+            "req-bad",
+            "req-bad_0.bin",
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            publisher.apply_inbox_work(InboxWork::ResultDecodeFailure {
+                request_id: "req-bad".to_string(),
+                item: None,
+            }),
+        )
+        .await
+        .expect("failing the request must not await the object-store delete");
+        let results = rx.await.expect("the request is failed at once");
+        assert_eq!(results[0].error_code.as_deref(), Some("transport_failure"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the queued cleanup never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
-            initial_publish_ack_count("score", usize::MAX),
-            1,
-            "score folds candidates into one published work item"
+            attempted.lock().unwrap().clone(),
+            vec!["req-bad_0.bin".to_string()]
+        );
+    }
+
+    /// A store whose `put` waits on a gate, so a cleanup can run while the
+    /// write is in flight.
+    struct GatedPutStore {
+        started: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl PayloadStore for GatedPutStore {
+        async fn put(&self, _key: &str, _data: &[u8]) -> Result<String, String> {
+            self.started.notify_one();
+            self.gate.notified().await;
+            Ok(String::new())
+        }
+
+        async fn delete(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A cleanup of the request that runs while a sibling payload's `put` is in
+    /// flight deletes the key and stops tracking it; the blob that `put` then
+    /// lands is tracked again, so the reconcile still removes it.
+    #[tokio::test]
+    async fn a_payload_landing_after_its_requests_cleanup_is_tracked_again() {
+        let store = Arc::new(GatedPutStore {
+            started: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+        });
+        let offloaded: Arc<DashMap<String, BTreeSet<String>>> = Arc::new(DashMap::new());
+        let put = tokio::spawn({
+            let (store, offloaded) = (Arc::clone(&store), Arc::clone(&offloaded));
+            async move {
+                put_tracked_payload(
+                    store.as_ref(),
+                    &offloaded,
+                    "req-late",
+                    "req-late_1.bin",
+                    b"x",
+                )
+                .await
+            }
+        });
+        store.started.notified().await;
+        cleanup_offloaded_payloads_inner(store.as_ref(), &offloaded, "req-late").await;
+        assert!(
+            offloaded.get("req-late").is_none(),
+            "the cleanup dropped the key"
+        );
+
+        store.gate.notify_one();
+        assert_eq!(
+            put.await.expect("put task"),
+            Ok("req-late_1.bin".to_string())
         );
         assert_eq!(
-            initial_publish_ack_count("generate", usize::MAX),
-            1,
-            "generation publishes one work item"
+            offloaded
+                .get("req-late")
+                .map(|keys| keys.iter().cloned().collect::<Vec<_>>()),
+            Some(vec!["req-late_1.bin".to_string()]),
+            "the late blob is tracked again"
         );
+        assert_eq!(
+            collect_orphaned_offloaded_payload_requests(&offloaded, |_| false),
+            vec!["req-late".to_string()]
+        );
+    }
+
+    /// A store whose `put` waits on a gate, then fails or panics, and which
+    /// records its deletes.
+    struct FailingPutStore {
+        started: tokio::sync::Notify,
+        gate: tokio::sync::Notify,
+        panics: bool,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PayloadStore for FailingPutStore {
+        async fn put(&self, _key: &str, _data: &[u8]) -> Result<String, String> {
+            self.started.notify_one();
+            self.gate.notified().await;
+            assert!(!self.panics, "store write panicked");
+            Err("store write failed".to_string())
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(key.to_string());
+            Ok(())
+        }
+    }
+
+    /// A write that is cancelled, fails or panics may still have landed, so
+    /// once it ends its key is tracked again even if a cleanup of the request
+    /// dropped it while the write was in flight. The reconcile then deletes it.
+    #[tokio::test]
+    async fn a_payload_write_that_does_not_succeed_leaves_its_key_tracked() {
+        for outcome in ["cancelled", "error", "panic"] {
+            let store = Arc::new(FailingPutStore {
+                started: tokio::sync::Notify::new(),
+                gate: tokio::sync::Notify::new(),
+                panics: outcome == "panic",
+                deleted: std::sync::Mutex::new(Vec::new()),
+            });
+            let offloaded: Arc<DashMap<String, BTreeSet<String>>> = Arc::new(DashMap::new());
+            let write = tokio::spawn({
+                let (store, offloaded) = (Arc::clone(&store), Arc::clone(&offloaded));
+                async move {
+                    put_tracked_payload(store.as_ref(), &offloaded, "req-x", "req-x_1.bin", b"x")
+                        .await
+                }
+            });
+            store.started.notified().await;
+            cleanup_offloaded_payloads_inner(store.as_ref(), &offloaded, "req-x").await;
+            assert!(
+                offloaded.get("req-x").is_none(),
+                "the cleanup dropped the key"
+            );
+
+            match outcome {
+                "cancelled" => write.abort(),
+                _ => store.gate.notify_one(),
+            }
+            match write.await {
+                Err(join) => assert!(join.is_cancelled() || join.is_panic(), "{outcome}"),
+                Ok(result) => assert!(result.is_err(), "{outcome}"),
+            }
+            assert_eq!(
+                collect_orphaned_offloaded_payload_requests(&offloaded, |_| false),
+                vec!["req-x".to_string()],
+                "{outcome}: the key is tracked again"
+            );
+            cleanup_offloaded_payloads_inner(store.as_ref(), &offloaded, "req-x").await;
+            assert!(offloaded.get("req-x").is_none(), "{outcome}: reconciled");
+            assert_eq!(store.deleted.lock().unwrap().len(), 2, "{outcome}");
+        }
+    }
+
+    /// A terminal chunk that fails to decode, such as one whose usage block
+    /// is refused, fails its stream at once. A non-terminal chunk that fails
+    /// to decode is dropped, as before: the gap it leaves fails the stream at
+    /// the next chunk.
+    #[test]
+    fn inbox_work_turns_an_undecodable_terminal_chunk_into_keyed_failure_work() {
+        let chunk = |done: bool, attempt_id: Option<rmpv::Value>| {
+            let mut fields = vec![
+                ("kind".into(), "chunk".into()),
+                ("request_id".into(), "req-stream".into()),
+                ("seq".into(), 0.into()),
+                ("done".into(), done.into()),
+                ("usage".into(), rmpv::Value::Map(vec![(4.into(), 7.into())])),
+            ];
+            fields.extend(attempt_id.map(|attempt_id| ("attempt_id".into(), attempt_id)));
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(fields)).expect("encode");
+            bytes
+        };
+        for (attempt_id, expected) in [
+            (Some("att-1".into()), Some("att-1")),
+            (None, Some("")),
+            (Some(7.into()), None),
+        ] {
+            match inbox_work_for_payload(&chunk(true, attempt_id), |_| true) {
+                Some(ref work @ InboxWork::ChunkDecodeFailure { ref attempt_id, .. }) => {
+                    assert_eq!(work.shard_key(), "req-stream");
+                    assert_eq!(
+                        attempt_id.as_deref(),
+                        expected,
+                        "the failure names its attempt"
+                    );
+                }
+                other => panic!("expected keyed failure work, got {other:?}"),
+            }
+        }
+        assert!(inbox_work_for_payload(&chunk(false, None), |_| true).is_none());
+    }
+
+    async fn broker_less_publisher() -> WorkPublisher {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        WorkPublisher::new(
+            jetstream::new(client),
+            "router".to_string(),
+            Arc::new(crate::queue::payload_store::DisabledPayloadStore),
+            Duration::from_secs(60),
+            1024,
+            WorkStreamConfig {
+                max_age: Duration::from_secs(300),
+                storage: jetstream::stream::StorageType::Memory,
+                num_replicas: 1,
+            },
+        )
+    }
+
+    fn pending_stream(
+        publisher: &WorkPublisher,
+        current: Option<&str>,
+        abandoned: Option<&str>,
+    ) -> oneshot::Receiver<crate::queue::streaming::StreamOutcome> {
+        let (tx, rx) = oneshot::channel();
+        let mut collector = StreamCollector::new(tx, "m".to_string(), "default".to_string());
+        collector.current_attempt_id = current.map(str::to_string);
+        collector.abandoned_attempt_id = abandoned.map(str::to_string);
+        publisher
+            .pending_streams
+            .insert("req-stream".to_string(), collector);
+        rx
+    }
+
+    fn chunk_failure(attempt_id: Option<&str>) -> InboxWork {
+        InboxWork::ChunkDecodeFailure {
+            request_id: "req-stream".to_string(),
+            attempt_id: attempt_id.map(str::to_string),
+        }
+    }
+
+    /// Chunk decode-failure work from the live attempt answers a pending
+    /// stream at once with `transport_failure`. Work from an attempt the
+    /// stream has moved past cannot: it is stale by the rule
+    /// `StreamCollector::apply` drops a decodable chunk, so once an attempt
+    /// has latched any other attempt id, including an empty or unreadable one,
+    /// and before that the recorded abandoned attempt. Nor can a result's or
+    /// a `result_chunk_v1` envelope's decode failure keyed to the stream.
+    #[tokio::test]
+    async fn only_the_live_attempts_chunk_failure_fails_a_stream() {
+        let publisher = broker_less_publisher().await;
+        for (current, abandoned, stale) in [
+            (None, None, None),
+            (Some("att-live"), None, Some(Some("att-old"))),
+            (Some("att-live"), None, Some(Some(""))),
+            (Some("att-live"), None, Some(None)),
+            (None, Some("att-old"), Some(Some("att-old"))),
+        ] {
+            let mut rx = pending_stream(&publisher, current, abandoned);
+            let result_failure = InboxWork::ResultDecodeFailure {
+                request_id: "req-stream".to_string(),
+                item: None,
+            };
+            publisher.apply_inbox_work(result_failure).await;
+            if let Some(stale) = stale {
+                publisher.apply_inbox_work(chunk_failure(stale)).await;
+            }
+            assert!(
+                rx.try_recv().is_err() && publisher.pending_streams.contains_key("req-stream"),
+                "current={current:?} abandoned={abandoned:?} attempt={stale:?}: still live"
+            );
+            publisher
+                .apply_inbox_work(chunk_failure(Some("att-live")))
+                .await;
+            let outcome = rx.try_recv().expect("the live attempt's failure ends it");
+            let error = outcome.error.expect("a transport failure");
+            assert_eq!(error.code, "transport_failure");
+            assert_eq!(error.message, "Worker result transport validation failed");
+            assert!(!publisher.pending_streams.contains_key("req-stream"));
+        }
+    }
+
+    /// A republish moves a stream to a new attempt. A failure decided for the
+    /// attempt it abandoned must not then remove the collector, or the
+    /// successor's output reaches no one. The check and the removal share one
+    /// map guard, so a republish lands either before the check, which then
+    /// finds the attempt abandoned, or after the removal, with no stream left
+    /// to move.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_chunk_failure_never_loses_its_successor() {
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..500 {
+            let mut rx = pending_stream(&publisher, Some("att-live"), None);
+            let failing = Arc::clone(&publisher);
+            let failure = tokio::spawn(async move {
+                failing
+                    .apply_inbox_work(chunk_failure(Some("att-live")))
+                    .await;
+            });
+            let republish = spawn_republish(&publisher);
+            failure.await.expect("failure work");
+            let republished = republish.await.expect("republish");
+            let failed = rx.try_recv().is_ok();
+            assert!(
+                !(republished && failed),
+                "a failure for the abandoned attempt ended its successor's stream"
+            );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// Move the pending stream to a new attempt, as a republish does. True if
+    /// there was a stream to move.
+    fn spawn_republish(publisher: &Arc<WorkPublisher>) -> tokio::task::JoinHandle<bool> {
+        let publisher = Arc::clone(publisher);
+        tokio::spawn(async move {
+            publisher
+                .pending_streams
+                .get_mut("req-stream")
+                .map(|mut entry| entry.bump_attempt_generation())
+                .is_some()
+        })
+    }
+
+    /// The same holds for a sequence gap: it fails the attempt it was found in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_sequence_gap_never_loses_its_successor() {
+        let chunk = |seq: u32| -> ChunkEnvelope {
+            serde_json::from_value(serde_json::json!({
+                "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+                "seq": seq, "text_delta": "x"
+            }))
+            .expect("chunk")
+        };
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..500 {
+            let mut rx = pending_stream(&publisher, None, None);
+            publisher.handle_chunk(chunk(0)).await;
+            let gapped = Arc::clone(&publisher);
+            let gap = tokio::spawn(async move { gapped.handle_chunk(chunk(2)).await });
+            let republish = spawn_republish(&publisher);
+            gap.await.expect("gap");
+            let republished = republish.await.expect("republish");
+            let failed = rx.try_recv().is_ok();
+            assert!(
+                !(republished && failed),
+                "a gap in the abandoned attempt ended its successor's stream"
+            );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// A NAK whose own republish fails, or is refused by the rate limiter,
+    /// ends the stream with a 429, unless another republish moved the stream
+    /// to a new attempt in the meantime, such as a first-chunk timeout's after
+    /// the NAK's failed attempt was rolled back: that attempt is live.
+    #[tokio::test]
+    async fn a_failed_nak_republish_spares_a_stream_another_republish_moved() {
+        let publisher = broker_less_publisher().await;
+        for rate_limited in [false, true] {
+            for moved in [false, true] {
+                let mut rx = republishable_stream(&publisher, Some("att-live"));
+                let moves_at = if rate_limited {
+                    RepublishStage::Start
+                } else {
+                    RepublishStage::RolledBack
+                };
+                set_republish_fault(rate_limited, move |p, stage| {
+                    if moved && stage == moves_at {
+                        move_to_new_attempt(p);
+                    }
+                });
+                publisher.handle_nak(nak("att-live")).await;
+                let case = format!("rate_limited={rate_limited} moved={moved}");
+                assert_eq!(rx.try_recv().is_ok(), !moved, "{case}");
+                assert_eq!(
+                    publisher.pending_streams.contains_key("req-stream"),
+                    moved,
+                    "{case}"
+                );
+                publisher.pending_streams.remove("req-stream");
+            }
+        }
+    }
+
+    /// Two NAKs whose republishes both fail. The first fails while the
+    /// second's attempt is in flight and spares the stream; the second, the
+    /// last to fail, must then end it rather than leave it to its deadline.
+    #[tokio::test]
+    async fn the_last_of_two_failed_nak_republishes_ends_the_stream() {
+        let publisher = broker_less_publisher().await;
+        let mut rx = republishable_stream(&publisher, Some("att-live"));
+        // The first NAK's attempt is in flight when the second NAK arrives.
+        let first = move_to_new_attempt(&publisher);
+        set_republish_fault(false, move |p, stage| {
+            if stage == RepublishStage::Start {
+                // The first NAK's republish fails and rolls back.
+                p.rollback_republish_attempt("req-stream", first);
+            }
+        });
+        publisher.handle_nak(nak("att-other")).await;
+        let outcome = rx
+            .try_recv()
+            .expect("the last failed republish ends the stream");
+        assert_eq!(outcome.error.expect("an error").code, "rate_limit_exceeded");
+        assert!(!publisher.pending_streams.contains_key("req-stream"));
+    }
+
+    /// A NAK on a stream that was already republished decides whether to end
+    /// it under the guard that removes it, so a republish moving the stream
+    /// in between makes the NAK one from an abandoned attempt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_an_already_republished_nak_never_loses_its_successor() {
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..2000 {
+            let mut rx = republishable_stream(&publisher, Some("att-live"));
+            if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+                entry.republished = true;
+            }
+            let naking = Arc::clone(&publisher);
+            let naked = tokio::spawn(async move { naking.handle_nak(nak("att-live")).await });
+            let republish = spawn_republish(&publisher);
+            naked.await.expect("nak");
+            let republished = republish.await.expect("republish");
+            let failed = rx.try_recv().is_ok();
+            assert!(
+                !(republished && failed),
+                "a NAK from the abandoned attempt ended its successor's stream"
+            );
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    fn nak(attempt_id: &str) -> NakEnvelope {
+        serde_json::from_value(serde_json::json!({
+            "kind": "nak", "request_id": "req-stream", "attempt_id": attempt_id,
+            "reason": "kv_budget"
+        }))
+        .expect("nak")
+    }
+
+    /// A pending stream on `current` that a NAK can republish to the pool.
+    fn republishable_stream(
+        publisher: &WorkPublisher,
+        current: Option<&str>,
+    ) -> oneshot::Receiver<StreamOutcome> {
+        let rx = pending_stream(publisher, current, None);
+        if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+            entry.pool_fallback_subject = Some("work.pool".to_string());
+            entry.encoded_payload = Some(b"work".to_vec());
+        }
+        rx
+    }
+
+    /// How the next stream republish on this thread falls short of the
+    /// broker: refused at the start as the fallback rate limiter does, or a
+    /// send that fails once the attempt has begun and is rolled back.
+    struct RepublishFault {
+        rate_limited: bool,
+        /// Runs at each [`RepublishStage`], and may move the stream itself.
+        hook: RepublishHook,
+    }
+
+    type RepublishHook = Box<dyn FnMut(&WorkPublisher, RepublishStage)>;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RepublishStage {
+        Start,
+        RolledBack,
+    }
+
+    thread_local! {
+        static REPUBLISH_FAULT: std::cell::RefCell<Option<RepublishFault>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Arm a fault for the next stream republish on this thread. The tests
+    /// that use it run on a current-thread runtime, so the republish does too.
+    fn set_republish_fault(
+        rate_limited: bool,
+        hook: impl FnMut(&WorkPublisher, RepublishStage) + 'static,
+    ) {
+        REPUBLISH_FAULT.set(Some(RepublishFault {
+            rate_limited,
+            hook: Box::new(hook),
+        }));
+    }
+
+    pub(super) fn republish_fault_at_start(publisher: &WorkPublisher) -> bool {
+        let Some(mut fault) = REPUBLISH_FAULT.take() else {
+            return false;
+        };
+        (fault.hook)(publisher, RepublishStage::Start);
+        if fault.rate_limited {
+            return true;
+        }
+        REPUBLISH_FAULT.set(Some(fault));
+        false
+    }
+
+    pub(super) fn republish_fault_after_attempt(
+        publisher: &WorkPublisher,
+        request_id: &str,
+        generation: u64,
+    ) -> Option<RepublishFailed> {
+        let mut fault = REPUBLISH_FAULT.take()?;
+        let rewound_to = publisher.rollback_republish_attempt(request_id, generation);
+        (fault.hook)(publisher, RepublishStage::RolledBack);
+        Some(RepublishFailed {
+            error: "republish to pool failed: test".to_string(),
+            rewound_to,
+        })
+    }
+
+    /// Start a republish attempt on the stream, as a republish in flight does,
+    /// and return its generation.
+    fn move_to_new_attempt(publisher: &WorkPublisher) -> u64 {
+        let mut entry = publisher
+            .pending_streams
+            .get_mut("req-stream")
+            .expect("stream");
+        entry.republished = true;
+        entry.bump_attempt_generation()
+    }
+
+    /// A republish that races a terminal chunk finds the stream either before
+    /// the terminal is applied, or gone: the finished attempt's outcome, with
+    /// its text and usage, is never built from a collector the republish
+    /// cleared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_racing_a_terminal_never_clears_the_finished_outcome() {
+        let terminal: ChunkEnvelope = serde_json::from_value(serde_json::json!({
+            "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+            "seq": 1, "text_delta": "lo", "done": true, "finish_reason": "stop",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+        }))
+        .expect("terminal");
+        let publisher = Arc::new(broker_less_publisher().await);
+        for _ in 0..2000 {
+            let mut rx = pending_stream(&publisher, Some("att-live"), None);
+            if let Some(mut entry) = publisher.pending_streams.get_mut("req-stream") {
+                entry.apply(
+                    serde_json::from_value(serde_json::json!({
+                        "kind": "chunk", "request_id": "req-stream", "attempt_id": "att-live",
+                        "seq": 0, "text_delta": "hel"
+                    }))
+                    .expect("chunk"),
+                );
+            }
+            let finishing = Arc::clone(&publisher);
+            let terminal = terminal.clone();
+            let finish = tokio::spawn(async move { finishing.handle_chunk(terminal).await });
+            let republish = spawn_republish(&publisher);
+            finish.await.expect("terminal");
+            republish.await.expect("republish");
+            if let Ok(outcome) = rx.try_recv() {
+                assert_eq!(outcome.text, "hello");
+                assert_eq!(outcome.usage.map(|usage| usage.completion_tokens), Some(2));
+            }
+            publisher.pending_streams.remove("req-stream");
+        }
+    }
+
+    /// An undecodable single result names its item as the decoder would read
+    /// it: a missing `item_index` is 0 and a missing `worker_direct` is false.
+    /// An unreadable index, or an array-shaped result, names none.
+    #[test]
+    fn an_undecodable_result_names_its_item() {
+        let encode = |value: serde_json::Value| rmp_serde::to_vec_named(&value).unwrap();
+        for (payload, expected) in [
+            (
+                encode(serde_json::json!({"request_id": "req-bad", "item_index": 1,
+                    "worker_direct": true, "success": "not-a-bool"})),
+                Some((1, true)),
+            ),
+            (
+                encode(serde_json::json!({"request_id": "req-bad", "success": "not-a-bool"})),
+                Some((0, false)),
+            ),
+            (
+                encode(serde_json::json!({"request_id": "req-bad", "item_index": "x"})),
+                None,
+            ),
+            (
+                encode(serde_json::json!(["req-bad.1", "req-bad", 1, "not-a-bool"])),
+                None,
+            ),
+        ] {
+            match inbox_work_for_payload(&payload, |_| true) {
+                Some(InboxWork::ResultDecodeFailure { item, .. }) => assert_eq!(item, expected),
+                other => panic!("expected keyed failure work, got {other:?}"),
+            }
+        }
+    }
+
+    /// Undecodable result work is ignored exactly where a decodable result
+    /// would not be stored: an out-of-range item, a worker-direct result for
+    /// an item republished to the pool, or an item already filled. Anywhere
+    /// else it fails the request.
+    #[tokio::test]
+    async fn an_undecodable_result_is_ignored_where_a_decodable_one_would_be() {
+        let publisher = broker_less_publisher().await;
+        let (mut collector, mut rx) = result_collector(3);
+        collector.results[0] = Some(successful_result("req-batch", 0, vec![1]));
+        mark_direct_fallback_republished_indices(&mut collector, [1]);
+        publisher
+            .pending_results
+            .insert("req-batch".to_string(), collector);
+        let failure = |item| InboxWork::ResultDecodeFailure {
+            request_id: "req-batch".to_string(),
+            item: Some(item),
+        };
+        for item in [(3, false), (1, true), (0, false)] {
+            publisher.apply_inbox_work(failure(item)).await;
+            assert!(
+                rx.try_recv().is_err() && publisher.pending_results.contains_key("req-batch"),
+                "{item:?} is ignored"
+            );
+        }
+        publisher.apply_inbox_work(failure((2, false))).await;
+        let results = rx
+            .try_recv()
+            .expect("a live item's failure ends the request");
+        assert!(results
+            .iter()
+            .all(|result| result.error_code.as_deref() == Some("transport_failure")));
     }
 
     #[test]
@@ -6276,7 +7752,16 @@ mod tests {
         // the worker, one fills the queue, everything after that is shed.
         let pool = hanging_cleanup_pool(Arc::clone(&attempted), 1, 1);
         assert!(queue_cleanup(Some(&pool), CleanupWork::Payloads("a".to_string())).is_none());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait, bounded, until the worker has taken `a` and reached the store,
+        // so `b` fills the queue rather than racing `a` for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "cleanup of a never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(queue_cleanup(Some(&pool), CleanupWork::Payloads("b".to_string())).is_none());
 
         // Shed: taken off the caller's hands, but never enqueued. The caller
@@ -6404,11 +7889,23 @@ mod tests {
             .expect("encode terminal")
         };
 
-        // Wedge the cleanup path first.
+        // Wedge the cleanup path first, and wait, bounded, until its delete has
+        // started. The handler hands the delete to the cleanup pool without
+        // awaiting it, so only once the delete is parked does the live stream
+        // below show that decode makes progress while cleanup is wedged.
         client
             .publish(subject.clone(), terminal(&wedged, 0).into())
             .await
             .expect("publish wedged terminal");
+        client.flush().await.expect("flush wedged terminal");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempted.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the wedged cleanup never reached the store"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         // Then a long interleaved stream for the live request.
         const CHUNKS: u32 = 64;
@@ -6443,7 +7940,7 @@ mod tests {
             outcome.error
         );
 
-        // And the wedged cleanup really did start — off the decode task.
+        // And the wedged delete is the only one that started, off the decode task.
         assert_eq!(
             attempted.lock().unwrap().clone(),
             vec![format!("{wedged}_0.bin")],
@@ -6835,6 +8332,7 @@ mod tests {
                 direct_fallback_republished_indices: BTreeSet::new(),
                 direct_fallback_payloads: vec![None; total_items],
                 direct_fallback_republished: false,
+                delivery: DeliveryOwner::new(total_items),
                 _lane_reservation: None,
             },
             rx,
@@ -7509,6 +9007,7 @@ mod tests {
             direct_fallback_republished_indices: BTreeSet::new(),
             direct_fallback_payloads: vec![Some(vec![0]), Some(vec![1]), Some(vec![2])],
             direct_fallback_republished: false,
+            delivery: DeliveryOwner::new(3),
             _lane_reservation: None,
         };
 
@@ -7519,6 +9018,29 @@ mod tests {
         assert_eq!(payloads, vec![(0, vec![0]), (2, vec![2])]);
         assert!(collector.direct_fallback_republished);
         assert!(take_direct_fallback_payloads(&mut collector).is_none());
+    }
+
+    #[test]
+    fn publish_target_names_the_stream_the_sidecar_creates() {
+        let verified = |numerical_admission| PublishTarget::VerifiedWorker {
+            pool: "default".into(),
+            machine_profile: "l4".into(),
+            bundle: "default".into(),
+            model: "BAAI/bge-m3".into(),
+            worker_id: "worker.1".into(),
+            numerical_admission,
+        };
+        let direct = PublishTarget::Worker {
+            pool: "default".into(),
+            machine_profile: "l4".into(),
+            bundle: "default".into(),
+            model: "BAAI/bge-m3".into(),
+            worker_id: "worker.1".into(),
+        };
+        assert_eq!(direct.stream(), "WORK_WORKER_worker_dot_1");
+        assert_eq!(direct.as_pool_fallback().stream(), "WORK_POOL_default");
+        assert_eq!(verified(false).stream(), "WORK_AUTHORITY_V1_worker_dot_1");
+        assert_eq!(verified(true).stream(), "WORK_ADMISSION_V1_worker_dot_1");
     }
 
     #[test]
@@ -7542,6 +9064,7 @@ mod tests {
             direct_fallback_republished_indices: BTreeSet::new(),
             direct_fallback_payloads: vec![None],
             direct_fallback_republished: false,
+            delivery: DeliveryOwner::new(1),
             _lane_reservation: None,
         };
 
@@ -7607,6 +9130,7 @@ mod tests {
             direct_fallback_republished_indices: BTreeSet::from([0]),
             direct_fallback_payloads: vec![Some(vec![0])],
             direct_fallback_republished: true,
+            delivery: DeliveryOwner::new(1),
             _lane_reservation: None,
         };
 
@@ -7679,10 +9203,7 @@ mod tests {
         accumulate_pending_generation_group(&mut grouped, &other, now);
 
         let groups: Vec<PendingGenerationGroup> = grouped.into_values().collect();
-        let snapshot = PendingGenerationSnapshot {
-            total: groups.iter().map(|group| group.count).sum(),
-            groups,
-        };
+        let snapshot = PendingGenerationSnapshot::new(groups);
 
         assert_eq!(snapshot.total, 3);
         let model_a = snapshot.for_model("model-a");
@@ -8114,7 +9635,9 @@ mod tests {
             retry_after_s: None,
         };
 
-        let encoded = rmp_serde::to_vec(&result).unwrap();
+        // Workers send named maps; an eight-slot positional `units` array is
+        // refused (see `unit_counts_reject_a_seven_slot_array_in_the_sidecar_order`).
+        let encoded = rmp_serde::to_vec_named(&result).unwrap();
         let decoded: WorkResult = rmp_serde::from_slice(&encoded).unwrap();
 
         assert_eq!(decoded.request_id, "req-1");
@@ -8254,27 +9777,61 @@ mod tests {
         assert!(wants_msgpack(&headers));
     }
 
-    #[test]
-    fn test_encode_response_json() {
-        let data = serde_json::json!({"key": "value"});
-        let (content_type, bytes) = encode_response(&data, false).unwrap();
-        assert_eq!(content_type, "application/json");
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["key"], "value");
-    }
+    #[tokio::test]
+    async fn a_resend_counts_its_payloads_and_needs_every_message_id() {
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .unwrap();
+        let publisher = WorkPublisher::new(
+            jetstream::new(client),
+            "router".to_string(),
+            Arc::new(crate::queue::payload_store::DisabledPayloadStore),
+            Duration::from_secs(60),
+            1024,
+            WorkStreamConfig {
+                max_age: Duration::from_secs(300),
+                storage: jetstream::stream::StorageType::File,
+                num_replicas: 3,
+            },
+        );
+        let target = PublishTarget::Pool {
+            pool: "default".to_string(),
+            machine_profile: "cpu".to_string(),
+            bundle: "default".to_string(),
+            model: "model".to_string(),
+        };
+        let items = vec![PublishedWorkItem {
+            index: 0,
+            message_id: None,
+            payload: Bytes::from_static(b"payload"),
+        }];
+        let owner = DeliveryOwner::new(1);
+        let resend = publisher
+            .resend(
+                &target,
+                target.subject(),
+                &items,
+                owner.share(),
+                Instant::now(),
+                Instant::now(),
+            )
+            .expect("resend");
+        let retrier = publisher.retrier.as_ref().unwrap();
+        assert!(retrier.retain(128 * 1024 * 1024 - 6).is_none());
+        assert!(retrier.retain(128 * 1024 * 1024 - 7).is_some());
 
-    #[test]
-    fn test_encode_response_msgpack() {
-        let data = serde_json::json!({"key": "value"});
-        let (content_type, bytes) = encode_response(&data, true).unwrap();
-        assert_eq!(content_type, "application/msgpack");
-        let parsed: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["key"], "value");
+        let mut acks = PendingAcks::new("request", "test publish");
+        let lost = PublishError::new(async_nats::jetstream::context::PublishErrorKind::TimedOut);
+        acks.record((0, Err(lost)));
+        let outcome = monitor_publish_acks(acks, items, Some(resend)).wait().await;
+        assert!(outcome.is_err());
     }
 
     #[test]
     fn test_payload_offload_threshold() {
-        assert_eq!(PAYLOAD_OFFLOAD_THRESHOLD, 1_048_576);
+        assert_eq!(PAYLOAD_OFFLOAD_THRESHOLD, 1_047_552);
     }
 
     // --- B4: decode-side classification (`inbox_work_for_payload`) ---
@@ -8419,7 +9976,7 @@ mod tests {
         .expect("encode malformed transfer");
 
         match inbox_work_for_payload(&payload, |_| true) {
-            Some(work @ InboxWork::ResultChunkDecodeFailure { .. }) => {
+            Some(work @ InboxWork::ResultDecodeFailure { .. }) => {
                 assert_eq!(
                     work.shard_key(),
                     "req-bad",
@@ -8521,6 +10078,41 @@ mod tests {
         assert_eq!(extract_request_id_fast(&[]), None);
     }
 
+    /// The peek counts nesting as the decoder does, the outer map or array
+    /// included, and reads a payload nested deeper than it allows before
+    /// `request_id` as having no id, without recursing that deep. The full
+    /// decoder (`rmp_serde`) allows 1024 levels.
+    #[test]
+    fn test_extract_request_id_fast_bounds_its_recursion_depth() {
+        fn nested(head: &[u8], levels: usize, tail: &[u8]) -> Vec<u8> {
+            let mut bytes = head.to_vec();
+            bytes.extend(std::iter::repeat_n(0x91, levels));
+            bytes.push(0xc0);
+            bytes.extend_from_slice(tail);
+            bytes
+        }
+        fn map(levels: usize) -> Vec<u8> {
+            nested(b"\x82\xa6nested", levels, b"\xaarequest_id\xa8req-deep")
+        }
+        fn array(levels: usize) -> Vec<u8> {
+            nested(b"\x92", levels, b"\xa8req-deep")
+        }
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                for payload in [map as fn(usize) -> Vec<u8>, array] {
+                    let within = payload(REQUEST_ID_PEEK_MAX_DEPTH - 1);
+                    assert_eq!(extract_request_id_fast(&within), Some("req-deep"));
+                    for levels in [REQUEST_ID_PEEK_MAX_DEPTH, 1025, 1_000_000] {
+                        assert_eq!(extract_request_id_fast(&payload(levels)), None);
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn test_extract_request_id_fast_invalid_payload() {
         // 0xff is a negative fixint (-1), not an array/map — returns None
@@ -8591,17 +10183,17 @@ mod tests {
     fn test_skip_msgpack_value_integers() {
         // Positive fixint (0x00..0x7f): single byte
         let data = [0x05, 0xAA]; // fixint 5, then 0xAA
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xAA]);
 
         // Negative fixint (0xe0..0xff): single byte
         let data = [0xe0, 0xBB]; // fixint -32, then 0xBB
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xBB]);
 
         // u16: marker + 2 bytes
         let data = [0xcd, 0x01, 0x00, 0xCC]; // u16(256), then 0xCC
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xCC]);
     }
 
@@ -8609,7 +10201,7 @@ mod tests {
     fn test_skip_msgpack_value_strings() {
         // fixstr "hi" (length 2)
         let data = [0xa2, b'h', b'i', 0xFF];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0xFF]);
     }
 
@@ -8617,17 +10209,17 @@ mod tests {
     fn test_skip_msgpack_value_nil_and_bools() {
         // nil
         let data = [0xc0, 0x01];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0x01]);
 
         // true
         let data = [0xc3, 0x02];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0x02]);
 
         // false
         let data = [0xc2, 0x03];
-        let rest = skip_msgpack_value(&data).unwrap();
+        let rest = skip_msgpack_value(&data, REQUEST_ID_PEEK_MAX_DEPTH).unwrap();
         assert_eq!(rest, &[0x03]);
     }
 
@@ -10452,5 +12044,31 @@ mod tests {
             }
         }
         assert_eq!(admitted_c, burst as usize);
+    }
+
+    mod work_result_default_tests {
+        use super::super::WorkResult;
+
+        /// A composition builds a result with `..WorkResult::default()`. That
+        /// must be the result the decoder makes when a worker sends only the one
+        /// field it has to, on the msgpack wire and in JSON.
+        #[test]
+        fn the_default_is_what_the_decoder_fills_in() {
+            let built = WorkResult {
+                request_id: "req-1".to_string(),
+                ..WorkResult::default()
+            };
+            let wire = rmpv::Value::Map(vec![(
+                rmpv::Value::from("request_id"),
+                rmpv::Value::from("req-1"),
+            )]);
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &wire).unwrap();
+            let from_msgpack: WorkResult = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(format!("{built:?}"), format!("{from_msgpack:?}"));
+            let from_json: WorkResult =
+                serde_json::from_value(serde_json::json!({ "request_id": "req-1" })).unwrap();
+            assert_eq!(format!("{built:?}"), format!("{from_json:?}"));
+        }
     }
 }

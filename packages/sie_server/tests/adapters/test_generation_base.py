@@ -2,21 +2,25 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
 import pytest
 from sie_server.adapters._generation_base import (
+    REASONING_CONTROL_TOKENS,
     GenerationChunk,
     GenerationError,
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
     GenerationUnsupportedFieldError,
     ToolCallDelta,
+    apply_visible_stop,
     client_safe_generation_error_code,
     client_safe_generation_error_message,
     client_safe_generation_error_param,
     collect_generation,
     reasoning_expected_after_prompt,
     reasoning_starts_in_prompt,
+    resolve_reasoning_format,
     suppress_thinking_blocks,
 )
 
@@ -424,6 +428,51 @@ def test_qwen3_reasoning_expectation_keeps_the_prompt_boundary_rule(prompt: str,
     assert reasoning_expected_after_prompt(prompt, "qwen3") is reasoning_starts_in_prompt(prompt, "qwen3") is expected
 
 
+# Qwen4's chat encoder ends a thinking prompt with ``<think>`` and a prompt
+# whose reasoning effort is off with an empty ``<think></think>``, with no
+# padding newline in either case.
+_QWEN4_PREFIX = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+_QWEN4_THINKING_PROMPT = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n" + _QWEN4_PREFIX + "<think>"
+_QWEN4_OFF_PROMPT = (
+    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" + _QWEN4_PREFIX + "<think></think>"
+)
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [(_QWEN4_THINKING_PROMPT, True), (_QWEN4_OFF_PROMPT, False)])
+def test_qwen4_reasoning_expectation_follows_the_seeded_think_block(prompt: str, expected: bool) -> None:
+    assert reasoning_expected_after_prompt(prompt, "qwen4") is reasoning_starts_in_prompt(prompt, "qwen4") is expected
+
+
+def test_qwen4_reasoning_parser_resolves_to_its_own_think_boundaries() -> None:
+    assert resolve_reasoning_format(None, SimpleNamespace(reasoning_parser="qwen4")) == "qwen4"
+    assert REASONING_CONTROL_TOKENS["qwen4"] == ("<think>", "</think>")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_reasoning", [True, False])
+async def test_suppress_qwen4_thinking_keeps_reasoning_out_of_the_answer(keep_reasoning: bool) -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="14:05 to 16:50 is 2h45m.</th", is_first=True),
+        GenerationChunk(text_delta="ink>**2 hours 45 minutes.**"),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=51, completion_tokens=20),
+    )
+
+    out = [
+        chunk
+        async for chunk in suppress_thinking_blocks(
+            source,
+            start_inside=reasoning_starts_in_prompt(_QWEN4_THINKING_PROMPT, "qwen4"),
+            reasoning_format="qwen4",
+            keep_reasoning=keep_reasoning,
+        )
+    ]
+
+    assert "".join(chunk.text_delta for chunk in out) == "**2 hours 45 minutes.**"
+    expected_reasoning = "14:05 to 16:50 is 2h45m." if keep_reasoning else ""
+    assert "".join(chunk.reasoning_delta for chunk in out) == expected_reasoning
+    assert out[-1].finish_reason == "stop"
+
+
 def test_reasoning_starts_in_prompt_uses_family_specific_unmatched_boundary() -> None:
     assert reasoning_starts_in_prompt("prefix" + _GEMMA_OPEN, "gemma4") is True
     assert reasoning_starts_in_prompt("prefix" + _GEMMA_OPEN.removesuffix("thought\n"), "gemma4") is True
@@ -795,3 +844,335 @@ async def test_suppress_thinking_blocks_keeps_text_before_the_reasoning_that_fol
     assert [chunk.is_first for chunk in kept if not chunk.done] == [True, False]
     assert kept[-1].done
     assert kept[-1].error_code is None
+
+
+async def _words(text: str) -> int:
+    return len(text.split())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_reasoning", [False, True])
+async def test_suppress_thinking_blocks_counts_the_hidden_reasoning_of_every_choice(keep_reasoning: bool) -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="<think>one two", is_first=True),
+        GenerationChunk(text_delta=" three</think>answer here"),
+        GenerationChunk(text_delta="<think>four</think>other", choice_index=1),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=12),
+    )
+
+    out = [
+        chunk async for chunk in suppress_thinking_blocks(source, keep_reasoning=keep_reasoning, count_tokens=_words)
+    ]
+
+    assert "".join(chunk.text_delta for chunk in out if chunk.choice_index == 0) == "answer here"
+    assert (out[-1].completion_tokens, out[-1].reasoning_tokens) == (12, 4)
+    assert bool("".join(chunk.reasoning_delta for chunk in out)) is keep_reasoning
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_counts_candidate_reasoning_and_clamps_to_the_completion() -> None:
+    terminal = GenerationChunk(
+        text_delta="",
+        done=True,
+        finish_reason="stop",
+        prompt_tokens=3,
+        completion_tokens=3,
+        candidates=(
+            {"text": "<think>a b c</think>one", "finish_reason": "stop", "logprobs": None},
+            {"text": "<think>d e</think>two", "finish_reason": "stop", "logprobs": None},
+        ),
+    )
+
+    [out] = [chunk async for chunk in suppress_thinking_blocks(_chunks(terminal), count_tokens=_words)]
+
+    assert out.reasoning_tokens == 3
+    assert all("reasoning_content" not in candidate for candidate in out.candidates or ())
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_adds_the_hidden_reasoning_to_a_count_the_terminal_carries() -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="<think>one two</think>answer", is_first=True),
+        GenerationChunk(
+            text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=9, reasoning_tokens=4
+        ),
+    )
+
+    out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=_words)]
+
+    assert out[-1].reasoning_tokens == 6
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_reports_no_count_when_counting_fails() -> None:
+    async def failing(text: str) -> int:
+        raise ValueError("cannot encode")
+
+    source = _chunks(
+        GenerationChunk(text_delta="<think>one two</think>answer", is_first=True),
+        GenerationChunk(
+            text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=9, reasoning_tokens=4
+        ),
+    )
+
+    out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=failing)]
+
+    assert "".join(chunk.text_delta for chunk in out) == "answer"
+    assert (out[-1].finish_reason, out[-1].error_code, out[-1].reasoning_tokens) == ("stop", None, None)
+    assert (out[-1].prompt_tokens, out[-1].completion_tokens) == (3, 9)
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_reports_zero_for_a_reasoning_model_that_did_not_reason() -> None:
+    source = _chunks(
+        GenerationChunk(text_delta="answer", is_first=True),
+        GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=1),
+    )
+
+    out = [chunk async for chunk in suppress_thinking_blocks(source, count_tokens=_words)]
+
+    assert out[-1].reasoning_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_reports_no_count_when_reasoning_is_disabled_and_none_was_hidden() -> None:
+    def source(text: str) -> AsyncIterator[GenerationChunk]:
+        return _chunks(
+            GenerationChunk(text_delta=text, is_first=True),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=4),
+        )
+
+    silent = [c async for c in suppress_thinking_blocks(source("answer"), count_tokens=_words, report_zero=False)]
+    stray = [
+        c
+        async for c in suppress_thinking_blocks(
+            source("<think>one two</think>answer"), count_tokens=_words, report_zero=False
+        )
+    ]
+
+    assert silent[-1].reasoning_tokens is None
+    assert stray[-1].reasoning_tokens == 2
+
+
+@pytest.mark.asyncio
+async def test_suppress_thinking_blocks_without_a_counter_keeps_the_terminal_reasoning_count() -> None:
+    upstream = GenerationChunk(
+        text_delta="", done=True, finish_reason="stop", prompt_tokens=3, completion_tokens=9, reasoning_tokens=4
+    )
+    counted = [
+        chunk
+        async for chunk in suppress_thinking_blocks(
+            _chunks(GenerationChunk(text_delta="<think>one two</think>answer", is_first=True), upstream)
+        )
+    ]
+    cancelled = GenerationChunk(text_delta="", done=True, finish_reason="cancelled")
+    unknown = [
+        chunk
+        async for chunk in suppress_thinking_blocks(
+            _chunks(GenerationChunk(text_delta="<think>one</think>", is_first=True), cancelled), count_tokens=_words
+        )
+    ]
+
+    assert counted[-1].reasoning_tokens == 4
+    assert unknown[-1].reasoning_tokens is None
+
+
+async def _visible_stop(*chunks: GenerationChunk, stop: list[str]) -> list[GenerationChunk]:
+    return [chunk async for chunk in apply_visible_stop(_chunks(*chunks), stop)]
+
+
+def _done(finish_reason: str = "stop", **fields: object) -> GenerationChunk:
+    return GenerationChunk(text_delta="", done=True, finish_reason=finish_reason, completion_tokens=9, **fields)
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_cuts_the_answer_before_the_earliest_match() -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta="1\n2\n", is_first=True, logprobs=({"token": "1"},)),
+        GenerationChunk(text_delta="3\n4\n5\n6", logprobs=({"token": "3"},)),
+        GenerationChunk(text_delta="\n7"),
+        _done("length"),
+        stop=["6", "5"],
+    )
+
+    assert "".join(chunk.text_delta for chunk in out) == "1\n2\n3\n4\n"
+    assert out[0].logprobs == ({"token": "1"},)
+    assert out[1].logprobs is None
+    assert out[-1].finish_reason == "stop"
+    assert out[-1].completion_tokens == 9
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_holds_a_possible_match_until_the_next_chunk_decides_it() -> None:
+    matched = await _visible_stop(
+        GenerationChunk(text_delta="answer EN", is_first=True),
+        GenerationChunk(text_delta="D more"),
+        _done(),
+        stop=["END"],
+    )
+    assert [chunk.text_delta for chunk in matched] == ["answer ", "", ""]
+
+    released = await _visible_stop(
+        GenerationChunk(text_delta="answer EN", is_first=True),
+        GenerationChunk(text_delta="Ds"),
+        _done(),
+        stop=["END "],
+    )
+    assert "".join(chunk.text_delta for chunk in released) == "answer ENDs"
+    assert [chunk.is_first for chunk in released] == [True, False, False]
+
+    flushed = await _visible_stop(GenerationChunk(text_delta="answer EN"), _done(), stop=["END"])
+    assert "".join(chunk.text_delta for chunk in flushed) == "answer EN"
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_drops_tool_calls_after_the_match_and_reports_stop() -> None:
+    call = ToolCallDelta(index=0, id="call-1", function_name="lookup", arguments_delta="{}")
+    out = await _visible_stop(
+        GenerationChunk(text_delta="before STOP after", is_first=True),
+        GenerationChunk(text_delta="", tool_call_delta=call),
+        _done("tool_calls"),
+        stop=["STOP"],
+    )
+
+    assert "".join(chunk.text_delta for chunk in out) == "before "
+    assert all(chunk.tool_call_delta is None for chunk in out)
+    assert out[-1].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_rewrites_each_buffered_candidate() -> None:
+    out = await _visible_stop(
+        _done(
+            "length",
+            candidates=(
+                {"text": "one STOP two", "finish_reason": "length", "logprobs": ({"token": "one"},)},
+                {"text": "no match", "finish_reason": "length", "logprobs": None},
+            ),
+        ),
+        stop=["STOP"],
+    )
+
+    assert out[-1].candidates == (
+        {"text": "one ", "finish_reason": "stop", "logprobs": None},
+        {"text": "no match", "finish_reason": "length", "logprobs": None},
+    )
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_leaves_reasoning_and_errors_alone() -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta="", reasoning_delta="STOP inside reasoning"),
+        _done("error", error_code="empty_model_output", error_message="model produced no visible output text"),
+        stop=["STOP"],
+    )
+
+    assert out[0].reasoning_delta == "STOP inside reasoning"
+    assert (out[-1].finish_reason, out[-1].error_code) == ("error", "empty_model_output")
+
+
+@pytest.mark.asyncio
+async def test_reasoning_that_contains_the_stop_sequence_keeps_the_visible_answer() -> None:
+    """A stop sequence that appears only in private reasoning ends nothing.
+
+    Applied after reasoning is separated, the match lands in the answer, so a
+    response with visible text is never reported as ``empty_model_output``.
+    """
+    source = _chunks(
+        GenerationChunk(text_delta="Count 1, 2, 3, 4, 5.</think>1\n2\n3\n4\n", is_first=True),
+        GenerationChunk(text_delta="5\n6\n"),
+        _done(),
+    )
+
+    out = [chunk async for chunk in apply_visible_stop(suppress_thinking_blocks(source, start_inside=True), ["5"])]
+
+    assert "".join(chunk.text_delta for chunk in out) == "1\n2\n3\n4\n"
+    assert (out[-1].finish_reason, out[-1].error_code) == ("stop", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", [["abc"], ["ab", "c"], ["a", "b", "c"]])
+async def test_visible_stop_prefers_the_earliest_match_however_the_text_is_split(layout: list[str]) -> None:
+    out = await _visible_stop(
+        *(GenerationChunk(text_delta=part) for part in ["x", *layout, "d"]),
+        _done(),
+        stop=["abc", "b"],
+    )
+
+    assert "".join(chunk.text_delta for chunk in out) == "x"
+    assert out[-1].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_without_a_sequence_passes_through_and_closes_the_source() -> None:
+    class Source:
+        closed = False
+
+        def __init__(self) -> None:
+            self._chunks = iter([GenerationChunk(text_delta="answer"), _done()])
+
+        def __aiter__(self) -> Source:
+            return self
+
+        async def __anext__(self) -> GenerationChunk:
+            try:
+                return next(self._chunks)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    source = Source()
+    wrapper = apply_visible_stop(source, [""])
+    first = await anext(wrapper)
+    await wrapper.aclose()
+
+    assert first.text_delta == "answer"
+    assert source.closed
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_drops_logprobs_when_held_text_is_released() -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta="x", logprobs=({"token": "x1"},)),
+        GenerationChunk(text_delta="x", logprobs=({"token": "x2"},)),
+        _done(),
+        stop=["xy"],
+    )
+
+    assert [(chunk.text_delta, chunk.logprobs) for chunk in out[:2]] == [("", None), ("x", None)]
+    assert "".join(chunk.text_delta for chunk in out) == "xx"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("held", "expected"), [("ab", "a"), ("a", "a")])
+async def test_visible_stop_resolves_another_choice_held_text_at_the_terminal(held: str, expected: str) -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta=held, choice_index=1),
+        _done(),
+        stop=["abc", "b"],
+    )
+
+    assert "".join(chunk.text_delta for chunk in out if chunk.choice_index == 1) == expected
+
+
+@pytest.mark.asyncio
+async def test_visible_stop_reports_stop_when_the_terminal_resolves_the_last_choice() -> None:
+    out = await _visible_stop(
+        GenerationChunk(text_delta="answer b", choice_index=0),
+        GenerationChunk(text_delta="ab", choice_index=1),
+        _done("length"),
+        stop=["abc", "b"],
+    )
+
+    assert out[-1].finish_reason == "stop"
+
+    unmatched = await _visible_stop(
+        GenerationChunk(text_delta="answer b", choice_index=0),
+        GenerationChunk(text_delta="a", choice_index=1),
+        _done("length"),
+        stop=["abc", "b"],
+    )
+
+    assert unmatched[-1].finish_reason == "length"

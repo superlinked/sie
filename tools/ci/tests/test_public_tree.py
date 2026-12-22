@@ -5,6 +5,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from tools.ci import check_public_tree
 
 REPOSITORY_ROOT = check_public_tree.REPOSITORY_ROOT
@@ -36,6 +38,61 @@ def test_exported_tree_fallback_excludes_repository_metadata_and_generated_depen
     metadata.parent.mkdir()
     metadata.write_bytes(b"packages/" + b"sie_cloud" + b"/gateway\n")
     assert check_public_tree.candidate_paths() == [source]
+
+
+@pytest.mark.parametrize(
+    ("name", "allowed"),
+    [
+        *(
+            (name, False)
+            for name in (
+                "tools/__init__.py",
+                "tools/__init__.cpython-312-x86_64-linux-gnu.so",
+                "argparse.py",
+                "argparse.so",
+                "json/__init__.py",
+                ".mise.toml",
+                ".miserc.toml",
+                "mise.local.toml",
+                "mise.ci.toml",
+                ".mise/config.toml",
+                "mise/config.toml",
+                "mise-tasks/docker",
+                ".config/mise.toml",
+                ".config/mise/config.toml",
+                ".tool-versions",
+                ".npmrc",
+                ".github/workflows/.x.yml",
+                ".github/.tmp/.actions/x/action.yml",
+                "tools/ci/.x/y.py",
+                "tools/mise_tasks/common/.x",
+            )
+        ),
+        *(
+            (name, True)
+            for name in (
+                "mise.toml",
+                ".gitignore",
+                ".github/workflows/ci.yml",
+                "integrations/__init__.py",
+                "tools/ci/release_guard.py",
+                "tools/benchmarks/stream_decode/__init__.py",
+                "tools/benchmarks/cross_encoder_lora/.gitignore",
+                "examples/x/.npmrc",
+            )
+        ),
+    ],
+)
+def test_tree_refuses_files_that_tools_load_by_name(tmp_path: Path, monkeypatch, name: str, allowed: bool) -> None:
+    monkeypatch.setattr(check_public_tree, "REPOSITORY_ROOT", tmp_path)
+    assert (check_public_tree.ambient_files([tmp_path / name]) == []) is allowed
+
+
+def test_tree_refuses_a_linked_package(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(check_public_tree, "REPOSITORY_ROOT", tmp_path)
+    (tmp_path / "packages/x").mkdir(parents=True)
+    (tmp_path / "json").symlink_to("packages/x")
+    assert check_public_tree.ambient_files([tmp_path / "json"])
 
 
 def test_bootstrap_uses_root_locks_even_in_ci() -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -289,6 +290,19 @@ class TestSyncTransportErrorRetry:
 # Async client — aiohttp-side transport errors.
 
 
+def _newer_aiohttp_error(name: str, message: str) -> Any:
+    """A case for an aiohttp error added in 3.10, skipped on older releases.
+
+    aiohttp 3.9, which the SDK still supports, reports both cases as
+    ``ServerTimeoutError``, which the cases below already cover as never retried.
+    """
+    error = getattr(aiohttp, name, None)
+    reason = f"aiohttp {aiohttp.__version__} has no {name}"
+    return pytest.param(
+        None if error is None else error(message), marks=pytest.mark.skipif(error is None, reason=reason)
+    )
+
+
 class TestAsyncTransportErrorRetry:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -296,7 +310,7 @@ class TestAsyncTransportErrorRetry:
         [
             aiohttp.ServerDisconnectedError("Server disconnected"),
             aiohttp.ClientPayloadError("Response payload is not completed"),
-            aiohttp.ConnectionTimeoutError("Connection timeout to host"),
+            _newer_aiohttp_error("ConnectionTimeoutError", "Connection timeout to host"),
         ],
         ids=["server_disconnected", "client_payload_error", "connection_timeout_error"],
     )
@@ -323,7 +337,7 @@ class TestAsyncTransportErrorRetry:
     @pytest.mark.parametrize(
         "exc",
         [
-            aiohttp.SocketTimeoutError("Timeout on reading data from socket"),
+            _newer_aiohttp_error("SocketTimeoutError", "Timeout on reading data from socket"),
             aiohttp.ServerTimeoutError("Timeout on reading data from socket"),
             TimeoutError(),
         ],
@@ -692,7 +706,8 @@ class TestSyncTransportErrorRetryScoreExtract:
 
     # A base_url carrying credentials in userinfo AND a token query param —
     # the log must leak neither. Only the scheme://host:port origin is logged.
-    _CREDENTIALED_BASE_URL = "https://user:s3cr3t-token@gateway.example.test:8443/v1?access_token=querysecret"
+    # A base URL cannot carry a query, so every secret here is in its userinfo.
+    _CREDENTIALED_BASE_URL = "https://access_token:s3cr3t-token-querysecret@gateway.example.test:8443/v1"
 
     @pytest.mark.usefixtures("_no_sleep")
     def test_connect_retry_warning_logs_origin_only(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -708,7 +723,8 @@ class TestSyncTransportErrorRetryScoreExtract:
         exc = httpx.ConnectError("Connection refused")
         with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
             mock_client.return_value.post = MagicMock(side_effect=[exc, _mock_response_200()])
-            client = SIEClient(self._CREDENTIALED_BASE_URL)
+            # An explicit empty key keeps SIE_API_KEY from refusing the userinfo.
+            client = SIEClient(self._CREDENTIALED_BASE_URL, api_key="")
 
             with caplog.at_level(logging.INFO, logger="sie_sdk.client._shared"):
                 client.encode("bge-m3", {"text": "hello"}, wait_for_capacity=True, provision_timeout_s=10.0)
@@ -730,7 +746,7 @@ class TestSyncTransportErrorRetryScoreExtract:
         assert expected_origin == "https://gateway.example.test:8443"
 
         exc = TestAsyncTransportErrorRetry._make_connector_error()
-        client = SIEAsyncClient(self._CREDENTIALED_BASE_URL)
+        client = SIEAsyncClient(self._CREDENTIALED_BASE_URL, api_key="")
         client._post = AsyncMock(side_effect=[exc, _async_response_200()])  # type: ignore
 
         with caplog.at_level(logging.INFO, logger="sie_sdk.client._shared"):

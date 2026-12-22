@@ -212,6 +212,77 @@ plain `labels`, which return every label in `classifications`. They read all
 of a call's questions in one row per item, so each question's probabilities
 depend on the other questions sent with it.
 
+### Decisions endpoint
+
+`client.decisions` calls `POST /v1/decisions`, the OpenAI-compatible form of
+the same questions. A free-question model reads each question's
+`instructions`:
+
+```python
+result = client.decisions(
+    "fastino/GLiNER2.5-Decide",
+    "I was charged twice and need a refund.",
+    questions=[{"type": "predicate", "name": "refund", "instructions": "Is the customer asking for a refund?"}],
+)
+print(result["answers"][0]["probability"])
+```
+
+A model whose questions are fixed by its weights answers its own labels. It
+takes many texts in one request, and `questions` may be omitted to ask every
+label:
+
+```python
+batch = client.decisions(
+    "acme/policy-classifier",
+    inputs=[{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
+    questions=[{"type": "predicate", "name": "spam"}],
+    lora_adapter="policy-v2",  # optional: a LoRA the model declares
+)
+for entry in batch["results"]:
+    if "error" in entry:
+        print(entry["error"]["code"])  # e.g. INPUT_TOO_LONG; the other inputs are still answered
+    else:
+        print(entry["answers"][0])
+```
+
+`batch["version"]` names the weights that answered, when the model has a
+versioned scoring config. Scoring is idempotent, so capacity, model-loading
+and LoRA-loading replies are retried as for `extract`. A reply that mixes two
+versions during a rollout raises `ServerError` with code
+`MODEL_VERSION_CONFLICT`; send the request again.
+
+### Two-stage decisions
+
+`cascade_decisions` scores every input with a cheap fixed-question model and
+asks a second model, which reads `instructions`, only about the inputs the first
+is unsure of. Both stages are `/v1/decisions` calls; nothing is configured on
+the server.
+
+```python
+from sie_sdk.cascade import cascade_decisions
+
+outcome = cascade_decisions(
+    client,
+    [{"input": "Buy cheap watches now!"}, {"input": "See you at noon."}],
+    questions={"spam": {"band": (0.2, 0.8), "instructions": "Is the message unsolicited advertising?"}},
+    first_model="acme/policy-classifier",
+    second_model="acme/rule-reader",
+)
+for result in outcome["results"]:
+    print(result["spam"]["stage"], result["spam"].get("answer"))
+print(outcome["second"]["calls"], outcome["second"]["input_tokens"])
+```
+
+A first-stage probability inside `band`, both ends included, goes to the second
+model, and so does an input the first model finds too long or declines. Choose
+the band from first-stage scores of your own labelled data: it holds only for
+the weights it was measured on, which `outcome["first"]["versions"]` names. A
+question without `instructions` is never sent on. `stage` is `"none"`, with an
+`error`, when neither model could answer. The second model gets one request per
+uncertain input, up to `max_concurrency` at once. Any other failure is raised
+and no partial result is returned. `cascade_decisions_async` takes an
+`SIEAsyncClient`.
+
 ## Generation prompts and guard verdicts
 
 `generate` and `stream_generate` treat text-only prompts as raw continuation
@@ -266,10 +337,16 @@ produces `Yes` (unsafe) or `No` (safe). A missing or invalid verdict returns
 `invalid_guard_verdict`; never treat an error or an empty response as safe.
 Private reasoning is hidden on both input surfaces. If it consumes the entire
 generation budget, the answer is empty with `finish_reason` `"length"`; raise
-`max_tokens` to leave room for the answer. A tool call the budget cuts short is
+`max_tokens` to leave room for the answer. Chat usage reports how much of the
+budget went to reasoning as `usage.completion_tokens_details.reasoning_tokens`
+whenever the server knows the count, whether or not the request set
+`include_reasoning`; the count is part of `completion_tokens`. A tool call the budget cuts short is
 dropped the same way: the choice ends with `finish_reason` `"length"` and
 carries only the calls that completed. A model that stops without usable
-output fails with `empty_model_output`.
+output fails with `empty_model_output`. Stop sequences apply to the answer,
+never to the private reasoning: the answer ends before the first match with
+`finish_reason` `"stop"`, and usage counts every token the model generated.
+With `tool_choice` `"none"` the model is not shown the tools.
 
 ## Connecting to SIE Serverless or a managed gateway
 
@@ -305,10 +382,7 @@ base URL with the same origin as `SIE_BASE_URL`, or as SIE Serverless while
 `http://localhost:8080`, does not pick it up. Set both variables to let code
 and integrations that construct a client without credentials use a gateway
 with token auth. An explicit argument always wins; `api_key=""` sends no
-credential and does not select SIE Serverless. The `connections` namespace
-reuses the client's key on requests to an explicitly configured
-`control_plane_url`, so a client whose `control_plane_url` is on another
-origin must pass `api_key` explicitly rather than rely on `SIE_API_KEY`.
+credential and does not select SIE Serverless.
 
 ## Encode timing evidence
 
@@ -372,7 +446,8 @@ This option applies only to `encode()`, not its ancillary pool-management calls.
 ## Generation execution evidence
 
 `SIEClient.last_model_revision` retains the `X-SIE-Model-Revision` response
-header from the latest call in the current thread. On buffered gateway
+header from the latest call in the current thread. `SIEAsyncClient.last_model_revision`
+does the same for the latest call awaited in the current task. On buffered gateway
 responses, this is the lowercase 64-hex executed bundle/config SHA-256 when
 worker evidence matches the routing snapshot. It is distinct from a catalog
 weights revision such as a 40-hex Hugging Face commit.
@@ -413,6 +488,13 @@ It is deliberately not a mutable `sie-config` epoch store because OSS
 PutObject cannot provide the required non-empty ETag compare-and-swap contract;
 use local/PVC, S3, GCS, or Azure storage for that store.
 
+`sie_sdk.cache.ensure_model_cached()` checks the local cache, then the cluster
+cache, then downloads from the Hugging Face Hub. Hub downloads skip the files
+matched by `HF_IGNORE_PATTERNS` (README and docs files, ONNX exports, training
+checkpoints). Pass `ignore_patterns=[...]` to replace that list exactly as
+given; `[]` downloads every file. Like `allow_patterns`, it filters Hub
+downloads only.
+
 ## Error handling
 
 Server-reported errors are raised as typed exceptions from
@@ -435,15 +517,55 @@ next section for the `RESOURCE_EXHAUSTED` budget):
   when `True` (the default); surfaces immediately as
   `ProvisioningError` when `False`.
 - `MODEL_LOADING` — the worker accepted the request and is cold-loading
-  the target model. Retried until `provision_timeout_s`; raises
-  `ModelLoadingError` if the budget is exhausted.
+  the target model. Retried until `provision_timeout_s` when
+  `wait_for_capacity` is `True`; raises `ModelLoadingError` if the budget
+  is exhausted, and at once when `wait_for_capacity` is `False`.
+  `ModelLoadingError` is not a `ProvisioningError`, so a caller that passes
+  `wait_for_capacity=False` and catches `ProvisioningError` must catch
+  `ModelLoadingError` too. Its `retry_after` holds the server's hint.
 - `LORA_LOADING` — the requested LoRA adapter is still loading. Retried
   a bounded number of times within `provision_timeout_s`; raises
   `LoraLoadingError` when the retry budget is exhausted.
 - `RESOURCE_EXHAUSTED` — the server ran out of GPU memory and exhausted
-  its internal recovery. Retried with bounded backoff; raises
-  `ResourceExhaustedError` when retries run out. Pass
+  its internal recovery. Retried with bounded backoff when
+  `wait_for_capacity` is `True`; raises `ResourceExhaustedError` when
+  retries run out, and at once when `wait_for_capacity` is `False`. Pass
   `max_oom_retries=0` to disable these retries and fail fast.
+
+For both codes, every call follows one rule. A wait longer than the rest of
+`provision_timeout_s` is cut to fit, and one final attempt follows it. When
+50 ms or less of the budget is left, the SDK raises instead. Every attempt
+after a capacity wait, the final one included, runs with the client's own
+timeouts, however much of the budget is left. After any capacity wait, a
+result the server redirects the next attempt to is fetched with GET, never
+by sending the request again, even once the budget is spent. Those fetches
+use the call's read timeout (`read_timeout_s`, else the client's) and stop
+one read timeout after the later of the first redirect and the end of the
+budget. The server sends that redirect about 150 s after it receives the
+request, before the default read timeout, so the result still has a full read
+timeout to arrive, and further redirects do not move the deadline. The time a call runs past `provision_timeout_s` is
+then bounded by about the connect timeout and two read timeouts. The final
+attempt waits for a concurrency slot (`max_concurrency`) or a pooled
+connection (`max_connections`) only within the connect timeout, and is not
+sent if none frees. Its answer then has one read timeout, counted from the
+later of the end of the budget and the end of those waits. In the sync
+client its body also has one read timeout after its headers arrive. An
+earlier attempt's answer has until the later of the end of the budget and
+one read timeout, counted from when the request is sent in the async client
+and from when the headers arrive in the sync client. In the async client an
+earlier attempt also waits for a concurrency slot without a limit. These
+limits cover the whole response, so a server that sends it a little at a
+time cannot keep it open indefinitely. The sync client checks them as each
+piece of the body arrives, so a read already under way can end up to one
+read timeout late. Uploads, headers and interim `1xx` responses are limited
+only per write or per read, not by these limits. If the deadline runs out,
+between fetches or during one, the SDK raises `ProvisioningError`. That
+includes a fetch whose headers arrive before the deadline but whose body
+ends after it, so a large `encode` or `extract` result can be lost. A result
+fetched this way answers a request the server accepted. For `generate`,
+`responses` and `chat_completions` an error in it is raised and the request
+is never sent again. `encode`, `score` and `extract` are idempotent, so
+their usual retry rules apply to it.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provision_timeout_s`, honouring
@@ -463,6 +585,16 @@ ago. None of them means the credit balance ran out, and none is billed.
 lists how each response is classified; the Python and TypeScript SDKs
 both test against it.
 
+`jobs.submit` and `batches.create` start new work each time the server
+accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or
+`503 KEY_STATE_UNAVAILABLE` that carries `Retry-After`: the gateway sends
+that before it accepts anything. Retries start within one submit
+timeout (the read timeout, at least 120 s) of the first attempt; then the
+refusal is raised as a `ServerError`. Any other error, including a
+`429`, a timeout and a lost connection, is raised at once. After a timeout
+or a lost connection, look for the work with `jobs.list()` or
+`batches.list()` before submitting again.
+
 SIE Cloud answers `403` when it will not serve a request through SIE
 Relay, its partner capacity. The SDK raises `RelayUnavailableError`, a
 `RequestError` subclass that carries the server's message, and never
@@ -478,9 +610,12 @@ retries it. Branch on `.code`:
 ### Timeouts
 
 Each attempt has a connect timeout (`connect_timeout_s`, default 10 s)
-and a read timeout (`read_timeout_s`, default 150 s, longer than the
-gateway's default 120 s request deadline). `timeout_s` sets both at
-once. A connection that cannot be established is retried under
+and a read timeout (`read_timeout_s`, default 180 s). The read timeout is
+longer than the gateway's default 120 s request deadline. It is also longer
+than the 150 s after which the server answers a request still running with a
+redirect to its result, so the client is still waiting when that redirect
+arrives. A read timeout of 150 s or less can give up just before it.
+`timeout_s` sets both at once. A connection that cannot be established is retried under
 `wait_for_capacity`. A read timeout is never retried, because the server
 may still be processing the request. Buffered `generate`,
 `chat_completions` and `responses` accept a per-call `read_timeout_s`;
@@ -500,7 +635,8 @@ Two generation-specific errors are terminal and never retried:
   output text (for example, the model emitted only private reasoning).
   Tokens were genuinely consumed, so the request is not re-run. A
   budget that runs out during reasoning is not this error: the answer
-  is empty with `finish_reason` `"length"`. Surfaces as `ServerError` with
+  is empty with `finish_reason` `"length"`, and neither is a stop
+  sequence, which ends only the visible answer. Surfaces as `ServerError` with
   `code == "empty_model_output"`; on streaming calls it is raised
   mid-stream with the gateway request id attached for correlation.
 - `MODEL_OUTPUT_PARSE_ERROR` — a strict grammar (`grammar.strict` or
@@ -546,7 +682,8 @@ If all retries are exhausted, the SDK raises
 | Parameter | Default | Effect |
 |--|--|--|
 | `max_oom_retries=N` | `3` | Cap on auto-retries. Pass `0` to fail fast. |
-| `provision_timeout_s=T` | `900` (15 min) | Total wall-clock budget. OOM retries are clamped to the remaining budget — you'll never sleep past your timeout. |
+| `provision_timeout_s=T` | `900` (15 min) | Total wall-clock budget. OOM retries are clamped to the remaining budget, followed by one final attempt — you'll never sleep past your timeout. |
+| `wait_for_capacity=False` | `True` | Raise `ResourceExhaustedError` on the first `RESOURCE_EXHAUSTED`, without waiting. |
 
 ### Examples
 

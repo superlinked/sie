@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import NonCallableMagicMock, create_autospec
 
+import numpy as np
 import pytest
 from sie_crewai import SIEExtractorTool, SIERerankerTool, SIESparseEmbedder
+from sie_crewai.tools import _scores_by_index
 from sie_sdk import RequestError, SIEClient
 
 
@@ -89,7 +91,7 @@ class TestSIERerankerTool:
         assert all(doc in result for doc in documents)
 
     def test_rerank_skips_malformed_item_id(self, mock_sie_client: object) -> None:
-        """Malformed item_ids are skipped (no crash, no misassignment)."""
+        """Malformed item_ids are skipped (no crash, no misassignment, no invented score)."""
         documents = ["alpha", "bravo", "charlie"]
         # Only item_id "1" (bravo) is usable; the rest are malformed. The float
         # 1.5 and bool True come after the valid "1": if int() accepted them
@@ -112,12 +114,34 @@ class TestSIERerankerTool:
 
         result = reranker._run(query="query", documents=documents)
 
-        # All three documents represented, none dropped or duplicated.
-        assert result.count("[Score:") == 3
-        assert "[Score: 0.8000] bravo" in result
-        # bravo (the only scored doc) ranks first.
-        assert result.index("bravo") < result.index("alpha")
-        assert result.index("bravo") < result.index("charlie")
+        # All three documents represented, none dropped or duplicated; the
+        # unscored ones follow bravo in input order, with no score shown.
+        assert result.splitlines()[1:] == [
+            "1. [Score: 0.8000] bravo",
+            "2. [Score: n/a] alpha",
+            "3. [Score: n/a] charlie",
+        ]
+
+    def test_rerank_ranks_an_unscored_document_last_without_a_score(self, mock_sie_client: object) -> None:
+        """An unscored document ranks below negative scores and shows no score."""
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = {
+            "model": "test-reranker",
+            "scores": [
+                {"item_id": "2", "score": -0.5, "rank": 0},
+                {"item_id": "0", "score": -2.0, "rank": 1},
+            ],
+        }
+        reranker = SIERerankerTool(model="test-reranker")
+        reranker._client = mock_sie_client
+
+        result = reranker._run(query="query", documents=["alpha", "bravo", "charlie"])
+
+        assert result.splitlines()[1:] == [
+            "1. [Score: -0.5000] charlie",
+            "2. [Score: -2.0000] alpha",
+            "3. [Score: n/a] bravo",
+        ]
 
     def test_rerank_ranks_through_sie_client(self, score_stub_server: Any) -> None:
         """Scores returned by a real ``SIEClient.score()`` call rank the matching document first."""
@@ -342,3 +366,71 @@ def test_extractor_tool_raises_on_item_error(
         extractor._run(text="text")
 
     assert excinfo.value.code == extract_item_error["code"]
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400, None]
+)
+def test_an_entry_whose_score_is_not_a_finite_number_is_skipped(score: object) -> None:
+    results = {"scores": [{"item_id": "0", "score": score}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+def test_an_entry_without_a_score_leaves_its_input_unscored() -> None:
+    results = {"scores": [{"item_id": "0"}, {"item_id": "1", "score": 0.8}]}
+
+    assert _scores_by_index(results, 2) == [None, 0.8]
+
+
+@pytest.mark.parametrize("score", [1, np.int64(1), np.float16(1), np.float32(1)])
+def test_a_real_score_reads_as_a_float(score: object) -> None:
+    scores = _scores_by_index({"scores": [{"item_id": "0", "score": score}]}, 1)
+
+    assert (scores, type(scores[0])) == ([1.0], float)
+
+
+_SCORED = {
+    "entities": ("entity", {"text": "John", "label": "person", "start": 0, "end": 4}),
+    "relations": ("relation", {"head": "John", "tail": "Acme", "relation": "works_at"}),
+    "classifications": ("classification", {"label": "news"}),
+    "objects": ("object", {"label": "cat", "bbox": [0, 0, 1, 1]}),
+}
+
+
+def _extractor_returning(client: NonCallableMagicMock, field: str, **score: object) -> SIEExtractorTool:
+    result: dict[str, object] = {"entities": [], "relations": [], "classifications": [], "objects": []}
+    result[field] = [{**_SCORED[field][1], **score}]
+    client.extract.side_effect = None
+    client.extract.return_value = result
+    extractor = SIEExtractorTool(model="test-extractor")
+    extractor._client = client
+    return extractor
+
+
+@pytest.mark.parametrize(
+    "score", ["0.9", "nine", "9" * 5000, True, np.bool_(True), float("nan"), float("inf"), 10**400, None]
+)
+@pytest.mark.parametrize("field", list(_SCORED))
+def test_an_extract_score_that_is_not_a_finite_number_is_a_malformed_response(
+    mock_sie_client: NonCallableMagicMock, field: str, score: object
+) -> None:
+    extractor = _extractor_returning(mock_sie_client, field, score=score)
+
+    with pytest.raises(RequestError, match=f"{_SCORED[field][0]} score is not a finite number"):
+        extractor._run(text="John")
+
+
+@pytest.mark.parametrize("score", [0.5, np.float32(0.5), np.float16(0.5)])
+@pytest.mark.parametrize("field", list(_SCORED))
+def test_a_real_extract_score_is_shown_to_two_places(
+    mock_sie_client: NonCallableMagicMock, field: str, score: object
+) -> None:
+    assert "[confidence: 0.50]" in _extractor_returning(mock_sie_client, field, score=score)._run(text="John")
+
+
+@pytest.mark.parametrize("field", list(_SCORED))
+def test_an_extract_result_without_a_score_is_shown_with_zero_confidence(
+    mock_sie_client: NonCallableMagicMock, field: str
+) -> None:
+    assert "[confidence: 0.00]" in _extractor_returning(mock_sie_client, field)._run(text="John")

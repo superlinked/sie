@@ -14,6 +14,12 @@ import type { ImageInput, ImageWireFormat } from "./images.js";
 export type DType = "float32" | "float16" | "bfloat16" | "int8" | "uint8" | "binary" | "ubinary";
 
 /**
+ * The `outputDtype` values an encode request may ask for. Matches Python
+ * `OutputDType`: the server refuses `bfloat16` as an output dtype.
+ */
+export type OutputDType = "float32" | "float16" | "int8" | "uint8" | "binary" | "ubinary";
+
+/**
  * Output type options for encode operation.
  */
 export type OutputType = "dense" | "sparse" | "multivector";
@@ -426,11 +432,13 @@ export interface ModelInfo {
    * of the gateway always sending an explicit empty list.
    */
   aliases: string[];
+  /** The LoRA adapter each of `aliases` selects, by alias; absent when none of them selects one. */
+  aliasLoras?: Record<string, string>;
 }
 
 /**
  * A `/v1/models` entry exactly as the gateway emits it, before the client
- * camelCases the six renamed top-level keys.
+ * camelCases the seven renamed top-level keys.
  *
  * Declared once here (rather than inline per call site) so `listModels` and
  * `getModel` cannot drift apart, and so the emitted key set has a single
@@ -456,6 +464,7 @@ export interface WireModelInfo {
   pending_generation?: PendingGeneration;
   routing?: ModelRouting;
   aliases?: string[];
+  alias_loras?: Record<string, string>;
 }
 
 /**
@@ -466,6 +475,7 @@ export interface WireModelInfo {
  * runtime value to compare against the golden fixture.
  */
 const MODEL_INFO_WIRE_FIELD_SET: Record<keyof WireModelInfo, true> = {
+  alias_loras: true,
   aliases: true,
   capabilities: true,
   context_length: true,
@@ -933,8 +943,7 @@ export interface SIEClientOptions {
    * `SIE_API_KEY` environment variable is used only if the base URL has the
    * same origin as `SIE_BASE_URL` (including when the base URL itself comes
    * from `SIE_BASE_URL`), or the SIE Serverless origin
-   * (`https://api.superlinked.com`) while `SIE_BASE_URL` is unset; with a
-   * `controlPlaneUrl` on another origin the key must be passed explicitly.
+   * (`https://api.superlinked.com`) while `SIE_BASE_URL` is unset.
    * Pass `""` to send no credential.
    */
   apiKey?: string;
@@ -972,14 +981,6 @@ export interface SIEClientOptions {
   /** Maximum time to wait for provisioning in milliseconds (default: 900000, matching the Python SDK) */
   provisionTimeout?: number;
   /**
-   * Control-plane base URL for the `connections` namespace (connector
-   * auth lives on the control plane, not the keyed gateway). Required to call
-   * `client.connections.*`.
-   */
-  controlPlaneUrl?: string;
-  /** Org the `connections` namespace operates on (org-scoped by path in the POC). */
-  org?: string;
-  /**
    * `"forbid"` sends `X-SIE-Remote: forbid` with every model request, so no
    * request is served through a remote upstream. A model served locally
    * answers from local capacity, including `503 MODEL_LOADING` while it loads,
@@ -988,40 +989,6 @@ export interface SIEClientOptions {
    * client.
    */
   remote?: "forbid";
-}
-
-/** Optional immutable namespace policy for a PostgreSQL connection. */
-export interface AddConnectionOptions {
-  sourceSchema?: string | null;
-  sinkSchema?: string | null;
-}
-
-/**
- * An org-scoped connection (connector auth by name). The secret is never
- * returned by the list endpoint (only the job-runner resolve path sees it).
- */
-export interface Connection {
-  id?: number;
-  type?: string;
-  name?: string;
-  authorization_generation?: number;
-  source_schema?: string | null;
-  sink_schema?: string | null;
-  created_at?: number;
-}
-
-/** The `201` envelope from creating a connection (org + connection, no secret). */
-export interface ConnectionCreated extends Connection {
-  org?: string;
-  account_id?: number;
-}
-
-/** The envelope from revoking (soft-deleting) a connection. */
-export interface ConnectionRevoked {
-  org?: string;
-  account_id?: number;
-  name?: string;
-  state?: string;
 }
 
 /**
@@ -1113,7 +1080,7 @@ export interface EncodeOptions {
   /** Whether this is a query (for asymmetric models) */
   isQuery?: boolean;
   /** Output dtype for quantization */
-  outputDtype?: DType;
+  outputDtype?: OutputDType;
   /**
    * Runtime options forwarded to the server as `params.options`: `profile` to
    * select a named model profile, or adapter options such as `muvera`, `smve`
@@ -1168,6 +1135,8 @@ export interface GenerationUsage {
   images?: number;
   /** Prompt tokens served from the engine's prefix cache instead of being prefilled. */
   cachedPromptTokens?: number;
+  /** Completion tokens the model spent on reasoning; included in `completionTokens`. */
+  reasoningTokens?: number;
   creditsCharged?: number;
   rateBookVersion?: string;
   /** `creditsCharged` with up to six decimals, such as `"0.140000"`, when reported. */
@@ -1522,6 +1491,12 @@ export interface ChatUsage {
   images?: number;
   /** Omitted when the serving engine does not report prefix-cache hits. */
   prompt_tokens_details?: { cached_tokens: number };
+  /**
+   * Completion tokens the model spent on reasoning, included in
+   * `completion_tokens`. Reported whether or not the request set
+   * `include_reasoning`; omitted when the count is unknown.
+   */
+  completion_tokens_details?: { reasoning_tokens: number };
   credits_charged?: number;
   rate_book_version?: string;
   /** `credits_charged` with up to six decimals, such as `"0.140000"`, when reported. */

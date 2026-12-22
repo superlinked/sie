@@ -34,7 +34,9 @@ class WorkItem(_WorkItemRequired, total=False):
         profile_id: Profile name (e.g., ``"default"``).
         display_model: The model id the caller asked for, when the gateway dispatched the
             work to another route of it, such as a profile variant. Absent otherwise.
+        engine: Inference engine of the route (e.g., ``"pytorch"``). Older gateways omit it.
         pool_name: Target pool (e.g., ``"default"``).
+        admission_pool: Logical pool the item was admitted to. Absent when empty.
         machine_profile: Required GPU type (e.g., ``"l4"``). Workers validate this.
         bundle_config_hash: Expected bundle config hash from the gateway's ModelRegistry.
             Workers compare this against their own computed hash and NAK items with
@@ -64,10 +66,15 @@ class WorkItem(_WorkItemRequired, total=False):
             a local route that refused it; names the refusal. The worker answers such an item
             with an error result when the backend requests a retry. Admission and
             readiness barriers retain their existing retry behavior.
+        numerical_admission_sha256: Present only on an admitted numerical remote attempt.
+        accepts_result_chunks: Whether the gateway accepts a result as ``result_chunk_v1``
+            envelopes. Absent or false means one ``WorkResult`` message.
     """
 
     bundle_config_hash: str
     display_model: str
+    engine: str
+    admission_pool: str
 
     # Item payload (inline or reference)
     item: dict[str, Any] | None
@@ -93,6 +100,9 @@ class WorkItem(_WorkItemRequired, total=False):
     # ``adapter.generate(...)``. Keys: prompt (str), max_new_tokens (int),
     # temperature (float), top_p (float), stop (list[str]).
     generate: dict[str, Any] | None
+    # Routing and prompt-cache hints, carried next to ``generate``.
+    routing_key: str | None
+    prompt_cache_key: str | None
 
     # W3C Trace Context propagation. Populated by the gateway
     # when it has an active span (extracted from the inbound
@@ -110,6 +120,35 @@ class WorkItem(_WorkItemRequired, total=False):
 
     deadline: float
     fallback_reason: str
+    numerical_admission_sha256: str
+    accepts_result_chunks: bool
+
+
+class UnitCounts(TypedDict, total=False):
+    """Billable-unit counts the worker engine reports for one work item.
+
+    Every key is optional. A count the engine has no authoritative value for
+    is ``None`` on the wire.
+
+    Attributes:
+        input_tokens: Real tokenizer count taken post-tokenization, never an
+            estimate.
+        pages: Pages parsed or OCRed.
+        images: Images the item carried.
+        audio_ms: Accepted audio duration in integer milliseconds.
+        pairs: Query-document pairs scored.
+        content_input_tokens: The part of ``input_tokens`` that is the
+            caller's own text, excluding prompt-template tokens.
+        output_tokens: Tokens generated.
+    """
+
+    input_tokens: int | None
+    pages: int | None
+    images: int | None
+    audio_ms: int | None
+    pairs: int | None
+    content_input_tokens: int | None
+    output_tokens: int | None
 
 
 class _WorkResultRequired(TypedDict):
@@ -151,12 +190,17 @@ class WorkResult(_WorkResultRequired, total=False):
         postprocessing_ms: Time spent on output post-processing (ms).
         payload_fetch_ms: Time spent fetching from payload store, 0 if inline (ms).
 
-        units: Authoritative billable-unit counts emitted by the engine
-            (``{"input_tokens": int, "pages": int, "images": int}``, every
-            key optional). ``input_tokens`` is the real tokenizer count
+        Each timing is ``None`` when the item failed before it ran.
+
+        units: Authoritative billable-unit counts emitted by the engine (see
+            ``UnitCounts``). ``input_tokens`` is the real tokenizer count
             taken post-tokenization — never a bytes/4-style estimate.
             Optional: absent on results from workers that don't emit it,
             so the wire shape stays backward-compatible.
+        worker_direct: Whether the work item was addressed to this worker
+            directly rather than to its pool. The gateway ignores such a result
+            for an item it has since republished to the pool. Absent on results
+            from older workers, which readers take as false.
         execution_identity_sha256: Opaque worker-origin SHA-256 binding the
             successful result to one immutable managed deployment/resource
             identity. Optional for rolling and self-host compatibility.
@@ -172,19 +216,20 @@ class WorkResult(_WorkResultRequired, total=False):
     error: str | None
     error_code: str | None
 
-    inference_ms: float
-    queue_ms: float
-    processing_ms: float
+    inference_ms: float | None
+    queue_ms: float | None
+    processing_ms: float | None
     worker_id: str
 
     # Additional timing breakdown (all in milliseconds)
-    tokenization_ms: float
-    postprocessing_ms: float
-    payload_fetch_ms: float
+    tokenization_ms: float | None
+    postprocessing_ms: float | None
+    payload_fetch_ms: float | None
 
     # Authoritative unit counts for metering (see docstring). Optional —
     # older workers omit it and decoders ignore unknown keys.
-    units: dict[str, int] | None
+    units: UnitCounts | None
+    worker_direct: bool
 
     execution_identity_sha256: str | None
     executed_bundle_config_hash: str | None

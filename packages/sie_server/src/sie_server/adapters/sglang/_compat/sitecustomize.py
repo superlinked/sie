@@ -36,6 +36,7 @@ from __future__ import annotations
 import builtins
 import copy
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -105,7 +106,8 @@ def _patch_base_processor_module(module: ModuleType) -> None:
 
     processor_class.process_mm_data = compat_process
 
-    original_load = processor_class.__dict__.get("_load_single_item")
+    # SGLang 1.0 inherits the loader from MultimodalProcessorMixin.
+    original_load = inspect.getattr_static(processor_class, "_load_single_item", None)
     if isinstance(original_load, classmethod):
         load_function = original_load.__func__
 
@@ -113,7 +115,9 @@ def _patch_base_processor_module(module: ModuleType) -> None:
         def redacted_load(cls: Any, data: Any, modality: Any, *args: Any, **kwargs: Any) -> Any:
             try:
                 return load_function(cls, data, modality, *args, **kwargs)
-            except RuntimeError as exc:
+            # SGLang 0.5 raised RuntimeError here; 1.0 raises ValueError. Both
+            # messages quote the start of the client's media source.
+            except (RuntimeError, ValueError) as exc:
                 cause = exc.__context__ if exc.__context__ is not None else exc
                 modality_name = getattr(modality, "name", "multimodal")
                 message = f"Error while loading {modality_name} data ({type(cause).__name__})"

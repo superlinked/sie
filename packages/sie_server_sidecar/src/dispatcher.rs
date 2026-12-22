@@ -611,6 +611,100 @@ impl std::ops::Deref for QueuedMessage {
     }
 }
 
+/// How long a cached `Ready` answer may be served before the next group
+/// re-probes the backend (#1137 part 2). The TTL is only a backstop for
+/// the cases with no local signal — a Python-side eviction or a worker
+/// restart under an unchanged config hash. Every other invalidation
+/// (config-hash change, non-ready reply, backend error) is event-driven.
+/// Two seconds still collapses the saturated hot path (hundreds of
+/// probes a second, ~20 per batch) to at most one probe per model per
+/// window.
+const READY_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct CachedReady {
+    response: crate::ipc_types::EnsureModelReadyResponse,
+    bundle_config_hash: String,
+    // Tokio clock (not std): tests advance paused Tokio time to expire
+    // entries, and production behaviour is identical (real time when not
+    // paused). See the width-reload dispatcher test (#1203 review).
+    stored_at: tokio::time::Instant,
+}
+
+/// Per-model cache of the last `Ready` answer (#1137 part 2). Entries are
+/// keyed by the bundle config hash they were reported under, so a config
+/// apply (which changes the hash) misses without any explicit
+/// invalidation sweep.
+#[derive(Default)]
+struct ReadyCache {
+    entries: HashMap<String, CachedReady>,
+    /// Per-model invalidation generation (#1203 review): explicit evictions
+    /// increment it, and a probe may store its answer only if the generation
+    /// it captured before probing still matches — so a slow probe cannot
+    /// resurrect `Ready` after a concurrent eviction (e.g. a NakRetry
+    /// outcome) landed while it was in flight. Lazy expiry/hash-mismatch
+    /// cleanup in `get`/`put` deliberately does not increment.
+    generations: HashMap<String, u64>,
+}
+
+impl ReadyCache {
+    fn get(
+        &mut self,
+        model_id: &str,
+        bundle_config_hash: &str,
+        now: tokio::time::Instant,
+    ) -> Option<crate::ipc_types::EnsureModelReadyResponse> {
+        let entry = self.entries.get(model_id)?;
+        if entry.bundle_config_hash != bundle_config_hash
+            || now.duration_since(entry.stored_at) > READY_CACHE_TTL
+        {
+            self.entries.remove(model_id);
+            return None;
+        }
+        Some(entry.response.clone())
+    }
+
+    fn generation(&self, model_id: &str) -> u64 {
+        self.generations.get(model_id).copied().unwrap_or(0)
+    }
+
+    fn put(
+        &mut self,
+        model_id: &str,
+        response: crate::ipc_types::EnsureModelReadyResponse,
+        bundle_config_hash: String,
+        generation: u64,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if self.generation(model_id) != generation {
+            return false;
+        }
+        // A concurrent probe's fresh entry wins over a late store.
+        if let Some(entry) = self.entries.get(model_id) {
+            if entry.bundle_config_hash == bundle_config_hash
+                && now.duration_since(entry.stored_at) <= READY_CACHE_TTL
+            {
+                return false;
+            }
+            self.entries.remove(model_id);
+        }
+        self.entries.insert(
+            model_id.to_owned(),
+            CachedReady {
+                response,
+                bundle_config_hash,
+                stored_at: now,
+            },
+        );
+        true
+    }
+
+    fn evict(&mut self, model_id: &str) {
+        self.entries.remove(model_id);
+        let generation = self.generations.entry(model_id.to_owned()).or_insert(0);
+        *generation = generation.saturating_add(1);
+    }
+}
+
 /// Pre-bundled handles the dispatcher needs — avoids a giant fn signature.
 pub struct Dispatcher {
     /// Inference backend — typically a [`crate::backend::BackendRouter`]
@@ -699,9 +793,70 @@ pub struct Dispatcher {
     /// `EnsureModelReady` (`ModelDescriptor::max_concurrent_dispatch`).
     /// Only widths above 1 are kept; see [`Dispatcher::dispatch_width`].
     dispatch_widths: Arc<std::sync::RwLock<HashMap<String, usize>>>,
+    /// Models the backend last reported `Ready`, with the bundle config
+    /// hash they were reported under (#1137 part 2). A valid hit answers
+    /// `EnsureModelReady` from memory instead of an IPC probe on the
+    /// worker's event loop. Evicted on any non-ready or failed reply and
+    /// on config-hash change; see [`ReadyCache`].
+    ready_cache: Arc<std::sync::RwLock<ReadyCache>>,
+    /// Models whose backend reported `extract_items_share_batches`: their
+    /// extract items share a `RunBatch` at any dispatch width.
+    shared_extract_batches: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Each model's scheduler pipeline, shared with its drain loop so a
     /// larger width reported after the loop started can widen it.
     pipelines: Arc<std::sync::Mutex<HashMap<String, Arc<ModelPipeline>>>>,
+    /// Admission limits of this sidecar's pull loops, widened when a backend
+    /// reports a dispatch width (see [`Dispatcher::register_pull_admission`]).
+    pull_admissions: Arc<std::sync::Mutex<Vec<std::sync::Weak<PullAdmission>>>>,
+    /// Largest admission limit any reported dispatch width asked for, applied
+    /// to a pull loop that registers after the width was recorded.
+    pull_admission_floor: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Queue messages a pull loop admits for each call an engine-batched backend
+/// keeps in flight. Items of such a backend wait in the scheduler while the
+/// engine works through earlier calls, so the loop must admit several per
+/// call or its fixed limit, not the engine, caps throughput: with 64 calls in
+/// flight and a limit of 64 messages, served label-token decisions on one
+/// RTX PRO 6000 queued for seconds from about 650 req/s while the same
+/// engine answered 900 req/s directly; 8 per call (512) held p95 at 145 ms
+/// at 700 req/s.
+const ADMITTED_ITEMS_PER_ENGINE_CALL: usize = 8;
+
+/// Queue messages one pull loop may have admitted but not finished. Grows
+/// and never shrinks, like [`ModelPipeline`]; an operator-set limit is fixed.
+pub(crate) struct PullAdmission {
+    permits: Arc<Semaphore>,
+    limit: std::sync::atomic::AtomicUsize,
+    fixed: bool,
+}
+
+impl PullAdmission {
+    pub(crate) fn new(limit: usize, fixed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            limit: std::sync::atomic::AtomicUsize::new(limit),
+            fixed,
+        })
+    }
+
+    pub(crate) fn permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.permits)
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
+
+    fn grow_to(&self, limit: usize) {
+        if self.fixed {
+            return;
+        }
+        let previous = self.limit.fetch_max(limit, Ordering::AcqRel);
+        if limit > previous {
+            self.permits.add_permits(limit - previous);
+        }
+    }
 }
 
 /// In-flight batch permits of one model's scheduler drain loop. The depth
@@ -740,11 +895,28 @@ impl Dispatcher {
     /// batches through it at once, so the scheduler sends each extract
     /// item alone and keeps up to that many in flight for the model.
     fn record_dispatch_width(&self, model_id: &str, descriptor: Option<&ModelDescriptor>) {
+        let shares = descriptor
+            .and_then(|d| d.extract_items_share_batches)
+            .unwrap_or(false);
+        {
+            let mut shared = self
+                .shared_extract_batches
+                .write()
+                .expect("shared batch lock poisoned");
+            if shares {
+                shared.insert(model_id.to_owned());
+            } else {
+                shared.remove(model_id);
+            }
+        }
         let width = descriptor
             .and_then(|d| d.max_concurrent_dispatch)
             .map_or(1, |w| {
                 (w as usize).clamp(1, MAX_ENGINE_BATCHED_PIPELINE_DEPTH)
             });
+        if width > 1 {
+            self.widen_pull_admission(width * ADMITTED_ITEMS_PER_ENGINE_CALL);
+        }
         if self.dispatch_width(model_id) == width {
             return;
         }
@@ -772,6 +944,41 @@ impl Dispatcher {
             model = %model_id,
             dispatch_width = width,
             "rust-scheduler: backend dispatch width recorded",
+        );
+    }
+
+    /// Let a pull loop's admission limit follow the dispatch widths backends
+    /// report, including widths recorded before the loop started.
+    pub(crate) fn register_pull_admission(&self, admission: &Arc<PullAdmission>) {
+        // Read the floor under the list lock: a widening that stored a larger
+        // floor before this read is applied here, and one that stores it
+        // after scans the list with this admission already in it.
+        let mut admissions = self
+            .pull_admissions
+            .lock()
+            .expect("pull admission list lock poisoned");
+        admission.grow_to(self.pull_admission_floor.load(Ordering::Acquire));
+        admissions.push(Arc::downgrade(admission));
+    }
+
+    fn widen_pull_admission(&self, limit: usize) {
+        if self.pull_admission_floor.fetch_max(limit, Ordering::AcqRel) >= limit {
+            return;
+        }
+        let mut admissions = self
+            .pull_admissions
+            .lock()
+            .expect("pull admission list lock poisoned");
+        admissions.retain(|admission| match admission.upgrade() {
+            Some(admission) => {
+                admission.grow_to(limit);
+                true
+            }
+            None => false,
+        });
+        info!(
+            admission_limit = limit,
+            "pull loop admission widened for an engine-batched backend",
         );
     }
 
@@ -803,7 +1010,13 @@ impl Dispatcher {
     /// result is published (the Python worker flags the same items
     /// `runs_alone` on its direct path).
     fn dispatches_items_alone(&self, model_id: &str, op: SchedOp) -> bool {
-        op == SchedOp::Extract && self.dispatch_width(model_id) > 1
+        op == SchedOp::Extract
+            && self.dispatch_width(model_id) > 1
+            && !self
+                .shared_extract_batches
+                .read()
+                .expect("shared batch lock poisoned")
+                .contains(model_id)
     }
 
     /// Scheduler pipeline depth for `model_id`: the configured depth, or the
@@ -890,7 +1103,11 @@ impl Dispatcher {
             request_cancel_state,
             work_deadline: WorkDeadlinePolicy::from_env(),
             dispatch_widths: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            ready_cache: Arc::new(std::sync::RwLock::new(ReadyCache::default())),
+            shared_extract_batches: Arc::new(std::sync::RwLock::new(HashSet::new())),
             pipelines: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pull_admissions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            pull_admission_floor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 }
@@ -915,7 +1132,7 @@ impl Dispatcher {
                 "worker configuration cannot serve this model",
             ));
         }
-        match self.backend.ensure_model_ready(&model_id).await {
+        match self.ensure_model_ready_cached(&model_id).await {
             Ok(response) => match response.state {
                 ReadinessState::Ready => {}
                 ReadinessState::LoadingStarted
@@ -1086,6 +1303,85 @@ impl Dispatcher {
                     format!("generation cancel IPC failed: {error}"),
                 )
             })
+    }
+
+    /// The cached `Ready` answer for `model_id` under the current bundle
+    /// config hash, if still valid (#1137 part 2).
+    fn ready_cache_get(
+        &self,
+        model_id: &str,
+    ) -> Option<crate::ipc_types::EnsureModelReadyResponse> {
+        let hash = self.current_bundle_config_hash().unwrap_or_default();
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_id, &hash, tokio::time::Instant::now())
+    }
+
+    fn ready_cache_generation(&self, model_id: &str) -> u64 {
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation(model_id)
+    }
+
+    fn ready_cache_put(
+        &self,
+        model_id: &str,
+        response: &crate::ipc_types::EnsureModelReadyResponse,
+        probed_hash: &str,
+        probed_generation: u64,
+    ) {
+        // Store only under the hash the probe ran with, and only if it is
+        // still current (#1203 review): a config commit during the probe
+        // must not inherit the previous config's Ready response. The cache
+        // itself additionally rejects stores whose captured generation an
+        // intervening eviction has moved past, and fresh entries from a
+        // concurrent probe.
+        if self.current_bundle_config_hash().unwrap_or_default() != probed_hash {
+            return;
+        }
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(
+                model_id,
+                response.clone(),
+                probed_hash.to_owned(),
+                probed_generation,
+                tokio::time::Instant::now(),
+            );
+    }
+
+    fn ready_cache_evict(&self, model_id: &str) {
+        self.ready_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict(model_id);
+    }
+
+    /// `EnsureModelReady` through the ready cache (#1137 part 2), for the
+    /// generation paths that probe directly instead of going through
+    /// `handle_model_group`'s readiness loop. A cached `Ready` answers
+    /// without a probe; a probe answer updates the cache exactly as the
+    /// batch path does (store on `Ready`, evict on anything else).
+    async fn ensure_model_ready_cached(
+        &self,
+        model_id: &str,
+    ) -> Result<crate::ipc_types::EnsureModelReadyResponse, BackendError> {
+        if let Some(cached) = self.ready_cache_get(model_id) {
+            return Ok(cached);
+        }
+        let probed_hash = self.current_bundle_config_hash().unwrap_or_default();
+        let probed_generation = self.ready_cache_generation(model_id);
+        let response = self.backend.ensure_model_ready(model_id).await;
+        match &response {
+            Ok(resp) if resp.state == ReadinessState::Ready => {
+                self.ready_cache_put(model_id, resp, &probed_hash, probed_generation);
+            }
+            _ => self.ready_cache_evict(model_id),
+        }
+        response
     }
 
     fn model_is_unsupported(&self, model_id: &str) -> bool {
@@ -1719,7 +2015,7 @@ impl Dispatcher {
             .await;
             return;
         }
-        let readiness_resp = match self.backend.ensure_model_ready(&model_id).await {
+        let readiness_resp = match self.ensure_model_ready_cached(&model_id).await {
             Ok(r) => r,
             Err(e) => {
                 warn!(
@@ -2346,12 +2642,19 @@ impl Dispatcher {
     /// model in `unsupported_models` (a config commit can add it after
     /// intake), the deadline passed first, a progress ACK failed, or shutdown
     /// requested redelivery.
+    ///
+    /// The `bool` in the success tuple is the answer's provenance: `true`
+    /// when it came from the ready cache (#1137 part 2), `false` for a fresh
+    /// backend probe. Only probe answers may be (re)stored in the cache.
     async fn ensure_model_ready_by(
         &self,
         model_id: &str,
         items: &[(WorkItem, Delivery)],
         ready_wait: Option<&mut ModelReadinessWait>,
-    ) -> Option<Result<crate::ipc_types::EnsureModelReadyResponse, BackendError>> {
+    ) -> Option<(
+        bool,
+        Result<crate::ipc_types::EnsureModelReadyResponse, BackendError>,
+    )> {
         if self.model_is_unsupported(model_id) {
             info!(
                 model = %model_id,
@@ -2369,12 +2672,36 @@ impl Dispatcher {
             }
             return None;
         }
+        // #1137 part 2: a still-valid cached Ready answers without an IPC
+        // probe — except for groups carrying a load-only item, whose whole
+        // purpose is to start the load: a cached Ready there would ACK the
+        // item without any backend operation ever loading the model
+        // (#1203 review). Parked groups keep their deadline/shutdown
+        // semantics on a hit (shutdown first, then deadline, as in
+        // `wait_during_model_loading`).
+        let load_only_present = items.iter().any(|(wi, _)| wi.operation == LOAD_OPERATION);
+        if !load_only_present {
+            if let Some(cached) = self.ready_cache_get(model_id) {
+                if let Some(ready_wait) = ready_wait.as_ref() {
+                    if self.shutdown.as_ref().is_some_and(|s| s.is_fired()) {
+                        nak_all(items, NAK_DELAY_DRAINING_MS, &self.runtime_state.telemetry).await;
+                        return None;
+                    }
+                    if tokio::time::Instant::now() >= ready_wait.deadline {
+                        self.nak_group_past_ready_deadline(model_id, items).await;
+                        return None;
+                    }
+                }
+                return Some((true, Ok(cached)));
+            }
+        }
         let readiness = self.backend.ensure_model_ready(model_id);
         let Some(ready_wait) = ready_wait else {
-            return Some(readiness.await);
+            return Some((false, readiness.await));
         };
         self.wait_during_model_loading(model_id, items, ready_wait, readiness)
             .await
+            .map(|result| (false, result))
     }
 
     async fn wait_during_model_loading<T>(
@@ -2478,7 +2805,12 @@ impl Dispatcher {
             if items.is_empty() {
                 return Ok(());
             }
-            let Some(readiness) = self
+            // Capture the config hash before the probe: the answer is
+            // stored under it only if no config commit landed meanwhile
+            // (#1203 review).
+            let probed_hash = self.current_bundle_config_hash().unwrap_or_default();
+            let probed_generation = self.ready_cache_generation(model_id);
+            let Some((from_cache, readiness)) = self
                 .ensure_model_ready_by(model_id, &items, ready_wait.as_mut())
                 .await
             else {
@@ -2493,13 +2825,29 @@ impl Dispatcher {
                         error = %ErrChain(&e),
                         "EnsureModelReady failed — NAKing group"
                     );
+                    self.ready_cache_evict(model_id);
                     nak_all(&items, base_delay_ms, &self.runtime_state.telemetry).await;
                     return Err(e.into());
                 }
             };
             if readiness_resp.state == ReadinessState::Ready {
+                // Only genuine probe answers enter (or refresh) the cache;
+                // a hit re-stored here could outlive its TTL by racing the
+                // expiry between the cache check and this put (#1203 review).
+                if !from_cache {
+                    self.ready_cache_put(
+                        model_id,
+                        &readiness_resp,
+                        &probed_hash,
+                        probed_generation,
+                    );
+                }
                 break readiness_resp;
             }
+            // Any non-ready answer (loading, retry-later, terminal
+            // failure below) evicts: the backend just told us a cached
+            // Ready would be wrong (#1137 part 2).
+            self.ready_cache_evict(model_id);
             if readiness_resp.state == ReadinessState::Failed {
                 // Terminal load failure (permanent cooldown on the Python
                 // registry). Re-driving `EnsureModelReady` would loop forever
@@ -2693,8 +3041,36 @@ impl Dispatcher {
         // Registry absent ⇒ legacy path unchanged. Only unit tests
         // exercise that branch today.
         let scheduler_opt = self
-            .resolve_scheduler(model_id, readiness_resp.max_batch_tokens)
+            .resolve_scheduler(
+                model_id,
+                readiness_resp.max_batch_tokens,
+                readiness_resp.adaptive_batching.clone(),
+            )
             .await;
+        if let Some(sched) = scheduler_opt.as_ref() {
+            let limit = readiness_resp
+                .descriptor
+                .as_ref()
+                .and_then(|d| d.max_loras_per_batch)
+                .map(|limit| limit as usize)
+                .filter(|&limit| limit > 0);
+            if sched.set_lora_batch_limit(limit).await {
+                info!(
+                    model = %model_id,
+                    max_loras_per_batch = limit.unwrap_or(0),
+                    "rust-scheduler: LoRA batch limit recorded",
+                );
+            }
+            if sched
+                .set_engine_batched(self.dispatch_width(model_id) > 1)
+                .await
+            {
+                info!(
+                    model = %model_id,
+                    "rust-scheduler: batch wait narrowed for an engine-batched backend",
+                );
+            }
+        }
         let encode_fut = async {
             if encode_items.is_empty() {
                 return Ok(());
@@ -3487,6 +3863,12 @@ impl Dispatcher {
                 }
             }
             Disposition::NakRetry => {
+                // A NakRetry outcome can mean the backend no longer holds
+                // the model (e.g. the Python score path NakRetries instead
+                // of loading): evict so the next group re-probes and starts
+                // recovery instead of repeating the failure on a stale
+                // cached Ready (#1203 review).
+                self.ready_cache_evict(&wi.model_id);
                 let delay_ms = outcome.nak_delay_ms.unwrap_or_else(base_nak_delay_ms);
                 if wi.fallback_reason.is_some() || wi.numerical_admission_sha256.is_some() {
                     let retry_after_s = outcome
@@ -3856,15 +4238,19 @@ impl Dispatcher {
     /// `EnsureModelReady` answer for this group; the registry sizes the
     /// scheduler's cost cap and adaptive range from it (see
     /// [`crate::scheduler::SchedulerRegistry::get_or_create`]).
+    /// `model_adaptive_batching` is the group's profile adaptive-batching
+    /// overrides from the same answer (#1135), applied per model on top of
+    /// the env/default controller.
     async fn resolve_scheduler(
         self: &Arc<Self>,
         model_id: &str,
         model_max_batch_tokens: Option<u64>,
+        model_adaptive_batching: Option<crate::ipc_types::AdaptiveBatchingOverrides>,
     ) -> Option<Arc<ProductionScheduler>> {
         let registry = self.scheduler_registry.as_ref()?;
         let shutdown = self.shutdown.as_ref()?;
         let (sched, created) = registry
-            .get_or_create(model_id, model_max_batch_tokens)
+            .get_or_create(model_id, model_max_batch_tokens, model_adaptive_batching)
             .await;
         if created {
             let mut handles = self.scheduler_drain_handles.lock().await;
@@ -4869,18 +5255,32 @@ async fn handle_generate_event(
     Ok(())
 }
 
+/// Check one generation publication before it goes to the gateway's inbox,
+/// and stamp the bundle hash on it when one is held. The gateway decodes any
+/// inbox message without a known `kind` as a `WorkResult`, so a publication
+/// must be a map whose `kind` is `chunk` or `nak`. Without a hash the bytes
+/// are published unchanged.
 fn stamp_generate_execution_hash(
     payload: Vec<u8>,
     executed_bundle_config_hash: &str,
 ) -> Result<Vec<u8>, DispatchError> {
-    if executed_bundle_config_hash.is_empty() {
-        return Ok(payload);
-    }
     let mut value: rmpv::Value = rmp_serde::from_slice(&payload)
         .map_err(|error| IpcError::Server(format!("decode generation chunk: {error}")))?;
     let rmpv::Value::Map(fields) = &mut value else {
         return Err(IpcError::Server("generation chunk is not a msgpack map".to_string()).into());
     };
+    let kind = unique_generate_chunk_field(fields, "kind")
+        .map_err(IpcError::Server)?
+        .and_then(rmpv::Value::as_str);
+    if !matches!(kind, Some("chunk" | "nak")) {
+        return Err(IpcError::Server(
+            "generation publication kind must be \"chunk\" or \"nak\"".to_string(),
+        )
+        .into());
+    }
+    if executed_bundle_config_hash.is_empty() {
+        return Ok(payload);
+    }
     fields.retain(|(key, _)| key.as_str() != Some("executed_bundle_config_hash"));
     fields.push((
         rmpv::Value::from("executed_bundle_config_hash"),
@@ -5750,7 +6150,7 @@ async fn process_scheduler_contract_batch(
         batch.metadata.iter().map(|meta| &meta.wi),
     );
 
-    let run_batch_budget = dispatcher.work_deadline.run_batch_budget(
+    let nats_budget = dispatcher.work_deadline.run_batch_budget(
         batch
             .metadata
             .iter()
@@ -5758,6 +6158,17 @@ async fn process_scheduler_contract_batch(
             .map(|meta| (meta.wi.deadline, meta.wi.timestamp)),
         unix_now_s(),
     );
+    let local_budget = dispatcher.work_deadline.local_run_batch_budget(
+        batch
+            .metadata
+            .iter()
+            .filter_map(|meta| match &meta.delivery {
+                Delivery::Local(local) => local.caller_deadline(),
+                Delivery::Nats(..) => None,
+            }),
+        tokio::time::Instant::now(),
+    );
+    let run_batch_budget = nats_budget.max(local_budget);
 
     // Capture this monotonic boundary immediately before the backend RPC. The
     // enqueue→dispatch histogram therefore includes time parked behind the
@@ -5790,6 +6201,10 @@ async fn process_scheduler_contract_batch(
         Ok(o) => o,
         Err(e) => {
             dispatcher.runtime_state.inflight_batches.dec();
+            // A failed backend RPC may mean the worker no longer holds the
+            // model: evict so the next group re-probes instead of serving
+            // a stale cached Ready (#1203 review).
+            dispatcher.ready_cache_evict(model_id);
             let delay = nak_delay_for_backend_error(&e);
             warn!(
                 model = %model_id,
@@ -6023,7 +6438,7 @@ fn decrement_gauge(gauge: &RuntimeGauge, value: i64) {
 /// width (see [`Dispatcher::pipeline_depth_for`]).
 const MAX_ENGINE_BATCHED_PIPELINE_DEPTH: usize = 1024;
 
-fn pipeline_depth() -> usize {
+pub(crate) fn pipeline_depth() -> usize {
     std::env::var("SIE_RUST_PIPELINE_DEPTH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -6686,6 +7101,55 @@ mod tests {
     use crate::delivery::LocalDelivery;
     use crate::scheduler::{BatchConfig, Scheduler};
 
+    #[tokio::test(start_paused = true)]
+    async fn ready_cache_hits_until_ttl_hash_change_or_evict() {
+        fn ready(budget: u32) -> crate::ipc_types::EnsureModelReadyResponse {
+            crate::ipc_types::EnsureModelReadyResponse {
+                state: ReadinessState::Ready,
+                batch_budget: Some(budget),
+                descriptor: None,
+                max_batch_tokens: None,
+                adaptive_batching: None,
+            }
+        }
+
+        let mut cache = ReadyCache::default();
+        let t0 = tokio::time::Instant::now();
+        let gen = cache.generation("m");
+        assert!(cache.put("m", ready(1), "hash-a".to_owned(), gen, t0));
+        assert_eq!(
+            cache.get("m", "hash-a", t0).map(|r| r.batch_budget),
+            Some(Some(1))
+        );
+        // Within the TTL: still a hit.
+        assert!(cache
+            .get("m", "hash-a", t0 + Duration::from_secs(1))
+            .is_some());
+        // Hash change (config apply) misses and evicts.
+        assert!(cache.get("m", "hash-b", t0).is_none());
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        // TTL expiry misses and evicts.
+        assert!(cache.put("m", ready(2), "hash-a".to_owned(), gen, t0));
+        assert!(cache
+            .get(
+                "m",
+                "hash-a",
+                t0 + READY_CACHE_TTL + Duration::from_millis(1)
+            )
+            .is_none());
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        // Explicit eviction (non-ready reply / backend error) drops it and
+        // bumps the generation: a slow probe that captured the old
+        // generation cannot resurrect Ready afterwards (#1203 review).
+        assert!(cache.put("m", ready(3), "hash-a".to_owned(), gen, t0));
+        cache.evict("m");
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        assert!(!cache.put("m", ready(4), "hash-a".to_owned(), gen, t0));
+        assert!(cache.get("m", "hash-a", t0).is_none());
+        let gen_after_evict = cache.generation("m");
+        assert!(cache.put("m", ready(5), "hash-a".to_owned(), gen_after_evict, t0));
+    }
+
     #[derive(Clone, Default)]
     struct GroupLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -7106,6 +7570,7 @@ mod tests {
                 batch_budget: None,
                 descriptor: None,
                 max_batch_tokens: self.max_batch_tokens,
+                adaptive_batching: None,
             })
         }
 
@@ -7298,6 +7763,7 @@ mod tests {
                 batch_budget: None,
                 descriptor: None,
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
 
@@ -7680,6 +8146,7 @@ mod tests {
         let telemetry = crate::observability::metrics::SidecarTelemetry::default();
         let publisher = Arc::new(WorkPublisher::new(
             client.clone(),
+            Default::default(),
             "worker-test",
             telemetry.clone(),
         ));
@@ -7820,7 +8287,12 @@ mod tests {
     /// batch's size and the most batches in flight at once.
     struct EngineBatchedBackend {
         width: std::sync::Mutex<Option<u32>>,
+        lora_limit: std::sync::Mutex<Option<u32>>,
+        /// Each `RunBatch`'s `lora_key` and the LoRAs its items' options name.
+        loras: std::sync::Mutex<Vec<(String, Vec<Option<String>>)>>,
         sizes: std::sync::Mutex<Vec<usize>>,
+        budgets: std::sync::Mutex<Vec<Option<Duration>>>,
+        nak_delay_ms: std::sync::Mutex<Option<u64>>,
         active: std::sync::atomic::AtomicUsize,
         peak: std::sync::atomic::AtomicUsize,
         release: Semaphore,
@@ -7830,7 +8302,11 @@ mod tests {
         fn new(width: Option<u32>) -> Arc<Self> {
             Arc::new(Self {
                 width: std::sync::Mutex::new(width),
+                lora_limit: std::sync::Mutex::new(None),
+                loras: std::sync::Mutex::new(Vec::new()),
                 sizes: std::sync::Mutex::new(Vec::new()),
+                budgets: std::sync::Mutex::new(Vec::new()),
+                nak_delay_ms: std::sync::Mutex::new(None),
                 active: std::sync::atomic::AtomicUsize::new(0),
                 peak: std::sync::atomic::AtomicUsize::new(0),
                 release: Semaphore::new(0),
@@ -7841,6 +8317,16 @@ mod tests {
         fn take_observations(&self) -> (Vec<usize>, usize) {
             let sizes = std::mem::take(&mut *self.sizes.lock().unwrap());
             (sizes, self.peak.swap(0, Ordering::SeqCst))
+        }
+
+        async fn wait_for_batches(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.budgets.lock().unwrap().len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("RunBatch {count} did not start"));
         }
     }
 
@@ -7864,9 +8350,11 @@ mod tests {
                 descriptor: Some(ModelDescriptor {
                     supports_run_batch: true,
                     max_concurrent_dispatch: *self.width.lock().unwrap(),
+                    max_loras_per_batch: *self.lora_limit.lock().unwrap(),
                     ..Default::default()
                 }),
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
 
@@ -7891,8 +8379,33 @@ mod tests {
             Err(BackendError::UnsupportedModel("extract".into()))
         }
 
+        async fn run_batch_with_budget(
+            &self,
+            req: RunBatchRequest,
+            budget: Option<Duration>,
+        ) -> Result<BatchOutcome, BackendError> {
+            self.budgets.lock().unwrap().push(budget);
+            self.run_batch(req).await
+        }
+
         async fn run_batch(&self, req: RunBatchRequest) -> Result<BatchOutcome, BackendError> {
             self.sizes.lock().unwrap().push(req.items.len());
+            let item_loras = req
+                .items
+                .iter()
+                .map(|item| {
+                    item.extract
+                        .as_ref()
+                        .and_then(|extract| extract.options.as_ref())
+                        .and_then(|options| options.get("lora"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            self.loras
+                .lock()
+                .unwrap()
+                .push((req.lora_key.clone(), item_loras));
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             self.release
@@ -7904,8 +8417,9 @@ mod tests {
             let outcomes = req
                 .items
                 .iter()
-                .map(|item| {
-                    outcome(
+                .map(|item| ItemOutcome {
+                    nak_delay_ms: *self.nak_delay_ms.lock().unwrap(),
+                    ..outcome(
                         &item.request_id,
                         item.item_index,
                         Disposition::NakRetry,
@@ -7929,7 +8443,10 @@ mod tests {
         let shutdown = Arc::new(Shutdown::new());
         let mutable = Arc::get_mut(&mut dispatcher).unwrap();
         mutable.scheduler_registry = Some(Arc::new(ProductionSchedulerRegistry::new(
-            crate::scheduler::BatchConfig::default(),
+            crate::scheduler::BatchConfig {
+                max_batch_requests: 12,
+                ..crate::scheduler::BatchConfig::default()
+            },
         )));
         mutable.shutdown = Some(Arc::clone(&shutdown));
         (dispatcher, shutdown)
@@ -7987,6 +8504,195 @@ mod tests {
         assert_eq!(depth, 8, "the model's pipeline depth follows its width");
         assert_eq!(sizes, vec![1; 6], "each page is its own RunBatch");
         assert_eq!(peak, 6, "every page is in flight before any finishes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_batch_may_take_as_long_as_the_local_caller_waits() {
+        let backend = EngineBatchedBackend::new(Some(8));
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let wait = Duration::from_secs(120);
+        let delivery =
+            LocalDelivery::new(0, 0, tx).with_caller_deadline(tokio::time::Instant::now() + wait);
+        dispatcher
+            .dispatch_decoded(
+                vec![(wi("page", 0, "ocr", "extract"), Delivery::Local(delivery))],
+                1,
+                Instant::now(),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop_scheduled(&dispatcher, &shutdown).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        let [Some(budget)] = budgets[..] else {
+            panic!("one RunBatch with a budget: {budgets:?}");
+        };
+        assert!(
+            budget <= wait && budget > wait - Duration::from_secs(1),
+            "{budget:?}"
+        );
+    }
+
+    /// Serve `dispatcher` on a real local-ingest socket until shutdown.
+    fn serve_local_ingest(
+        dispatcher: &Arc<Dispatcher>,
+        shutdown: &Arc<Shutdown>,
+    ) -> (PathBuf, JoinHandle<anyhow::Result<()>>) {
+        let socket = PathBuf::from(format!("/tmp/sie-w-{}.sock", uuid::Uuid::new_v4().simple()));
+        let (path, dispatcher) = (socket.clone(), Arc::clone(dispatcher));
+        let shutdown = Arc::clone(shutdown);
+        let listener = tokio::spawn(async move {
+            crate::local_ingest::run_local_ingest(&path, dispatcher, "l4", "worker", shutdown).await
+        });
+        (socket, listener)
+    }
+
+    /// Send one `publish_work` call of `pages` extract pages for model "ocr"
+    /// that waits 120 s. Dropping the stream disconnects its caller.
+    async fn publish_pages(
+        socket: &std::path::Path,
+        request: &str,
+        pages: u32,
+    ) -> tokio::net::UnixStream {
+        let items: Vec<WorkItem> = (0..pages)
+            .map(|page| WorkItem {
+                total_items: pages,
+                ..wi(request, page, "ocr", "extract")
+            })
+            .collect();
+        let mut stream = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match tokio::net::UnixStream::connect(socket).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("local-ingest socket accepts connections");
+        let frame = crate::local_ingest::tests::publish_work_frame(&items, 120_000);
+        stream.write_all(&frame).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_queued_batch_does_not_wait_longer_for_a_disconnected_caller() {
+        let backend = EngineBatchedBackend::new(Some(2));
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (socket, listener) = serve_local_ingest(&dispatcher, &shutdown);
+
+        let _waiting = publish_pages(&socket, "waiting", 2).await;
+        backend.wait_for_batches(2).await;
+        let gone = publish_pages(&socket, "gone", 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        backend.release.add_permits(1);
+        backend.wait_for_batches(3).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        assert!(budgets[0].is_some() && budgets[1].is_some(), "{budgets:?}");
+        assert_eq!(budgets[2], None, "its caller disconnected while it queued");
+        stop_scheduled(&dispatcher, &shutdown).await;
+        listener.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_retry_is_dropped_when_its_caller_disconnects() {
+        let backend = EngineBatchedBackend::new(Some(8));
+        *backend.nak_delay_ms.lock().unwrap() = Some(1_000);
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (socket, listener) = serve_local_ingest(&dispatcher, &shutdown);
+
+        let _waiting = publish_pages(&socket, "waiting", 1).await;
+        let gone = publish_pages(&socket, "gone", 1).await;
+        backend.wait_for_batches(2).await;
+        backend.release.add_permits(2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(gone);
+        backend.wait_for_batches(3).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let budgets = backend.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 3, "only the waiting caller is retried");
+        assert!(budgets[2].is_some(), "{budgets:?}");
+        stop_scheduled(&dispatcher, &shutdown).await;
+        listener.await.unwrap().unwrap();
+    }
+
+    /// Dispatch one extract request per entry of `loras` (`None` the base
+    /// model) for model "ocr" and return each `RunBatch`'s `lora_key` and its
+    /// items' LoRAs.
+    async fn run_lora_group(
+        lora_limit: Option<u32>,
+        loras: &[Option<&str>],
+    ) -> Vec<(String, Vec<Option<String>>)> {
+        let backend = EngineBatchedBackend::new(None);
+        *backend.lora_limit.lock().unwrap() = lora_limit;
+        let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let group = loras
+            .iter()
+            .enumerate()
+            .map(|(slot, lora)| {
+                let mut work = wi(&format!("req-{slot}"), 0, "ocr", "extract");
+                work.options = lora.map(|lora| serde_json::json!({ "lora": lora }));
+                (
+                    work,
+                    Delivery::Local(LocalDelivery::new(slot, 0, tx.clone())),
+                )
+            })
+            .collect();
+        backend.release.add_permits(loras.len());
+        dispatcher
+            .dispatch_decoded(group, loras.len(), Instant::now())
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop_scheduled(&dispatcher, &shutdown).await;
+        let batches = std::mem::take(&mut *backend.loras.lock().unwrap());
+        let served: usize = batches.iter().map(|(_, items)| items.len()).sum();
+        assert_eq!(served, loras.len(), "every item is sent once: {batches:?}");
+        batches
+    }
+
+    const MIXED_LORAS: [Option<&str>; 8] = [
+        Some("a"),
+        Some("b"),
+        None,
+        Some("c"),
+        Some("a"),
+        Some("d"),
+        Some("b"),
+        None,
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn per_request_lora_batches_mix_loras_up_to_the_engine_limit() {
+        let batches = run_lora_group(Some(3), &MIXED_LORAS).await;
+        assert!(
+            batches.iter().any(|(_, items)| items
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 1),
+            "some batch mixes LoRAs: {batches:?}"
+        );
+        for (lora_key, items) in &batches {
+            assert_eq!(lora_key, "", "each item selects its own LoRA");
+            let distinct: std::collections::HashSet<_> = items.iter().collect();
+            assert!(distinct.len() <= 3, "{items:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adapter_global_lora_batches_keep_one_lora_each() {
+        let batches = run_lora_group(None, &MIXED_LORAS).await;
+        for (lora_key, items) in &batches {
+            for lora in items {
+                assert_eq!(lora.as_deref().unwrap_or(""), lora_key, "{batches:?}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -8073,7 +8779,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
         send_extract_requests(&dispatcher, "first", 0..1, &tx).await;
-        // Twelve requests fill the default item cap: holding them cannot
+        // Twelve requests fill the item cap: holding them cannot
         // improve the batch, so it takes the second pipeline slot.
         send_extract_requests(&dispatcher, "burst", 1..13, &tx).await;
         // One more is held: both slots are taken.
@@ -8092,7 +8798,7 @@ mod tests {
         let (dispatcher, shutdown) = scheduled_dispatcher(backend.clone());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
-        // Default caps: 12 items a batch. One request of 32 items: two full
+        // An item cap of 12. One request of 32 items: two full
         // batches take the two pipeline slots and the last 8 follow as soon
         // as one frees, as they always did. The caller is waiting on the
         // earlier parts, so the rest is neither held nor gathered for.
@@ -8137,6 +8843,73 @@ mod tests {
         assert_eq!(dispatcher.dispatch_width("ocr"), 1);
         assert!(!dispatcher.dispatches_items_alone("ocr", SchedOp::Extract));
         assert_eq!(dispatcher.pipeline_depth_for("ocr"), pipeline_depth());
+    }
+
+    #[test]
+    fn an_engine_batched_backend_widens_every_pull_loop_admission() {
+        let dispatcher = dispatcher_with_backend(EngineBatchedBackend::new(None));
+        let early = PullAdmission::new(64, false);
+        let fixed = PullAdmission::new(64, true);
+        dispatcher.register_pull_admission(&early);
+        dispatcher.register_pull_admission(&fixed);
+
+        let serial = ModelDescriptor {
+            max_concurrent_dispatch: Some(1),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("serial", Some(&serial));
+        assert_eq!(early.limit(), 64);
+
+        let batched = ModelDescriptor {
+            max_concurrent_dispatch: Some(64),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&batched));
+        assert_eq!(early.limit(), 64 * ADMITTED_ITEMS_PER_ENGINE_CALL);
+        assert_eq!(
+            early.permits().available_permits(),
+            64 * ADMITTED_ITEMS_PER_ENGINE_CALL
+        );
+        assert_eq!(fixed.limit(), 64);
+        assert_eq!(fixed.permits().available_permits(), 64);
+
+        // A loop that starts after the width was recorded starts widened.
+        let late = PullAdmission::new(64, false);
+        dispatcher.register_pull_admission(&late);
+        assert_eq!(late.limit(), 64 * ADMITTED_ITEMS_PER_ENGINE_CALL);
+
+        // A narrower width later never shrinks a limit.
+        let narrower = ModelDescriptor {
+            max_concurrent_dispatch: Some(8),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&narrower));
+        assert_eq!(early.limit(), 64 * ADMITTED_ITEMS_PER_ENGINE_CALL);
+    }
+
+    #[test]
+    fn extract_items_of_a_sharing_backend_share_batches_at_any_width() {
+        let dispatcher = dispatcher_with_backend(EngineBatchedBackend::new(None));
+        let sharing = ModelDescriptor {
+            max_concurrent_dispatch: Some(8),
+            extract_items_share_batches: Some(true),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&sharing));
+        assert_eq!(dispatcher.dispatch_width("labels"), 8);
+        assert_eq!(
+            dispatcher.pipeline_depth_for("labels"),
+            pipeline_depth().max(8)
+        );
+        assert!(!dispatcher.dispatches_items_alone("labels", SchedOp::Extract));
+
+        // The same width without the flag sends each extract item alone again.
+        let alone = ModelDescriptor {
+            max_concurrent_dispatch: Some(8),
+            ..Default::default()
+        };
+        dispatcher.record_dispatch_width("labels", Some(&alone));
+        assert!(dispatcher.dispatches_items_alone("labels", SchedOp::Extract));
     }
 
     #[tokio::test]
@@ -8564,6 +9337,7 @@ mod tests {
                 .ensure_model_ready_by("cold", &items, Some(&mut wait))
                 .await
                 .unwrap()
+                .1
                 .unwrap();
             assert_eq!(response.state, ReadinessState::LoadingInProgress);
             assert!(dispatcher
@@ -8964,7 +9738,7 @@ mod tests {
                 .dispatch_decoded(local_group("req", "warm", 0..2, &tx), 2, Instant::now())
                 .await;
 
-            let (sched, created) = registry.get_or_create("warm", None).await;
+            let (sched, created) = registry.get_or_create("warm", None, None).await;
             assert!(!created, "the group created the model's scheduler");
             assert_eq!(sched.cost_budget(), expected, "reported {reported:?}");
             assert_eq!(
@@ -9079,6 +9853,59 @@ mod tests {
         let decoded: serde_json::Value = rmp_serde::from_slice(&stamped).unwrap();
         assert_eq!(decoded["executed_bundle_config_hash"], "hash-a");
         assert_eq!(decoded["text_delta"], "done");
+    }
+
+    /// A generation publication goes to the gateway's inbox unread, so it must
+    /// be a map whose `kind` is `chunk` or `nak`, whether or not a bundle hash
+    /// is stamped on it. Anything else could reach the gateway as a result.
+    #[test]
+    fn generation_publication_must_be_a_chunk_or_nak_map() {
+        let chunk = local_chunk("req-1", "attempt-1", 0, false);
+        let nak = local_nak("req-1", "attempt-1", "kv_budget");
+        let not_a_map =
+            rmp_serde::to_vec(&(Some(11_u64), Some(2_u64), Some(3_u64))).expect("an array");
+        let result = rmp_serde::to_vec_named(&serde_json::json!({
+            "work_item_id": "req-1.0",
+            "request_id": "req-1",
+            "success": true,
+        }))
+        .expect("a map without kind");
+        let other_kind = rmp_serde::to_vec_named(&serde_json::json!({
+            "kind": "result_chunk_v1",
+            "request_id": "req-1",
+        }))
+        .expect("a map of another kind");
+        let mut duplicate_kind = Vec::new();
+        rmpv::encode::write_value(
+            &mut duplicate_kind,
+            &MsgValue::Map(vec![
+                ("kind".into(), "chunk".into()),
+                ("kind".into(), "result_chunk_v1".into()),
+            ]),
+        )
+        .expect("a map with two kinds");
+
+        for hash in ["", "hash-a"] {
+            for accepted in [&chunk, &nak] {
+                let published = stamp_generate_execution_hash(accepted.clone(), hash)
+                    .expect("a chunk or nak map is published");
+                if hash.is_empty() {
+                    assert_eq!(&published, accepted, "published unchanged");
+                }
+            }
+            for refused in [
+                &not_a_map,
+                &result,
+                &other_kind,
+                &duplicate_kind,
+                &vec![0xc1],
+            ] {
+                assert!(
+                    stamp_generate_execution_hash(refused.clone(), hash).is_err(),
+                    "refused with hash {hash:?}"
+                );
+            }
+        }
     }
 
     fn local_chunk(request_id: &str, attempt_id: &str, seq: u32, done: bool) -> Vec<u8> {
@@ -9814,6 +10641,7 @@ mod tests {
                 batch_budget: None,
                 descriptor: None,
                 max_batch_tokens: None,
+                adaptive_batching: None,
             })
         }
 

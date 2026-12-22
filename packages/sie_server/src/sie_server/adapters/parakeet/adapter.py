@@ -52,7 +52,13 @@ from sie_server.adapters._types import ComputePrecision
 from sie_server.adapters.parakeet.decoding import TdtHypothesis, greedy_tdt_decode
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.core.prepared import AudioPayload
-from sie_server.core.preprocessor.audio import AudioPreprocessor
+from sie_server.core.preprocessor.audio import (
+    AudioPreprocessor,
+    PauseWindows,
+    audio_payloads,
+    float_waveform,
+    length_chunks,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Container, Sequence
@@ -100,12 +106,9 @@ _ERR_ENCODE_NOT_SUPPORTED = "ParakeetTDTAdapter does not support encode(). Use e
 _MIN_TRANSFORMERS_VERSION = Version("5.18")
 _RUNTIME_OPTIONS = frozenset({"language", "temperature", "timestamp_granularities"})
 _TIMESTAMP_GRANULARITIES = frozenset({"segment", "word"})
-# Audio is decoded in pieces of at most _PIECE_MAX_S seconds, each cut in the
-# middle of the quietest _CUT_FRAME_S frame in the last _CUT_SEARCH_S before
-# its _PIECE_MAX_S mark.
-_PIECE_MAX_S = 30.0
-_CUT_SEARCH_S = 8.0
-_CUT_FRAME_S = 0.1
+# Audio is decoded in pieces of at most 30 seconds, each cut at the quietest
+# 100 ms frame in the last 8 seconds before its 30-second mark.
+_WINDOWS = PauseWindows(piece_max_s=30.0, cut_search_s=8.0)
 # Seconds of silence (leading, trailing) for the re-decodes of an empty row, in order.
 _EMPTY_RETRY_PADDING_S = ((0.0, 0.25), (0.25, 0.25))
 # A segment ends at a word ending in sentence-final punctuation (. ! ? or an
@@ -133,6 +136,8 @@ class ParakeetTDTAdapter(BaseAdapter):
         unload_fields=("_model", "_processor", "_preprocessor"),
         default_preprocessor="audio",
     )
+
+    half_precision_devices = ("cuda",)
 
     def __init__(
         self,
@@ -216,15 +221,6 @@ class ParakeetTDTAdapter(BaseAdapter):
         self._model = model
         self._preprocessor = AudioPreprocessor()
 
-    def _resolve_dtype(self) -> torch.dtype:
-        if not self._device or not self._device.startswith("cuda"):
-            return torch.float32
-        return {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }.get(self._compute_precision, torch.bfloat16)
-
     def get_preprocessor(self) -> AudioPreprocessor | None:
         return self._preprocessor
 
@@ -261,14 +257,14 @@ class ParakeetTDTAdapter(BaseAdapter):
             msg = "Parakeet transcription does not accept output_schema"
             raise ValueError(msg)
         granularities = _parse_request(options, instruction)
-        payloads = _audio_payloads(items, prepared_items)
+        payloads = audio_payloads(items, prepared_items, adapter="ParakeetTDTAdapter")
         for payload in payloads:
             if payload.sample_rate != self._sample_rate:
                 msg = f"Parakeet transcription requires {self._sample_rate} Hz audio, got {payload.sample_rate} Hz"
                 raise ValueError(msg)
 
-        waveforms = [_waveform(payload) for payload in payloads]
-        windows = [_pause_windows(waveform, self._sample_rate) for waveform in waveforms]
+        waveforms = [float_waveform(payload) for payload in payloads]
+        windows = [_WINDOWS.split(waveform, self._sample_rate) for waveform in waveforms]
         rows: list[np.ndarray] = []
         last_rows: set[int] = set()
         for waveform, spans in zip(waveforms, windows, strict=True):
@@ -298,7 +294,7 @@ class ParakeetTDTAdapter(BaseAdapter):
         # A clip too short to normalize holds no speech; it is returned empty.
         decodable = [index for index, waveform in enumerate(waveforms) if waveform.shape[0] >= self._min_samples]
         budget = self._max_padded_batch_ms * self._sample_rate // 1_000
-        for chunk in _length_chunks([waveforms[index].shape[0] for index in decodable], budget):
+        for chunk in length_chunks([waveforms[index].shape[0] for index in decodable], budget):
             rows = [decodable[position] for position in chunk]
             for row, transcript in zip(rows, self._decode([waveforms[row] for row in rows]), strict=True):
                 transcripts[row] = transcript
@@ -412,20 +408,6 @@ class ParakeetTDTAdapter(BaseAdapter):
         return tokens
 
 
-def _audio_payloads(items: list[Item], prepared_items: list[Any] | None) -> list[AudioPayload]:
-    if prepared_items is None or len(prepared_items) != len(items):
-        msg = "ParakeetTDTAdapter requires one Rust-prepared audio payload per item"
-        raise ValueError(msg)
-    payloads = []
-    for prepared in prepared_items:
-        payload = getattr(prepared, "payload", None)
-        if not isinstance(payload, AudioPayload):
-            msg = "ParakeetTDTAdapter received a non-audio prepared item"
-            raise TypeError(msg)
-        payloads.append(payload)
-    return payloads
-
-
 def _parse_request(options: dict[str, Any] | None, instruction: str | None) -> frozenset[str]:
     """Validate the request options and return the timestamp granularities."""
     if instruction is not None and instruction.strip():
@@ -467,64 +449,10 @@ def _parse_request(options: dict[str, Any] | None, instruction: str | None) -> f
     return granularities
 
 
-def _waveform(payload: AudioPayload) -> np.ndarray:
-    return np.frombuffer(payload.pcm_s16le, dtype="<i2").astype(np.float32) / 32_768.0
-
-
 def _pad(waveform: np.ndarray, sample_rate: int, leading_s: float, trailing_s: float) -> np.ndarray:
     leading = np.zeros(round(leading_s * sample_rate), dtype=np.float32)
     trailing = np.zeros(round(trailing_s * sample_rate), dtype=np.float32)
     return np.concatenate([leading, waveform, trailing])
-
-
-def _pause_windows(waveform: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
-    """Split a recording into contiguous, non-overlapping ``(start, end)`` sample spans.
-
-    While more than ``_PIECE_MAX_S`` remains, the next span ends in the middle
-    of the quietest ``_CUT_FRAME_S`` frame (by RMS, the first on ties) among the
-    frames in the last ``_CUT_SEARCH_S`` before the ``_PIECE_MAX_S`` mark. A
-    recording of at most ``_PIECE_MAX_S`` is one span.
-    """
-    total = waveform.shape[0]
-    piece = round(_PIECE_MAX_S * sample_rate)
-    if total <= piece:
-        return [(0, total)]
-    hop = round(_CUT_FRAME_S * sample_rate)
-    search = round(_CUT_SEARCH_S * sample_rate)
-    frames = total // hop
-    # RMS is taken at int16 scale, which is exact for a waveform of int16 / 32768.
-    # There the 1e-9 floor is far below one int16 step squared; on the [-1, 1)
-    # scale it is about one step squared and rounds near-equal quiet frames
-    # into ties.
-    scaled = waveform[: frames * hop].reshape(frames, hop) * np.float32(32_768.0)
-    rms = np.sqrt(np.mean(np.square(scaled), axis=1) + 1e-9)
-    windows: list[tuple[int, int]] = []
-    start = 0
-    while total - start > piece:
-        low = (start + piece - search) // hop
-        high = (start + piece) // hop
-        cut = (low + int(np.argmin(rms[low:high]))) * hop + hop // 2
-        windows.append((start, cut))
-        start = cut
-    windows.append((start, total))
-    return windows
-
-
-def _length_chunks(lengths: Sequence[int], max_padded: int) -> list[list[int]]:
-    """Group indices, longest first, so ``rows * longest row`` stays within ``max_padded``.
-
-    A row longer than the budget is decoded on its own.
-    """
-    chunks: list[list[int]] = []
-    current: list[int] = []
-    for index in sorted(range(len(lengths)), key=lambda position: lengths[position], reverse=True):
-        if current and (len(current) + 1) * lengths[current[0]] > max_padded:
-            chunks.append(current)
-            current = []
-        current.append(index)
-    if current:
-        chunks.append(current)
-    return chunks
 
 
 def _words_from_tokens(tokens: list[dict[str, Any]]) -> list[dict[str, Any]]:

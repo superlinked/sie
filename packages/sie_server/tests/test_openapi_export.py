@@ -81,7 +81,8 @@ def test_openapi_documents_generate_contract() -> None:
     assert schema["properties"]["logprobs"]["anyOf"][0] == {"type": "boolean"}
     assert schema["properties"]["top_logprobs"]["anyOf"][0]["minimum"] == 0
     assert schema["properties"]["top_logprobs"]["anyOf"][0]["maximum"] == 20
-    for unsupported in ("lora_adapter", "n", "best_of", "stream_options"):
+    assert schema["properties"]["lora_adapter"]["anyOf"] == [{"type": "string", "minLength": 1}, {"type": "null"}]
+    for unsupported in ("n", "best_of", "stream_options"):
         assert unsupported not in schema["properties"]
 
     response_content = operation["responses"]["200"]["content"]
@@ -173,6 +174,20 @@ def test_openapi_audio_timestamp_contract() -> None:
     assert granularities["items"]["enum"] == ["word", "segment"]
 
 
+def test_openapi_speech_contract() -> None:
+    """Speech compatibility documents its JSON request and binary audio response."""
+    result = runner.invoke(app, ["openapi"])
+    assert result.exit_code == 0, result.output
+    spec = json.loads(result.output)
+    operation = spec["paths"]["/v1/audio/speech"]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    assert schema["required"] == ["model", "input"]
+    assert schema["properties"]["response_format"]["enum"] == ["wav", "pcm"]
+    assert schema["properties"]["speed"]["minimum"] == 0.5
+    assert schema["properties"]["speed"]["maximum"] == 2.0
+    assert set(operation["responses"]["200"]["content"]) == {"audio/wav", "audio/pcm"}
+
+
 def test_openapi_documents_media_bytes_as_base64_strings() -> None:
     """Every media `data` field advertises the one JSON encoding the API accepts.
 
@@ -234,6 +249,31 @@ def test_openapi_version_from_package() -> None:
     assert pkg_version("sie-server") == project_version
     assert spec["info"]["version"] == project_version
     assert committed_spec["info"]["version"] == project_version
+
+
+@pytest.mark.parametrize(
+    ("package", "schema"), [("sie_server", "GenerateRequestModel"), ("sie_gateway", "GenerateRequest")]
+)
+@pytest.mark.parametrize(
+    ("fields", "valid"),
+    [
+        ({}, True),
+        ({"lora_adapter": None}, True),
+        ({"lora_adapter": "support"}, True),
+        ({"lora_adapter": ""}, False),
+        ({"lora_adapter": 7}, False),
+        ({"lora_adapter": False}, False),
+        ({"lora_adapter": ["support"]}, False),
+        ({"lora_adapter": {"name": "support"}}, False),
+    ],
+)
+def test_generate_request_schema_describes_accepted_lora_adapter_values(
+    package: str, schema: str, fields: dict, valid: bool
+) -> None:
+    spec_path = Path(__file__).resolve().parents[3] / "packages" / package / "openapi.json"
+    spec = json.loads(spec_path.read_text())
+    validator = Draft202012Validator({"$ref": f"#/components/schemas/{schema}", "components": spec["components"]})
+    assert validator.is_valid({"prompt": "Hello", "max_new_tokens": 8, **fields}) is valid
 
 
 @pytest.mark.parametrize("package", ["sie_server", "sie_gateway"])

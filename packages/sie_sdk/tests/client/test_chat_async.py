@@ -8,13 +8,14 @@ mid-stream error -> ``ServerError``, and a 503 PROVISIONING pre-stream retry.
 from __future__ import annotations
 
 import json
-from typing import Any, Self
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sie_sdk import SIEAsyncClient
 from sie_sdk.client.errors import RequestError, ResourceExhaustedError, ServerError
 from sie_sdk.types import GenerateChunk
+from typing_extensions import Self
 
 
 class _FakeRaw:
@@ -117,12 +118,35 @@ async def test_async_chat_completions_parses_and_sends_json() -> None:
         "credits_debited": 7,
     }
     call = session.post.call_args
-    assert call.args[0] == "/v1/chat/completions"
+    assert call.args[0] == "http://localhost:8080/v1/chat/completions"
     sent = json.loads(call.kwargs["data"].decode("utf-8"))
     assert sent["model"] == "m"
     assert "stream" not in sent
     assert call.kwargs["headers"]["accept"] == "application/json"
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_async_chat_completions_keep_reasoning_tokens_in_usage() -> None:
+    usage = {
+        "prompt_tokens": 9,
+        "completion_tokens": 40,
+        "total_tokens": 49,
+        "completion_tokens_details": {"reasoning_tokens": 40},
+    }
+    payload = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+        "usage": usage,
+    }
+    client = SIEAsyncClient("http://localhost:8080")
+    _patch_session(client, post_returns=_FakeRaw(status=200, body=payload))
+    out = await client.chat_completions("m", [{"role": "user", "content": "hi"}], max_completion_tokens=40)
+    await client.close()
+    assert out["usage"]["completion_tokens_details"] == {"reasoning_tokens": 40}
 
 
 @pytest.mark.asyncio
@@ -153,7 +177,9 @@ async def test_async_chat_completions_consumes_modal_continuation_without_repost
 
     assert out["choices"][0]["message"]["content"] == "Hi"
     assert session.post.call_count == 1
-    assert session.get.call_args.args[0] == "/v1/chat/completions?__modal_attempt_token=opaque"
+    assert (
+        session.get.call_args.args[0] == "https://gateway.example.test/v1/chat/completions?__modal_attempt_token=opaque"
+    )
 
 
 @pytest.mark.asyncio
@@ -213,7 +239,7 @@ async def test_async_stream_generate_yields_and_normalizes_path() -> None:
     assert "".join(c["text_delta"] for c in out) == "Hello"
     assert out[0]["logprobs"] == token_logprobs
     assert out[-1]["done"] is True
-    assert session.post.call_args.args[0] == "/v1/generate/Qwen__Qwen3-4B-Instruct"
+    assert session.post.call_args.args[0] == "http://localhost:8080/v1/generate/Qwen__Qwen3-4B-Instruct"
     sent = json.loads(session.post.call_args.kwargs["data"].decode("utf-8"))
     assert sent == {
         "prompt": "hi",

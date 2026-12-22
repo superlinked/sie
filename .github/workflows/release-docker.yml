@@ -31,6 +31,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: ${{ github.event_name != 'release' }}
       - id: resolve
         name: Validate source closure and coordinated versions
         env:
@@ -48,8 +49,9 @@ jobs:
     needs: matrix
     # Layer export, image save and artifact upload take most of this job and
     # do not use more cores. Disk sets the size: a CUDA image, its build cache
-    # and its archive need more than the 80 GB of a 4-vCPU runner.
-    runs-on: ${{ matrix.platform == 'cpu' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-8vcpu-ubuntu-2404' }}
+    # and its archive need more than the 80 GB of a 4-vCPU runner. An arm64
+    # image builds and runs its smoke check natively on an arm64 runner.
+    runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-4vcpu-ubuntu-2404-arm' || matrix.platform == 'cpu' && 'blacksmith-4vcpu-ubuntu-2404' || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: 120
     permissions:
       contents: read
@@ -66,29 +68,40 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: ${{ github.event_name != 'release' }}
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - id: restore
         name: Reuse an already retained original-run image on retry
         if: github.run_attempt > 1
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}
         run: >-
           python3 -m tools.ci.restore_release_artifact
-          --directory artifact --name 'docker-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}'
+          --directory artifact --name "docker-server-$TARGET-${{ inputs.version }}"
           --kind docker --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}'
           --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
       - name: Build once, smoke the loaded image, and save those bytes
         if: steps.restore.outputs.restored != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLE: ${{ matrix.bundle }}
+          ARCH: ${{ matrix.arch }}
         run: >-
           mise run docker -- build-server
           --registry ghcr.io/superlinked --version '${{ inputs.version }}'
-          --platform '${{ matrix.platform }}' --bundle '${{ matrix.bundle }}'
+          --platform "$PLATFORM" --bundle "$BUNDLE" ${ARCH:+--arch "$ARCH"}
           --source-revision '${{ inputs.sha }}'
           --run-id '${{ github.run_id }}' --archive-dir artifact --evidence-dir evidence
       - if: steps.restore.outputs.restored != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        env:
+          # The upload fails once no block has finished for this long. The
+          # default is 5 minutes, and artifact storage has paused for 11 minutes
+          # on the last blocks of a 39 GB image archive that then completed.
+          ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS: "1200000"
         with:
-          name: docker-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}
+          name: docker-server-${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}-${{ inputs.version }}
           path: artifact/
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'release' && 30 || 5 }}
@@ -101,10 +114,11 @@ jobs:
         if: github.run_attempt > 1
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}
         run: >-
           python3 -m tools.ci.restore_release_artifact
           --directory retained-evidence --evidence-of artifact
-          --name 'docker-evidence-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}'
+          --name "docker-evidence-server-$TARGET-${{ inputs.version }}"
           --kind docker --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}'
           --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
       - name: Derive verification evidence from the retained archive
@@ -115,7 +129,7 @@ jobs:
       - if: steps.restore-evidence.outputs.restored != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: docker-evidence-server-${{ matrix.platform }}-${{ matrix.bundle }}-${{ inputs.version }}
+          name: docker-evidence-server-${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}-${{ inputs.version }}
           path: evidence/
           if-no-files-found: error
           retention-days: ${{ github.event_name == 'release' && 30 || 5 }}
@@ -140,6 +154,7 @@ jobs:
         with:
           version: 2026.5.5
           install_args: --jobs=1
+          cache: ${{ github.event_name != 'release' }}
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - id: restore
         name: Reuse an already retained original-run image on retry
@@ -161,6 +176,11 @@ jobs:
           --run-id '${{ github.run_id }}' --archive-dir artifact --evidence-dir evidence
       - if: steps.restore.outputs.restored != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        env:
+          # The upload fails once no block has finished for this long. The
+          # default is 5 minutes, and artifact storage has paused for 11 minutes
+          # on the last blocks of a 39 GB image archive that then completed.
+          ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS: "1200000"
         with:
           name: docker-service-${{ matrix.service }}-${{ inputs.version }}
           path: artifact/

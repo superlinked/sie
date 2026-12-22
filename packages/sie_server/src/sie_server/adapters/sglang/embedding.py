@@ -60,12 +60,18 @@ _EMBED_CONCURRENCY_ENV = "SIE_SGLANG_EMBED_CONCURRENCY"
 _DEFAULT_EMBED_CONCURRENCY = 8
 
 
+_WARMUP_TEXT = "Hello"
+
 _EMBED_READ_TIMEOUT_S = 60.0
 """Read cap for one embedding POST.
 
 A stalled collective produces no bytes and no error, so an unbounded read
 would hold the request, and every accelerator in the group, open forever.
 """
+
+_LOADS_TIMEOUT_S = 5.0
+"""Cap on the ``/v1/loads`` read logged after an embedding POST timed out. A stalled engine may not answer it."""
+_LOADS_MAX_CHARS = 4000
 
 
 def _resolve_embed_concurrency(configured: int | None) -> int:
@@ -83,6 +89,28 @@ def _resolve_embed_concurrency(configured: int | None) -> int:
     if configured is not None and configured >= 1:
         return configured
     return _DEFAULT_EMBED_CONCURRENCY
+
+
+_DROPPED_CONNECTION_RETRIES = 1
+"""Fresh-connection retries of an embedding POST the engine dropped unanswered.
+
+The engine closes a keep-alive connection after a few idle seconds, so a pooled
+connection can be closed by the engine just as the next request is sent on it.
+"""
+
+
+def _engine_dropped_connection(exc: requests.ConnectionError) -> bool:
+    """Whether the engine closed or reset the connection before sending a response.
+
+    ``requests`` reports this as a ``ConnectionError`` wrapping urllib3's
+    "Connection aborted." ``ProtocolError``, whose last argument is the socket
+    error; ``RemoteDisconnected`` is a ``ConnectionResetError``. A read timeout,
+    a refused connect and a failure while reading the response body carry
+    another reason and are not matched.
+    """
+    reason = exc.args[0] if exc.args else None
+    cause = reason.args[-1] if isinstance(reason, Exception) and reason.args else None
+    return isinstance(cause, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
 
 
 def _raise_for_window_refusal(response: requests.Response) -> None:
@@ -208,8 +236,10 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
                 (e.g. Qwen3-Embedding).
             lora_paths: LoRA adapters to load. Dict mapping adapter name to path.
                 Example: {"legal": "org/legal-lora", "medical": "/path/to/medical"}.
-                At request time, select via lora parameter in encode().
-            max_loras_per_batch: Maximum LoRA adapters per batch. Default 8.
+                At request time, select with the request's ``lora`` option.
+            max_loras_per_batch: Most distinct LoRA selections, the base model
+                included, in one SGLang batch (``--max-loras-per-batch``); SIE
+                mixes at most this many in one batch. Default 8.
             dense_dim: Configured dense embedding dimension.
             startup_timeout_s: SGLang startup-health timeout in seconds.
             embed_concurrency: Concurrent POSTs one batch is sharded into.
@@ -293,11 +323,10 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         self._device: str | None = None
         self._configured_dense_dim: int | None = dense_dim
         self._dense_dim: int | None = dense_dim
-        self._active_lora: str | None = None  # Set by set_active_lora() before encode()
         self._output_file: tempfile._TemporaryFileWrapper | None = None
         # Lazy, weights-free tokenizer used ONLY for exact §7.3 input-token
         # metering (see ``_get_metering_tokenizer`` / ``_stamp_input_token_counts``).
-        # Loaded on first ``encode`` and cached; a load failure leaves the
+        # Loaded by ``warmup`` (or the first ``encode``) and cached; a load failure leaves the
         # counts absent rather than failing inference.
         self._metering_tokenizer_obj: Any = None
         self._metering_tokenizer_loaded: bool = False
@@ -466,6 +495,29 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             self._embed_concurrency,
         )
 
+    def warmup(self) -> None:
+        # A raise here fails the load, and the registry calls unload() on a
+        # failed load only before an out-of-memory retry, so the adapter
+        # releases what load() acquired. unload() is idempotent.
+        try:
+            self._check_loaded()
+            # SGLang's own startup warmup posts to /encode, never to the
+            # /v1/embeddings route this adapter serves, and the token-count
+            # tokenizer loads on first use. Both would otherwise land on the
+            # first request after the model reports ready.
+            with self._tokenizer_guard():
+                self._get_metering_tokenizer()
+            try:
+                self._post_embedding_batch([_WARMUP_TEXT], "default", None, timeout=self._startup_timeout_s)
+            except requests.RequestException as exc:
+                # The engine may have exited during the request; an exited
+                # engine fails the load, a live one keeps it.
+                self._check_loaded()
+                logger.warning("SGLang embedding warmup failed for %s: %s", self._model_name_or_path, exc)
+        except BaseException:
+            self.unload()
+            raise
+
     def _abort_failed_load(self) -> None:
         """Tear down a partially-started child + reset state after a failed load.
 
@@ -572,12 +624,13 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             ValueError: If active LoRA is not loaded.
 
         Note:
-            LoRA is set via set_active_lora() called by the worker before encode().
+            The LoRA comes from ``options["lora"]``: SGLang selects it per
+            request, so one batch's calls may each name a different one.
         """
         self._check_loaded()
 
-        # Validate active LoRA if specified
-        lora = self._lora.engine_name(self._active_lora) if self._active_lora is not None else None
+        selected = (options or {}).get("lora")
+        lora = self._lora.engine_name(selected) if selected is not None else None
 
         self._validate_output_types(output_types)
 
@@ -743,7 +796,11 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         """
         concurrency = self._embed_concurrency
         if concurrency <= 1 or len(texts) <= 1:
-            return self._post_embedding_batch(texts, model_name, session=None)
+            try:
+                return self._post_embedding_batch(texts, model_name, session=None)
+            except requests.ReadTimeout:
+                self._log_read_timeout([texts])
+                raise
 
         n_shards = min(concurrency, len(texts))
         shard_size = math.ceil(len(texts) / n_shards)
@@ -751,34 +808,84 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
 
         executor = self._post_executor
         session = self._session
-        if executor is None or session is None:
-            # Defensive: load() populates both when concurrency > 1. Fall back
-            # to a serial pass rather than fail if they are somehow missing.
-            return np.vstack([self._post_embedding_batch(shard, model_name, session=session) for shard in shards])
+        try:
+            if executor is None or session is None:
+                # Defensive: load() populates both when concurrency > 1. Fall back
+                # to a serial pass rather than fail if they are somehow missing.
+                return np.vstack([self._post_embedding_batch(shard, model_name, session=session) for shard in shards])
 
-        futures = [executor.submit(self._post_embedding_batch, shard, model_name, session) for shard in shards]
-        # Iterating in submission order preserves shard order; ``.result()``
-        # re-raises any shard error just like the single-POST path did.
-        parts = [future.result() for future in futures]
+            futures = [executor.submit(self._post_embedding_batch, shard, model_name, session) for shard in shards]
+            # Iterating in submission order preserves shard order; ``.result()``
+            # re-raises any shard error just like the single-POST path did.
+            parts = [future.result() for future in futures]
+        except requests.ReadTimeout:
+            self._log_read_timeout(shards)
+            raise
         return np.vstack(parts)
+
+    def _log_read_timeout(self, shards: list[list[str]]) -> None:
+        """Log, once per batch, what the engine was sent and its own load when a POST of the batch timed out.
+
+        The token lengths tell one input that wedges the engine from a batch it is too slow for, and ``/v1/loads``
+        tells an engine with queued work from an idle one. Only counts and the engine's own state are logged, never
+        text.
+        """
+        with self._tokenizer_guard():
+            tokenizer = self._get_metering_tokenizer()
+            counts = [
+                None if tokenizer is None else self._token_counts_or_none(tokenizer, shard, expected_len=len(shard))
+                for shard in shards
+            ]
+        sizes = [
+            f"{len(shard)} texts, {sum(lengths)} tokens, longest {max(lengths)}"
+            if lengths
+            else f"{len(shard)} texts, tokens unknown"
+            for shard, lengths in zip(shards, counts, strict=True)
+        ]
+        try:
+            response = requests.get(f"{self._server_url}/v1/loads", timeout=_LOADS_TIMEOUT_S)
+            loads = response.text[:_LOADS_MAX_CHARS] if response.ok else f"HTTP {response.status_code}"
+        except requests.RequestException as exc:
+            loads = f"unavailable ({type(exc).__name__})"
+        logger.warning(
+            "SGLang embedding POST read timed out after %ss for %s; %d shards: [%s]; engine /v1/loads: %s",
+            self._request_read_timeout_s,
+            self._model_name_or_path,
+            len(shards),
+            "; ".join(sizes),
+            loads,
+        )
 
     def _post_embedding_batch(
         self,
         texts: list[str],
         model_name: str,
         session: requests.Session | None,
+        *,
+        timeout: float | None = None,
     ) -> np.ndarray:
         """POST one (possibly sharded) batch of texts and return its embeddings."""
         poster = session.post if session is not None else requests.post
-        response = poster(
-            f"{self._server_url}/v1/embeddings",
-            json={
-                "model": model_name,
-                "input": texts,
-                "encoding_format": "float",
-            },
-            timeout=self._request_read_timeout_s,
-        )
+        url = f"{self._server_url}/v1/embeddings"
+        payload = {"model": model_name, "input": texts, "encoding_format": "float"}
+        request_timeout = self._request_read_timeout_s if timeout is None else timeout
+        attempt = 0
+        while True:
+            try:
+                response = poster(url, json=payload, timeout=request_timeout)
+                break
+            except requests.ConnectionError as exc:
+                if attempt >= _DROPPED_CONNECTION_RETRIES or not _engine_dropped_connection(exc):
+                    raise
+                attempt += 1
+                logger.warning(
+                    "SGLang closed the embedding connection before responding; retrying on a new connection (%d/%d)",
+                    attempt,
+                    _DROPPED_CONNECTION_RETRIES,
+                )
+                # A one-off request opens its own connection, so the retry cannot
+                # pick up another pooled connection the engine has already closed.
+                poster = requests.post
         if response.status_code != 200:
             _raise_for_window_refusal(response)
             logger.error(
@@ -946,23 +1053,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         SGLang batches continuously, so while one batch waits on its HTTP
         round trips (and the JSON decode of its embeddings) the next can
         already be running on the GPU. With one batch at a time the GPU idles
-        through every round trip. The worker honours values above 1 only
-        when no LoRA adapters are configured.
+        through every round trip. LoRA does not change this: SGLang selects
+        the adapter per request, so batches for different LoRAs can share it.
         """
         return self._max_concurrent_dispatch
-
-    def set_active_lora(self, lora_name: str | None) -> None:
-        """Set the active LoRA for the next encode() call.
-
-        For SGLang, we store the active LoRA and use it as the model name
-        in the HTTP request to the SGLang server.
-
-        Args:
-            lora_name: LoRA adapter name, or None for base model.
-
-        Raises:
-            ValueError: ``lora_name`` is not one of the served names the engine launched with.
-        """
-        with self._lora.lease(lora_name):
-            pass
-        self._active_lora = lora_name

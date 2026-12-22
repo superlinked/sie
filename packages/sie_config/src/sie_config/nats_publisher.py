@@ -8,8 +8,8 @@ import socket
 from typing import cast
 
 import nats
-import orjson
 
+from sie_config import json_codec
 from sie_config import metrics as sie_metrics
 
 logger = logging.getLogger(__name__)
@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 # Subject patterns
 _BUNDLE_SUBJECT = "sie.config.models.{bundle_id}"
 _ALL_SUBJECT = "sie.config.models._all"
+
+# nats-py drops the connection at the third interval in a row without a PONG, so
+# a server that vanished without closing the connection is noticed after 6 s.
+_PING_INTERVAL_S = 2
 
 
 class PartialPublishError(RuntimeError):
@@ -139,6 +143,7 @@ class NatsPublisher:
             error_cb=self._handle_error,
             max_reconnect_attempts=-1,
             reconnect_time_wait=2,
+            ping_interval=_PING_INTERVAL_S,
             user=user,
             password=password,
         )
@@ -283,6 +288,7 @@ class NatsPublisher:
         model_pool: str = "default",
         bundle_pool_config_hashes: dict[str, dict[str, str]] | None = None,
         bundle_adapters: dict[str, list[str]] | None = None,
+        surfaces: dict[str, list[str]] | None = None,
     ) -> None:
         """Publish config change notifications to NATS.
 
@@ -298,7 +304,7 @@ class NatsPublisher:
         (``router_id``, ``bundle_id``, ``epoch``, ``bundle_config_hash``,
         ``model_id``, ``profiles_added``, ``model_config``,
         ``affected_bundles``, ``pool``, ``bundle_pool_config_hashes``,
-        ``bundle_adapters``).
+        ``bundle_adapters``, ``surfaces``).
         See ``packages/sie_gateway/src/nats/manager.rs::ConfigNotification``.
 
         Args:
@@ -311,6 +317,9 @@ class NatsPublisher:
             model_pool: Canonical pool assignment for the changed model.
             bundle_pool_config_hashes: Nested bundle_id -> pool -> hash map.
             bundle_adapters: bundle_id -> adapter modules the hashes were scoped by.
+            surfaces: Adapter class path -> question surfaces, for the classes the
+                model's profiles name that the adapter surfaces manifest lists.
+                ``None`` (sent as ``null``) when no manifest is loaded.
 
         Raises:
             RuntimeError: If NATS is not connected.
@@ -362,8 +371,9 @@ class NatsPublisher:
                 "pool": normalized_pool,
                 "bundle_pool_config_hashes": pool_hashes,
                 "bundle_adapters": adapters_by_bundle,
+                "surfaces": surfaces,
             }
-            encoded = orjson.dumps(payload)
+            encoded = json_codec.dumps(payload)
 
             bundle_subject = _BUNDLE_SUBJECT.format(bundle_id=bundle_id)
             try:

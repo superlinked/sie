@@ -25,6 +25,7 @@ OPENAI_PATHS = [
     "/v1/responses/resp_1",
     "/v1/embeddings",
     "/v1/audio/transcriptions",
+    "/v1/audio/speech",
 ]
 OTHER_PATHS = [
     "/v1/messages",
@@ -234,7 +235,14 @@ def served(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 @pytest.mark.parametrize(
     "path",
-    ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/embeddings", "/v1/audio/transcriptions"],
+    [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/audio/transcriptions",
+        "/v1/audio/speech",
+    ],
 )
 def test_a_missing_token_on_an_openai_route_gets_the_openai_envelope(served: TestClient, path: str) -> None:
     response = served.post(path, json={})

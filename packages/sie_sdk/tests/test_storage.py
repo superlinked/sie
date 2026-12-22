@@ -134,24 +134,24 @@ class TestLocalBackendAtomicity:
         specifically that collapsed to `read_epoch() -> 0` and silently
         wedged gateway drift detection (remote==local==0 = "in sync").
         """
-        import os
-
         target = tmp_path / "epoch"
         target.write_text("7")
         assert target.read_text() == "7"
 
         backend = LocalBackend()
-        real_replace = os.replace
+        real_replace = Path.replace
 
-        def failing_replace(_src: str, _dst: str) -> None:
+        def failing_replace(_src: Path, _dst: Path) -> None:
             raise OSError("simulated crash during rename")
 
-        monkeypatch.setattr(os, "replace", failing_replace)
+        # Patch the method the backend calls: on Python 3.10 `Path.replace`
+        # holds its own reference to `os.replace`.
+        monkeypatch.setattr(Path, "replace", failing_replace)
         try:
             backend.write_text(str(target), "8")
         except OSError:
             pass
-        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr(Path, "replace", real_replace)
 
         # Original content is still there — the failed write did not
         # truncate the destination, which is the whole point of the

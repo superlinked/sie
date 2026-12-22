@@ -1,6 +1,7 @@
 import asyncio
+import contextlib
 import json
-from typing import Self
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -8,8 +9,13 @@ import msgpack
 import numpy as np
 import pytest
 from sie_sdk import RequestError, ServerError, SIEAsyncClient, SIEConnectionError
-from sie_sdk.client.async_ import _AioResponse
+from sie_sdk.client.async_ import _AioResponse, _PoolCreationInFlight
 from sie_sdk.client.errors import PoolError
+from typing_extensions import Self
+
+# A body usage block that malformed-extract errors must not read: like other
+# malformed terminal bodies, they carry header metadata only.
+_BODY_USAGE = {"credits_charged": 9, "rate_book_version": "book-from-body", "pages": 4}
 
 
 def _make_response(status_code: int = 200, content: bytes = b"", headers: dict | None = None) -> _AioResponse:
@@ -38,7 +44,8 @@ class TestSIEAsyncClientInit:
             client._ensure_session()
             mock_session.assert_called_once()
             call_kwargs = mock_session.call_args.kwargs
-            assert call_kwargs["base_url"] == "http://localhost:8080"
+            assert "base_url" not in call_kwargs
+            assert client._url("/v1/models") == "http://localhost:8080/v1/models"
             assert call_kwargs["headers"]["Content-Type"] == "application/msgpack"
             await client.close()
 
@@ -391,6 +398,22 @@ class TestAsyncEncode:
         assert "1 embedding(s) for 2 input item(s)" in str(excinfo.value)
         await client.close()
 
+    @pytest.mark.asyncio
+    async def test_encode_keeps_response_model(self) -> None:
+        """Every result carries the model identity returned by the server."""
+        mock_response = _make_msgpack_response({"model": "resolved-model", "items": [{"id": "one"}, {"id": "one"}]})
+
+        with (
+            patch("sie_sdk.client.async_.aiohttp.ClientSession"),
+            patch("sie_sdk.client.async_.aiohttp.TCPConnector"),
+        ):
+            client = SIEAsyncClient("http://localhost:8080")
+            with patch.object(client, "_post", AsyncMock(return_value=mock_response)):
+                results = await client.encode("requested-model", [{"text": "a"}, {"text": "b"}])
+
+        assert [result["model"] for result in results] == ["resolved-model", "resolved-model"]
+        await client.close()
+
 
 class TestAsyncListModels:
     """Tests for async list_models() method."""
@@ -420,6 +443,25 @@ class TestAsyncListModels:
         assert len(models) == 1
         assert models[0]["name"] == "bge-m3"
         assert models[0]["loaded"] is True
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_list_models_timeout_raises_connection_error(self) -> None:
+        # aiohttp signals a total timeout with `asyncio.TimeoutError`, a class of
+        # its own on Python 3.10.
+        client = SIEAsyncClient("http://localhost:8080")
+        client._get = AsyncMock(side_effect=asyncio.TimeoutError())  # type: ignore
+        with pytest.raises(SIEConnectionError, match="timed out"):
+            await client.list_models()
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_encode_timeout_after_send_raises_connection_error(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        post = AsyncMock(side_effect=asyncio.TimeoutError())
+        with patch.object(client, "_post", post), pytest.raises(SIEConnectionError):
+            await client.encode("bge-m3", {"text": "hello"})
+        assert post.await_count == 1
         await client.close()
 
 
@@ -560,6 +602,30 @@ class TestAsyncExtract:
         await client.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ({"model": "gliner"}, "items is not a list of objects"),
+            (
+                {"model": "gliner", "items": [{"entities": [{"text": "Apple", "label": "org"}]}]},
+                "entity score is missing",
+            ),
+        ],
+    )
+    async def test_extract_rejects_malformed_response(self, body: dict, message: str) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        headers = {"X-SIE-Request-ID": "req-bad-extract", "X-SIE-Credits-Debited": "3"}
+        client._post = AsyncMock(return_value=_make_msgpack_response({**body, "usage": _BODY_USAGE}, headers=headers))  # type: ignore
+        with pytest.raises(RequestError) as caught:
+            await client.extract("gliner", {"text": "Apple info"}, labels=["org"])
+        assert str(caught.value) == f"Malformed extract response: {message}"
+        assert caught.value.request == {"id": "req-bad-extract", "credits_debited": 3}
+        assert caught.value.status_code == 200
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
+        await client.close()
+
+    @pytest.mark.asyncio
     async def test_extract_converts_document_to_wire_format(self) -> None:
         """Async extract converts document inputs and returns parsed `data`."""
         resp = _make_msgpack_response(
@@ -582,6 +648,24 @@ class TestAsyncExtract:
         assert wire_doc["data"] == b"%PDF-1.4 fake content"
         assert wire_doc["format"] is None
         assert result["data"] == {"document": {"pages": []}}
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_extract_keeps_response_model(self) -> None:
+        """Every result carries the model identity returned by the server."""
+        mock_response = _make_msgpack_response(
+            {"model": "resolved-model", "items": [{"id": "one", "entities": []}, {"id": "one", "entities": []}]}
+        )
+
+        with (
+            patch("sie_sdk.client.async_.aiohttp.ClientSession"),
+            patch("sie_sdk.client.async_.aiohttp.TCPConnector"),
+        ):
+            client = SIEAsyncClient("http://localhost:8080")
+            with patch.object(client, "_post", AsyncMock(return_value=mock_response)):
+                results = await client.extract("requested-model", [{"text": "a"}, {"text": "b"}], labels=["person"])
+
+        assert [result["model"] for result in results] == ["resolved-model", "resolved-model"]
         await client.close()
 
 
@@ -862,6 +946,319 @@ class TestAsyncPoolOperations:
         assert post_calls == 1
         assert all(isinstance(result, SIEConnectionError) for result in results)
         assert "my-pool" not in client._pools
+        await client.close()
+
+    # Any other error in the creating call, such as one from session setup, a
+    # success reply that is not JSON, or one that starts the lease renewal,
+    # still fails the waiting caller and clears the in-flight entry, so a
+    # later call is not left waiting.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["raise", "not_json", "lease_start"])
+    async def test_concurrent_create_pool_propagates_any_inflight_failure(self, failure: str) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            if failure == "raise":
+                raise ValueError("session setup failed")
+            if failure == "lease_start":
+                return _make_json_response({"name": "my-pool", "status": {"state": "active"}})
+            return _AioResponse(200, b"not json", {"content-type": "application/json"})
+
+        async def failing_lease_start(*_args: object) -> None:
+            raise ValueError("lease start failed")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+        if failure == "lease_start":
+            client._start_pool_lease_renewal = failing_lease_start  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        assert not second.done()
+
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        # A success reply that is not JSON is the SDK's PoolError.
+        expected = PoolError if failure == "not_json" else ValueError
+        assert all(isinstance(result, expected) for result in results)
+        assert "my-pool" not in client._pools
+        third = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        with pytest.raises(expected, match=r"session setup failed|not a JSON object|lease start failed"):
+            await asyncio.wait_for(third, timeout=5)
+        await client.close()
+
+    # An error reply whose detail is a string, as FastAPI sends it, and a
+    # success reply that is not an object each fail both callers with the
+    # SDK's PoolError and clear the entry, so a later create_pool and
+    # delete_pool for the same name complete rather than wait forever.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status_code", "body"), [(403, b'{"detail": "x"}'), (200, b"null"), (200, b"[]")])
+    async def test_concurrent_create_pool_settles_on_an_unexpected_reply(self, status_code: int, body: bytes) -> None:
+        release = asyncio.Event()
+        replies = [
+            _AioResponse(status_code, body, {"content-type": "application/json"}),
+            _make_json_response({"name": "my-pool", "status": {"state": "active"}}),
+        ]
+
+        async def post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            return replies.pop(0)
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        assert not second.done()
+
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        assert all(isinstance(result, PoolError) for result in results)
+        assert "my-pool" not in client._pools
+        await asyncio.wait_for(client.create_pool("my-pool", gpus={"l4": 1}), timeout=5)
+        assert await asyncio.wait_for(client.delete_pool("my-pool"), timeout=5) is True
+        assert "my-pool" not in client._pools
+        await client.close()
+
+    # A success reply whose status is not an object only lacks a state to log.
+    @pytest.mark.asyncio
+    async def test_create_pool_with_a_status_that_is_not_an_object_completes(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_json_response({"status": "active"}))  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        await asyncio.wait_for(client.create_pool("my-pool", gpus={"l4": 1}), timeout=5)
+        assert not isinstance(client._pools["my-pool"], _PoolCreationInFlight)
+        assert await asyncio.wait_for(client.delete_pool("my-pool"), timeout=5) is True
+        await client.close()
+
+    # An error while the request is built, here from formatting the GPU spec
+    # for the log, is settled like any other once the slot is reserved.
+    @pytest.mark.asyncio
+    async def test_create_pool_settles_an_error_while_building_the_request(self) -> None:
+        class Unprintable(int):
+            def __repr__(self) -> str:
+                raise ValueError("cannot print")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_json_response({"status": {"state": "active"}}))  # type: ignore
+        gpus = {"l4": Unprintable(1)}
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus=gpus))
+        second = asyncio.create_task(client.create_pool("my-pool", gpus=gpus))
+        results = await asyncio.wait_for(asyncio.gather(first, second, return_exceptions=True), timeout=5)
+
+        assert all(isinstance(result, ValueError) for result in results)
+        assert "my-pool" not in client._pools
+        client._post.assert_not_awaited()
+        await client.close()
+
+    # The failed creation is settled without waiting for the pool lock, so a
+    # creating caller cancelled while another task holds that lock cannot
+    # leave the callers waiting on it.
+    @pytest.mark.asyncio
+    async def test_create_pool_settles_without_waiting_for_the_pool_lock(self) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            raise ValueError("session setup failed")
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+
+        first = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        await client._pools_lock.acquire()
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError, ValueError):
+            await first
+        client._pools_lock.release()
+
+        with pytest.raises(ValueError, match="session setup failed"):
+            await asyncio.wait_for(second, timeout=5)
+        assert "my-pool" not in client._pools
+        await client.close()
+
+    # A delete_pool caller that is cancelled while a creation is in flight
+    # sends no DELETE, and a creation that fails in any way does not stop
+    # the delete.
+    @pytest.mark.asyncio
+    async def test_cancelled_delete_pool_during_creation_sends_no_delete(self) -> None:
+        release = asyncio.Event()
+
+        async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            return _make_json_response({"status": {"state": "active"}})
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = slow_post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+
+        release.set()
+        await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_not_awaited()
+        assert not isinstance(client._pools["my-pool"], _PoolCreationInFlight)
+        await client.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [ValueError("bad spec"), RecursionError("deep")])
+    async def test_delete_pool_proceeds_after_any_creation_failure(self, failure: Exception) -> None:
+        release = asyncio.Event()
+
+        async def failing_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await release.wait()
+            raise failure
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = failing_post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        release.set()
+
+        assert await asyncio.wait_for(deleting, timeout=5) is True
+        with pytest.raises(type(failure)):
+            await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_awaited_once()
+        assert "my-pool" not in client._pools
+        await client.close()
+
+    # A delete_pool that waited on a creation removes only that creation's
+    # entry. A creation that begins as the first one fails keeps its own,
+    # and starts its lease renewal once its request succeeds.
+    @pytest.mark.asyncio
+    async def test_delete_pool_leaves_a_creation_begun_after_its_wait(self) -> None:
+        first_release = asyncio.Event()
+        second_release = asyncio.Event()
+        later: list[asyncio.Task[None]] = []
+
+        async def post(*_args: object, **_kwargs: object) -> _AioResponse:
+            if not later:
+                await first_release.wait()
+                later.append(asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1})))
+                raise ValueError("bad spec")
+            await second_release.wait()
+            return _make_json_response({"status": {"state": "active"}})
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        first_release.set()
+
+        assert await asyncio.wait_for(deleting, timeout=5) is True
+        with pytest.raises(ValueError, match="bad spec"):
+            await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_awaited_once()
+        assert isinstance(client._pools.get("my-pool"), _PoolCreationInFlight)
+
+        second_release.set()
+        await asyncio.wait_for(later[0], timeout=5)
+        assert isinstance(client._pools["my-pool"], asyncio.Task)
+        await client.close()
+
+    # On Python 3.11 and later, a delete_pool caller cancelled in the same
+    # step as the creation it waits on still sends no DELETE. Python 3.10
+    # cannot tell the two cancellations apart then.
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in Python 3.11")
+    async def test_delete_pool_cancelled_with_its_creation_sends_no_delete(self) -> None:
+        async def slow_post(*_args: object, **_kwargs: object) -> _AioResponse:
+            await asyncio.Event().wait()
+            return _make_json_response({"status": {"state": "active"}})
+
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = slow_post  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+
+        creating = asyncio.create_task(client.create_pool("my-pool", gpus={"l4": 1}))
+        await asyncio.sleep(0)
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        creating.cancel()
+        deleting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(creating, timeout=5)
+        client._delete.assert_not_awaited()
+        assert "my-pool" not in client._pools
+        await client.close()
+
+    # The lease renewal task returns when cancelled, so a cancellation of the
+    # delete_pool caller that arrives while it waits for that task can come
+    # back as a normal return. On Python 3.11 and later the caller still
+    # stops there, and sends no DELETE.
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in Python 3.11")
+    async def test_delete_pool_cancelled_while_stopping_renewal_sends_no_delete(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080")
+        client._post = AsyncMock(return_value=_make_json_response({"status": {"state": "active"}}))  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+        await client.create_pool("my-pool", gpus={"l4": 1})
+        renewal = client._pools["my-pool"]
+        assert isinstance(renewal, asyncio.Task)
+
+        deleting = asyncio.create_task(client.delete_pool("my-pool"))
+        await asyncio.sleep(0)
+        deleting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+        assert renewal.done()
+        client._delete.assert_not_awaited()
+        await client.close()
+
+    # The same holds for the constructor's legacy pool, whose lease renewal
+    # task delete_pool also stops and waits for.
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="Task.cancelling() is new in Python 3.11")
+    async def test_delete_legacy_pool_cancelled_while_stopping_renewal_sends_no_delete(self) -> None:
+        client = SIEAsyncClient("http://localhost:8080", pool={"name": "p", "gpus": {"l4": 1}})
+        client._post = AsyncMock(return_value=_make_json_response({"status": {"state": "active"}}))  # type: ignore
+        client._delete = AsyncMock(return_value=_make_json_response({}))  # type: ignore
+        await client._ensure_pool_created()
+        renewal = client._lease_renewal_task
+        assert isinstance(renewal, asyncio.Task)
+
+        deleting = asyncio.create_task(client.delete_pool())
+        await asyncio.sleep(0)
+        deleting.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(deleting, timeout=5)
+        assert renewal.done()
+        client._delete.assert_not_awaited()
         await client.close()
 
     @pytest.mark.asyncio

@@ -15,11 +15,10 @@ terminal chunk carrying ``finish_reason`` and ``usage``.
 from __future__ import annotations
 
 import asyncio
-import gc
 import logging
 import sys
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal, cast
@@ -27,6 +26,7 @@ from typing import Any, ClassVar, Literal, cast
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
 from sie_server.adapters.errors import UPSTREAM_FAILURE_MESSAGES, UpstreamFailureReason
+from sie_server.core import gc_heap
 from sie_server.types.grammar import GrammarSpec
 from sie_server.types.inputs import ImageInput, VideoInput
 
@@ -41,14 +41,19 @@ _GEMMA_TURN = "<" + "|turn" + ">"
 _GEMMA_SYSTEM_TURN = _GEMMA_TURN + "system\n"
 _GEMMA_MODEL_TURN = _GEMMA_TURN + "model\n"
 
-ReasoningFormat = Literal["qwen3", "gemma4"]
+# Named after SGLang's ``--reasoning-parser`` values. Qwen4 keeps Qwen3's
+# ``<think>`` block; its template seeds ``<think>`` (thinking) or an empty
+# ``<think></think>`` (reasoning effort off) at the end of the prompt.
+ReasoningFormat = Literal["qwen3", "qwen4", "gemma4"]
 _REASONING_BOUNDARIES: dict[ReasoningFormat, tuple[str, str]] = {
     "qwen3": (_THINK_OPEN, _THINK_CLOSE),
+    "qwen4": (_THINK_OPEN, _THINK_CLOSE),
     "gemma4": (_GEMMA_CHANNEL_OPEN + "thought\n", _GEMMA_CHANNEL_CLOSE),
 }
 # The single control tokens that open and close each family's reasoning block.
 REASONING_CONTROL_TOKENS: dict[ReasoningFormat, tuple[str, str]] = {
     "qwen3": (_THINK_OPEN, _THINK_CLOSE),
+    "qwen4": (_THINK_OPEN, _THINK_CLOSE),
     "gemma4": (_GEMMA_CHANNEL_OPEN, _GEMMA_CHANNEL_CLOSE),
 }
 
@@ -140,6 +145,16 @@ class GenerationDrainingError(GenerationCapacityError):
     code = "MODEL_LOADING"
 
 
+class GenerationRateLimitedError(GenerationCapacityError):
+    """This server's request rate or concurrency cap for a remote upstream is reached.
+
+    A reached limit answers ``429`` with ``Retry-After``, not ``503``: the
+    upstream is not unavailable, and the same request may succeed after the wait.
+    """
+
+    code = "rate_limit_exceeded"
+
+
 class GenerationUpstreamError(GenerationError):
     """A remote upstream failed the generation, and the same request would fail again.
 
@@ -193,6 +208,7 @@ _CLIENT_PASSTHROUGH_GENERATION_ERROR_CODES = frozenset(
         "grammar_invalid",
         "invalid_request",
         "parallel_tool_calls_violated",
+        "rate_limit_exceeded",
         "tool_call_parse_error",
         "unsupported_field",
     }
@@ -509,6 +525,9 @@ class GenerationChunk:
     # Terminal chunk only: the image tokens an upstream reported within its
     # ``prompt_tokens``. ``None`` when it reported none.
     image_tokens: int | None = None
+    # Terminal chunk only: the tokens within ``completion_tokens`` that the
+    # model spent on reasoning. ``None`` when the count is unknown.
+    reasoning_tokens: int | None = None
     tool_call_delta: ToolCallDelta | None = None
     error_code: str | None = None
     error_message: str | None = None
@@ -584,18 +603,27 @@ class ThinkingBlockStripper:
     partial tag nor its body can escape before the closing tag arrives.
     """
 
-    __slots__ = ("_buffer", "_close", "_inside", "_keep", "_open", "_parts")
+    __slots__ = ("_buffer", "_close", "_collect", "_hidden", "_inside", "_keep", "_open", "_parts")
 
     def __init__(
-        self, inside: bool = False, *, reasoning_format: ReasoningFormat = "qwen3", keep_reasoning: bool = False
+        self,
+        inside: bool = False,
+        *,
+        reasoning_format: ReasoningFormat = "qwen3",
+        keep_reasoning: bool = False,
+        collect_hidden: bool = False,
     ) -> None:
         self._buffer = ""
         self._inside = inside
         self._open, self._close = _REASONING_BOUNDARIES[reasoning_format]
         self._keep = keep_reasoning
         self._parts: list[tuple[str, str]] = []
+        self._collect = collect_hidden
+        self._hidden: list[str] = []
 
     def _hide(self, text: str) -> None:
+        if self._collect and text:
+            self._hidden.append(text)
         if self._keep and text:
             if self._parts and not self._parts[-1][1]:
                 self._parts[-1] = (self._parts[-1][0] + text, "")
@@ -685,6 +713,11 @@ class ThinkingBlockStripper:
         """Return the reasoning hidden since the previous call; empty unless kept."""
         return "".join(reasoning for reasoning, _ in self.take_parts())
 
+    def take_hidden(self) -> str:
+        """Return the reasoning hidden since the previous call; empty unless collected."""
+        hidden, self._hidden = "".join(self._hidden), []
+        return hidden
+
 
 def _split_thinking_blocks(
     text: str,
@@ -757,6 +790,8 @@ async def suppress_thinking_blocks(
     start_inside: bool = False,
     reasoning_format: ReasoningFormat = "qwen3",
     keep_reasoning: bool = False,
+    count_tokens: Callable[[str], Awaitable[int]] | None = None,
+    report_zero: bool = True,
 ) -> AsyncIterator[GenerationChunk]:
     """Hide model reasoning blocks while preserving generation metadata.
 
@@ -774,6 +809,16 @@ async def suppress_thinking_blocks(
     ``keep_reasoning`` the hidden text rides on ``reasoning_delta`` (and
     ``reasoning_content`` on candidates) instead of being dropped, for a
     caller that opted into public reasoning.
+
+    ``count_tokens`` is the tokenizer count behind the terminal's
+    ``completion_tokens``. With it, a terminal that reports usage also reports
+    ``reasoning_tokens``: the hidden reasoning of every choice counted with it,
+    added to any count the terminal already carries, and clamped to
+    ``completion_tokens``. The reasoning is counted whether or not it is kept;
+    a count that fails leaves the count unknown, dropping any partial count the
+    terminal carried, and keeps the rest of the terminal. Without
+    ``report_zero`` (a model whose reasoning is disabled) the count is reported
+    only when some reasoning was hidden or the terminal already carries one.
 
     Closing the wrapper eagerly closes the upstream adapter iterator so client
     cancellation still reaches SGLang's ``/abort_request`` cleanup.
@@ -793,6 +838,7 @@ async def suppress_thinking_blocks(
     emitted_meaningful_text = False
     emitted_tool_call = False
     hid_reasoning = False
+    hidden: dict[int, list[str]] = {}
     terminal_outcome_selected = False
     try:
         async for chunk in chunks:
@@ -814,13 +860,18 @@ async def suppress_thinking_blocks(
                             hid_reasoning = True
                         if keep_reasoning and reasoning:
                             item["reasoning_content"] = reasoning
+                        if count_tokens is not None:
+                            hidden.setdefault(len(candidate_items), []).append(reasoning)
                     candidate_items.append(item)
                 rewritten_candidates = tuple(candidate_items)
 
             state = states.setdefault(
                 chunk.choice_index,
                 ThinkingBlockStripper(
-                    inside=start_inside, reasoning_format=reasoning_format, keep_reasoning=keep_reasoning
+                    inside=start_inside,
+                    reasoning_format=reasoning_format,
+                    keep_reasoning=keep_reasoning,
+                    collect_hidden=count_tokens is not None,
                 ),
             )
             was_inside = state.inside
@@ -828,6 +879,8 @@ async def suppress_thinking_blocks(
             text_changed = visible_delta != chunk.text_delta
             if chunk.done or chunk.finish_reason is not None:
                 visible_delta += state.finish()
+            if count_tokens is not None:
+                hidden.setdefault(chunk.choice_index, []).append(state.take_hidden())
             reasoning_delta = chunk.reasoning_delta
             parts = state.take_parts()
             for reasoning, text in parts[:-1]:
@@ -857,6 +910,22 @@ async def suppress_thinking_blocks(
                 candidates=rewritten_candidates,
                 reasoning_delta=reasoning_delta,
             )
+            if (
+                count_tokens is not None
+                and rewritten.done
+                and rewritten.prompt_tokens is not None
+                and rewritten.completion_tokens is not None
+            ):
+                counted = rewritten.reasoning_tokens or 0
+                try:
+                    for texts in hidden.values():
+                        counted += await count_tokens("".join(texts))
+                except Exception:  # noqa: BLE001 - an uncountable text leaves the count unknown
+                    logger.debug("Reasoning token count failed; reporting no reasoning count", exc_info=True)
+                    rewritten = replace(rewritten, reasoning_tokens=None)
+                else:
+                    if report_zero or counted or rewritten.reasoning_tokens is not None:
+                        rewritten = replace(rewritten, reasoning_tokens=min(counted, rewritten.completion_tokens))
 
             if (
                 rewritten.done
@@ -886,6 +955,116 @@ async def suppress_thinking_blocks(
         )
 
 
+def _first_stop(text: str, stop: tuple[str, ...]) -> int:
+    """Return where the earliest stop sequence starts in ``text``, or ``-1``."""
+    found = [at for sequence in stop if (at := text.find(sequence)) >= 0]
+    return min(found, default=-1)
+
+
+def _partial_stop_length(text: str, stop: tuple[str, ...]) -> int:
+    """Return the length of the longest suffix of ``text`` that starts a stop sequence."""
+    for length in range(min(max(map(len, stop)) - 1, len(text)), 0, -1):
+        if any(sequence.startswith(text[-length:]) for sequence in stop):
+            return length
+    return 0
+
+
+async def apply_visible_stop(
+    chunks: AsyncIterator[GenerationChunk],
+    stop: list[str],
+) -> AsyncIterator[GenerationChunk]:
+    """Apply the request's stop sequences to the visible answer only.
+
+    An engine matches stop sequences against everything it generates, private
+    reasoning included, so a reasoning model would end inside reasoning the
+    caller never sees. The worker therefore withholds ``stop`` from such an
+    engine and applies it here, after reasoning has been separated: each
+    choice's visible text is cut before the earliest match, the stop sequence
+    itself is not returned, and the choice finishes with ``stop``. The engine's
+    terminal still arrives with its usage, so the generation is drained rather
+    than aborted. Text that may begin a stop sequence is held until the next
+    chunk decides it.
+    """
+    sequences = tuple(sequence for sequence in stop if sequence)
+    held: dict[int, str] = {}
+    stopped: set[int] = set()
+    seen: set[int] = set()
+    emitted_text = False
+    outcome_selected = False
+    try:
+        async for chunk in chunks:
+            if not sequences:
+                outcome_selected = outcome_selected or chunk.done
+                yield chunk
+                continue
+            index = chunk.choice_index
+            seen.add(index)
+            closing = chunk.done or chunk.finish_reason is not None
+            text = chunk.text_delta
+            logprobs = chunk.logprobs
+            tool_call_delta = chunk.tool_call_delta
+            if index in stopped:
+                text, logprobs, tool_call_delta = "", None, None
+            else:
+                prior = held.pop(index, "")
+                buffer = prior + text
+                match = _first_stop(buffer, sequences)
+                # A partial sequence that starts before the match may still complete and win.
+                undecided = len(buffer) - (0 if closing else _partial_stop_length(buffer, sequences))
+                if match >= 0 and match <= undecided:
+                    text = buffer[:match]
+                    stopped.add(index)
+                    tool_call_delta = None
+                else:
+                    text = buffer[:undecided]
+                    if undecided < len(buffer):
+                        held[index] = buffer[undecided:]
+                if prior or text != chunk.text_delta:
+                    logprobs = None
+            candidates = chunk.candidates
+            if candidates is not None:
+                candidates = tuple(_stop_candidate(candidate, sequences) for candidate in candidates)
+            if chunk.done:
+                # A choice that never sent its own finish still owns its held text.
+                for other, rest in sorted(held.items()):
+                    if (match := _first_stop(rest, sequences)) >= 0:
+                        rest = rest[:match]
+                        stopped.add(other)
+                    if rest:
+                        yield GenerationChunk(text_delta=rest, is_first=not emitted_text, choice_index=other)
+                        emitted_text = True
+                held.clear()
+            finish_reason = chunk.finish_reason
+            if finish_reason in ("length", "tool_calls") and (
+                (not chunk.done and index in stopped) or (chunk.done and seen <= stopped)
+            ):
+                finish_reason = "stop"
+            rewritten = replace(
+                chunk,
+                text_delta=text,
+                is_first=bool(text) and not emitted_text,
+                logprobs=logprobs,
+                tool_call_delta=tool_call_delta,
+                finish_reason=finish_reason,
+                candidates=candidates,
+            )
+            emitted_text = emitted_text or bool(text)
+            outcome_selected = outcome_selected or rewritten.done
+            yield rewritten
+    finally:
+        await aclose_with_error_precedence(chunks, outcome_selected=outcome_selected, context="visible stop sequences")
+
+
+def _stop_candidate(candidate: dict[str, Any], stop: tuple[str, ...]) -> dict[str, Any]:
+    text = candidate.get("text")
+    if not isinstance(text, str) or (match := _first_stop(text, stop)) < 0:
+        return candidate
+    item = dict(candidate, text=text[:match], logprobs=None, finish_reason="stop")
+    if item.get("tool_calls"):
+        item["tool_calls"] = None
+    return item
+
+
 def thinking_blocks_must_be_hidden(config: Any) -> bool:
     """Return whether the resolved config declares hidden thinking semantics.
 
@@ -904,6 +1083,8 @@ def _reasoning_format(value: object) -> ReasoningFormat | None:
         return "gemma4"
     if value == "qwen3":
         return "qwen3"
+    if value == "qwen4":
+        return "qwen4"
     return None
 
 
@@ -1092,7 +1273,7 @@ class GenerationAdapter(ModelAdapter):
             if hasattr(self, attr):
                 setattr(self, attr, None)
         self._device = None
-        gc.collect()
+        gc_heap.collect()
 
     # -- Contract ------------------------------------------------------------
 

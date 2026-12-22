@@ -8,7 +8,6 @@ projection weights. Admission and selection still have their own runtime cost.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import shutil
@@ -27,9 +26,15 @@ from peft.tuners.lora import LoraModel
 from peft.tuners.lora.layer import Linear as LoraLinear
 from safetensors.torch import load_file
 
-from sie_server.adapters._lora_source import resolve_lora_source
-from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
+from sie_server.adapters._lora_source import read_lora_config, resolve_lora_source
+from sie_server.adapters.lora import (
+    LoraRefusedError,
+    LoraRuntimeConfig,
+    LoraStateUncertainError,
+    LoraUnavailableError,
+)
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin, tolerate_incompatible_torchao
+from sie_server.config.model import is_immutable_revision
 
 tolerate_incompatible_torchao()
 
@@ -65,6 +70,21 @@ class _Prepared:
     weights: dict[str, torch.Tensor]
 
 
+def read_peft_config(directory: Path) -> PeftConfig:
+    """Parse an adapter's configuration, refusing an active field this PEFT does not know."""
+    # PEFT can warn and discard fields from a newer exporter. An unknown
+    # active feature must fail instead of silently serving a different LoRA.
+    raw = read_lora_config(directory)
+    known = {field.name for field in fields(LoraConfig)} | {"peft_version"}
+    for name, value in raw.items():
+        inactive = value is None or value is False or (type(value) in (dict, list) and not value)
+        if name not in known and not inactive:
+            # Callers see this text, and a JSON key can hold anything, such as a path.
+            shown = f" {name!r}" if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else ""
+            raise LoraRefusedError(f"Unsupported LoRA configuration field{shown}")
+    return PeftConfig.from_pretrained(str(directory), local_files_only=True)
+
+
 class DetachedLoraRuntime(ABC):
     """Declared adapters; worker mutation exclusion plus direct-call protection."""
 
@@ -94,8 +114,7 @@ class DetachedLoraRuntime(ABC):
         if any(key in self._aliases and key not in self._sources for key in pins):
             raise ValueError("LoRA revision keys must name canonical sources, not served aliases")
         if any(
-            pin is not None and (not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin))
-            for pin in pins.values()
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin)) for pin in pins.values()
         ):
             raise ValueError("LoRA revisions must be immutable 40-hex commits")
         # ModelConfig supplies the canonical-source map for every profile.
@@ -209,17 +228,7 @@ class DetachedLoraRuntime(ABC):
 
     @classmethod
     def _read_config(cls, source: str, directory: Path) -> LoraConfig:
-        # PEFT can warn and discard fields from a newer exporter. An unknown
-        # active feature must fail instead of silently serving a different LoRA.
-        raw = json.loads((directory / _FILES[0]).read_text())
-        if not isinstance(raw, dict):
-            raise ValueError("LoRA configuration must be a JSON object")
-        known = {field.name for field in fields(LoraConfig)} | {"peft_version"}
-        for name, value in raw.items():
-            inactive = value is None or value is False or (type(value) in (dict, list) and not value)
-            if name not in known and not inactive:
-                raise ValueError(f"Unsupported LoRA configuration field {name!r}")
-        return cls._config(source, PeftConfig.from_pretrained(str(directory), local_files_only=True))
+        return cls._config(source, read_peft_config(directory))
 
     def _weights(
         self, config: LoraConfig, weights: dict[str, torch.Tensor], shapes: dict[str, tuple[int, int, torch.dtype]]
@@ -408,12 +417,12 @@ class DetachedLoraRuntime(ABC):
                     # this caller fetches. No second attachment is necessary.
                     if canonical in self._loaded:
                         return sum(p.numel() * p.element_size() for p in self._loaded[canonical])
-                    raise ValueError("LoRA source must be this declaration's validated snapshot")
+                    raise LoraUnavailableError("LoRA source must be this declaration's validated snapshot")
             try:
                 if canonical in self._loaded:
                     return sum(p.numel() * p.element_size() for p in self._loaded[canonical])
                 if len(self._loaded) >= self._max_loaded:
-                    raise ValueError("Runtime LoRA capacity is exhausted; evict before attaching")
+                    raise LoraUnavailableError("Runtime LoRA capacity is exhausted; evict before attaching")
                 return self._attach(canonical, source, prepared)
             finally:
                 try:
@@ -459,7 +468,7 @@ class DetachedLoraRuntime(ABC):
                 if not torch.isfinite(parameter).all() or not torch.equal(
                     parameter.detach(), weight.to(device=parameter.device, dtype=parameter.dtype)
                 ):
-                    raise ValueError("LoRA tensors were not installed exactly")
+                    raise LoraUnavailableError("LoRA tensors were not installed exactly")
                 parameters.append(parameter)
             self._tuner().disable_adapter_layers()
             self._freeze_adapters()

@@ -6,7 +6,7 @@ import argparse
 import subprocess
 import textwrap
 
-ALLOWED_BUNDLES = ("sglang-cu130", "tensorrt-llm")
+ALLOWED_BUNDLES = ("sglang-cu130", "sglang-qwen4", "tensorrt-llm")
 
 COMMON_CHECKS = """
 import importlib.metadata
@@ -19,35 +19,45 @@ import transformers
 assert torch.version.cuda and torch.version.cuda.startswith("13."), torch.version.cuda
 """
 
+SGLANG_ENGINE_VERSIONS = {
+    "sglang-cu130": "1.0.0",
+    # Temporary Git pin of SGLang's Qwen4 commit; see bundles/sglang-qwen4.yaml.
+    "sglang-qwen4": "0.5.6.post3.dev15657+gb69214f35",
+}
+
 SGLANG_CHECKS = """
 from pathlib import Path
 
 import flashinfer_jit_cache
 import tvm_ffi
 import xgrammar
-from sie_server.adapters.sglang import cuda13, gemma, generation
+from sie_server.adapters.sglang import cuda13, gemma, generation, qwen4
 
-assert torch.__version__.split("+", 1)[0] == "2.13.0", torch.__version__
+assert torch.__version__.split("+", 1)[0] == "2.14.1", torch.__version__
 expected = {
-    "sglang": "0.5.20",
-    "transformers": "5.12.1",
+    "sglang": "{sglang_version}",
+    "transformers": "5.19.0",
     "kernels": "0.14.1",
-    "flashinfer-python": "0.6.18",
-    "xgrammar": "0.2.1",
+    "flashinfer-python": "0.7.4",
+    "xgrammar": "0.2.7",
     "apache-tvm-ffi": "0.1.11",
 }
 for distribution, version in expected.items():
     assert importlib.metadata.version(distribution) == version, distribution
 for distribution, upstream in (
-    ("flashinfer-jit-cache", "0.6.18"),
-    ("sgl-deep-gemm", "0.2.0"),
-    ("sglang-kernel", "0.4.7"),
+    ("flashinfer-jit-cache", "0.7.4"),
+    ("sgl-deep-gemm", "0.2.9"),
+    ("sglang-kernel", "0.4.11"),
 ):
     actual_upstream, separator, variant = importlib.metadata.version(distribution).partition("+")
     assert (actual_upstream, separator, variant) == (upstream, "+", "cu130"), distribution
 flashinfer_version = importlib.metadata.version("flashinfer-python")
 assert flashinfer_jit_cache.__version__.startswith(flashinfer_version), flashinfer_jit_cache.__version__
-assert (Path(flashinfer_jit_cache.get_jit_cache_dir()) / "sampling" / "sampling.so").is_file()
+providers = {provider.provider_id: provider for provider in flashinfer_jit_cache.get_jit_cache_providers()}
+assert set(providers) == {"sm80", "sm89", "sm90a", "sm100a", "sm103a", "sm120f"}, sorted(providers)
+for provider in providers.values():
+    assert provider.version.startswith(flashinfer_version), provider.provider_id
+    assert (Path(provider.jit_cache_dir) / "sampling" / "sampling.so").is_file(), provider.provider_id
 assert importlib.metadata.distribution("sglang").files
 """
 
@@ -98,8 +108,8 @@ compat.verify_exact_transformers_5_sources(tokenization_t5, tokenization_utils_t
 
 
 def validation_script(bundle: str) -> str:
-    if bundle == "sglang-cu130":
-        specific = SGLANG_CHECKS
+    if bundle in SGLANG_ENGINE_VERSIONS:
+        specific = SGLANG_CHECKS.replace("{sglang_version}", SGLANG_ENGINE_VERSIONS[bundle])
     elif bundle == "tensorrt-llm":
         specific = TENSORRT_LLM_CHECKS
     else:

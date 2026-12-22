@@ -1,30 +1,39 @@
 //! Library target for the SIE gateway.
 //!
-//! Exposes the gateway's module tree as a library so a downstream
-//! composition crate can reuse the HTTP router, registries, and the
-//! [`queue::dispatch::WorkDispatcher`] seam without forking the
-//! binary. The `sie-gateway` binary keeps its own module tree in
-//! `main.rs`; the two targets compile the same module files
-//! independently — an accepted POC tradeoff (a single-tree split where
-//! `main.rs` consumes the lib is deferred).
+//! A downstream composition crate reuses the HTTP router, the registries and
+//! the [`composition::queue::WorkDispatcher`] seam through this library
+//! without forking the binary. The `sie-gateway` binary uses the same library:
+//! `main.rs` only calls [`run()`], which holds the command line and the
+//! start-up code.
 //!
-//! Everything here is a plain re-declaration of the binary's modules;
-//! no lib-only code lives in this file.
+//! [`composition`] and [`run()`] are the whole interface. Every other module
+//! is private, so an import of an internal path does not compile:
+//!
+//! ```compile_fail,E0603
+//! use sie_gateway::server::AppState;
+//! ```
+//!
+//! ```
+//! use sie_gateway::composition::server::AppState;
+//! ```
 
-pub mod canonical_json;
-pub mod config;
-pub mod discovery;
-pub mod endpoint;
-pub mod error;
-pub mod handlers;
-pub mod health_mode;
-pub mod http_error;
-pub mod middleware;
-pub mod nats;
-pub mod observability;
-pub mod openapi;
-pub mod queue;
-pub mod routing;
-pub mod server;
-pub mod state;
-pub mod types;
+mod canonical_json;
+pub mod composition;
+mod config;
+mod discovery;
+mod endpoint;
+mod handlers;
+mod health_mode;
+mod http_error;
+mod middleware;
+mod nats;
+mod observability;
+mod openapi;
+mod queue;
+mod routing;
+mod run;
+mod server;
+mod state;
+mod types;
+
+pub use run::run;

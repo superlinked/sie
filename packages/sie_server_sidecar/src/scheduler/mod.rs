@@ -53,7 +53,9 @@ pub mod trackers;
 
 pub use adaptive::{AdaptiveBatchController, AdaptiveBatchControllerBuilder, AdaptiveBatchState};
 pub use batch_config::BatchConfig;
-pub use batch_former::{BatchFormer, FlushReason, FormattedBatch, HasCost, PendingRequest};
+pub use batch_former::{
+    BatchFormer, FlushReason, FormattedBatch, HasCost, LoraSelection, PendingRequest,
+};
 pub use engine::{Dispatch, LoraKey, Op, RecordCompletionOutcome, Scheduler, SchedulerBuilder};
 pub use item::{lora_from_options, SchedulerItem, SchedulerMeta};
 pub use registry::SchedulerRegistry;

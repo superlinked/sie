@@ -58,6 +58,7 @@ document needing more fails alone with ``INPUT_TOO_LONG``.
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import re
@@ -78,7 +79,13 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters.base import released_bytes
 from sie_server.adapters.errors import InputTooLongError
-from sie_server.adapters.gliclass.cuda_graphs import GRAPH_MODES, CudaGraphRunner, GraphMode, unsupported_reason
+from sie_server.adapters.gliclass.cuda_graphs import (
+    GRAPH_MODES,
+    CudaGraphRunner,
+    GraphMode,
+    segment_ids,
+    unsupported_reason,
+)
 from sie_server.adapters.gliclass.modernbert_flash import ModernBertFlashEncoder
 from sie_server.adapters.gliclass.modernbert_flash import unsupported_reason as flash_unsupported_reason
 from sie_server.core.extract_cost import MAX_EXTRACT_LABELS
@@ -636,6 +643,10 @@ class GLiClassAdapter(BaseAdapter):
         self._tokenizer = tokenizer
         self._special_count = int(tokenizer.num_special_tokens_to_add(pair=False))
         self._max_token_chars = _longest_token_chars(tokenizer)
+        model = getattr(pipe, "model", None)
+        if model is not None and getattr(getattr(model, "config", None), "use_segment_embeddings", False):
+            # See ``segment_ids`` for why the library's own ids are replaced.
+            model.model._create_segment_ids = functools.partial(segment_ids, config=model.config)
         self._graphs = self._graph_runner(pipe, tokenizer)
         self._flash = self._flash_encoder(pipe)
 

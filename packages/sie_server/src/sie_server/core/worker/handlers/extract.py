@@ -286,20 +286,24 @@ class ExtractHandler(OperationHandler[ExtractOutput]):
 
     @classmethod
     def format_output(cls, output: ExtractOutput) -> list[dict[str, Any]]:
-        """Convert ExtractOutput to per-item dicts for API response."""
+        """Convert ExtractOutput to per-item dicts for API response.
+
+        A missing entity, relation or object score defaults to 1.0, as in the
+        HTTP response, so queue results carry the same required fields.
+        """
         results: list[dict[str, Any]] = []
         for i, ents in enumerate(output.entities):
-            item: dict[str, Any] = {"entities": list(ents)}
+            item: dict[str, Any] = {"entities": [{"score": 1.0, **entity} for entity in ents]}
             if output.classifications is not None:
                 item["classifications"] = list(output.classifications[i])
             else:
                 item["classifications"] = []
             if output.relations is not None:
-                item["relations"] = list(output.relations[i])
+                item["relations"] = [{"score": 1.0, **relation} for relation in output.relations[i]]
             else:
                 item["relations"] = []
             if output.objects is not None:
-                item["objects"] = list(output.objects[i])
+                item["objects"] = [{"score": 1.0, **obj} for obj in output.objects[i]]
             else:
                 item["objects"] = []
             if output.data is not None:

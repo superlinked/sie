@@ -1099,6 +1099,19 @@ class TestFormatOutput:
         assert results[1]["entities"] == []
         assert results[1]["classifications"][0]["label"] == "finance"
 
+    def test_format_output_defaults_missing_scores_like_http_response(self) -> None:
+        """Unscored entities, relations and objects get the 1.0 the HTTP response uses."""
+        output = ExtractOutput(
+            entities=[[{"text": "Ada", "label": "person"}, Entity(text="Bob", label="person", score=0.25)]],
+            relations=[[{"head": "Ada", "tail": "Bob", "relation": "knows"}]],
+            objects=[[{"label": "cat", "bbox": [1, 2, 3, 4]}]],
+        )
+        [item] = ExtractHandler.format_output(output)
+        assert [entity["score"] for entity in item["entities"]] == [1.0, 0.25]
+        assert item["relations"][0]["score"] == 1.0
+        assert item["objects"][0]["score"] == 1.0
+        assert "score" not in output.entities[0][0]
+
     def test_format_output_data_none_produces_empty_dict(self) -> None:
         """When data is None, format_output emits an empty dict per item."""
         output = ExtractOutput(entities=[[]], data=None)
@@ -1257,6 +1270,13 @@ class _EngineBatchedAdapter(_PlainExtractAdapter):
         return 64
 
 
+class _SharedBatchAdapter(_EngineBatchedAdapter):
+    """Answers every item of a batch in one engine call, like the label-token decision adapter."""
+
+    def extract_items_share_batches(self) -> bool:
+        return True
+
+
 class _BrokenDispatchHintAdapter(_PlainExtractAdapter):
     def max_concurrent_dispatch(self) -> int:
         raise RuntimeError("no hint")
@@ -1288,6 +1308,23 @@ class TestEngineBatchedExtractItemsRunAlone:
 
         prepared = worker.submit_extract.await_args.kwargs["prepared_items"]
         assert [p.runs_alone for p in prepared] == [False, False]
+
+    @pytest.mark.asyncio
+    async def test_an_adapter_whose_items_share_a_call_keeps_shared_batches(self) -> None:
+        registry, worker = _cost_capture_registry(_SharedBatchAdapter())
+
+        await _extract_via_worker(registry, "m", [Item(text="a"), Item(text="bb")])
+
+        prepared = worker.submit_extract.await_args.kwargs["prepared_items"]
+        assert [p.runs_alone for p in prepared] == [False, False]
+        assert dispatches_items_alone(_SharedBatchAdapter()) is False
+
+    def test_a_raising_sharing_hint_keeps_the_width_dispatch(self) -> None:
+        class _BrokenSharingHint(_EngineBatchedAdapter):
+            def extract_items_share_batches(self) -> bool:
+                raise RuntimeError("no hint")
+
+        assert dispatches_items_alone(_BrokenSharingHint()) is True
 
     def test_dispatch_hint_never_raises(self) -> None:
         assert dispatches_items_alone(_BrokenDispatchHintAdapter()) is False

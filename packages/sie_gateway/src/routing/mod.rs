@@ -16,9 +16,8 @@
 //! `raw-routing-logs` Cargo feature (off by default). In release builds
 //! without `raw-routing-logs`, raw keys cannot appear in logs regardless
 //! of env var — [`log_raw_keys_enabled`] is a stub that always returns
-//! `false`, [`warn_if_raw_logging_enabled`] is a no-op, and the
-//! [`key::RoutingKeyResolved::raw_for_debug`] field does not exist on the
-//! struct. Production deploys SHOULD build without this feature.
+//! `false`. No code path logs a raw key today. Production deploys SHOULD
+//! build without this feature.
 
 pub mod hrw;
 pub mod key;
@@ -47,7 +46,6 @@ pub(crate) fn suppress_first_chunk_republish_for_lane(
 /// Only consulted when the `raw-routing-logs` Cargo feature is enabled;
 /// the const is always exported so tests and ops tooling can reference
 /// the name regardless of the feature state.
-#[allow(dead_code)]
 pub const RAW_LOGGING_ENV: &str = "SIE_ROUTING_LOG_RAW";
 
 /// Returns `true` iff the operator has opted in to raw routing-key logging.
@@ -63,7 +61,6 @@ pub fn log_raw_keys_enabled() -> bool {
 /// Stub: see feature-on variant above. Kept callable so consumers don't
 /// need their own cfg gates.
 #[cfg(not(feature = "raw-routing-logs"))]
-#[allow(dead_code)]
 pub fn log_raw_keys_enabled() -> bool {
     false
 }
@@ -80,9 +77,8 @@ pub fn fmt_key_hash(hash: u64) -> String {
 /// Startup-time loud warning when raw-key logging is enabled. Called
 /// once from `main::run_server`. Also asserted by routing tests.
 ///
-/// When the `raw-routing-logs` Cargo feature is disabled, this function is
-/// a no-op — callers do not need to gate the call site themselves.
-#[cfg(feature = "raw-routing-logs")]
+/// Never warns when the `raw-routing-logs` Cargo feature is disabled —
+/// callers do not need to gate the call site themselves.
 pub fn warn_if_raw_logging_enabled() {
     if log_raw_keys_enabled() {
         tracing::warn!(
@@ -91,6 +87,3 @@ pub fn warn_if_raw_logging_enabled() {
         );
     }
 }
-
-#[cfg(not(feature = "raw-routing-logs"))]
-pub fn warn_if_raw_logging_enabled() {}

@@ -63,6 +63,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, warn};
 
 use crate::handlers::serving_disclosure::UnansweredBeforeDeadline;
+use crate::handlers::worker_outcome::{
+    map_chat_finish_reason, worker_error_openai_code_and_param, worker_error_openai_type,
+};
 use crate::observability::metrics as telemetry;
 use crate::queue::dispatch::{PendingDispatchKind, WorkDispatcher};
 use crate::queue::publisher;
@@ -170,8 +173,6 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         None => crate::routing::key::RoutingKeyResolved {
             hash: None,
             source: crate::routing::key::KeySource::None,
-            #[cfg(feature = "raw-routing-logs")]
-            raw_for_debug: None,
         },
     };
     let (target, pool_fallback_lane_worker_count) = if work_params.require_execution_authority_v1 {
@@ -416,8 +417,7 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         }
     }
 
-    let stream = ReceiverStream::new(event_rx);
-    let sse = Sse::new(stream).keep_alive(KeepAlive::default());
+    let sse = sse_body(event_rx);
 
     // Build the response and stamp the SIE-specific headers that
     // the non-SSE path also emits.
@@ -448,6 +448,29 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         rid_header,
     );
     response
+}
+
+/// How long a stream may write nothing before it sends an SSE comment.
+///
+/// Proxies and clients in front of the stream commonly close a connection that
+/// has been idle for a minute or less, while a model can work for longer than
+/// that between two events. The comment counts as traffic for them; SSE parsers
+/// ignore it. It is generated on the client side of the event channel, so it
+/// never reaches the first-chunk or inter-chunk deadlines, which watch the
+/// worker's chunks.
+const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The client-facing SSE body: the driver's events, plus a `: keepalive`
+/// comment whenever nothing was written for [`SSE_KEEP_ALIVE_INTERVAL`]. The
+/// body ends when the driver closes the channel, which `send_done` does.
+fn sse_body(
+    events: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+) -> Sse<axum::response::sse::KeepAliveStream<ReceiverStream<Result<Event, Infallible>>>> {
+    Sse::new(ReceiverStream::new(events)).keep_alive(
+        KeepAlive::new()
+            .interval(SSE_KEEP_ALIVE_INTERVAL)
+            .text("keepalive"),
+    )
 }
 
 /// What ended a stream before its first output event: the status and error
@@ -709,7 +732,7 @@ async fn run_sse_driver_with_lifecycle(
     // The terminal-outcome oneshot. The per-chunk broadcast tap drives
     // the normal forwarding path, but the oneshot is the *only* carrier
     // of the synthesised terminal error produced by
-    // `WorkPublisher::fail_pending_stream` (NAK + pool-republish failure
+    // `WorkPublisher::fail_pending_stream_if` (NAK + pool-republish failure
     // → typed `rate_limit_exceeded`, etc.). Without polling it, that
     // case surfaces to the client as a generic `transport_failure` /
     // "Result channel closed" once the collector is torn down and the
@@ -757,7 +780,7 @@ async fn run_sse_driver_with_lifecycle(
                 "Generation aborted: overall timeout",
             )
             .await;
-            send_done(&event_tx).await;
+            send_done(event_tx).await;
             record_wait!(telemetry::QueueResultOutcome::Timeout);
             cancel_guard.defuse();
             publisher.publish_cancel(&request_id).await;
@@ -774,6 +797,8 @@ async fn run_sse_driver_with_lifecycle(
                 was_direct_dispatched,
                 republished_for_first_chunk,
                 single_consumer_lane_at_dispatch,
+                publisher.as_ref(),
+                &request_id,
             );
             if deadline_action == crate::handlers::proxy::FirstChunkDeadlineAction::RepublishToPool
             {
@@ -843,7 +868,7 @@ async fn run_sse_driver_with_lifecycle(
                 "Generation aborted: first_chunk timeout",
             )
             .await;
-            send_done(&event_tx).await;
+            send_done(event_tx).await;
             record_wait!(telemetry::QueueResultOutcome::Timeout);
             cancel_guard.defuse();
             publisher.publish_cancel(&request_id).await;
@@ -865,7 +890,7 @@ async fn run_sse_driver_with_lifecycle(
                     "Generation aborted: inter_chunk timeout",
                 )
                 .await;
-                send_done(&event_tx).await;
+                send_done(event_tx).await;
                 record_wait!(telemetry::QueueResultOutcome::Timeout);
                 cancel_guard.defuse();
                 publisher.publish_cancel(&request_id).await;
@@ -903,7 +928,7 @@ async fn run_sse_driver_with_lifecycle(
                             &format!("Queue durability confirmation failed: {error}"),
                         )
                         .await;
-                        send_done(&event_tx).await;
+                        send_done(event_tx).await;
                         record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                         cancel_guard.defuse();
                         return;
@@ -922,7 +947,7 @@ async fn run_sse_driver_with_lifecycle(
                             "Queue durability monitor stopped before completion",
                         )
                         .await;
-                        send_done(&event_tx).await;
+                        send_done(event_tx).await;
                         record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                         cancel_guard.defuse();
                         return;
@@ -993,7 +1018,7 @@ async fn run_sse_driver_with_lifecycle(
                                 &err,
                             )
                             .await;
-                            send_done(&event_tx).await;
+                            send_done(event_tx).await;
                             record_wait!(telemetry::QueueResultOutcome::WorkerError);
                             cancel_guard.defuse();
                             publisher.drop_pending_stream(&request_id);
@@ -1061,7 +1086,7 @@ async fn run_sse_driver_with_lifecycle(
                     "SSE consumer fell behind; response is incomplete",
                 )
                 .await;
-                send_done(&event_tx).await;
+                send_done(event_tx).await;
                 record_wait!(telemetry::QueueResultOutcome::WorkerError);
                 cancel_guard.defuse();
                 // Only cancel the worker if the generation is still in flight.
@@ -1096,7 +1121,7 @@ async fn run_sse_driver_with_lifecycle(
                         "Result channel closed",
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                 }
                 record_wait!(if stream_succeeded {
                     telemetry::QueueResultOutcome::Success
@@ -1161,7 +1186,7 @@ async fn run_sse_driver_with_lifecycle(
                         &format!("Queue durability confirmation failed: {error}"),
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                     record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                     cancel_guard.defuse();
                     // Tear the stream down like the sibling durability arm
@@ -1188,7 +1213,7 @@ async fn run_sse_driver_with_lifecycle(
                         "Queue durability monitor stopped before completion",
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                     record_wait!(telemetry::QueueResultOutcome::DurabilityError);
                     cancel_guard.defuse();
                     publisher.publish_cancel(&request_id).await;
@@ -1227,7 +1252,7 @@ async fn run_sse_driver_with_lifecycle(
                         "Generation aborted: overall timeout",
                     )
                     .await;
-                    send_done(&event_tx).await;
+                    send_done(event_tx).await;
                     record_wait!(telemetry::QueueResultOutcome::Timeout);
                     cancel_guard.defuse();
                     publisher.publish_cancel(&request_id).await;
@@ -1362,7 +1387,7 @@ async fn run_sse_driver_with_lifecycle(
             ) {
                 let _ = send_event(&event_tx, Event::default().data(body.to_string())).await;
             }
-            send_done(&event_tx).await;
+            send_done(event_tx).await;
             record_wait!(if chunk.error.is_some() {
                 telemetry::QueueResultOutcome::WorkerError
             } else if chunk.finish_reason.as_deref() == Some("cancelled") {
@@ -1666,18 +1691,28 @@ fn build_generate_chunk_event(chunk: &ChunkEnvelope, terminal_extras: &[(String,
     body
 }
 
+/// A worker error as a stream chunk carries it. An OpenAI-compatible chunk
+/// (`include_openai_type`) has OpenAI's type and, for an input over the
+/// context window or the output cap, OpenAI's code and parameter, with the
+/// SIE code as `sie_code`. The SIE-native chunk keeps the SIE code and the
+/// worker's parameter.
 fn worker_error_value(error: &ChunkError, include_openai_type: bool) -> Value {
     let code = error.client_safe_code();
     let mut object = serde_json::Map::new();
     object.insert("message".to_string(), json!(error.client_safe_message()));
-    if include_openai_type {
-        object.insert(
-            "type".to_string(),
-            json!(worker_error_openai_type_for(code)),
-        );
+    let (sent_code, param) = if include_openai_type {
+        object.insert("type".to_string(), json!(worker_error_openai_type(code)));
+        worker_error_openai_code_and_param(code, error.client_safe_param())
+    } else {
+        (code, error.client_safe_param())
+    };
+    object.insert("param".to_string(), json!(param));
+    object.insert("code".to_string(), json!(sent_code));
+    // A stream has no `X-SIE-Error-Code` header to keep the SIE code when the
+    // OpenAI code replaces it, so it travels in the error object.
+    if sent_code != code {
+        object.insert("sie_code".to_string(), json!(code));
     }
-    object.insert("param".to_string(), json!(error.client_safe_param()));
-    object.insert("code".to_string(), json!(code));
     if let Some(retry_after_s) = error.validated_retry_after_s() {
         object.insert("retry_after_s".to_string(), json!(retry_after_s));
     }
@@ -1842,40 +1877,12 @@ async fn send_synthetic_error_chunk(
     let _ = tx.send(Ok(Event::default().data(body.to_string()))).await;
 }
 
-async fn send_done(tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>) {
+/// Send the ``[DONE]`` terminator and close the event channel, so the
+/// response body ends there and its keep-alive comments end with it.
+async fn send_done(tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>) {
     // The literal ``[DONE]`` terminator. axum's Event::data already
     // emits the trailing ``\n\n`` separator.
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-}
-
-/// Local mirror of `proxy::map_chat_finish_reason` — kept private
-/// here to avoid widening that function's visibility just for SSE.
-fn map_chat_finish_reason(sie: &str) -> &'static str {
-    match sie {
-        "length" => "length",
-        "tool_calls" => "tool_calls",
-        // ``content_filter`` / ``function_call`` are valid OpenAI finish
-        // reasons the worker can emit; pass them through rather than
-        // collapse to ``stop``. Kept in lockstep with
-        // ``proxy::map_chat_finish_reason``.
-        "content_filter" => "content_filter",
-        "function_call" => "function_call",
-        _ => "stop",
-    }
-}
-
-/// Map a worker `error.code` onto the OpenAI `error.type`. Inlined
-/// here instead of re-exporting `proxy::worker_error_openai_type`
-/// (which already exists) so this module has zero coupling back to
-/// the giant proxy.rs file beyond the small public surface listed
-/// at the top of the file.
-fn worker_error_openai_type_for(code: &str) -> &'static str {
-    match code {
-        "invalid_request" | "unsupported_field" => "invalid_request_error",
-        "context_exceeded" => "context_length_exceeded",
-        "rate_limit_exceeded" => "rate_limit_error",
-        _ => "server_error",
-    }
 }
 
 // `Sse::new` takes `S: Stream<Item = Result<Event, E>>` — the
@@ -1916,6 +1923,7 @@ mod tests {
             cancels: AtomicUsize,
             plain_drops: AtomicUsize,
             disconnect_drops: AtomicUsize,
+            pub(super) republishes: AtomicUsize,
         }
 
         #[async_trait::async_trait]
@@ -1997,7 +2005,16 @@ mod tests {
                 _request_id: &str,
                 _reason: &'static str,
             ) -> Result<bool, String> {
+                self.republishes.fetch_add(1, Ordering::Relaxed);
                 Ok(false)
+            }
+
+            fn supports_first_chunk_pool_republish(&self) -> bool {
+                true
+            }
+
+            fn claim_first_chunk_pool_republish(&self, _request_id: &str) -> bool {
+                false
             }
 
             async fn republish_pending_result_to_pool(
@@ -2047,6 +2064,7 @@ mod tests {
                     gpu_second: None,
                     images: None,
                     prompt_tokens_details: None,
+                    completion_tokens_details: None,
                     prompt_tokens: 5,
                     completion_tokens,
                     total_tokens: 5 + completion_tokens,
@@ -2360,6 +2378,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 3,
                 completion_tokens: 2,
                 total_tokens: 5,
@@ -2387,6 +2406,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 3,
                 completion_tokens: 2,
                 total_tokens: 5,
@@ -2657,6 +2677,60 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_generation_that_cannot_be_claimed_keeps_its_attempt_until_the_overall_deadline() {
+        use crate::queue::streaming::StreamCollector;
+        use crate::state::demand_tracker::PhysicalLaneCatalog;
+
+        let recorder = Arc::new(client_disconnect_grace::TeardownRecorder::default());
+        let lane = ["default"; 3].map(String::from);
+        let catalog = PhysicalLaneCatalog::try_from_raw([lane.into()]).expect("catalog");
+        let demand_tracker = Arc::new(DemandTracker::new(catalog));
+        let physical_lane = demand_tracker
+            .resolve_lane("default", "default", "default")
+            .expect("lane");
+        let (collector_tx, _collector_rx) = tokio::sync::oneshot::channel();
+        let mut collector =
+            StreamCollector::new(collector_tx, "model".to_string(), "default".to_string());
+        let (_outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        let (durability_tx, durability_completion) = tokio::sync::oneshot::channel();
+        durability_tx.send(Ok(())).expect("send durability result");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let started = tokio::time::Instant::now();
+
+        run_sse_driver(SseDriverArgs {
+            first_output: None,
+            local_serving_model: None,
+            event_tx,
+            chunk_rx: collector.install_chunk_tap(),
+            outcome_rx,
+            durability_completion,
+            publisher: recorder.clone(),
+            demand_tracker,
+            physical_lane,
+            request_id: "req-resent".to_string(),
+            model: "model".to_string(),
+            pool: "default".to_string(),
+            bundle: "default".to_string(),
+            gpu: "default".to_string(),
+            endpoint: SseEndpoint::Generate,
+            stream_chat_id: "chatcmpl-resent".to_string(),
+            created: 1,
+            first_chunk_timeout: Duration::from_secs(1),
+            inter_chunk_timeout: Duration::from_secs(1),
+            overall_timeout: Duration::from_secs(10),
+            was_direct_dispatched: true,
+            pool_fallback_lane_worker_count: 2,
+        })
+        .await;
+
+        assert!(started.elapsed() >= Duration::from_secs(10));
+        let republishes = recorder
+            .republishes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(republishes, 0);
+    }
+
     #[tokio::test]
     async fn live_driver_worker_validation_error_keeps_openai_type_and_exact_param() {
         for endpoint in [
@@ -2750,8 +2824,8 @@ mod tests {
 
     /// Streaming path must preserve ``content_filter`` / ``function_call``
     /// (valid OpenAI finish reasons emitted by the worker) rather than
-    /// collapse them to ``stop`` — kept in lockstep with
-    /// ``proxy::map_chat_finish_reason``.
+    /// collapse them to ``stop``. The mapping is
+    /// ``worker_outcome::map_chat_finish_reason``, shared with the buffered path.
     #[test]
     fn test_map_chat_finish_reason_preserves_content_filter() {
         assert_eq!(map_chat_finish_reason("content_filter"), "content_filter");
@@ -2986,6 +3060,166 @@ mod tests {
         assert_eq!(value["request_id"], "req-test");
     }
 
+    /// The streamed `error.type` for every code the queue admits from a
+    /// worker. It is the buffered table's type for the same code.
+    #[test]
+    fn test_streamed_worker_error_type_for_every_admitted_code() {
+        for (code, streamed_type) in [
+            ("inference_error", "server_error"),
+            ("grammar_compile_failed", "server_error"),
+            ("INPUT_TOO_LONG", "invalid_request_error"),
+            ("MODEL_LOADING", "server_error"),
+            ("MODEL_OUTPUT_PARSE_ERROR", "server_error"),
+            ("RESOURCE_EXHAUSTED", "server_error"),
+            ("COLD_START_RATE_LIMITED", "rate_limit_error"),
+            ("LORA_LOADING", "server_error"),
+            ("MODEL_LOAD_FAILED", "server_error"),
+            ("PAYLOAD_TOO_LARGE", "invalid_request_error"),
+            ("cancelled", "server_error"),
+            ("context_exceeded", "invalid_request_error"),
+            ("empty_model_output", "server_error"),
+            ("invalid_guard_verdict", "server_error"),
+            ("grammar_invalid", "server_error"),
+            ("invalid_request", "invalid_request_error"),
+            ("parallel_tool_calls_violated", "server_error"),
+            ("rate_limit_exceeded", "rate_limit_error"),
+            ("tool_call_parse_error", "server_error"),
+            ("transport_failure", "server_error"),
+            ("unsupported_field", "invalid_request_error"),
+        ] {
+            let mut chunk = _terminal_chunk("error", None);
+            chunk.error = Some(ChunkError {
+                code: code.to_string(),
+                message: "the worker failed".to_string(),
+                param: None,
+                retry_after_s: None,
+                reason: None,
+            });
+            assert_eq!(chunk.error.as_ref().unwrap().client_safe_code(), code);
+            assert_eq!(worker_error_openai_type(code), streamed_type, "{code}");
+
+            // The OpenAI-compatible chunks send OpenAI's code for an input
+            // over the context window. The native chunk keeps the SIE code.
+            let streamed_code = match code {
+                "INPUT_TOO_LONG" | "context_exceeded" => "context_length_exceeded",
+                code => code,
+            };
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            assert_eq!(chat["error"]["type"], streamed_type, "chat {code}");
+            assert_eq!(chat["error"]["code"], streamed_code, "chat {code}");
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            assert_eq!(
+                completion["error"]["type"], streamed_type,
+                "completion {code}"
+            );
+            assert_eq!(
+                completion["error"]["code"], streamed_code,
+                "completion {code}"
+            );
+            let generate = build_generate_chunk_event(&chunk, &[]);
+            assert!(generate["error"].get("type").is_none(), "generate {code}");
+            assert_eq!(generate["error"]["code"], code, "generate {code}");
+        }
+    }
+
+    /// A worker's output-cap refusal is `context_exceeded` with the parameter
+    /// `max_new_tokens`. The OpenAI-compatible chunks send it as an invalid
+    /// request on `max_tokens`, not as an input over the context window. The
+    /// native chunk keeps the SIE code and the worker's parameter.
+    #[test]
+    fn test_streamed_output_cap_is_an_invalid_request_on_max_tokens() {
+        let mut chunk = _terminal_chunk("error", None);
+        chunk.error = Some(ChunkError {
+            code: "context_exceeded".to_string(),
+            message: "max_new_tokens (9) exceeds model cap (8)".to_string(),
+            param: Some("max_new_tokens".to_string()),
+            retry_after_s: None,
+            reason: None,
+        });
+        let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+        let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+        for (route, value) in [("chat", &chat), ("completion", &completion)] {
+            assert_eq!(value["error"]["type"], "invalid_request_error", "{route}");
+            assert_eq!(value["error"]["code"], "invalid_request", "{route}");
+            assert_eq!(value["error"]["param"], "max_tokens", "{route}");
+        }
+        let generate = build_generate_chunk_event(&chunk, &[]);
+        assert_eq!(generate["error"]["code"], "context_exceeded");
+        assert_eq!(generate["error"]["param"], "max_new_tokens");
+    }
+
+    #[test]
+    fn test_streamed_compat_errors_carry_the_sie_code_when_the_code_changes() {
+        // (worker code, worker param, OpenAI `code`, `sie_code` on the
+        // OpenAI-compatible chunks). The native chunk never carries one.
+        let rows: [(&str, Option<&str>, &str, Option<&str>); 5] = [
+            (
+                "context_exceeded",
+                None,
+                "context_length_exceeded",
+                Some("context_exceeded"),
+            ),
+            (
+                "INPUT_TOO_LONG",
+                None,
+                "context_length_exceeded",
+                Some("INPUT_TOO_LONG"),
+            ),
+            (
+                "context_exceeded",
+                Some("max_new_tokens"),
+                "invalid_request",
+                Some("context_exceeded"),
+            ),
+            ("RESOURCE_EXHAUSTED", None, "RESOURCE_EXHAUSTED", None),
+            ("a private worker code", None, "inference_error", None),
+        ];
+        for (code, param, openai_code, sie_code) in rows {
+            let mut chunk = _terminal_chunk("error", None);
+            chunk.error = Some(ChunkError {
+                code: code.to_string(),
+                message: "refused".to_string(),
+                param: param.map(str::to_string),
+                retry_after_s: None,
+                reason: None,
+            });
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            for (route, value) in [("chat", &chat), ("completion", &completion)] {
+                assert_eq!(value["error"]["code"], openai_code, "{route} {code}");
+                assert_eq!(
+                    value["error"].get("sie_code").and_then(Value::as_str),
+                    sie_code,
+                    "{route} {code}"
+                );
+            }
+            let generate = build_generate_chunk_event(&chunk, &[]);
+            assert_eq!(generate["error"].get("sie_code"), None, "generate {code}");
+        }
+    }
+
+    #[test]
+    fn test_streamed_finish_reasons_use_the_openai_vocabulary() {
+        for (sie, openai) in [
+            ("stop", "stop"),
+            ("length", "length"),
+            ("tool_calls", "tool_calls"),
+            ("content_filter", "content_filter"),
+            ("function_call", "function_call"),
+            ("cancelled", "stop"),
+            ("something_new", "stop"),
+        ] {
+            let chunk = _terminal_chunk(sie, None);
+            let chat = build_chat_chunk_event("chatcmpl-1", 0, "m", &chunk, false, false);
+            assert_eq!(chat["choices"][0]["finish_reason"], openai, "chat {sie}");
+            let completion = build_text_completion_chunk_event("cmpl-1", 0, "m", &chunk);
+            assert_eq!(
+                completion["choices"][0]["finish_reason"], openai,
+                "completion {sie}"
+            );
+        }
+    }
+
     #[test]
     fn test_sse_chat_subsequent_chunk_omits_role() {
         let chunk = _delta_chunk(1, " world");
@@ -3162,6 +3396,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 10,
                 completion_tokens: 7,
                 total_tokens: 17,
@@ -3529,7 +3764,7 @@ mod tests {
                 };
                 let (tx, mut rx) = tokio::sync::mpsc::channel(4);
                 send_synthetic_error_chunk(&tx, &endpoint, "cmpl-1", 1, "m", "req-1", &error).await;
-                send_done(&tx).await;
+                send_done(tx).await;
 
                 let error_event = rx.recv().await.expect("error event").expect("valid event");
                 let value: Value = serde_json::from_str(&_event_data(error_event).await)
@@ -3560,7 +3795,7 @@ mod tests {
     #[tokio::test]
     async fn test_sse_done_terminator_literal() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        send_done(&tx).await;
+        send_done(tx).await;
         let evt = rx.recv().await.expect("event").expect("ok");
         assert_eq!(_event_data(evt).await, "[DONE]");
     }
@@ -3631,18 +3866,22 @@ mod tests {
 
         collector.apply(_delta_chunk(0, "Hello"));
         collector.apply(_delta_chunk(1, " world"));
-        collector.apply(_terminal_chunk(
+        let mut terminal = _terminal_chunk(
             "stop",
             Some(UsageBlock {
                 upstream_usage: None,
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 2,
                 completion_tokens: 2,
                 total_tokens: 4,
             }),
-        ));
+        );
+        // The terminal follows the deltas: a seq gap before it fails the stream.
+        terminal.seq = 2;
+        collector.apply(terminal);
 
         // First chunk — must carry role.
         let c1 = tap.recv().await.unwrap();
@@ -3677,6 +3916,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3793,6 +4033,63 @@ mod tests {
         );
     }
 
+    /// The worker's reasoning count rides the stream's usage chunk whether
+    /// or not the request asked for the reasoning text, clamped to
+    /// `completion_tokens`, and stays absent when the worker sent none.
+    #[test]
+    fn test_sse_usage_forwards_worker_reasoning_tokens_within_completion() {
+        for (reported, expected) in [(3, 3), (0, 0), (64, 7)] {
+            let usage: UsageBlock = serde_json::from_value(json!({
+                "prompt_tokens": 5,
+                "completion_tokens": 7,
+                "total_tokens": 12,
+                "completion_tokens_details": {"reasoning_tokens": reported},
+            }))
+            .expect("worker usage with completion_tokens_details decodes");
+            let terminal = _terminal_chunk("stop", Some(usage));
+            for include_reasoning in [false, true] {
+                let chat = build_usage_only_chunk_event(
+                    SseEndpoint::Chat {
+                        include_usage: true,
+                        include_reasoning,
+                    },
+                    "cmpl-1",
+                    1700,
+                    "m",
+                    &terminal,
+                    &[],
+                )
+                .expect("usage chunk");
+                assert_eq!(
+                    chat["usage"]["completion_tokens_details"],
+                    json!({"reasoning_tokens": expected})
+                );
+                assert_eq!(chat["usage"]["completion_tokens"], 7);
+                assert_eq!(chat["usage"]["total_tokens"], 12);
+            }
+        }
+
+        let legacy: UsageBlock = serde_json::from_value(json!({
+            "prompt_tokens": 5,
+            "completion_tokens": 7,
+            "total_tokens": 12,
+        }))
+        .expect("usage without a reasoning count decodes");
+        let chat = build_usage_only_chunk_event(
+            SseEndpoint::Chat {
+                include_usage: true,
+                include_reasoning: true,
+            },
+            "cmpl-1",
+            1700,
+            "m",
+            &_terminal_chunk("stop", Some(legacy)),
+            &[],
+        )
+        .expect("usage chunk");
+        assert!(chat["usage"].get("completion_tokens_details").is_none());
+    }
+
     /// No usage chunk without the opt-in, and never a synthesised one: a
     /// terminal that carried no authoritative usage reports nothing.
     #[test]
@@ -3804,6 +4101,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3854,6 +4152,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3925,6 +4224,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -3964,6 +4264,7 @@ mod tests {
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 5,
                 completion_tokens: 7,
                 total_tokens: 12,
@@ -4100,18 +4401,22 @@ mod tests {
             crate::queue::streaming::StreamCollector::new(tx, "m".to_string(), "p".to_string());
         let mut tap = collector.install_chunk_tap();
         collector.apply(_delta_chunk(0, "Tok-1"));
-        collector.apply(_terminal_chunk(
+        let mut terminal = _terminal_chunk(
             "stop",
             Some(UsageBlock {
                 upstream_usage: None,
                 gpu_second: None,
                 images: None,
                 prompt_tokens_details: None,
+                completion_tokens_details: None,
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 total_tokens: 2,
             }),
-        ));
+        );
+        // The terminal follows the delta: a seq gap before it fails the stream.
+        terminal.seq = 1;
+        collector.apply(terminal);
         let c1 = tap.recv().await.unwrap();
         let v1 = build_generate_chunk_event(&c1, &[]);
         assert_eq!(v1["text_delta"], "Tok-1");
@@ -4200,7 +4505,10 @@ mod tests {
         let mut tap = collector.install_chunk_tap();
         collector.apply(_delta_chunk(0, "Hi"));
         let _ = tap.recv().await.expect("delta");
-        collector.apply(_terminal_chunk("stop", None));
+        // The terminal follows the delta: a seq gap before it fails the stream.
+        let mut terminal = _terminal_chunk("stop", None);
+        terminal.seq = 1;
+        collector.apply(terminal);
         let got = tap.recv().await.expect("terminal");
         assert!(got.done);
         assert_eq!(got.finish_reason.as_deref(), Some("stop"));
@@ -4210,6 +4518,8 @@ mod tests {
 
     struct DrivenStream {
         payloads: Vec<String>,
+        /// Every frame of the client body, with its time since the start.
+        frames: Vec<(Duration, String)>,
         local_successes: usize,
         bridge: Option<Result<(), PreOutputFailure>>,
     }
@@ -4218,7 +4528,8 @@ mod tests {
     /// timeline: each chunk is applied after its delay and numbered in order.
     /// A terminal resolves the outcome; a timeline without one drops the
     /// collector. With `bridge`, the driver holds a first-output gate the way
-    /// a remote bridge does.
+    /// a remote bridge does. The events are read through the client body
+    /// [`sse_body`] builds; `payloads` are its `data:` values.
     async fn drive_worker_timeline(
         timeline: Vec<(Duration, ChunkEnvelope)>,
         bridge: bool,
@@ -4252,7 +4563,7 @@ mod tests {
         durability_tx
             .send(Ok::<(), String>(()))
             .expect("durability receiver is live");
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
         let (gate_tx, mut gate_rx) = tokio::sync::oneshot::channel();
         let local_successes = Arc::new(AtomicUsize::new(0));
         let recorded = Arc::clone(&local_successes);
@@ -4302,14 +4613,30 @@ mod tests {
             }
         });
 
-        let mut payloads = Vec::new();
-        while let Some(event) = event_rx.recv().await {
-            payloads.push(_event_data(event.expect("infallible event")).await);
+        let start = tokio::time::Instant::now();
+        let mut body = sse_body(event_rx)
+            .into_response()
+            .into_body()
+            .into_data_stream();
+        let mut frames = Vec::new();
+        while let Some(frame) = futures_util::StreamExt::next(&mut body).await {
+            let frame = String::from_utf8(frame.expect("body frame").to_vec()).expect("utf8 frame");
+            frames.push((start.elapsed(), frame));
         }
         driver.await.expect("driver task");
         worker.abort();
+        let payloads = frames
+            .iter()
+            .filter_map(|(_, frame)| frame.strip_prefix("data: "))
+            .map(|data| {
+                data.strip_suffix("\n\n")
+                    .expect("one event per frame")
+                    .to_string()
+            })
+            .collect();
         DrivenStream {
             payloads,
+            frames,
             local_successes: local_successes.load(Ordering::SeqCst),
             bridge: bridge.then(|| gate_rx.try_recv().expect("bridge gate resolved")),
         }
@@ -4385,6 +4712,86 @@ mod tests {
             "Writing the file now.\n"
         );
         assert_eq!(events[1]["error"]["code"], "inter_chunk_timeout");
+    }
+
+    const KEEPALIVE: &str = ": keepalive\n\n";
+
+    fn keepalive_times(driven: &DrivenStream) -> Vec<Duration> {
+        driven
+            .frames
+            .iter()
+            .filter(|(_, frame)| frame.as_str() == KEEPALIVE)
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_stream_sends_keepalive_comments_between_events() {
+        let second = Duration::from_secs(1);
+        let driven = drive_worker_timeline(
+            vec![
+                (Duration::ZERO, _delta_chunk(0, "thinking done:")),
+                (Duration::from_secs(25), _delta_chunk(0, " answer")),
+                (second, _terminal_chunk("stop", None)),
+            ],
+            false,
+        )
+        .await;
+
+        assert_eq!(keepalive_times(&driven), vec![SSE_KEEP_ALIVE_INTERVAL]);
+        let events = chat_events(&driven.payloads);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1]["choices"][0]["delta"]["content"], " answer");
+        assert_eq!(events[2]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            driven.frames.last().map(|(_, frame)| frame.as_str()),
+            Some("data: [DONE]\n\n")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_comments_never_delay_the_inter_chunk_deadline() {
+        let inter_chunk_timeout = Duration::from_secs(30);
+        let driven = drive_worker_timeline(long_tool_call_timeline(None, "{}"), false).await;
+
+        let keepalives = keepalive_times(&driven);
+        assert!(!keepalives.is_empty());
+        assert!(keepalives
+            .iter()
+            .all(|at| at.as_secs() % SSE_KEEP_ALIVE_INTERVAL.as_secs() == 0));
+        let (failed_at, failed) = driven
+            .frames
+            .iter()
+            .find(|(_, frame)| frame.contains("inter_chunk_timeout"))
+            .expect("inter-chunk timeout event");
+        assert!(failed.starts_with("data: "));
+        assert_eq!(*failed_at, inter_chunk_timeout);
+        let (done_at, done) = driven.frames.last().expect("frames");
+        assert_eq!(done, "data: [DONE]\n\n");
+        assert_eq!(*done_at, inter_chunk_timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_done_terminator_ends_the_client_body() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(Event::default().data("{}")))
+            .await
+            .expect("event");
+        let body = tokio::spawn(async move {
+            let mut body = sse_body(rx).into_response().into_body().into_data_stream();
+            let mut frames = Vec::new();
+            while let Some(frame) = futures_util::StreamExt::next(&mut body).await {
+                frames.push(String::from_utf8(frame.expect("frame").to_vec()).expect("utf8"));
+            }
+            frames
+        });
+        tokio::time::sleep(SSE_KEEP_ALIVE_INTERVAL * 2 + Duration::from_secs(1)).await;
+        send_done(tx).await;
+
+        assert_eq!(
+            body.await.expect("body task"),
+            vec!["data: {}\n\n", KEEPALIVE, KEEPALIVE, "data: [DONE]\n\n"]
+        );
     }
 
     #[tokio::test(start_paused = true)]

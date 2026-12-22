@@ -255,6 +255,7 @@ def test_policy_exec_does_not_lazily_install_unrelated_tools():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     policy = workflow["jobs"]["policy"]
     commands = [shlex.split(step["run"]) for step in policy["steps"] if "run" in step]
+    assert commands.pop(0) == ["python3", "tools/ci/check_public_tree.py"]
     commands = [command for command in commands if command != ["bash", "tools/ci/mise_binary.bash"]]
     prefix = ["mise", "exec", "--no-deps", "python", "uv", "github:rhysd/actionlint", "--"]
     assert len(commands) == 3
@@ -270,7 +271,11 @@ def test_policy_exec_does_not_lazily_install_unrelated_tools():
         "tools/ci/tests/test_required_ci.py",
         "tools/ci/tests/test_public_tree.py",
     ]
-    assert commands[1][len(prefix) :] == ["python", "tools/ci/check_public_tree.py"]
+    # Pytest options cannot skip the release contract here.
+    assert commands[1][len(prefix) :] == [
+        *("uv", "run", "--frozen", "--project", "."),
+        *("python", "tools/ci/check_release_contract.py"),
+    ]
     assert commands[2][len(prefix)] == "actionlint"
 
 
@@ -391,23 +396,74 @@ def test_cpu_lane_uses_cpu_stack_task():
     assert commands == ["bash tools/ci/mise_binary.bash", "mise run cpu-stack"]
 
 
+STANDALONE_DENY = [
+    *("mise", "exec", "--", "cargo-deny", "--locked"),
+    *("--manifest-path", "packages/sie_server_rust/Cargo.toml", "--all-features", "--config", "deny.toml", "check"),
+]
+
+
 def test_rust_audits_both_committed_dependency_graphs():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     commands = [shlex.split(step.get("run", "")) for step in workflow["jobs"]["rust-checks"]["steps"]]
-    assert ["mise", "run", "gateway-deny"] in commands
-    assert [
-        "mise",
-        "exec",
-        "--",
-        "cargo-deny",
-        "--locked",
-        "--manifest-path",
-        "packages/sie_server_rust/Cargo.toml",
-        "--all-features",
-        "--config",
-        "deny.toml",
-        "check",
-    ] in commands
+    assert ["mise", "run", "gateway-deny", "--", "bans,licenses,sources"] in commands
+    assert [*STANDALONE_DENY, "bans", "licenses", "sources"] in commands
+    script = (ROOT / "tools/ci/rust_advisories.bash").read_text().replace("\\\n", " ")
+    commands = [shlex.split(line) for line in script.splitlines()]
+    assert ["mise", "run", "gateway-deny", "--", "advisories"] in commands
+    assert [*STANDALONE_DENY, "advisories"] in commands
+
+
+@pytest.mark.parametrize(
+    ("changed", "audited"),
+    [
+        ("Cargo.lock", True),
+        ("packages/sie_server_rust/Cargo.lock", True),
+        ("deny.toml", True),
+        ("packages/sie_gateway/src/main.rs", False),
+        (None, True),  # no first parent to compare with
+    ],
+)
+def test_rust_checks_audit_advisories_when_the_dependencies_change(tmp_path, changed, audited):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    steps = workflow["jobs"]["rust-checks"]["steps"]
+    assert steps[0]["with"]["fetch-depth"] == 2
+    script = next(step["run"] for step in steps if "rust_advisories.bash" in step.get("run", ""))
+
+    def git(*args):
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def commit(name):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("changed\n")
+        git("add", name)
+        git("commit", "-m", name)
+
+    git("init", "--initial-branch=main")
+    commit("README.md")
+    if changed is not None:
+        # CI tests a merge of the change into main, where main may have changed the dependencies too.
+        git("switch", "-c", "change")
+        commit(changed)
+        git("switch", "main")
+        commit("Cargo.lock" if changed != "Cargo.lock" else "deny.toml")
+        git("merge", "--no-ff", "--no-edit", "change")
+    audit = tmp_path / "tools/ci/rust_advisories.bash"
+    audit.parent.mkdir(parents=True)
+    audit.write_text("touch audited\n")
+    subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, check=True)
+    assert (tmp_path / "audited").exists() is audited
+
+
+def test_advisories_workflow_audits_main_every_day():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/advisories.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))
+    assert triggers == {"schedule": [{"cron": "41 4 * * *"}], "workflow_dispatch": None}
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow["jobs"]["rust"]
+    assert not {"if", "continue-on-error"} & job.keys()
+    assert job["steps"][-1] == {"run": "bash tools/ci/rust_advisories.bash"}
 
 
 CUDA13_SHARED_PATHS = {
@@ -445,6 +501,17 @@ CUDA_CALLERS = {
             "packages/sie_server/models/Qwen__Qwen3.6-27B.yaml",
             "packages/sie_server/models/Qwen__Qwen3.8-27B-FP8.yaml",
             "packages/sie_server/models/google__gemma-4-*.yaml",
+            "packages/sie_server/src/sie_server/adapters/sglang/**",
+        },
+    },
+    "cuda13-sglang-qwen4.yml": {
+        "bundle": "sglang-qwen4",
+        "image-tag": "sie-cuda13-sglang-qwen4:pr",
+        "paths": CUDA13_SHARED_PATHS
+        | {
+            ".github/workflows/cuda13-sglang-qwen4.yml",
+            "packages/sie_server/bundles/sglang-qwen4.yaml",
+            "packages/sie_server/models/Qwen__Qwen4-*.yaml",
             "packages/sie_server/src/sie_server/adapters/sglang/**",
         },
     },
@@ -516,13 +583,19 @@ def test_root_lock_only_change_runs_bundle_resolution_and_the_binding_test():
         assert any(fnmatch.fnmatchcase("uv.lock", pattern) for pattern in patterns), filename
 
 
-def test_sglang_cuda13_model_configs_are_covered_by_caller_paths():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/cuda13-sglang-cu130.yml").read_text())
+@pytest.mark.parametrize(
+    ("filename", "adapter_modules"),
+    [
+        ("cuda13-sglang-cu130.yml", ("sie_server.adapters.sglang.cuda13", "sie_server.adapters.sglang.gemma")),
+        ("cuda13-sglang-qwen4.yml", ("sie_server.adapters.sglang.qwen4",)),
+    ],
+)
+def test_sglang_cuda13_model_configs_are_covered_by_caller_paths(filename, adapter_modules):
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
     triggers = workflow.get("on", workflow.get(True))
     model_patterns = [
         path for path in triggers["pull_request"]["paths"] if path.startswith("packages/sie_server/models/")
     ]
-    adapter_modules = ("sie_server.adapters.sglang.cuda13", "sie_server.adapters.sglang.gemma")
     referenced_models = {
         str(path.relative_to(ROOT))
         for path in (ROOT / "packages/sie_server/models").glob("*.yaml")
@@ -538,6 +611,10 @@ def test_sglang_cuda13_model_configs_are_covered_by_caller_paths():
         (
             "cuda13-sglang-cu130.yml",
             "cuda13-sglang-cu130-${{ github.event.pull_request.number || github.ref }}",
+        ),
+        (
+            "cuda13-sglang-qwen4.yml",
+            "cuda13-sglang-qwen4-${{ github.event.pull_request.number || github.ref }}",
         ),
         (
             "cuda13-tensorrt-llm.yml",

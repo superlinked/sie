@@ -84,6 +84,9 @@ pub struct PingResponse {
     pub bundle_config_hash: String,
     #[serde(default)]
     pub loaded_models: Vec<String>,
+    /// Changes whenever the worker process is replaced.
+    #[serde(default)]
+    pub runtime_instance_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

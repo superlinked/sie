@@ -1,5 +1,5 @@
 {
-  "description": "The HTTP request each SDK sends for the same call to a native primitive, the chat route or the Responses route. Every SDK replays every case through its real client and compares what reached the wire. A case an SDK cannot express fails that SDK's test.",
+  "description": "The HTTP request each SDK sends for the same call to a native primitive, the decisions route, the chat route or the Responses route. Every SDK replays every case through its real client and compares what reached the wire. A case an SDK cannot express fails that SDK's test.",
   "client": {
     "api_key": "sk-sie-fixture"
   },
@@ -300,6 +300,96 @@
         },
         "body": {
           "items": [{ "document": { "data": { "$media": "pdf" }, "format": "pdf" } }]
+        }
+      }
+    },
+    {
+      "id": "decisions_free_questions",
+      "summary": "ask a free-question model a predicate, a choice and a score",
+      "request": {
+        "method": "POST",
+        "path": "/v1/decisions",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer sk-sie-fixture",
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "fastino/GLiNER2.5-Decide",
+          "input": "I was charged twice and need a refund.",
+          "questions": [
+            {
+              "type": "predicate",
+              "name": "refund",
+              "instructions": "Is the customer asking for a refund?"
+            },
+            {
+              "type": "choice",
+              "instructions": "Which department should respond?",
+              "choices": [
+                {
+                  "value": "billing",
+                  "description": "Payments and refunds"
+                },
+                {
+                  "value": "technical"
+                }
+              ]
+            },
+            {
+              "type": "score",
+              "name": "urgency",
+              "instructions": "How urgent is this?",
+              "levels": [
+                {
+                  "label": "Low"
+                },
+                {
+                  "label": "High"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "decisions_fixed_question_batch",
+      "summary": "score two inputs on two labels of a fixed-question model with a LoRA, a pool and a GPU",
+      "request": {
+        "method": "POST",
+        "path": "/v1/decisions",
+        "headers": {
+          "accept": "application/json",
+          "authorization": "Bearer sk-sie-fixture",
+          "content-type": "application/json",
+          "x-sie-machine-profile": "l4",
+          "x-sie-pool": "eval-bench"
+        },
+        "body": {
+          "model": "acme/policy-classifier",
+          "inputs": [
+            {
+              "input": "Buy cheap watches now!",
+              "segment": "comment"
+            },
+            {
+              "input": "You are awful.",
+              "segment": "chat"
+            }
+          ],
+          "questions": [
+            {
+              "type": "predicate",
+              "name": "spam"
+            },
+            {
+              "type": "predicate",
+              "name": "violence"
+            }
+          ],
+          "lora_adapter": "policy-v2",
+          "safety_identifier": "safety-9"
         }
       }
     },

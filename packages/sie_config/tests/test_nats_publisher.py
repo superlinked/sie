@@ -253,6 +253,7 @@ class TestNatsPublisherPublish:
             "model_config",
             "affected_bundles",
             "pool",
+            "surfaces",
         }
         for call in mock_nc.publish.call_args_list:
             payload = json.loads(call.args[1].decode())
@@ -343,6 +344,27 @@ class TestNatsPublisherPublish:
             assert json.loads(call.args[1].decode())["bundle_adapters"] == adapters
 
     @pytest.mark.asyncio
+    async def test_publish_payload_carries_the_model_adapter_surfaces(self) -> None:
+        publisher = NatsPublisher()
+        mock_nc = AsyncMock()
+        mock_nc.is_connected = True
+        publisher._nc = mock_nc
+        publisher._connected = True
+        surfaces = {"sie_server.adapters.laya.adapter:LayaAdapter": ["decisions"]}
+        await publisher.publish_config_notification(
+            model_id="org/model",
+            profiles_added=["default"],
+            affected_bundles=["default"],
+            bundle_config_hashes={"default": "hash"},
+            epoch=9,
+            model_config_yaml="yaml",
+            surfaces=surfaces,
+        )
+
+        for call in mock_nc.publish.call_args_list:
+            assert json.loads(call.args[1].decode())["surfaces"] == surfaces
+
+    @pytest.mark.asyncio
     async def test_publish_all_payload_matches_paired_bundle_payload(self) -> None:
         """The payload sent to _all for a given bundle is byte-identical to the
         payload sent to that bundle's dedicated subject. This preserves
@@ -430,6 +452,52 @@ class TestNatsPublisherPublish:
             model_config_yaml="yaml",
         )
         assert mock_nc.publish.call_count == 0
+
+
+class TestNatsPublisherVanishedServer:
+    @pytest.mark.asyncio
+    async def test_replaces_a_connection_whose_server_vanished(self) -> None:
+        """The first connection stays open but goes silent; later ones are answered."""
+        vanished = asyncio.Event()
+        replaced = asyncio.Event()
+        connections = 0
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal connections
+            connections += 1
+            first = connections == 1
+            info = {"server_id": "test", "version": "2.11.8", "max_payload": 1048576, "proto": 1, "headers": True}
+            writer.write(f"INFO {json.dumps(info)}\r\n".encode())
+            try:
+                while line := await reader.readline():
+                    if first and vanished.is_set():
+                        continue
+                    if line == b"PING\r\n":
+                        writer.write(b"PONG\r\n")
+                    elif line.startswith(b"PUB after "):
+                        replaced.set()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        publisher = NatsPublisher(nats_url=f"nats://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        try:
+            await publisher.connect()
+            assert publisher.connected
+            vanished.set()
+
+            async def publish_until_received() -> None:
+                while not replaced.is_set():
+                    if publisher.connected:
+                        assert publisher._nc is not None
+                        await publisher._nc.publish("after", b"")
+                    await asyncio.sleep(0.05)
+
+            await asyncio.wait_for(publish_until_received(), timeout=15)
+            assert connections == 2
+        finally:
+            await publisher.disconnect()
+            server.close()
 
 
 class TestNatsPublisherCallbacks:

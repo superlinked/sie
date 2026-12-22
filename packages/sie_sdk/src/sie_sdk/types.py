@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Literal, Never, NotRequired, Required, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+from typing_extensions import Never, NotRequired, Required, TypedDict
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -502,6 +503,9 @@ class ModelInfo(TypedDict, total=False):
     routing: ModelRouting
     """Routing policy and upstream kind, e.g. ``policy="remote_only"`` for a model served by an upstream."""
 
+    alias_loras: dict[str, str]
+    """The LoRA adapter each of ``aliases`` selects, by alias; absent when none of them selects one."""
+
     aliases: list[str]
     """Short task-tier names resolving to this model, e.g. ``["rerank-fast"]``.
 
@@ -689,6 +693,152 @@ class SystemOneResult(TypedDict):
     usage: SystemOneUsage
 
 
+class DecisionChoice(TypedDict):
+    """One option of a ``choice`` question; ``description`` is read by the model."""
+
+    value: bool | str
+    description: NotRequired[str]
+
+
+class DecisionLevel(TypedDict):
+    """One level of a ``score`` question, lowest first."""
+
+    label: str
+    description: NotRequired[str]
+
+
+class PredicateQuestion(TypedDict):
+    """A yes or no question.
+
+    A fixed-question model answers its own labels: ``name`` is one of them and
+    ``instructions`` may be omitted. Any other model needs ``instructions``.
+    """
+
+    type: Literal["predicate"]
+    name: NotRequired[str]
+    instructions: NotRequired[str]
+
+
+class ChoiceQuestion(TypedDict):
+    """A question answered by exactly one of ``choices``."""
+
+    type: Literal["choice"]
+    name: NotRequired[str]
+    instructions: str
+    choices: Sequence[DecisionChoice]
+
+
+class ScoreQuestion(TypedDict):
+    """A question answered on an ordinal scale of ``levels``."""
+
+    type: Literal["score"]
+    name: NotRequired[str]
+    instructions: str
+    levels: Sequence[DecisionLevel]
+
+
+DecisionQuestion = PredicateQuestion | ChoiceQuestion | ScoreQuestion
+
+
+class DecisionInput(TypedDict):
+    """One entry of ``inputs``: a text and, for a model that defines segments, its kind."""
+
+    input: str
+    segment: NotRequired[str]
+
+
+class PredicateAnswer(TypedDict):
+    """``probability`` is the probability of yes. ``name`` echoes the question's name."""
+
+    type: Literal["predicate"]
+    name: str | None
+    probability: float
+
+
+class DecisionChoiceProbability(TypedDict):
+    value: bool | str
+    probability: float
+
+
+class ChoiceAnswer(TypedDict):
+    type: Literal["choice"]
+    name: str | None
+    choice: bool | str
+    probabilities: list[DecisionChoiceProbability]
+    confidence: float
+
+
+class DecisionLevelProbability(TypedDict):
+    value: int
+    label: str
+    probability: float
+
+
+class ScoreAnswer(TypedDict):
+    """``score`` is the expected level index."""
+
+    type: Literal["score"]
+    name: str | None
+    score: float
+    probabilities: list[DecisionLevelProbability]
+    confidence: float
+
+
+class RefusalAnswer(TypedDict):
+    """The model declined to answer this question."""
+
+    type: Literal["refusal"]
+    name: str | None
+
+
+class NotApplicableAnswer(TypedDict):
+    """The label does not apply to the input's segment."""
+
+    type: Literal["not_applicable"]
+    name: str | None
+
+
+DecisionAnswer = PredicateAnswer | ChoiceAnswer | ScoreAnswer | RefusalAnswer | NotApplicableAnswer
+
+
+class DecisionResult(TypedDict):
+    """Answers to one ``input``, in question order.
+
+    ``version`` identifies the weights and is present only for a model with a
+    versioned scoring config.
+    """
+
+    model: str
+    version: NotRequired[str]
+    answers: list[DecisionAnswer]
+    usage: ResponseUsage
+    request: NotRequired[RequestMetadata]
+
+
+class DecisionInputError(TypedDict):
+    """Why the model could not read one of ``inputs``, for example ``INPUT_TOO_LONG``."""
+
+    message: str
+    code: str
+
+
+class DecisionInputResult(TypedDict, total=False):
+    """The outcome of one of ``inputs``: either ``answers`` or ``error``."""
+
+    answers: list[DecisionAnswer]
+    error: DecisionInputError
+
+
+class DecisionBatchResult(TypedDict):
+    """One entry per input, in input order, all answered by one ``version``."""
+
+    model: str
+    version: NotRequired[str]
+    results: list[DecisionInputResult]
+    usage: ResponseUsage
+    request: NotRequired[RequestMetadata]
+
+
 # Streaming generation result. Streaming happens inside the gateway/worker;
 # the SDK surfaces the aggregated outcome plus SIE-native timing metadata
 # (TTFT, TPOT, attempt_id). Future SDK additions may surface chunks as an
@@ -744,6 +894,13 @@ class PromptTokensDetails(TypedDict):
     """Prompt tokens served from the engine's prefix cache instead of being prefilled."""
 
 
+class CompletionTokensDetails(TypedDict):
+    """Breakdown of a request's completion tokens."""
+
+    reasoning_tokens: int
+    """Completion tokens the model spent on reasoning; included in ``completion_tokens``."""
+
+
 class GenerationUsage(TypedDict):
     """Token usage for a single generation call.
 
@@ -769,6 +926,7 @@ class GenerationUsage(TypedDict):
     total_tokens: int
     images: NotRequired[int]
     prompt_tokens_details: NotRequired[PromptTokensDetails]
+    completion_tokens_details: NotRequired[CompletionTokensDetails]
     credits_charged: NotRequired[int]
     rate_book_version: NotRequired[str]
     credits_charged_decimal: NotRequired[str]
@@ -924,6 +1082,9 @@ class ChatUsage(TypedDict):
     total_tokens: int
     images: NotRequired[int]
     prompt_tokens_details: NotRequired[PromptTokensDetails]
+    completion_tokens_details: NotRequired[CompletionTokensDetails]
+    """Present when the server knows how many completion tokens went to reasoning,
+    whether or not the request set ``include_reasoning``."""
 
 
 class ChatChoice(TypedDict, total=False):
@@ -1846,21 +2007,6 @@ StatusMessage = WorkerStatusMessage | ClusterStatusMessage
 JobState = Literal["queued", "running", "succeeded", "failed", "suspended", "cancelled"]
 
 
-class JobFieldMap(TypedDict, total=False):
-    """The uniform source-mapping slots for ``jobs.submit(field_map=...)``.
-
-    ``id_field`` ≈ ``custom_id``, ``input_field`` ≈ ``body.input``, ``carry`` =
-    source fields echoed to the sink keyed by id, ``input_type`` pins the item
-    shape (``"text"`` | ``"document"``). The sink slot rides separately as
-    ``output_field``. All optional — per-connector params stay as aliases.
-    """
-
-    id_field: str
-    input_field: str
-    carry: list[str]
-    input_type: str
-
-
 class JobPreflight(TypedDict, total=False):
     """The preflight reservation echoed on submit / status."""
 
@@ -1996,148 +2142,6 @@ class RateIdentity(TypedDict):
     region: str
 
 
-class ConnectorJobValidation(TypedDict, total=False):
-    """Planner proofs safe to expose to a connector caller."""
-
-    source: str
-    identity: str
-    sink: str
-
-
-class ConnectorJobCapabilities(TypedDict, total=False):
-    """The bounded behavior proven for one connector plan revision."""
-
-    incremental_inference: bool
-    incremental_source_scan: bool
-    source_scan: str
-    source_proof: str
-    checkpoint_profile: str
-    incremental_selection: bool
-    inference: str
-    sink_targets: Any
-    snapshot: str
-    ordering: str
-    deletion_handling: str
-    publication: str
-
-
-class ConnectorPlanOutputShape(TypedDict):
-    """Redacted, canonical output shape for one connector plan."""
-
-    result_kind: Literal["vector"]
-    output_field: Literal["embedding"]
-    output_types: list[Literal["dense"]]
-    dimensions: int | None
-
-
-class ConnectorJobPlan(TypedDict, total=False):
-    """A durable inspect-first plan. It contains metadata, never source rows."""
-
-    revision: int
-    expires_at: float
-    executable: bool
-    executor_available: bool | None
-    executor_availability: str
-    blocking_code: str | None
-    rows: int
-    mapped_bytes: int
-    input_bytes: int
-    eligible_count: int
-    eligible_count_quality: str
-    eligible_input_byte_count: int
-    matched_checkpoint_count: int
-    skipped_unchanged_count: int
-    deleted_preserved_count: int
-    output_dimensions: int | None
-    output: Required[ConnectorPlanOutputShape]
-    cost_basis: str
-    max_reservation_credits: int
-    validation: ConnectorJobValidation
-    capabilities: ConnectorJobCapabilities
-
-
-class ConnectorJobCheckpoint(TypedDict, total=False):
-    """Public checkpoint/fence position for the connector profile."""
-
-    profile: str
-    profile_version: int
-    region: str
-    expected_generation: int
-    generation: int
-    published_revision: int
-
-
-class ConnectorJobItemOutcomes(TypedDict, total=False):
-    """Bounded item counters for one connector attempt."""
-
-    claimed: int
-    dispatched: int
-    inferred: int
-    staged: int
-    published: int
-    failed: int
-    reexecution_required: int
-    skipped_unchanged: int
-
-
-class ConnectorJobPublication(TypedDict, total=False):
-    """Public evidence for one atomic sink publication."""
-
-    attempt_ordinal: int
-    revision: int
-    published: int
-    skipped_unchanged: int
-    deleted: int
-    failed: int
-    reexecuted: int
-    committed_at: float
-
-
-class ConnectorJobOverlapOwner(TypedDict, total=False):
-    """The exact earlier attempt that already owns an overlapping cutoff."""
-
-    job_id: str
-    attempt_ordinal: int
-
-
-class ConnectorJobAttempt(TypedDict, total=False):
-    """One public execute/repair attempt; private dispatch authority is omitted."""
-
-    ordinal: Required[int]
-    action: Required[Literal["execute", "repair"]]
-    state: Required[str]
-    recovery_attempt_ordinal: int
-    outcome: str | None
-    error_code: str | None
-    replayed: bool
-    billed_credits: int | None
-    overlap_owner: ConnectorJobOverlapOwner | None
-    item_outcomes: ConnectorJobItemOutcomes
-    publication: ConnectorJobPublication | None
-    created_at: float
-    finished_at: float | None
-
-
-class ConnectorJobRepairWindow(TypedDict, total=False):
-    """Bounded repair budget for the current recovery-required cutoff."""
-
-    expires_at: float | None
-    attempts_used: int | None
-    attempts_remaining: int | None
-    attempts_max: int | None
-
-
-class ConnectorJobRecovery(TypedDict, total=False):
-    """Public crash-recovery posture; tokens and receipt MACs never appear."""
-
-    required: bool
-    state: str | None
-    outcome: str | None
-    error_code: str | None
-    reexecution_required: bool
-    repair: ConnectorJobRepairWindow
-
-
 class JobChunk(TypedDict, total=False):
     """One spawned chunk's settle metadata (``output.chunks[]``; results-as-refs).
 
@@ -2164,7 +2168,7 @@ class JobChunk(TypedDict, total=False):
 
 
 class JobSubmitResult(TypedDict, total=False):
-    """The ``201`` envelope from ``POST /v1/jobs`` (inline or connector job)."""
+    """The ``201`` envelope from ``POST /v1/jobs``."""
 
     id: str
     object: str
@@ -2174,18 +2178,6 @@ class JobSubmitResult(TypedDict, total=False):
     total_items: int
     chunks: int
     preflight: JobPreflight
-    # Connector source/sink URIs and SQL are deliberately absent from public
-    # responses; the governed plan exposes only bounded aggregate evidence.
-    execution: Literal["plan", "run"]
-    phase: str
-    plan_revision: int
-    plan_expires_at: float
-    idempotency_expires_at: float
-    plan: ConnectorJobPlan
-    checkpoint: ConnectorJobCheckpoint
-    attempt: ConnectorJobAttempt
-    publication: ConnectorJobPublication | None
-    recovery: ConnectorJobRecovery
 
 
 class JobStatus(TypedDict, total=False):
@@ -2196,19 +2188,9 @@ class JobStatus(TypedDict, total=False):
     operation: Required[str]
     model: Required[str]
     state: Required[JobState]
-    execution: Literal["plan", "run"]
-    phase: str
+    execution: Literal["run"]
     outcome: str | None
     error_code: str | None
-    plan_revision: int | None
-    plan_expires_at: float | None
-    idempotency_expires_at: float | None
-    plan: ConnectorJobPlan | None
-    checkpoint: ConnectorJobCheckpoint
-    attempt: ConnectorJobAttempt
-    attempts: list[ConnectorJobAttempt]
-    publication: ConnectorJobPublication | None
-    recovery: ConnectorJobRecovery
     total_items: int
     completed_items: int
     preflight: JobPreflight
@@ -2270,46 +2252,6 @@ class JobResults(TypedDict, total=False):
     retrieved: int
     dims: int | None
     items: list[JobResultItem]
-
-
-# ---------------------------------------------------------------------------
-# Connections API (client.connections) — org-scoped connector auth by name.
-# ---------------------------------------------------------------------------
-
-
-class Connection(TypedDict, total=False):
-    """An org-scoped connection (connector auth by name). The secret is never returned."""
-
-    id: int
-    type: str
-    name: str
-    authorization_generation: int
-    source_schema: str | None
-    sink_schema: str | None
-    created_at: float
-
-
-class ConnectionCreated(TypedDict, total=False):
-    """The ``201`` envelope from creating a connection (org + connection, no secret)."""
-
-    org: str
-    account_id: int
-    id: int
-    type: str
-    name: str
-    authorization_generation: int
-    source_schema: str | None
-    sink_schema: str | None
-    created_at: float
-
-
-class ConnectionRevoked(TypedDict, total=False):
-    """The envelope from revoking (soft-deleting) a connection."""
-
-    org: str
-    account_id: int
-    name: str
-    state: str
 
 
 # ---------------------------------------------------------------------------

@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::to_bytes;
 use axum::extract::multipart::Field;
 use axum::extract::{FromRequest, Multipart, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
@@ -19,12 +19,14 @@ use crate::http_error::{
 };
 use crate::server::AppState;
 
-use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
+use super::reentry::{
+    copy_native_response_headers, defer_fallback_finish, InnerRequest, InnerRoute,
+};
 
+use super::model_suggestions::shown_model;
 use super::proxy::{
-    invalid_remote_header_response, is_openai_compat_forwarded_header,
-    is_openai_compat_inner_request_header, is_valid_compat_model_id, proxy_request,
-    translate_inner_compat_error, CompatibilityRoute,
+    failed_input, failed_input_response, invalid_remote_header_response, is_valid_compat_model_id,
+    proxy_request, translate_inner_compat_error,
 };
 
 const MAX_AUDIO_FILE_BYTES: usize = 24 * 1024 * 1024;
@@ -245,6 +247,7 @@ async fn parse_transcription_form(
                 values.insert(name.clone(), read_text_field(field, &name).await?);
             }
             _ => {
+                let name = shown_model(&name);
                 return Err(FormError::unsupported(
                     &name,
                     format!("unsupported field '{name}'"),
@@ -537,28 +540,8 @@ fn format_transcription_response(
     Ok(response)
 }
 
-fn copy_inner_headers(inbound: &HeaderMap) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    for (name, value) in inbound {
-        if is_openai_compat_inner_request_header(name.as_str()) {
-            headers.append(name.clone(), value.clone());
-        }
-    }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-msgpack"),
-    );
-    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
-    headers
-}
-
-fn copy_native_response_headers(from: &HeaderMap, to: &mut HeaderMap) {
-    for (name, value) in from {
-        if is_openai_compat_forwarded_header(name.as_str()) {
-            to.insert(name.clone(), value.clone());
-        }
-    }
-}
+/// The content type of the inner request this handler builds.
+const INNER_CONTENT_TYPE: &str = "application/x-msgpack";
 
 #[utoipa::path(
     post,
@@ -573,7 +556,7 @@ fn copy_native_response_headers(from: &HeaderMap, to: &mut HeaderMap) {
     ),
     responses(
         (status = 200, description = "OpenAI-compatible transcription response", body = crate::openapi::OpenAITranscriptionResponse),
-        (status = 400, description = "Invalid or unsupported field", body = crate::openapi::OpenAIErrorEnvelope),
+        (status = 400, description = "Invalid or unsupported field, or a file the worker failed", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 401, description = "Missing or invalid bearer token", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 404, description = "Model not found", body = crate::openapi::OpenAIErrorEnvelope),
         (status = 413, description = "Multipart body or audio file too large", body = crate::openapi::OpenAIErrorEnvelope),
@@ -648,34 +631,16 @@ pub async fn proxy_openai_transcription(
             return FormError::invalid(Some("model"), "invalid model id for path").into_response()
         }
     };
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri(uri)
-        .version(version);
-    for (name, value) in copy_inner_headers(&inbound_headers).iter() {
-        builder = builder.header(name, value);
+    let mut inner_request = InnerRequest {
+        route: InnerRoute::Native,
+        uri,
+        content_type: INNER_CONTENT_TYPE,
+        caller_headers: &inbound_headers,
+        version,
+        extensions,
     }
-    let mut inner_request = match builder.body(Body::from(body)) {
-        Ok(request) => request,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(embeddings_error(
-                    err_code::INTERNAL_ERROR,
-                    None,
-                    "failed to build native extract request",
-                )),
-            )
-                .into_response();
-        }
-    };
-    *inner_request.extensions_mut() = extensions;
-
-    let fallback = FallbackAttempt::install(&mut inner_request);
-    inner_request
-        .extensions_mut()
-        .insert(DeferredFallbackFinish);
-    inner_request.extensions_mut().insert(CompatibilityRoute);
+    .build(body);
+    let fallback = defer_fallback_finish(&mut inner_request);
     let native_response = proxy_request(State(state), inner_request, "extract").await;
     let native_headers = native_response.headers().clone();
     let mut response = async {
@@ -691,7 +656,8 @@ pub async fn proxy_openai_transcription(
         // below is OURS — a successful transcription this handler could not render
         // into the client's requested shape — and the client gets nothing for it.
         // Each is marked so a metered composition releases the hold instead of
-        // charging for an undelivered result (see [`GatewayOwnedFault`]).
+        // charging for an undelivered result (see [`GatewayOwnedFault`]). A file
+        // that the worker itself failed is not one of them.
         let bytes = match to_bytes(native_response.into_body(), MAX_NATIVE_RESPONSE_BYTES).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -710,10 +676,18 @@ pub async fn proxy_openai_transcription(
                 );
             }
         };
-        let data = parsed
+        let items = parsed
             .get("items")
             .and_then(Value::as_array)
-            .filter(|items| items.len() == 1)
+            .filter(|items| items.len() == 1);
+        // A worker that fails the file answers it in its slot as its error. The
+        // worker delivered no transcription, so the failure is the file's.
+        if let Some((_, error)) = items.and_then(|items| failed_input(items)) {
+            let mut response = failed_input_response("file", error);
+            response.extensions_mut().insert(OwnRefusal);
+            return response;
+        }
+        let data = items
             .and_then(|items| items[0].get("data"))
             .and_then(Value::as_object);
         let Some(data) = data else {
@@ -730,12 +704,20 @@ pub async fn proxy_openai_transcription(
     .await;
     copy_native_response_headers(&native_headers, response.headers_mut());
     let response = fallback.finish(response);
-    if response.status().is_client_error() || response.status().is_server_error() {
+    // A failed file is already in the OpenAI envelope with its `param`.
+    if response.extensions().get::<OwnRefusal>().is_none()
+        && (response.status().is_client_error() || response.status().is_server_error())
+    {
         translate_inner_compat_error(response).await
     } else {
         response
     }
 }
+
+/// Marks an error this handler built from a worker result, already in the
+/// OpenAI envelope.
+#[derive(Clone, Copy, Debug)]
+struct OwnRefusal;
 
 /// A 500 for a post-dispatch translation failure, marked as gateway-owned.
 ///
@@ -758,9 +740,13 @@ fn translation_fault(stage: &'static str, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::reentry::copy_inner_headers;
     use crate::handlers::test_support::{
+        add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
         TestGateway, HYBRID_EXTRACT_MODEL, LOCAL_LANE, REMOTE_LANE,
     };
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderValue, Method};
 
     fn multipart_body(fields: &[(&str, &str)], filename: &str, audio: &[u8]) -> (String, Vec<u8>) {
         let boundary = "sie-audio-test";
@@ -867,7 +853,7 @@ mod tests {
         );
         inbound.append("x-sie-remote", HeaderValue::from_static("forbid"));
         inbound.append("x-sie-remote", HeaderValue::from_static("forbid"));
-        let inner = copy_inner_headers(&inbound);
+        let inner = copy_inner_headers(&inbound, INNER_CONTENT_TYPE);
         assert_eq!(
             inner.get(header::CONTENT_TYPE).unwrap(),
             "application/x-msgpack"
@@ -1226,6 +1212,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_the_worker_failed_is_refused_as_the_file() {
+        let gateway = TestGateway::new(&[HYBRID_EXTRACT_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/extract"])
+            .await;
+        // An adapter that fails its item answers it in place, with empty data.
+        let failed = json!({"data": {}, "error": {
+            "code": "INVALID_INPUT", "message": "the audio could not be decoded",
+        }});
+        gateway.dispatcher.return_extract_results(vec![failed]);
+        let (content_type, body) =
+            multipart_body(&[("model", "acme/extract")], "clip.wav", b"RIFFtest");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/transcriptions")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let response = proxy_openai_transcription(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let error = serde_json::from_slice::<Value>(&bytes).unwrap()["error"].take();
+        assert_eq!(error["type"], "invalid_request_error");
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["param"], "file");
+        let message = "file was not processed: the audio could not be decoded";
+        assert_eq!(error["message"], message);
+    }
+
+    #[tokio::test]
     async fn formats_json_and_subtitles_from_native_extract_data() {
         let data = json!({
             "text": "hello world",
@@ -1303,4 +1320,59 @@ mod tests {
         assert_eq!(work[0].bundle, "remote");
         assert_eq!(gateway.dispatcher.execution_authority(), vec![true]);
     }
+
+    async fn served_transcription_gateway() -> TestGateway {
+        let gateway = TestGateway::new(&[HYBRID_EXTRACT_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/extract"])
+            .await;
+        gateway
+            .dispatcher
+            .return_extract_data(json!({"text": "hello", "duration_ms": 1000}));
+        gateway
+    }
+
+    fn transcription_request() -> Request {
+        let (content_type, body) =
+            multipart_body(&[("model", "acme/extract")], "clip.wav", b"RIFFtest");
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/audio/transcriptions")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_inner_request_carries_only_allowlisted_headers() {
+        let gateway = served_transcription_gateway().await;
+        let mut request = transcription_request();
+        add_reentry_headers(request.headers_mut());
+        let (response, inner) = with_inner_requests(proxy_openai_transcription(
+            State(Arc::clone(&gateway.state)),
+            request,
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_inner_request_headers(&inner);
+    }
+
+    #[tokio::test]
+    async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+        let mut gateway = served_transcription_gateway().await;
+        gateway.install_policy(Arc::new(CallerOnly));
+        let hidden =
+            proxy_openai_transcription(State(Arc::clone(&gateway.state)), transcription_request())
+                .await;
+        assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+        assert!(gateway.dispatcher.dispatched().is_empty());
+        let mut request = transcription_request();
+        request.extensions_mut().insert(Caller);
+        let response = proxy_openai_transcription(State(Arc::clone(&gateway.state)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+    }
 }
+
+#[cfg(test)]
+mod echo_tests;

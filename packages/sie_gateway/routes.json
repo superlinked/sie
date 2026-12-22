@@ -1,0 +1,195 @@
+{
+  "_comment": [
+    "Every route the gateway serves, by method and path, in OpenAPI path form",
+    "(`{model}` stands for the router's `{*model}` wildcard). `group` sorts them",
+    "for readers: `inference` is the routes a client calls to run a model.",
+    "`undocumented` names a served route the published openapi.json leaves out, with",
+    "the reason. The test `served_routes_match_the_route_table` in src/openapi.rs",
+    "checks this file against the router in src/server.rs and against openapi.json."
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/",
+      "group": "health"
+    },
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "group": "health"
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "group": "health"
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "group": "health"
+    },
+    {
+      "method": "GET",
+      "path": "/openapi.json",
+      "group": "reference"
+    },
+    {
+      "method": "GET",
+      "path": "/docs",
+      "group": "reference"
+    },
+    {
+      "method": "GET",
+      "path": "/docs/redoc.standalone.js",
+      "group": "reference"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/models",
+      "group": "models"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/models/{model}",
+      "group": "models"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/pools",
+      "group": "pools"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/pools",
+      "group": "pools"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/pools/{name}",
+      "group": "pools"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/pools/{name}",
+      "group": "pools"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/pools/{name}/renew",
+      "group": "pools"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/configs/models",
+      "group": "configs"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/configs/models/{id}",
+      "group": "configs"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/configs/bundles",
+      "group": "configs"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/configs/bundles/{id}",
+      "group": "configs"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/configs/resolve",
+      "group": "configs"
+    },
+    {
+      "method": "GET",
+      "path": "/ws/cluster-status",
+      "group": "health"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/audio/speech",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/rerank",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v2/rerank",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/systemone",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/decisions",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/completions",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/messages",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/moderations",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/encode/{model}",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/score/{model}",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/extract/{model}",
+      "group": "inference"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/generate/{model}",
+      "group": "inference"
+    }
+  ],
+  "undocumented": {
+    "GET /docs/redoc.standalone.js": "the script bundle of the rendered reference page at /docs, not an API route"
+  }
+}

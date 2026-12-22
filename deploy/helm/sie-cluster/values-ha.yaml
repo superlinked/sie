@@ -7,7 +7,8 @@
 # the combination the gateway-deployment template validates together:
 #
 #   * two gateway replicas (autoscaling can raise this further);
-#   * a three-member NATS cluster with a JetStream file store on each member;
+#   * a three-member NATS cluster with a JetStream file store on each member,
+#     each member on its own node, and in different zones where possible;
 #   * work-queue streams created file-backed and replicated across all three,
 #     so a broker restart or a single-member loss keeps queued and in-flight
 #     work;
@@ -44,6 +45,20 @@ nats:
         pvc:
           enabled: true
           size: 10Gi
+  podTemplate:
+    topologySpreadConstraints:
+      # A member without a free node waits for one instead of sharing. Its
+      # volume ties it to a zone, so a shared node could stay shared for good.
+      # Without minDomains, a cluster with one node would accept all three.
+      kubernetes.io/hostname:
+        maxSkew: 1
+        minDomains: 3
+        whenUnsatisfiable: DoNotSchedule
+      # Only a preference: a member tied to a zone by its volume could
+      # otherwise become unschedulable.
+      topology.kubernetes.io/zone:
+        maxSkew: 1
+        whenUnsatisfiable: ScheduleAnyway
 
 queueRouting:
   streamStorage: file

@@ -3,7 +3,11 @@ import base64
 import io
 import json
 import logging
+import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +18,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
+from sie_sdk.client._sse import iter_sse_payloads
 from sie_server.adapters.errors import UPSTREAM_FAILURE_MESSAGES
+from sie_server.adapters.remote import sie as sie_remote
 from sie_server.adapters.remote._limits import upstream_limiter
 from sie_server.adapters.remote.openai import OpenAIUpstreamAdapter
 from sie_server.adapters.remote.sie import SieUpstreamAdapter
@@ -35,13 +41,18 @@ USAGE = {"prompt_tokens": 37, "completion_tokens": 2, "total_tokens": 39}
 
 
 class ChatStream(httpx.AsyncByteStream):
-    def __init__(self, events: list[dict | str], *, disconnect: bool = False) -> None:
+    def __init__(
+        self, events: list[dict | str], *, disconnect: bool = False, pauses: dict[int, float] | None = None
+    ) -> None:
         self.events = events
         self.disconnect = disconnect
+        self.pauses = pauses or {}
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        for event in self.events:
+        for index, event in enumerate(self.events):
+            if index in self.pauses:
+                await asyncio.sleep(self.pauses[index])
             data = event if isinstance(event, str) else json.dumps(event)
             yield b"data: " + data.encode() + b"\n\n"
         if self.disconnect:
@@ -344,6 +355,109 @@ async def test_disconnect_before_body_delivery_closes_the_primed_upstream(remote
     with pytest.raises(asyncio.CancelledError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
     assert stream.closed
+    assert upstream_limiter("chat-api")._in_flight == 0
+
+
+_KEEPALIVE_S = 0.05
+_SILENT_S = 6 * _KEEPALIVE_S
+_KEEPALIVE_LINE = ": keepalive"
+
+
+def _keepalive_lines_after(text: str, last_line: str) -> int:
+    lines = text.splitlines()
+    return lines[lines.index(last_line) + 1 :].count(_KEEPALIVE_LINE)
+
+
+def test_a_silent_remote_stream_sends_keepalive_comments_between_events(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _, _ = remote_chat
+    monkeypatch.setattr(openai_local, "_SSE_KEEPALIVE_S", _KEEPALIVE_S)
+    stream = ChatStream(events(), pauses={1: _SILENT_S})
+    answer_with(remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
+    response = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+
+    assert response.status_code == 200
+    lines = response.text.splitlines()
+    first_data = next(index for index, line in enumerate(lines) if line.startswith("data: "))
+    assert _KEEPALIVE_LINE not in lines[:first_data]
+    assert lines.count(_KEEPALIVE_LINE) >= 2
+    assert _keepalive_lines_after(response.text, "data: [DONE]") == 0
+    payloads = [json.loads(payload) for payload in iter_sse_payloads(lines)]
+    assert [choice["delta"].get("content") for payload in payloads for choice in payload["choices"]] == [
+        "answer",
+        None,
+    ]
+    assert upstream_limiter("chat-api")._in_flight == 0
+
+
+def test_no_keepalive_comment_precedes_the_first_remote_event(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _, _ = remote_chat
+    monkeypatch.setattr(openai_local, "_SSE_KEEPALIVE_S", _KEEPALIVE_S)
+    stream = ChatStream(events(), pauses={0: _SILENT_S})
+    answer_with(remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
+    response = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+
+    assert response.status_code == 200
+    assert response.text.startswith("data: ")
+    assert _KEEPALIVE_LINE not in response.text.splitlines()
+
+
+@contextmanager
+def _loopback_upstream(head: bytes, silence_s: float) -> Iterator[str]:
+    """Answer chat over real loopback HTTP: send ``head``, then stay silent for ``silence_s``."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(head)
+                self.wfile.flush()
+                time.sleep(silence_s)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_keepalive_comments_never_mask_a_dead_upstream(remote_chat: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, adapter, _, _ = remote_chat
+    if not isinstance(adapter, SieUpstreamAdapter):
+        pytest.skip("the sie adapter's generation read timeout is the configurable one")
+    read_timeout_s = 4 * _SILENT_S
+    monkeypatch.setattr(openai_local, "_SSE_KEEPALIVE_S", _KEEPALIVE_S)
+    monkeypatch.setattr(sie_remote, "GENERATION_READ_TIMEOUT_S", read_timeout_s)
+    head = b"data: " + json.dumps(events()[0]).encode() + b"\n\n"
+    with _loopback_upstream(head, silence_s=3 * read_timeout_s) as url:
+        adapter._async_client = upstream_client(adapter._upstream.model_copy(update={"base_url": f"{url}/prefix"}))
+        started = time.monotonic()
+        response = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert '"content":"answer"' in response.text
+    assert response.text.splitlines().count(_KEEPALIVE_LINE) >= 2
+    data = [line.removeprefix("data: ") for line in response.text.splitlines() if line.startswith("data: ")]
+    assert data[-1] == "[DONE]"
+    assert json.loads(data[-2])["error"]["type"] == "upstream_error"
+    assert _keepalive_lines_after(response.text, "data: [DONE]") == 0
+    assert read_timeout_s <= elapsed < 2.5 * read_timeout_s
     assert upstream_limiter("chat-api")._in_flight == 0
 
 
@@ -707,6 +821,99 @@ def test_remote_reasoning_is_not_exposed_in_logprobs(remote_chat: tuple, streami
     response = client.post("/v1/chat/completions", json={**BODY, "stream": streaming, "logprobs": True})
     assert response.status_code == 200
     assert "PRIVATE_REASONING" not in response.text
+
+
+ANSWER_LOGPROBS = {"content": [{"token": "answer", "logprob": -0.25, "bytes": None, "top_logprobs": []}]}
+REASONING_LOGPROBS = {"content": [{"token": "PRIVATE_REASONING", "logprob": -0.5, "bytes": None, "top_logprobs": []}]}
+
+
+def _streamed_logprobs(response: httpx.Response) -> list[dict]:
+    payloads = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    return [choice["logprobs"] for payload in payloads for choice in payload["choices"] if choice.get("logprobs")]
+
+
+@pytest.mark.parametrize("include_reasoning", [False, True])
+@pytest.mark.parametrize("top_logprobs", [None, 2])
+def test_buffered_logprobs_for_a_reasoning_model_are_refused_before_dispatch(
+    remote_chat: tuple, include_reasoning: bool, top_logprobs: int | None
+) -> None:
+    client, adapter, config, requests = remote_chat
+    config.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+    raw = completion()
+    raw["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+    answer_with(remote_chat, json_response(200, raw))
+    body = {**BODY, "logprobs": True, "include_reasoning": include_reasoning}
+    if top_logprobs is not None:
+        body["top_logprobs"] = top_logprobs
+
+    response = client.post("/v1/chat/completions", json=body)
+
+    if isinstance(adapter, SieUpstreamAdapter):
+        # An SIE upstream applies these rules itself and answers with the visible answer's logprobs.
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["logprobs"] == ANSWER_LOGPROBS
+        return
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert (error["code"], error["param"]) == ("unsupported_field", "logprobs")
+    assert "'stream': true" in error["message"]
+    assert not requests
+
+
+def test_top_logprobs_without_logprobs_is_refused_before_dispatch(remote_chat: tuple) -> None:
+    client, _, config, requests = remote_chat
+    config.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+    answer_with(remote_chat, json_response(200, completion()))
+    response = client.post("/v1/chat/completions", json={**BODY, "top_logprobs": 2})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "top_logprobs"
+    assert not requests
+
+
+def test_streamed_logprobs_for_a_reasoning_model_cover_only_the_answer(remote_chat: tuple) -> None:
+    client, _, config, requests = remote_chat
+    config.tasks.generate.chat_template_kwargs = {"enable_thinking": True}
+    chunks = events()
+    reasoning = {"index": 0, "delta": {"reasoning_content": "PRIVATE_REASONING"}, "finish_reason": None}
+    chunks.insert(0, {"choices": [{**reasoning, "logprobs": REASONING_LOGPROBS}]})
+    chunks[1]["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+    answer_with(
+        remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ChatStream(chunks))
+    )
+
+    response = client.post("/v1/chat/completions", json={**BODY, "stream": True, "logprobs": True})
+
+    assert response.status_code == 200, response.text
+    assert "PRIVATE_REASONING" not in response.text
+    assert _streamed_logprobs(response) == [ANSWER_LOGPROBS]
+    assert json.loads(requests[0].content)["logprobs"] is True
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_logprobs_for_a_model_without_reasoning_are_unchanged(remote_chat: tuple, streaming: bool) -> None:
+    client, _, _, requests = remote_chat
+    if streaming:
+        chunks = events()
+        chunks[0]["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+        answer_with(
+            remote_chat, httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ChatStream(chunks))
+        )
+    else:
+        raw = completion()
+        raw["choices"][0]["logprobs"] = ANSWER_LOGPROBS
+        answer_with(remote_chat, json_response(200, raw))
+
+    response = client.post(
+        "/v1/chat/completions", json={**BODY, "stream": streaming, "logprobs": True, "top_logprobs": 2}
+    )
+
+    assert response.status_code == 200, response.text
+    if streaming:
+        assert _streamed_logprobs(response) == [ANSWER_LOGPROBS]
+    else:
+        assert response.json()["choices"][0]["logprobs"] == ANSWER_LOGPROBS
+    sent = json.loads(requests[0].content)
+    assert (sent["logprobs"], sent["top_logprobs"]) == (True, 2)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -1585,7 +1792,12 @@ def test_a_failure_the_upstream_reports_in_its_answer_tells_the_caller_its_reaso
 @pytest.mark.parametrize("remote_chat", ["sie"], indirect=True)
 @pytest.mark.parametrize(("surface", "streaming"), [entry for entry in _REASON_SURFACES if entry[0] != "chat"])
 @pytest.mark.parametrize(
-    ("code", "reason"), [("RESOURCE_EXHAUSTED", "upstream_busy"), ("MODEL_LOADING", "upstream_not_ready")]
+    ("code", "reason"),
+    [
+        ("RESOURCE_EXHAUSTED", "upstream_busy"),
+        ("rate_limit_exceeded", "upstream_busy"),
+        ("MODEL_LOADING", "upstream_not_ready"),
+    ],
 )
 def test_a_retryable_terminal_event_before_output_tells_the_caller_its_reason(
     remote_chat: tuple, monkeypatch: pytest.MonkeyPatch, surface: str, streaming: bool, code: str, reason: str
@@ -1604,7 +1816,8 @@ def test_a_retryable_terminal_event_before_output_tells_the_caller_its_reason(
     assert response.status_code == 503, response.text
     assert response.headers["retry-after"] == "7"
     error = _error(response)
-    assert (error["code"], error["reason"]) == (code, reason)
+    busy_code = "RESOURCE_EXHAUSTED" if code == "rate_limit_exceeded" else code
+    assert (error["code"], error["reason"]) == (busy_code, reason)
     assert len(requests) == 1
 
 
@@ -1733,3 +1946,90 @@ def test_an_upstream_failure_after_output_ends_the_stream_with_its_reason(
         assert private not in response.text
     assert len(requests) == 1
     assert all(stream.closed for stream in streams)
+
+
+def _reach(limit: str) -> None:
+    limiter = upstream_limiter("chat-api")
+    if limit == "rate_cap":
+        limiter._tokens = -0.5 * limiter._capacity
+        limiter._refilled_at = limiter._clock()
+    elif limit == "concurrency_cap":
+        limiter._in_flight = limiter._max_in_flight
+    else:
+        limiter._open_until = limiter._clock() + 30
+
+
+_CAP_MESSAGES = {
+    "rate_cap": "the request rate cap for the upstream is reached, please retry",
+    "concurrency_cap": "the concurrency cap for the upstream is reached, please retry",
+}
+
+
+@pytest.mark.parametrize(("surface", "streaming"), _REASON_SURFACES)
+@pytest.mark.parametrize("limit", ["rate_cap", "concurrency_cap"])
+def test_a_reached_cap_answers_429_with_its_wait_and_sends_nothing(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch, surface: str, streaming: bool, limit: str
+) -> None:
+    client, _, config, requests = remote_chat
+    config.profiles["default"].adapter_options.runtime.clear()
+    answer_with(remote_chat, lambda: pytest.fail("a refused call must not reach the upstream"))
+    path, body = _reason_request(remote_chat, monkeypatch, surface, stream=streaming)
+    _reach(limit)
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 429, response.text
+    wait = int(response.headers["retry-after"])
+    assert wait == 1 if limit == "concurrency_cap" else 25 <= wait <= 31
+    error = _error(response)
+    assert (error["code"], error["reason"]) == ("rate_limit_exceeded", "upstream_busy")
+    assert error["message"] == _CAP_MESSAGES[limit]
+    if "type" in error:
+        assert error["type"] == "rate_limit_error"
+    if surface == "chat":
+        assert response.headers["X-SIE-Served-By"] == "remote"
+    for private in _UPSTREAM_IDENTIFIERS:
+        assert private not in response.text
+    assert not requests
+
+
+@pytest.mark.parametrize(("surface", "streaming"), _REASON_SURFACES)
+def test_an_open_circuit_breaker_still_answers_503(
+    remote_chat: tuple, monkeypatch: pytest.MonkeyPatch, surface: str, streaming: bool
+) -> None:
+    client, _, config, requests = remote_chat
+    config.profiles["default"].adapter_options.runtime.clear()
+    answer_with(remote_chat, lambda: pytest.fail("a refused call must not reach the upstream"))
+    path, body = _reason_request(remote_chat, monkeypatch, surface, stream=streaming)
+    _reach("breaker_open")
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 503, response.text
+    assert 1 <= int(response.headers["retry-after"]) <= 30
+    error = _error(response)
+    assert error["code"] == ("QUEUE_FULL" if surface == "chat" else "RESOURCE_EXHAUSTED")
+    assert error["reason"] == "upstream_unavailable"
+    assert not requests
+
+
+@pytest.mark.parametrize(("surface", "streaming"), _GENERATION_SURFACES)
+@pytest.mark.parametrize("limit", ["rate_cap", "concurrency_cap"])
+def test_a_cap_refused_bridge_restores_the_local_refusal(
+    remote_chat: tuple, surface: str, streaming: bool, limit: str
+) -> None:
+    client, _, _, requests = remote_chat
+    _cold_generation_bridge(remote_chat)
+    answer_with(remote_chat, lambda: pytest.fail("a refused call must not reach the upstream"))
+    path, body = _generation_request(surface, stream=streaming)
+    _reach(limit)
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 503, response.text
+    assert _error(response)["code"] == "MODEL_LOADING"
+    assert response.headers["retry-after"] == "5"
+    assert response.headers["X-SIE-Served-By"] == "local"
+    assert response.headers["X-SIE-Fallback-Reason"] == "model_loading"
+    assert response.headers["X-SIE-Fallback-Error"] == "RESOURCE_EXHAUSTED"
+    assert not requests

@@ -62,6 +62,7 @@ pub struct IpcServer {
     config: IpcServerConfig,
     backend: Arc<NativeBackend>,
     bundle_config_hash: Arc<RwLock<String>>,
+    runtime_instance_id: String,
 }
 
 impl IpcServer {
@@ -70,6 +71,7 @@ impl IpcServer {
             config,
             backend: Arc::new(backend),
             bundle_config_hash: Arc::new(RwLock::new(String::new())),
+            runtime_instance_id: format!("{:x}", Sha256::digest(uuid::Uuid::new_v4().as_bytes())),
         }
     }
 
@@ -180,6 +182,7 @@ impl IpcServer {
                         ready,
                         bundle_config_hash,
                         loaded_models: self.backend.loaded_models(),
+                        runtime_instance_id: self.runtime_instance_id.clone(),
                     },
                 )
             }
@@ -953,6 +956,9 @@ mod tests {
         let body = before.body.expect("ping body");
         assert_eq!(body.get("worker_id"), Some(&json!("worker-test")));
         assert_eq!(body.get("ready"), Some(&json!(false)));
+        let instance = body["runtime_instance_id"].as_str().unwrap().to_owned();
+        assert!(!instance.is_empty());
+        assert_ne!(instance, test_server().runtime_instance_id);
 
         let apply = server
             .handle_frame(&request_frame(
@@ -987,6 +993,7 @@ profiles:
         let body = after.body.expect("ping body");
         assert_eq!(body.get("ready"), Some(&json!(true)));
         assert_eq!(body.get("bundle_config_hash"), Some(&json!("hash-candle")));
+        assert_eq!(body.get("runtime_instance_id"), Some(&json!(instance)));
     }
 
     #[tokio::test]

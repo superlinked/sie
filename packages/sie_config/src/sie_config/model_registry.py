@@ -8,15 +8,35 @@ import math
 import os
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-import orjson
+import meteorjson
 import yaml
 
 logger = logging.getLogger(__name__)
+
+
+def _canonical_json_dumps_or_fallback() -> Callable[[object], bytes]:
+    """The canonical JSON writer for the bundle config hash.
+
+    ``sie_sdk.canonical_json`` first ships in sie-sdk 0.12.1, and the
+    ``sie-sdk>=0.12`` floor still admits 0.12.0. Its bytes equal the meteorjson
+    ``OPT_SORT_KEYS`` output this falls back to.
+
+    TODO(sie-sdk 0.12.1): drop this fallback, and import
+    ``sie_sdk.canonical_json`` directly, once the sie-sdk floor is 0.12.1 or later.
+    """
+    try:
+        from sie_sdk.canonical_json import dumps  # absent from sie-sdk 0.12.0
+    except ImportError:
+        return lambda value: meteorjson.dumps(value, option=meteorjson.OPT_SORT_KEYS)
+    return dumps
+
+
+_canonical_json_dumps = _canonical_json_dumps_or_fallback()
 
 # Routable profile fields included in bundle_config_hash.
 # Both config service (model_registry) and server (ws.py) must use the same set.
@@ -420,6 +440,67 @@ def _validate_profile_lora_pins(profiles: dict) -> None:
                     raise ValueError(msg)
 
 
+def _mapping(value: object) -> dict[str, Any]:
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else {}
+
+
+def _profile_adapter_options(config: dict[str, Any], profile_name: str) -> dict[str, Any]:
+    resolved = _resolved_profile_hash_config(config.get("profiles") or {}, profile_name)
+    return _mapping(_mapping(resolved).get("adapter_options"))
+
+
+def _lora_source(config: dict[str, Any], profile: str, name: str) -> str | None:
+    options = _profile_adapter_options(config, profile)
+    ref = _mapping(_mapping(options.get("loadtime")).get("lora_paths")).get(name)
+    source = ref.get("id") if isinstance(ref, dict) else ref
+    return source if isinstance(source, str) else None
+
+
+def redirects_generation_lora(
+    current: dict[str, Any], replacement: dict[str, Any], profile: str, replacement_profile: str, name: str
+) -> bool:
+    """Protect the served name carried by generation requests admitted before replacement."""
+    generate = _mapping(current.get("tasks")).get("generate")
+    if generate is None:
+        return False
+    source = _lora_source(current, profile, name)
+    if source is None:
+        return False
+    if _lora_source(replacement, replacement_profile, name) != source:
+        return True
+    profiles = _mapping(current.get("profiles"))
+    if profile != "default" and any(_mapping(item).get("grammar_profile") == profile for item in profiles.values()):
+        return False
+    scoped = _mapping(profiles.get(profile)).get("grammar_profile") if profile != "default" else None
+    grammar = scoped or _mapping(generate).get("grammar_profile")
+    if not isinstance(grammar, str) or grammar == profile or _lora_source(current, grammar, name) != source:
+        return False
+    return _lora_source(replacement, grammar, name) not in (None, source)
+
+
+def selectable_loras(config: dict[str, Any], profile_name: str) -> set[str]:
+    """The names by which a request may select a LoRA of one profile, ``extends`` applied.
+
+    Generation selects a LoRA only by its served name, a key of ``loadtime.lora_paths``. The other
+    operations also take its id, from ``lora_paths`` or ``runtime.lora_id``. The gateway sends them
+    the id, so a LoRA whose id is the served name of another one cannot be selected.
+    """
+    options = _profile_adapter_options(config, profile_name)
+    paths = _mapping(options.get("loadtime")).get("lora_paths")
+    names: list[object] = list(_mapping(paths))
+    if _mapping(config.get("tasks")).get("generate") is not None:
+        return {name for name in names if isinstance(name, str)}
+    ids = {served: ref.get("id") if isinstance(ref, dict) else ref for served, ref in _mapping(paths).items()}
+    names.extend(paths if isinstance(paths, list) else ids.values())
+    names.append(_mapping(options.get("runtime")).get("lora_id"))
+
+    def id_of(name: str) -> str:
+        lora_id = ids.get(name)
+        return lora_id if isinstance(lora_id, str) else name
+
+    return {name for name in names if isinstance(name, str) and id_of(id_of(name)) == id_of(name)}
+
+
 def _effective_adapter_path(profiles: dict, profile_name: str) -> str | None:
     """Return the adapter path for a profile, following ``extends`` if needed."""
     current: str | None = profile_name
@@ -457,6 +538,41 @@ def _base_route_adapter_modules(profiles: dict) -> set[str]:
         return set()
     module_path = _adapter_module_from_path(_effective_adapter_path(profiles, "default"))
     return {module_path} if module_path else set()
+
+
+# Generated beside the bundles from each adapter class's ``AdapterSpec.surfaces``
+# (``sie_server.adapters.surfaces``). ``sie-config`` cannot import the adapters,
+# so this file is its only record of which classes answer a question surface.
+ADAPTER_SURFACES_MANIFEST = "adapter_surfaces.json"
+# The adapter surfaces hash without a manifest. It is non-empty, so a gateway that
+# installed this state re-reads the export once a restart loads a manifest, and
+# never keeps a mix of manifest stamps and compiled-in entries.
+COMPILED_FALLBACK_ADAPTER_SURFACES_HASH = "compiled-fallback"
+
+
+def _load_adapter_surfaces(bundles_dir: Path) -> dict[str, list[str]] | None:
+    """Read the adapter surfaces manifest beside the bundles: adapter class path to surfaces.
+
+    ``None`` for a missing, unreadable or malformed manifest. Models are then
+    exported and published with ``surfaces: null``, and each gateway uses the
+    manifest compiled into it rather than an empty answer from this service.
+    """
+    path = bundles_dir / ADAPTER_SURFACES_MANIFEST
+    try:
+        # Read without a prior existence check: ``Path.exists`` raises on errors such as EACCES.
+        adapters = json.loads(path.read_text(encoding="utf-8"))["adapters"]
+        if not isinstance(adapters, dict) or not all(
+            isinstance(surfaces, list) and all(isinstance(surface, str) for surface in surfaces)
+            for surfaces in adapters.values()
+        ):
+            raise TypeError("adapters must map class paths to lists of surface names")
+    except FileNotFoundError:
+        logger.warning("No %s beside the bundles at %s; models carry no surfaces", path.name, bundles_dir)
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        logger.error("Ignoring unreadable or malformed %s: %s; models carry no surfaces", path, error)
+        return None
+    return {str(adapter): list(surfaces) for adapter, surfaces in adapters.items()}
 
 
 def _matching_bundle_names(adapter_modules: set[str], bundles: dict[str, BundleInfo]) -> list[str]:
@@ -671,6 +787,10 @@ class ModelRegistry:
         # reconstruct the full YAML across multiple profile-append writes.
         self._model_full_configs: dict[str, dict] = {}
         self._bundle_hash_cache: dict[str, str] = {}
+        self._adapter_surfaces: dict[str, list[str]] | None = None
+        # Model aliases (lower-cased alias -> target spec). Written only
+        # through the alias API, so a filesystem reload leaves them in place.
+        self._model_aliases: dict[str, str] = {}
 
         if auto_load:
             self.reload()
@@ -732,6 +852,25 @@ class ModelRegistry:
                     # mis-route traffic and push diagnosis to the
                     # symptom side.
                     engine = data.get("engine", DEFAULT_ENGINE)
+                    # The bundles hash sorts bundles by name and each bundle's
+                    # adapters and is written without NaN or infinities, and the
+                    # bundle list sorts by priority, so a bundle outside these
+                    # types would fail every /v1/configs/epoch.
+                    if not (
+                        isinstance(name, str)
+                        and isinstance(priority, int | float)
+                        and math.isfinite(priority)
+                        and isinstance(adapters, list)
+                        and all(isinstance(adapter, str) for adapter in adapters)
+                    ):
+                        logger.error(
+                            "Bundle %r at %s needs a string name, a finite number priority (got %r) and a list of "
+                            "string adapters — skipping load.",
+                            name,
+                            bundle_path,
+                            priority,
+                        )
+                        continue
                     if engine not in KNOWN_ENGINES:
                         logger.error(
                             "Bundle %r at %s declares engine=%r which is not in "
@@ -883,6 +1022,8 @@ class ModelRegistry:
                 {m: sorted(mods) for m, mods in sorted(unrouteable.items())},
             )
 
+        new_adapter_surfaces = _load_adapter_surfaces(self._bundles_dir)
+
         # Atomic swap under lock. Replace each top-level dict with a new
         # one (rather than .clear() + .update()) so lock-free readers
         # can't observe a partially-populated state.
@@ -899,6 +1040,7 @@ class ModelRegistry:
             self._model_full_configs = new_model_full_configs
             self._unrouteable_models = unrouteable
             self._bundle_hash_cache = {}
+            self._adapter_surfaces = new_adapter_surfaces
 
         logger.info(
             "ModelRegistry loaded: %d bundles, %d models",
@@ -1010,17 +1152,22 @@ class ModelRegistry:
     def get_catalog_model_name(self, model_name: str) -> str:
         """Return the base catalog config id for a serving route identity."""
         with self._lock:
+            canonical = self._model_names_lower.get(model_name.lower())
+            if canonical is not None:
+                return canonical
             canonical_variant = self._profile_variant_names_lower.get(model_name.lower())
             if canonical_variant is not None:
                 return self._profile_variant_base_models.get(canonical_variant, canonical_variant)
             if model_name in self._profile_variant_models:
                 return self._profile_variant_base_models.get(model_name, model_name)
-            canonical = self._model_names_lower.get(model_name.lower())
-            return canonical or model_name
+            return model_name
 
     def get_route_profile_names(self, model_name: str) -> set[str]:
         """Return profile names represented by a serving route identity."""
         with self._lock:
+            canonical = self._model_names_lower.get(model_name.lower())
+            if canonical is not None:
+                return set(self._model_profiles.get(canonical, set()))
             canonical_variant = self._profile_variant_names_lower.get(model_name.lower())
             if canonical_variant is not None:
                 return {canonical_variant.rsplit(":", maxsplit=1)[1]}
@@ -1060,6 +1207,39 @@ class ModelRegistry:
                 return []
             modules = _adapter_modules_for_profiles(profiles, self._model_profiles.get(canonical, set()))
             return _matching_bundle_names(modules, self._bundles)
+
+    def get_model_surfaces(self, model_name: str) -> dict[str, list[str]] | None:
+        """Return the question surfaces of the adapter classes a catalog model's profiles name.
+
+        Keyed by adapter class path, as the adapter surfaces manifest lists them.
+        A class the manifest does not list, such as a custom adapter, is absent
+        and answers no question surface. ``None`` when no manifest is loaded.
+        """
+        with self._lock:
+            manifest = self._adapter_surfaces
+            if manifest is None:
+                return None
+            canonical = self._model_names_lower.get(model_name.lower(), model_name)
+            full_config = self._model_full_configs.get(canonical, {})
+            profiles = full_config.get("profiles", {}) if isinstance(full_config, dict) else {}
+            if not isinstance(profiles, dict):
+                return {}
+            paths = {path for name in profiles if (path := _effective_adapter_path(profiles, name))}
+            return {path: list(manifest[path]) for path in sorted(paths) if path in manifest}
+
+    def compute_adapter_surfaces_hash(self) -> str:
+        """SHA-256 over the loaded adapter surfaces manifest, or ``compiled-fallback`` without one.
+
+        Served on ``GET /v1/configs/epoch`` so a gateway re-reads the export
+        when only the manifest changed, which neither the epoch nor the
+        bundle hashes observe.
+        """
+        with self._lock:
+            manifest = self._adapter_surfaces
+        if manifest is None:
+            return COMPILED_FALLBACK_ADAPTER_SURFACES_HASH
+        payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_model_pool_name(self, model_name: str) -> str:
         """Return the canonical routing pool for a catalog model."""
@@ -1114,7 +1294,7 @@ class ModelRegistry:
             }
             for b in sorted(bundles, key=lambda x: x.name)
         ]
-        payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def compute_bundle_config_hashes_hash(self) -> str:
@@ -1144,7 +1324,32 @@ class ModelRegistry:
                     "bundle_config_hash": self.compute_bundle_config_hash(bundle_id),
                     "model_pools": model_pools,
                 }
-        payload = json.dumps(by_bundle, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(by_bundle, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def get_model_aliases(self) -> dict[str, str]:
+        """Return a copy of the model aliases (alias -> target spec)."""
+        with self._lock:
+            return dict(self._model_aliases)
+
+    def replace_model_aliases(self, aliases: dict[str, str]) -> None:
+        """Replace every model alias at once."""
+        with self._lock:
+            self._model_aliases = dict(aliases)
+
+    def compute_model_aliases_hash(self) -> str:
+        """SHA-256 over the model aliases, served on ``GET /v1/configs/epoch``.
+
+        The gateway computes the same digest over the aliases it installed
+        (``ModelRegistry::model_aliases_hash`` in the gateway) and re-fetches
+        the export when the two differ, so both sides must serialize the map
+        identically: compact JSON with sorted keys and unescaped UTF-8. An
+        empty map hashes ``{}``; the empty string stays the "registry
+        unavailable" sentinel.
+        """
+        with self._lock:
+            aliases = dict(self._model_aliases)
+        payload = json.dumps(aliases, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def get_bundle_info(self, bundle: str) -> BundleInfo | None:
@@ -1359,9 +1564,58 @@ class ModelRegistry:
 
         return created_profiles, skipped_profiles, affected_bundles
 
+    def appended_full_config(self, config: dict, created_profiles: Iterable[str]) -> dict | None:
+        """The full model config ``add_model_config`` would hold after appending ``config``.
+
+        ``created_profiles`` are the profiles validation reported as new.
+        Returns None when the append adds no profile and no top-level field,
+        so the model would stay as it is.
+        """
+        with self._lock:
+            full_config, grows = self._appended_full_config_locked(config, created_profiles)
+            return full_config if grows else None
+
+    def _appended_full_config_locked(self, config: dict, created_profiles: Iterable[str]) -> tuple[dict, bool]:
+        """The appended full model config, and whether the append adds a profile or a top-level field."""
+        sie_id = config["sie_id"]
+        profiles = config["profiles"]
+        # Append-only merge of the full model config. Non-profile
+        # top-level fields from the new body are added if absent and
+        # preserved if already present; conflicts on existing
+        # non-profile fields are rejected in config_api before we get
+        # here, so a simple "incoming fills in gaps" semantic is safe.
+        #
+        # Profiles: only *newly created* profiles are inserted from
+        # the incoming body (their full raw dict, so non-hash fields
+        # like `extends`, `model_name`, `revision`, custom keys are
+        # preserved). Existing profiles are left untouched in
+        # `merged_profiles_full` — their original raw form was stored
+        # on the first write and overwriting them from
+        # `_model_profile_configs` would silently drop non-hash keys,
+        # since that cache only holds the canonical 4-field subset.
+        new_full_config: dict = dict(self._model_full_configs.get(sie_id, {}))
+        grows = False
+        for key, value in config.items():
+            if key == "profiles":
+                continue
+            if key not in new_full_config:
+                new_full_config[key] = value
+                grows = True
+        merged_profiles_full: dict = dict(new_full_config.get("profiles", {}))
+        for pname in created_profiles:
+            incoming = profiles.get(pname)
+            if isinstance(incoming, dict):
+                merged_profiles_full[pname] = dict(incoming)
+                grows = True
+        new_full_config["profiles"] = merged_profiles_full
+        if "sie_id" not in new_full_config:
+            new_full_config["sie_id"] = sie_id
+        return new_full_config, grows
+
     def add_model_config(
         self,
         config: dict,
+        check_full_config: Callable[[dict], None] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """Add a model config at runtime (from Config API or NATS notification).
 
@@ -1370,6 +1624,9 @@ class ModelRegistry:
 
         Args:
             config: Parsed model config dict with sie_id, profiles, etc.
+            check_full_config: Called, under the registry lock, with the
+                merged model when the append adds a profile or a top-level
+                field; an exception it raises leaves the registry unchanged.
 
         Returns:
             Tuple of (created_profiles, skipped_profiles, affected_bundles).
@@ -1404,36 +1661,12 @@ class ModelRegistry:
             for pname in created_profiles:
                 new_profile_configs[pname] = _canonical_profile_dict(profiles[pname])
 
-            # Append-only merge of the full model config. Non-profile
-            # top-level fields from the new body are added if absent and
-            # preserved if already present; conflicts on existing
-            # non-profile fields are rejected in config_api before we get
-            # here, so a simple "incoming fills in gaps" semantic is safe.
-            #
-            # Profiles: only *newly created* profiles are inserted from
-            # the incoming body (their full raw dict, so non-hash fields
-            # like `extends`, `model_name`, `revision`, custom keys are
-            # preserved). Existing profiles are left untouched in
-            # `merged_profiles_full` — their original raw form was stored
-            # on the first write and overwriting them from
-            # `_model_profile_configs` would silently drop non-hash keys,
-            # since that cache only holds the canonical 4-field subset.
-            new_full_config: dict = dict(self._model_full_configs.get(sie_id, {}))
-            for key, value in config.items():
-                if key == "profiles":
-                    continue
-                if key not in new_full_config:
-                    new_full_config[key] = value
-            merged_profiles_full: dict = dict(new_full_config.get("profiles", {}))
-            for pname in created_profiles:
-                incoming = profiles.get(pname)
-                if isinstance(incoming, dict):
-                    merged_profiles_full[pname] = dict(incoming)
-            new_full_config["profiles"] = merged_profiles_full
-            if "sie_id" not in new_full_config:
-                new_full_config["sie_id"] = sie_id
+            new_full_config, grows = self._appended_full_config_locked(config, created_profiles)
+            merged_profiles_full: dict = new_full_config["profiles"]
 
             validate_routing_config(new_full_config)
+            if check_full_config is not None and grows:
+                check_full_config(new_full_config)
 
             new_adapter_modules_set = _adapter_modules_for_profiles(merged_profiles_full)
             route_adapter_modules = _base_route_adapter_modules(merged_profiles_full)
@@ -1906,8 +2139,7 @@ class ModelRegistry:
         if not items:
             return ""
 
-        serialized = orjson.dumps(items, option=orjson.OPT_SORT_KEYS)
-        return hashlib.sha256(serialized).hexdigest()
+        return hashlib.sha256(_canonical_json_dumps(items)).hexdigest()
 
 
 def parse_model_spec(model_spec: str) -> tuple[str | None, str]:

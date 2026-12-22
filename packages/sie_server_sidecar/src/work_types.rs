@@ -259,6 +259,8 @@ pub struct ResultChunkV1 {
 mod tests {
     use super::*;
 
+    mod work_item_fixture;
+
     fn msg_value(value: serde_json::Value) -> WireValue {
         let bytes = rmp_serde::to_vec_named(&value).unwrap();
         rmp_serde::from_slice(&bytes).unwrap()

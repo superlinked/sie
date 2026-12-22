@@ -1,0 +1,56 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.superlinked/sie-mcp",
+  "title": "SIE",
+  "description": "Offload document parsing, OCR, extraction and redaction from an agent to SIE.",
+  "repository": {
+    "url": "https://github.com/superlinked/sie",
+    "source": "github",
+    "subfolder": "packages/sie_mcp"
+  },
+  "version": "0.13.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "sie-mcp",
+      "version": "0.13.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:{--port}/mcp"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--host",
+          "value": "127.0.0.1",
+          "description": "Listen on this machine only."
+        },
+        {
+          "type": "named",
+          "name": "--port",
+          "default": "8088",
+          "format": "number",
+          "description": "Local port for the MCP endpoint."
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SIE_API_KEY",
+          "description": "SIE API key.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "SIE_MCP_ALLOW_ANONYMOUS",
+          "description": "Serve this machine without a connector secret.",
+          "value": "true"
+        }
+      ]
+    }
+  ]
+}

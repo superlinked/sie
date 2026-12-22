@@ -35,6 +35,7 @@ import os
 import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
@@ -63,11 +64,12 @@ from sie_server.adapters.errors import (
     UPSTREAM_FAILURE_MESSAGES,
     InputTooLongError,
     UpstreamFailureReason,
+    UpstreamRefusedError,
     UpstreamUnavailableError,
 )
 from sie_server.adapters.fake.adapter import FakeAdapter
 from sie_server.adapters.mlx.generation import MLXGenerationAdapter, normalize_mlx_seed
-from sie_server.adapters.remote._http import RemoteUpstreamError
+from sie_server.adapters.remote._http import RemoteUpstreamError, generation_error
 from sie_server.adapters.sglang._window import chat_window_refusal_message
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.api.generate import (
@@ -78,6 +80,8 @@ from sie_server.api.generate import (
     _validate_schema_shape,
 )
 from sie_server.api.helpers import (
+    SERVED_BY_HEADER,
+    UPSTREAM_HEADER,
     ModelStateChecker,
     ensure_finite_scores,
     openai_error_response,
@@ -109,7 +113,7 @@ from sie_server.core.video_frames import (
     sniff_video_container,
 )
 from sie_server.observability.tracing import tracer
-from sie_server.processors.remote_chat import _check_tools
+from sie_server.processors.remote_chat import _check_tools, refuse_buffered_reasoning_logprobs
 from sie_server.processors.remote_chat_prompt import collect_rendered_chat, prepare_rendered_chat
 from sie_server.processors.schema_prompt import (
     json_schema_response_format,
@@ -141,9 +145,16 @@ router = APIRouter(prefix="/v1", tags=["openai-compat"], dependencies=[Depends(r
 # it applies to either managed generation child on this route.
 _PROXY_READ_TIMEOUT_S = float(os.environ.get("SIE_MLX_READ_TIMEOUT_S", "300"))
 _PROXY_TIMEOUT = httpx.Timeout(connect=10.0, read=_PROXY_READ_TIMEOUT_S, write=10.0, pool=10.0)
+# One pooled client serves every chat request to a generation child. The pool
+# is unbounded so it never queues a request the route has already admitted.
+# Idle connections expire before the child's own keep-alive timeout (5 s for
+# uvicorn), so the proxy never reuses one the child is about to close.
+_PROXY_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=None, keepalive_expiry=2.0)
+_PROXY_CLIENT_STATE = "generation_proxy_client"
 # Same cadence as the gateway's SSE keep-alive, so client idle limits see bytes
 # while the child is silent.
 _SSE_KEEPALIVE_S = 15.0
+_SSE_KEEPALIVE = b": keepalive\n\n"
 # Cap the request body so a huge messages/documents array can't be buffered/forwarded
 # unbounded (the gateway caps prod ingress; these local routes must cap themselves).
 _MAX_BODY_BYTES = int(os.environ.get("SIE_CHAT_MAX_BODY_BYTES", str(8 * 1024 * 1024)))
@@ -152,6 +163,8 @@ _MAX_BODY_BYTES = int(os.environ.get("SIE_CHAT_MAX_BODY_BYTES", str(8 * 1024 * 1
 # fence for malformed/non-token responses.
 _MAX_CHAT_RESPONSE_BYTES = int(os.environ.get("SIE_CHAT_MAX_RESPONSE_BYTES", str(32 * 1024 * 1024)))
 _MAX_CHAT_TOOLS = 64
+_MAX_ECHO_CHARS = 64
+"""The most characters of an unknown field's name that a refusal repeats. The caller chooses its length."""
 _TOOL_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _MAX_CHAT_MESSAGES = 4096
 _MAX_CHAT_CHOICES = 128
@@ -586,7 +599,7 @@ def _has_image_parts(messages: list[Any]) -> bool:
 def _validate_cuda_chat_body(body: dict[str, Any]) -> None:
     unknown_fields = body.keys() - _CUDA_CHAT_FIELDS
     if unknown_fields:
-        unknown = sorted(unknown_fields)[0]
+        unknown = sorted(unknown_fields)[0][:_MAX_ECHO_CHARS]
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown, code="unsupported_field")
 
     _validate_common_chat_body(body)
@@ -723,7 +736,7 @@ def _reject_strict_tools(body: dict[str, Any]) -> None:
 def _validate_mlx_chat_body(body: dict[str, Any]) -> None:
     unknown_fields = body.keys() - _MLX_CHAT_FIELDS
     if unknown_fields:
-        unknown = sorted(unknown_fields)[0]
+        unknown = sorted(unknown_fields)[0][:_MAX_ECHO_CHARS]
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown, code="unsupported_field")
 
     _validate_common_chat_body(body)
@@ -1247,8 +1260,39 @@ def _generation_timeout_exception() -> HTTPException:
 
 def _new_proxy_client() -> httpx.AsyncClient:
     # Ignore HTTP(S)_PROXY: even a loopback URL must connect directly to the
-    # adapter-managed child rather than an operator-shell proxy.
-    return httpx.AsyncClient(timeout=_PROXY_TIMEOUT, trust_env=False)
+    # adapter-managed child rather than an operator-shell proxy. The client is
+    # shared, so it must not carry cookies from one request to the next.
+    return httpx.AsyncClient(
+        timeout=_PROXY_TIMEOUT,
+        trust_env=False,
+        limits=_PROXY_LIMITS,
+        cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
+    )
+
+
+def _proxy_client(app: Any) -> httpx.AsyncClient:
+    """Return the app's pooled client for generation children, creating it on first use.
+
+    Building a client per request costs milliseconds of event-loop time and a new
+    connection to the child. Connections belong to the event loop that opened
+    them, so a different running loop gets its own client.
+    """
+    loop = asyncio.get_running_loop()
+    held: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = getattr(app.state, _PROXY_CLIENT_STATE, None)
+    if held is None or held[0] is not loop or held[1].is_closed:
+        held = (loop, _new_proxy_client())
+        setattr(app.state, _PROXY_CLIENT_STATE, held)
+    return held[1]
+
+
+async def close_proxy_client(app: Any) -> None:
+    """Close the app's pooled generation-child client, if this loop opened one."""
+    held: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = getattr(app.state, _PROXY_CLIENT_STATE, None)
+    if held is None:
+        return
+    setattr(app.state, _PROXY_CLIENT_STATE, None)
+    if held[0] is asyncio.get_running_loop():
+        await held[1].aclose()
 
 
 async def _sanitize_sse_stream(
@@ -1289,7 +1333,8 @@ async def _sanitize_sse_stream(
             wait_s = _SSE_KEEPALIVE_S if deadline is None else min(_SSE_KEEPALIVE_S, deadline - loop.time())
             done, _ = await asyncio.wait({next_chunk}, timeout=wait_s)
             if not done:
-                yield b": keepalive\n\n"
+                if not saw_done:
+                    yield _SSE_KEEPALIVE
                 continue
             chunk = next_chunk.result()
             next_chunk = None
@@ -1468,8 +1513,24 @@ async def _remote_chat_events(
     delivered = False
     received = 0
     include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+    loop = asyncio.get_running_loop()
+    quiet_until = 0.0
+    pending: asyncio.Future[dict[str, Any] | None] | None = None
     try:
-        async for payload in iterator:
+        while True:
+            pending = pending or asyncio.ensure_future(anext(iterator, None))
+            # Before the first event the response is not committed, so a
+            # pre-output refusal can still become an HTTP error.
+            wait_s = max(quiet_until - loop.time(), 0.0) if delivered else None
+            done, _ = await asyncio.wait({pending}, timeout=wait_s)
+            if not done:
+                yield _SSE_KEEPALIVE
+                quiet_until = loop.time() + _SSE_KEEPALIVE_S
+                continue
+            arrived, pending = pending, None
+            payload = arrived.result()
+            if payload is None:
+                break
             _check_remote_chat_usage(payload, body, config)
             _check_remote_chat_tools(payload, body, calls)
             sanitized = _sanitize_chat_payload(
@@ -1504,6 +1565,7 @@ async def _remote_chat_events(
                 raise RemoteUpstreamError("upstream chat response exceeded the byte limit")
             delivered = True
             yield b"data: " + encoded + b"\n\n"
+            quiet_until = loop.time() + _SSE_KEEPALIVE_S
         yield b"data: [DONE]\n\n"
     except (RemoteUpstreamError, UpstreamUnavailableError, GenerationError, GenerationTimeoutError) as exc:
         if not delivered:
@@ -1516,6 +1578,11 @@ async def _remote_chat_events(
             else _upstream_error_event(UPSTREAM_FAILURE_MESSAGES[reason], reason=reason)
         )
     finally:
+        if pending is not None:
+            pending.cancel()
+            await asyncio.wait({pending})
+            if not pending.cancelled():
+                pending.exception()
         await aclose_with_error_precedence(iterator, outcome_selected=True, context="remote chat adapter")
 
 
@@ -1654,6 +1721,10 @@ async def _remote_chat_response(
         ) from None
     except UpstreamUnavailableError as exc:
         logger.warning("remote chat for %s failed: %s", requested_model, exc)
+        if isinstance(exc, UpstreamRefusedError) and exc.rate_limited:
+            limited = _generation_http_exception(generation_error(exc))
+            limited.headers = {**(limited.headers or {}), SERVED_BY_HEADER: "remote", UPSTREAM_HEADER: exc.upstream}
+            raise limited from exc
         unavailable = upstream_unavailable_exception(exc, requested_model)
         cast("dict[str, Any]", unavailable.detail)["reason"] = exc.upstream_reason
         raise unavailable from exc
@@ -1683,6 +1754,10 @@ async def _remote_chat_response(
     "/chat/completions",
     response_model=None,
     responses={
+        429: {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "model": OpenAIGenerationErrorResponse,
+        },
         500: {"description": "Generation failed", "model": OpenAIGenerationErrorResponse},
         502: {"description": "A remote upstream failed the request", "model": OpenAIGenerationErrorResponse},
         503: {"description": "Model loading or temporarily unavailable", "model": OpenAIGenerationErrorResponse},
@@ -1872,6 +1947,12 @@ async def _chat_completions(
             raise _bad_request(str(exc), param=exc.param, code="unsupported_field") from exc
         if _adapter_answers_chat(route_config) and isinstance(adapter, GenerationAdapter):
             _validate_remote_chat_media(messages, images=_remote_chat_accepts_images(route_config))
+            try:
+                refuse_buffered_reasoning_logprobs(
+                    adapter, route_config, logprobs=body.get("logprobs") is True, stream=bool(stream_opt)
+                )
+            except GenerationUnsupportedFieldError as exc:
+                raise _bad_request(str(exc), param=exc.param, code="unsupported_field") from exc
             upstream_effort = (
                 {"reasoning_effort": effort.upstream} if effort is not None and effort.upstream is not None else {}
             )
@@ -1957,13 +2038,7 @@ async def _chat_completions(
             if slot is not None:
                 await slot.acquire()
                 lifetime.callback(slot.release)
-            client = _new_proxy_client()
-            lifetime.push_async_callback(
-                aclose_with_error_precedence,
-                client,
-                outcome_selected=True,
-                context="generation child SSE client",
-            )
+            client = _proxy_client(http_request.app)
             budget = _child_budget(config, proxied, stream=True)
             deadline = None if budget is None else asyncio.get_running_loop().time() + budget
             try:
@@ -2022,18 +2097,17 @@ async def _chat_completions(
         if slot is not None:
             await slot.acquire()
         budget = _child_budget(config, proxied, stream=False)
+        client = _proxy_client(http_request.app)
         try:
-            async with _new_proxy_client() as client:
-                try:
-                    async with (
-                        asyncio.timeout(budget),
-                        client.stream("POST", url, json=proxied, timeout=_child_timeout(budget)) as upstream,
-                    ):
-                        raw = await _read_upstream_body(upstream)
-                        upstream_status = upstream.status_code
-                except httpx.HTTPError:
-                    logger.warning("generation child chat request failed", exc_info=True)
-                    return _upstream_error_response("generation child is unavailable")
+            async with (
+                asyncio.timeout(budget),
+                client.stream("POST", url, json=proxied, timeout=_child_timeout(budget)) as upstream,
+            ):
+                raw = await _read_upstream_body(upstream)
+                upstream_status = upstream.status_code
+        except httpx.HTTPError:
+            logger.warning("generation child chat request failed", exc_info=True)
+            return _upstream_error_response("generation child is unavailable")
         except TimeoutError:
             logger.warning("generation child chat request exceeded its generation budget")
             raise _generation_timeout_exception() from None
@@ -2106,7 +2180,7 @@ async def _rerank(
     allowed_fields = {"model", "query", "documents", "top_n", "return_documents", "options"}
     unknown_fields = body.keys() - allowed_fields
     if unknown_fields:
-        unknown = sorted(unknown_fields)[0]
+        unknown = sorted(unknown_fields)[0][:_MAX_ECHO_CHARS]
         raise _bad_request(f"field '{unknown}' is not supported", param=unknown)
 
     model = body.get("model")

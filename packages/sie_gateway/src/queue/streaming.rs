@@ -32,6 +32,7 @@ use crate::observability::metrics::{
     self as telemetry, GenerationEvent, GenerationEventOutcome, GenerationEventReason,
 };
 use crate::queue::lane_admission::LaneReservation;
+use crate::queue::publish_retry::DeliveryOwner;
 
 /// Broadcast channel capacity for the per-request SSE chunk tap.
 ///
@@ -145,7 +146,13 @@ pub(crate) fn is_lower_sha256(value: &str) -> bool {
 
 /// One candidate of a multi-candidate (`n > 1`) generation, produced
 /// server-side by the worker and surfaced as one OpenAI `choices[]` entry.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+///
+/// `Default` is the shape the decoder makes from an empty candidate, as a
+/// legacy worker may send. It is not a valid candidate: the text is empty
+/// and there is no finish reason. Code outside this crate that builds one
+/// with `..CandidateData::default()` silently gets `None` for any field
+/// added later, so it must set each one it has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CandidateData {
     #[serde(default)]
     pub text: String,
@@ -215,7 +222,12 @@ fn is_known_finish_reason(reason: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// `Default` is the shape the decoder makes when a worker reports no usage
+/// fields, as a legacy worker may. It is not a valid usage report: every
+/// count is zero. Code outside this crate that builds one with
+/// `..UsageBlock::default()` silently gets `None` for any evidence field
+/// added later, such as `gpu_second`, so it must set each one it has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(from = "WorkerUsageBlock")]
 pub struct UsageBlock {
     #[serde(default)]
@@ -234,26 +246,54 @@ pub struct UsageBlock {
     /// engine does not report prefix-cache hits (and from older workers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// OpenAI-compatible completion-token breakdown. Absent when the worker
+    /// does not know how many completion tokens went to reasoning (and from
+    /// older workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
     /// The upstream's own counts for a generation it served, when the counts
     /// above are the worker's count with the model's tokenizer. Never
-    /// serialized, so no response surface shows it.
-    ///
-    /// `dead_code`-allowed because the `sie-gateway` binary compiles this
-    /// module tree independently of the library (see the note in `lib.rs`),
-    /// and only metering consumers of the stream outcome read it.
-    #[allow(dead_code)]
+    /// serialized, so no response surface shows it. Only metering consumers
+    /// of the stream outcome read it.
     #[serde(default, skip_serializing)]
     pub upstream_usage: Option<UpstreamTokenUsage>,
 }
 
-/// Token counts an upstream reported for a generation it served.
+/// Token counts an upstream reported for a generation it served. Read by
+/// field name only, like [`WorkerUsageBlock`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(remote = "Self")]
 pub struct UpstreamTokenUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     /// Clamped to `prompt_tokens` when decoded.
     #[serde(default)]
     pub cached_tokens: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for UpstreamTokenUsage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NamedUpstreamUsage;
+
+        impl<'de> serde::de::Visitor<'de> for NamedUpstreamUsage {
+            type Value = UpstreamTokenUsage;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("upstream token counts keyed by field name")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                UpstreamTokenUsage::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    crate::queue::publisher::NamedKeys(map),
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(NamedUpstreamUsage)
+    }
 }
 
 impl UsageBlock {
@@ -267,9 +307,15 @@ impl UsageBlock {
 }
 
 /// The usage block exactly as a worker sent it. Decoding goes through this so
-/// the cached count is clamped to `prompt_tokens` once, before any surface
-/// serializes the block back out.
+/// the cached count is clamped to `prompt_tokens`, and the reasoning count to
+/// `completion_tokens`, once, before any surface serializes the block back out.
+///
+/// The block is read by field name only: an array, or a map with a key that
+/// is not a string, is refused rather than bound by field index (see the
+/// `Deserialize` impl below). `remote = "Self"` turns the derive into an
+/// inherent function that impl calls.
 #[derive(Deserialize)]
+#[serde(remote = "Self")]
 struct WorkerUsageBlock {
     #[serde(default)]
     prompt_tokens: u32,
@@ -284,7 +330,34 @@ struct WorkerUsageBlock {
     #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+    #[serde(default)]
     upstream_usage: Option<UpstreamTokenUsage>,
+}
+
+impl<'de> Deserialize<'de> for WorkerUsageBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NamedUsage;
+
+        impl<'de> serde::de::Visitor<'de> for NamedUsage {
+            type Value = WorkerUsageBlock;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a usage block keyed by field name")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                WorkerUsageBlock::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    crate::queue::publisher::NamedKeys(map),
+                ))
+            }
+        }
+
+        deserializer.deserialize_any(NamedUsage)
+    }
 }
 
 impl From<WorkerUsageBlock> for UsageBlock {
@@ -294,6 +367,11 @@ impl From<WorkerUsageBlock> for UsageBlock {
             .map(|details| PromptTokensDetails {
                 cached_tokens: details.cached_tokens.min(raw.prompt_tokens),
             });
+        let completion_tokens_details =
+            raw.completion_tokens_details
+                .map(|details| CompletionTokensDetails {
+                    reasoning_tokens: details.reasoning_tokens.min(raw.completion_tokens),
+                });
         let upstream_usage = raw.upstream_usage.map(|upstream| UpstreamTokenUsage {
             cached_tokens: upstream
                 .cached_tokens
@@ -307,6 +385,7 @@ impl From<WorkerUsageBlock> for UsageBlock {
             images: raw.images,
             gpu_second: raw.gpu_second,
             prompt_tokens_details,
+            completion_tokens_details,
             upstream_usage,
         }
     }
@@ -319,6 +398,19 @@ pub struct PromptTokensDetails {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CompletionTokensDetails {
+    /// Completion tokens the model spent on reasoning. Never exceeds
+    /// `completion_tokens`.
+    #[serde(default)]
+    pub reasoning_tokens: u32,
+}
+
+/// `Default` is the shape the decoder makes from an empty error object, as
+/// a legacy worker may send. It is not a valid error: the code and message
+/// are empty. Code outside this crate that builds one with
+/// `..ChunkError::default()` silently gets `None` for any field added
+/// later, so it must set each one it has.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ChunkError {
     #[serde(default)]
     pub code: String,
@@ -344,10 +436,11 @@ impl ChunkError {
     }
 
     /// Accept only the server config's validated 1..=60 second domain and
-    /// only on the RESOURCE_EXHAUSTED error class that owns this hint.
+    /// only on the RESOURCE_EXHAUSTED and rate_limit_exceeded error classes
+    /// that own this hint.
     pub(crate) fn validated_retry_after_s(&self) -> Option<u16> {
         match (self.code.as_str(), self.retry_after_s) {
-            ("RESOURCE_EXHAUSTED", Some(value @ 1..=60)) => Some(value),
+            ("RESOURCE_EXHAUSTED" | "rate_limit_exceeded", Some(value @ 1..=60)) => Some(value),
             _ => None,
         }
     }
@@ -363,10 +456,11 @@ impl ChunkError {
     /// on an error code a remote upstream's failure can produce.
     pub(crate) fn client_safe_reason(&self) -> Option<UpstreamFailureReason> {
         match self.code.as_str() {
-            "inference_error" | "RESOURCE_EXHAUSTED" | "MODEL_LOADING" => self
-                .reason
-                .as_deref()
-                .and_then(UpstreamFailureReason::parse),
+            "inference_error" | "RESOURCE_EXHAUSTED" | "rate_limit_exceeded" | "MODEL_LOADING" => {
+                self.reason
+                    .as_deref()
+                    .and_then(UpstreamFailureReason::parse)
+            }
             _ => None,
         }
     }
@@ -510,9 +604,17 @@ pub(crate) fn client_safe_worker_error_param<'a>(
         {
             Some(param)
         }
+        (openai_code::CONTEXT_EXCEEDED, Some(WORKER_OUTPUT_CAP_PARAM)) => {
+            Some(WORKER_OUTPUT_CAP_PARAM)
+        }
         _ => None,
     }
 }
+
+/// The parameter a worker names with `context_exceeded` when the requested
+/// output is over the model's output cap. Without it, `context_exceeded` is
+/// an input over the context window.
+pub(crate) const WORKER_OUTPUT_CAP_PARAM: &str = "max_new_tokens";
 
 /// Public generation fields that an adapter may reject through
 /// `GenerationUnsupportedFieldError`, plus the response-mode `stream` flag
@@ -585,6 +687,36 @@ pub struct StreamOutcome {
     pub reasoning: BTreeMap<u32, String>,
 }
 
+impl StreamOutcome {
+    /// An outcome with the given origin and finish reason and every other
+    /// field empty. The origin decides who owns the terminal, so it has no
+    /// default. A composition sets the rest with struct update syntax.
+    pub fn new(origin: StreamOutcomeOrigin, finish_reason: impl Into<String>) -> Self {
+        let finish_reason = finish_reason.into();
+        debug_assert!(
+            is_known_finish_reason(&finish_reason),
+            "unknown finish reason {finish_reason:?}"
+        );
+        Self {
+            text: String::new(),
+            finish_reason,
+            usage: None,
+            attempt_id: String::new(),
+            ttft_ms: None,
+            tpot_ms: None,
+            error: None,
+            origin,
+            tool_calls: None,
+            logprobs: None,
+            candidates: Vec::new(),
+            executed_bundle_config_hash: None,
+            execution_identity_sha256: None,
+            execution_binding_sha256: None,
+            reasoning: BTreeMap::new(),
+        }
+    }
+}
+
 /// Fully-assembled tool call ready to surface on the non-streaming
 /// chat completion response (``choices[0].message.tool_calls[*]``).
 ///
@@ -594,7 +726,6 @@ pub struct StreamOutcome {
 /// which tool slot each entry belongs to without re-deriving it.
 #[derive(Debug, Clone)]
 pub struct AggregatedToolCall {
-    #[allow(dead_code)] // retained for future per-index metrics
     pub index: u32,
     pub id: String,
     pub kind: String, // "function"
@@ -732,7 +863,6 @@ pub struct StreamCollector {
     /// apart from a genuine lost terminal. The distinction is a billing one:
     /// only the latter is a fault worth alerting on. Unread on transports with
     /// no per-request billing.
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub client_disconnected: Arc<AtomicBool>,
     /// Snapshot of the per-attempt state cleared by
     /// [`Self::bump_attempt_generation`], consumed only by an
@@ -747,7 +877,8 @@ pub struct StreamCollector {
     /// Installed by the publish path after the lane admission check; `None`
     /// on a collector built outside it. See
     /// [`crate::queue::lane_admission`].
-    pub lane_reservation: Option<LaneReservation>,
+    pub(crate) lane_reservation: Option<LaneReservation>,
+    pub(super) delivery: DeliveryOwner,
 }
 
 /// State saved by ``bump_attempt_generation`` so a failed-publish
@@ -813,6 +944,7 @@ impl StreamCollector {
             client_disconnected: Arc::new(AtomicBool::new(false)),
             snapshot: None,
             lane_reservation: None,
+            delivery: DeliveryOwner::new(1),
         }
     }
 
@@ -825,7 +957,6 @@ impl StreamCollector {
     /// Clone the client-disconnect latch so a task that outlives this
     /// collector's registration can still read it. See
     /// [`Self::client_disconnected`].
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub fn client_disconnected_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.client_disconnected)
     }
@@ -834,7 +965,6 @@ impl StreamCollector {
     /// inside the grace window". Call immediately before removing the
     /// collector, so every holder of a
     /// [`Self::client_disconnected_handle`] observes it.
-    #[allow(dead_code)] // Managed Modal dispatcher boundary.
     pub fn latch_client_disconnected(&self) {
         self.client_disconnected.store(true, Ordering::Release);
     }
@@ -1013,6 +1143,7 @@ impl StreamCollector {
             );
             return ChunkApplied::Stale;
         }
+        self.delivery.mark_delivered(0);
         if let Some(t) = chunk.ttft_ms {
             if !t.is_finite() {
                 telemetry::record_generation_event(
@@ -1080,41 +1211,44 @@ impl StreamCollector {
         // accepts its own first chunk regardless of the abandoned
         // attempt's seq.
         // The terminal chunk (``done == true``) is exempt from the
-        // watermark drop: a worker that batches the final text and the
-        // terminal marker can legitimately re-use a ``seq`` already seen
-        // on a non-terminal chunk, and dropping the terminal as a
+        // duplicate drop only: a worker that batches the final text and
+        // the terminal marker can legitimately re-use a ``seq`` already
+        // seen on a non-terminal chunk, and dropping the terminal as a
         // duplicate would hang the request forever (the caller only
         // completes on a ``Terminal``). Non-terminal chunks still dedupe
         // so a JetStream redelivery cannot double-count text. The
         // watermark is still advanced below so the build path sees the
         // terminal's seq.
-        if !chunk.done {
-            if let Some(last) = self.last_applied_seq {
-                if chunk.seq <= last {
-                    telemetry::record_generation_event(
-                        GenerationEvent::Chunk,
-                        GenerationEventReason::Duplicate,
-                        GenerationEventOutcome::Dropped,
-                    );
-                    return ChunkApplied::Duplicate;
-                }
-                // H6: a gap in the per-attempt ``seq`` means a required
-                // content chunk was dropped between worker and gateway.
-                // The worker's own H6 fix guarantees ``seq`` is only
-                // advanced after a successful enqueue, so a gap on the
-                // wire is a genuine transport failure (not a worker-side
-                // skip). The stream is no longer reconstructable —
-                // fail the pending request with ``transport_failure``;
-                // the caller (handle_chunk) drops the collector and
-                // surfaces the error to the client.
-                if chunk.seq > last + 1 {
-                    telemetry::record_generation_event(
-                        GenerationEvent::Chunk,
-                        GenerationEventReason::SequenceGap,
-                        GenerationEventOutcome::Rejected,
-                    );
-                    return ChunkApplied::SeqGap;
-                }
+        //
+        // The gap check below is NOT exempted for terminals (#1194): a
+        // terminal that skips ahead of the watermark means the content
+        // chunk(s) directly before it were lost in transit, and accepting
+        // it would complete the request with silently truncated output.
+        if let Some(last) = self.last_applied_seq {
+            // H6: a gap in the per-attempt ``seq`` means a required
+            // content chunk was dropped between worker and gateway.
+            // The worker's own H6 fix guarantees ``seq`` is only
+            // advanced after a successful enqueue, so a gap on the
+            // wire is a genuine transport failure (not a worker-side
+            // skip). The stream is no longer reconstructable —
+            // fail the pending request with ``transport_failure``;
+            // the caller (handle_chunk) drops the collector and
+            // surfaces the error to the client.
+            if chunk.seq > last + 1 {
+                telemetry::record_generation_event(
+                    GenerationEvent::Chunk,
+                    GenerationEventReason::SequenceGap,
+                    GenerationEventOutcome::Rejected,
+                );
+                return ChunkApplied::SeqGap;
+            }
+            if !chunk.done && chunk.seq <= last {
+                telemetry::record_generation_event(
+                    GenerationEvent::Chunk,
+                    GenerationEventReason::Duplicate,
+                    GenerationEventOutcome::Dropped,
+                );
+                return ChunkApplied::Duplicate;
             }
         }
         self.last_applied_seq = Some(chunk.seq);
@@ -1419,6 +1553,7 @@ mod tests {
                     gpu_second: None,
                     images: None,
                     prompt_tokens_details: None,
+                    completion_tokens_details: None,
                     prompt_tokens: 5,
                     completion_tokens: 3,
                     total_tokens: 8,
@@ -1533,6 +1668,12 @@ mod tests {
 
         let valid = decode(serde_json::json!(12), "RESOURCE_EXHAUSTED").expect("valid hint");
         assert_eq!(valid.error.unwrap().validated_retry_after_s(), Some(12));
+        let rate_limited =
+            decode(serde_json::json!(12), "rate_limit_exceeded").expect("valid hint");
+        assert_eq!(
+            rate_limited.error.unwrap().validated_retry_after_s(),
+            Some(12)
+        );
 
         for value in [serde_json::json!(0), serde_json::json!(61)] {
             let decoded = decode(value, "RESOURCE_EXHAUSTED").expect("typed but out-of-range hint");
@@ -1601,6 +1742,74 @@ mod tests {
         }
     }
 
+    /// A usage block binds each count by its name. serde-derive would read an
+    /// array, or an integer key, by field index, so `[3, 5, 8, 0, 7]` or
+    /// `{4: 7}` would set `gpu_second`. Both are refused.
+    #[test]
+    fn terminal_usage_is_read_by_name_only() {
+        let encode = |value: rmpv::Value| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &value).expect("encode usage block");
+            bytes
+        };
+        let positional = rmpv::Value::Array(vec![3.into(), 5.into(), 8.into(), 0.into(), 7.into()]);
+        let integer_key = rmpv::Value::Map(vec![(4.into(), 7.into())]);
+        let mixed = rmpv::Value::Map(vec![
+            ("prompt_tokens".into(), 3.into()),
+            (4.into(), 7.into()),
+        ]);
+        for refused in [positional, integer_key, mixed] {
+            assert!(
+                rmp_serde::from_slice::<UsageBlock>(&encode(refused.clone())).is_err(),
+                "{refused} is refused"
+            );
+        }
+        let named = rmpv::Value::Map(vec![
+            ("prompt_tokens".into(), 3.into()),
+            ("gpu_second".into(), 7.into()),
+        ]);
+        let decoded: UsageBlock = rmp_serde::from_slice(&encode(named)).expect("named usage");
+        assert_eq!(decoded.prompt_tokens, 3);
+        assert_eq!(decoded.gpu_second, Some(7));
+    }
+
+    /// The upstream's own counts are read by name too: an array, or a map
+    /// with an integer key, is refused rather than bound by field index.
+    #[test]
+    fn upstream_usage_is_read_by_name_only() {
+        let usage = |upstream: rmpv::Value| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(
+                &mut bytes,
+                &rmpv::Value::Map(vec![
+                    ("prompt_tokens".into(), 3.into()),
+                    ("upstream_usage".into(), upstream),
+                ]),
+            )
+            .expect("encode usage block");
+            rmp_serde::from_slice::<UsageBlock>(&bytes)
+        };
+        let positional = rmpv::Value::Array(vec![10.into(), 4.into(), 2.into()]);
+        let integer_keys = rmpv::Value::Map(vec![(0.into(), 10.into()), (1.into(), 4.into())]);
+        for refused in [positional, integer_keys] {
+            assert!(usage(refused.clone()).is_err(), "{refused} is refused");
+        }
+        let named = rmpv::Value::Map(vec![
+            ("prompt_tokens".into(), 10.into()),
+            ("completion_tokens".into(), 4.into()),
+            ("cached_tokens".into(), 2.into()),
+        ]);
+        let decoded = usage(named).expect("named upstream usage");
+        assert_eq!(
+            decoded.upstream_usage,
+            Some(UpstreamTokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 4,
+                cached_tokens: Some(2),
+            })
+        );
+    }
+
     #[test]
     fn test_upstream_usage_is_decoded_clamped_and_never_serialized() {
         let decode = |upstream_usage: Option<serde_json::Value>| {
@@ -1667,6 +1876,13 @@ mod tests {
             ("unsupported_field", "top_k", public_message, Some("top_k")),
             ("unsupported_field", secret_param, public_message, None),
             ("invalid_request", "top_k", public_message, None),
+            (
+                "context_exceeded",
+                "max_new_tokens",
+                public_message,
+                Some("max_new_tokens"),
+            ),
+            ("context_exceeded", secret_param, public_message, None),
             (
                 "inference_error",
                 secret_param,
@@ -1858,6 +2074,18 @@ mod tests {
         assert_eq!(
             busy.client_safe_message(),
             "the upstream is busy, please retry"
+        );
+        let capped = ChunkError {
+            message: "the concurrency cap for the upstream is reached, please retry".to_string(),
+            ..error("rate_limit_exceeded", "upstream_busy")
+        };
+        assert_eq!(
+            capped.client_safe_reason(),
+            Some(UpstreamFailureReason::Busy)
+        );
+        assert_eq!(
+            capped.client_safe_message(),
+            "the concurrency cap for the upstream is reached, please retry"
         );
         for code in ["invalid_request", "unsupported_field", "INPUT_TOO_LONG"] {
             assert_eq!(
@@ -2096,6 +2324,7 @@ mod tests {
             gpu_second: None,
             images: None,
             prompt_tokens_details: None,
+            completion_tokens_details: None,
             prompt_tokens: 1,
             completion_tokens: 4,
             total_tokens: 5,
@@ -2325,15 +2554,13 @@ mod tests {
         );
     }
 
-    /// H6: the terminal chunk is exempt from the gap check by design —
-    /// it follows the same exemption as the stale-seq check, since the
-    /// worker is allowed to re-use a ``seq`` already seen on a non-terminal
-    /// chunk for the terminal marker. (Dropping the terminal as a gap
-    /// would hang the request forever waiting for a Terminal that never
-    /// arrives.) This test pins that behaviour so a future refactor
-    /// does not accidentally extend the gap check to terminals.
+    /// The terminal chunk is exempt from the duplicate drop: the worker
+    /// is allowed to re-use a ``seq`` already seen on a non-terminal
+    /// chunk for the terminal marker. (Dropping the terminal as a
+    /// duplicate would hang the request forever waiting for a Terminal
+    /// that never arrives.)
     #[test]
-    fn test_streaming_gap_check_does_not_apply_to_terminal() {
+    fn test_streaming_terminal_may_reuse_seen_seq() {
         let (tx, _rx) = oneshot::channel();
         let mut collector =
             StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
@@ -2342,10 +2569,38 @@ mod tests {
             collector.apply(_make_chunk("att-A", 0, "hi", false)),
             ChunkApplied::Delta
         );
-        // A terminal that "skips ahead" (seq 5 after seq 0) is still
-        // accepted as the request-completing chunk.
+        // Terminal re-using the already-seen seq 0 is accepted.
         assert_eq!(
-            collector.apply(_make_chunk("att-A", 5, "", true)),
+            collector.apply(_make_chunk("att-A", 0, "", true)),
+            ChunkApplied::Terminal
+        );
+    }
+
+    /// #1194: the terminal chunk is NOT exempt from the H6 gap check. A
+    /// terminal that skips ahead (seq 2 after seq 0) means the content
+    /// chunk directly before it was lost; accepting it would complete
+    /// the request with silently truncated output. The publisher fails
+    /// the pending stream on ``SeqGap`` instead, so nothing hangs.
+    #[test]
+    fn test_streaming_terminal_after_gap_rejected_as_stream_error() {
+        let (tx, _rx) = oneshot::channel();
+        let mut collector =
+            StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
+
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 0, "hi", false)),
+            ChunkApplied::Delta
+        );
+        // seq 1 (the last content chunk) is skipped; the terminal at
+        // seq 2 must be rejected as a gap, not silently accepted.
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 2, "", true)),
+            ChunkApplied::SeqGap
+        );
+        // The watermark must not advance on the rejected terminal: the
+        // in-order seq 1 terminal is still accepted afterwards.
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 1, "", true)),
             ChunkApplied::Terminal
         );
     }
@@ -2603,5 +2858,86 @@ mod tests {
         );
         let outcome = c.build_outcome().expect("terminal");
         assert_eq!(outcome.text, "hi");
+    }
+}
+
+#[cfg(test)]
+mod result_default_tests {
+    use super::{CandidateData, ChunkError, StreamOutcome, StreamOutcomeOrigin, UsageBlock};
+
+    /// Assert that `T::default()` is what the decoder makes from an empty
+    /// map, on the msgpack wire and in JSON.
+    fn assert_default_is_decoded_empty<T>()
+    where
+        T: Default + std::fmt::Debug + serde::de::DeserializeOwned,
+    {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(Vec::new())).unwrap();
+        let from_msgpack: T = rmp_serde::from_slice(&bytes).unwrap();
+        let from_json: T = serde_json::from_value(serde_json::json!({})).unwrap();
+        let built = format!("{:?}", T::default());
+        assert_eq!(built, format!("{from_msgpack:?}"));
+        assert_eq!(built, format!("{from_json:?}"));
+    }
+
+    /// A composition builds these with `..Default::default()`. Each default
+    /// must be what the decoder makes from an empty object.
+    #[test]
+    fn each_default_is_what_the_decoder_makes_from_an_empty_object() {
+        assert_default_is_decoded_empty::<UsageBlock>();
+        assert_default_is_decoded_empty::<ChunkError>();
+        assert_default_is_decoded_empty::<CandidateData>();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "unknown finish reason")]
+    fn a_new_outcome_refuses_an_unknown_finish_reason_in_debug_builds() {
+        let _ = StreamOutcome::new(StreamOutcomeOrigin::WorkerTerminal, "done");
+    }
+
+    /// The origin decides who owns a terminal outcome, so the constructor
+    /// takes it, and the finish reason, from the caller and leaves the rest
+    /// empty.
+    #[test]
+    fn a_new_outcome_carries_only_its_origin_and_finish_reason() {
+        for origin in [
+            StreamOutcomeOrigin::WorkerTerminal,
+            StreamOutcomeOrigin::GatewaySynthetic,
+        ] {
+            let outcome = StreamOutcome::new(origin, "stop");
+            let StreamOutcome {
+                text,
+                finish_reason,
+                usage,
+                attempt_id,
+                ttft_ms,
+                tpot_ms,
+                error,
+                origin: built_origin,
+                tool_calls,
+                logprobs,
+                candidates,
+                executed_bundle_config_hash,
+                execution_identity_sha256,
+                execution_binding_sha256,
+                reasoning,
+            } = outcome;
+            assert_eq!(built_origin, origin);
+            assert_eq!(finish_reason, "stop");
+            assert_eq!(text, "");
+            assert!(usage.is_none());
+            assert_eq!(attempt_id, "");
+            assert!(ttft_ms.is_none());
+            assert!(tpot_ms.is_none());
+            assert!(error.is_none());
+            assert!(tool_calls.is_none());
+            assert!(logprobs.is_none());
+            assert!(candidates.is_empty());
+            assert!(executed_bundle_config_hash.is_none());
+            assert!(execution_identity_sha256.is_none());
+            assert!(execution_binding_sha256.is_none());
+            assert!(reasoning.is_empty());
+        }
     }
 }

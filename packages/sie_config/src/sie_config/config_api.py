@@ -3,18 +3,22 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
 import time
+import unicodedata
 from collections import OrderedDict
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
-import orjson
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
+from yaml.constructor import ConstructorError
 
+from sie_config import json_codec
 from sie_config import metrics as sie_metrics
 from sie_config.config_store import ConfigStore
 from sie_config.model_registry import (
@@ -23,6 +27,8 @@ from sie_config.model_registry import (
     ModelRegistry,
     ProfileConflictError,
     parse_model_spec,
+    redirects_generation_lora,
+    selectable_loras,
     undeclared_upstreams,
     validate_routing_config,
 )
@@ -46,6 +52,56 @@ _MAX_CONFIG_BODY_BYTES = 1_048_576  # 1 MiB
 # '/' -> '__' on disk while ':'/'@' are ordinary POSIX filename chars that
 # introduce no separator and cannot escape the models dir.
 _MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$")
+# An alias is matched lower-cased by the gateway, which also reads a trailing
+# ':profile' and a '__' path spelling on the requested name, so neither may
+# appear in the alias itself.
+_ALIAS_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
+# Separates the LoRA from the model spec in an alias target. '?' cannot occur in
+# a model id, so a gateway that predates it finds no such model and answers 404
+# instead of serving the model without the LoRA.
+_ALIAS_LORA_SEPARATOR = "?lora="
+_ALIAS_LORA_PATTERN = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$")
+_MAX_ALIAS_LENGTH = 256
+_MAX_ALIAS_BODY_BYTES = 65_536
+# A resolve body is {"model", "bundle"}: two short strings.
+_MAX_RESOLVE_BODY_BYTES = 16_384
+# The size of a model config once every YAML alias is written out: one per
+# mapping, list, scalar and key, plus the length of each string and key and at
+# most the characters JSON writes for any other scalar. The largest model config
+# in the repository, google/gemma-4-31B-it, is 11,619. This cap is about 360
+# times that. The densest 1 MiB body without aliases measured, a list of nulls,
+# is about 3.1 million, so a body within the 1 MiB cap passes this one only
+# through aliases. It also bounds the keys that YAML ``<<`` merges copy.
+_MAX_EXPANDED_CONFIG_SIZE = 4_194_304
+# The deepest a model config may nest, its root mapping at level 1. The gateway
+# reads each exported config's ``raw_yaml``, and each NATS model delta, with
+# serde_saphyr, whose default budget refuses past 64 levels. It reads the whole
+# export with serde_json, whose default limit refuses 128 levels: the export
+# wraps each ``model_config`` in 3 more, so a config there may reach 124. The
+# bundle config hash writer refuses past 255 levels. The deepest model config
+# in the repository, superlinked/pii-redact, nests 8 levels.
+_MAX_CONFIG_DEPTH = 64
+# The most YAML nodes (mappings, lists and scalars, keys included) a model
+# config may hold once its aliases are written out. The gateway reads each
+# stored config with serde_saphyr, whose default budget refuses past 250,000
+# nodes or 1,000,000 events. The cap is 1,000 under that, so a key the server
+# adds that the check missed cannot take a stored config past it. sie-config
+# writes configs without anchors or aliases (``_StoredConfigDumper``), so each
+# node is written once, and with at most two events per node and four per
+# document the event budget holds too. The largest model config in the
+# repository, google/gemma-4-31B-it, holds 986 nodes.
+_MAX_CONFIG_NODES = 249_000
+# The longest mapping key written as a simple ``key: value``. PyYAML writes
+# a key of fewer than 128 characters that way, in double quotes when it holds
+# a character it does not print, each such character escaped as up to ten.
+# serde_saphyr reads a simple key of at most 1,024 characters, so a longer
+# key is written in the explicit ``? key`` form.
+_MAX_SIMPLE_KEY_CHARS = 100
+# The most digits an integer from -(2**63) to 2**64 - 1 has in any base YAML
+# reads, after its sign, ``0b`` or ``0x`` and leading zeros: 64 binary digits.
+# It also bounds the parts of a base-60 integer and the digits of each part.
+_MAX_INT_DIGITS = 64
+_MAX_ALIASES = 1024
 
 # In-memory idempotency cache: maps Idempotency-Key -> (status_code, response_body, payload_hash).
 # The cache, its guarding lock, and the in-flight event map are all held
@@ -283,7 +339,7 @@ async def _idempotency_claim(
             if waited_in_flight is not None:
                 return (
                     Response(
-                        content=orjson.dumps(
+                        content=json_codec.dumps(
                             {
                                 "error": "idempotent_replay_evicted",
                                 "idempotency_key": idempotency_key,
@@ -339,7 +395,7 @@ def _emit_audit_log(
         body_bytes=body_bytes,
         latency_ms=latency_ms,
     )
-    audit_logger.info(orjson.dumps(entry.to_dict()).decode())
+    audit_logger.info(json_codec.dumps(entry.to_dict()).decode())
 
 
 def _validate_model_id(model_id: str) -> None:
@@ -362,6 +418,223 @@ def _validate_model_id(model_id: str) -> None:
                 "message": "Model ID must not end with '/status' (reserved for the gateway status endpoint).",
             },
         )
+
+
+async def _read_capped_body(request: Request, limit: int, message: str) -> bytes:
+    """Read the request body, answering 413 as soon as it is known to exceed ``limit`` bytes.
+
+    A declared ``Content-Length`` over the limit is refused before any read. A
+    chunked body, or one longer than it declared, is refused once the bytes
+    received pass the limit, so the service never buffers more than that.
+    """
+    too_large = HTTPException(status_code=413, detail={"error": "payload_too_large", "message": message})
+    declared = request.headers.get("content-length", "")
+    if declared.isascii() and declared.isdigit():
+        # Leading zeros are dropped and the length compared before int(), which
+        # refuses strings of more than 4300 digits.
+        digits = declared.lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or int(digits) > limit:
+            raise too_large
+    received = bytearray()
+    async for chunk in request.stream():
+        received += chunk
+        if len(received) > limit:
+            raise too_large
+    return bytes(received)
+
+
+_PAST_EXPANSION_CAP = f"is larger than {_MAX_EXPANDED_CONFIG_SIZE} once its aliases are written out"
+_PAST_NODE_CAP = f"holds more than {_MAX_CONFIG_NODES} YAML nodes once its aliases are written out"
+
+
+class _StoredConfigDumper(yaml.SafeDumper):
+    """The Dumper for the model YAML sie-config stores, exports and publishes.
+
+    It writes a value shared through YAML aliases in full at each use, where
+    PyYAML writes an anchor and aliases: the gateway's serde_saphyr refuses
+    100 or more aliases of one anchor, and more than 50,000 in all. It writes
+    a key longer than ``_MAX_SIMPLE_KEY_CHARS`` in the explicit ``? key`` form.
+    A value safe_dump cannot write raises rather than becoming a ``!!python``
+    tag no reader of the stored YAML accepts.
+    """
+
+    def ignore_aliases(self, data: Any) -> bool:  # noqa: ARG002 -- every value, whatever it is
+        return True
+
+    def check_simple_key(self) -> bool:
+        if isinstance(self.event, yaml.ScalarEvent) and len(self.event.value) > _MAX_SIMPLE_KEY_CHARS:
+            return False
+        return super().check_simple_key()
+
+
+def _dump_stored_config(config: dict[str, Any]) -> str:
+    """The YAML sie-config stores for a model config, as the gateway reads it."""
+    return yaml.dump(config, Dumper=_StoredConfigDumper, default_flow_style=False, sort_keys=False)
+
+
+def _stored_yaml(config: dict[str, Any]) -> str:
+    """The YAML a write stores and publishes for ``config``, refusing with 422 a config past the caps."""
+    _reject_past_stored_caps(config)
+    return _dump_stored_config(config)
+
+
+def _reject_past_stored_caps(config: dict[str, Any]) -> None:
+    """Reject with 422 a model config past ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES``.
+
+    Called on the exact config a write stores or publishes. Intake checks the
+    body, but an append merges it into the stored model and a PUT adds
+    ``sie_id``, so the written config can pass a cap the body fit.
+    """
+    for check, cap, problem in (
+        (json_codec.first_expansion_past, _MAX_EXPANDED_CONFIG_SIZE, _PAST_EXPANSION_CAP),
+        (json_codec.first_node_count_past, _MAX_CONFIG_NODES, _PAST_NODE_CAP),
+    ):
+        path = check(config, cap)
+        if path is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "details": [{"field": path, "message": f"'{path}' {problem}"}],
+                },
+            )
+
+
+def _reject_values_json_cannot_carry(config: dict[str, Any]) -> None:
+    """Reject with 422 a config holding a value or key JSON cannot carry, naming where.
+
+    That is a mapping or list that holds itself through a YAML alias, one
+    nested deeper than ``_MAX_CONFIG_DEPTH``, a config that passes
+    ``_MAX_EXPANDED_CONFIG_SIZE`` or ``_MAX_CONFIG_NODES`` once its aliases are written out,
+    a YAML ``.nan`` or ``.inf``, a key that is not a string, and any other value
+    outside mappings, lists, strings, integers, finite floats, booleans, null,
+    dates and datetimes, such as ``!!binary``, ``!!set`` or a string with an
+    unpaired surrogate.
+    """
+    # Each check runs only once the ones before it pass: past the expansion cap,
+    # a later check would walk an aliased value once per use.
+    for check, problem in (
+        (json_codec.first_cycle, "holds a mapping or list that contains it"),
+        (
+            lambda value: json_codec.first_deeper_than(value, _MAX_CONFIG_DEPTH),
+            f"nests deeper than {_MAX_CONFIG_DEPTH} levels",
+        ),
+        (
+            lambda value: json_codec.first_expansion_past(value, _MAX_EXPANDED_CONFIG_SIZE),
+            _PAST_EXPANSION_CAP,
+        ),
+        (lambda value: json_codec.first_node_count_past(value, _MAX_CONFIG_NODES), _PAST_NODE_CAP),
+        (json_codec.first_non_finite, "is not a finite number"),
+        (json_codec.first_non_str_key, "is a mapping key that is not a string"),
+        (json_codec.first_unsupported_value, "is not a value JSON can carry"),
+    ):
+        path = check(config)
+        if path is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "validation_error",
+                    "details": [{"field": path, "message": f"'{path}' {problem}"}],
+                },
+            )
+
+
+def _yaml_refusal(node: yaml.Node, message: str) -> HTTPException:
+    mark = node.start_mark
+    return HTTPException(
+        status_code=422,
+        detail={
+            "error": "validation_error",
+            "details": [{"message": f"{message} (line {mark.line + 1}, column {mark.column + 1})"}],
+        },
+    )
+
+
+def _significant_digits(digits: str) -> int:
+    """The length of ``digits`` after its leading zeros, counting any Unicode decimal zero as one."""
+    for index, char in enumerate(digits):
+        if unicodedata.decimal(char, None) != 0:
+            return len(digits) - index
+    return 0
+
+
+class _RequestLoader(yaml.SafeLoader):
+    """SafeLoader for request bodies that refuses, with 422, YAML that grows while it loads.
+
+    PyYAML builds a ``<<`` merge by copying every key of each merged mapping
+    into the mapping that merges it, so a mapping that merges ten aliases of
+    the one before holds ten copies of its keys, and a chain of them grows
+    tenfold per level inside ``safe_load``. PyYAML flattens each merge source
+    before the mapping that merges it copies its keys, so counting the keys of
+    every flattened mapping as its flatten returns counts each copy before it
+    is made. A document whose mappings hold more than
+    ``_MAX_EXPANDED_CONFIG_SIZE`` keys while it loads is refused. Merges run in
+    PyYAML's own order, so a document within the cap loads as ``safe_load``
+    loads it. An integer of more than ``_MAX_INT_DIGITS`` digits, after its
+    sign, radix prefix and leading zeros, cannot be in range and is refused
+    before it is converted: a base-60 integer converts in time quadratic in its
+    length, and a decimal one past 4,300 digits raises ValueError. A scalar
+    its tag cannot read, such as ``!!int ""`` or ``!!bool maybe``, is a
+    ConstructorError at its position, which the endpoints answer with 400.
+    """
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._held_keys = 0
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        # PyYAML's int, float, bool and timestamp constructors raise these on
+        # text their tag cannot read, where a YAML error is meant.
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ValueError, LookupError, AttributeError, TypeError) as e:
+            if isinstance(node, yaml.ScalarNode):
+                text = repr(node.value[:64])
+            else:
+                text = "this sequence" if isinstance(node, yaml.SequenceNode) else "this mapping"
+            raise ConstructorError(None, None, f"{text} cannot be read as {node.tag}", node.start_mark) from e
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        super().flatten_mapping(node)
+        self._held_keys += len(node.value)
+        if self._held_keys > _MAX_EXPANDED_CONFIG_SIZE:
+            raise _yaml_refusal(
+                node, f"'<<' merges make mappings hold more than {_MAX_EXPANDED_CONFIG_SIZE} keys while loading"
+            )
+
+    def construct_yaml_int(self, node: yaml.ScalarNode) -> int:
+        # construct_scalar refuses a sequence or mapping tagged !!int. YAML reads
+        # leading zeros as octal, hex or binary, which convert in linear time,
+        # and int() skips whitespace before them. A base-60 integer converts
+        # each part alone, so each part's digits are counted after its own
+        # sign and leading zeros, and the parts are bounded too. int() reads
+        # any Unicode decimal digit, so a leading zero is any digit worth 0.
+        digits = "".join(str(self.construct_scalar(node)).replace("_", "").split()).lstrip("+-")
+        if digits[:2] in ("0b", "0x"):
+            digits = digits[2:]
+        parts = digits.split(":")
+        if len(parts) > _MAX_INT_DIGITS:
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} base-60 parts is out of range")
+        if any(_significant_digits(part.lstrip("+-")) > _MAX_INT_DIGITS for part in parts):
+            raise _yaml_refusal(node, f"An integer of more than {_MAX_INT_DIGITS} digits is out of range")
+        return super().construct_yaml_int(node)
+
+
+_RequestLoader.add_constructor("tag:yaml.org,2002:int", _RequestLoader.construct_yaml_int)
+
+
+def _load_request_yaml(text: str) -> Any:
+    """Load a request body with ``_RequestLoader``, refusing YAML nested too deep to load with 400."""
+    loader = _RequestLoader(text)
+    try:
+        return loader.get_single_data()
+    except RecursionError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": "Invalid YAML: nested too deeply to load"},
+        ) from e
+    finally:
+        loader.dispose()
 
 
 def _reject_worker_schema_errors(config: dict[str, Any]) -> None:
@@ -635,15 +908,9 @@ async def add_model(request: Request) -> Response:
         )
 
     # Parse YAML body
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
 
     # Idempotency-Key support (checked after body read for payload hash).
     # The wait/replay/claim dance is shared with PUT via _idempotency_claim:
@@ -680,7 +947,12 @@ async def add_model(request: Request) -> Response:
 
     try:
         try:
-            config = yaml.safe_load(body.decode())
+            config = _load_request_yaml(body.decode())
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "parse_error", "message": f"Body is not valid UTF-8: {e.reason} at byte {e.start}"},
+            ) from e
         except yaml.YAMLError as e:
             raise HTTPException(
                 status_code=400,
@@ -692,6 +964,7 @@ async def add_model(request: Request) -> Response:
                 status_code=400,
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
+        _reject_values_json_cannot_carry(config)
         _reject_worker_schema_errors(config)
 
         # Validate model ID before touching the registry
@@ -708,6 +981,8 @@ async def add_model(request: Request) -> Response:
         # -------------------------------------------------------------
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            aliases = await _current_aliases(model_registry, config_store)
+            _reject_alias_shadowing(aliases, model_id)
             # 1. Validate without mutating the registry so a 422 (invalid
             #    YAML shape, unroutable adapter, append-only conflict)
             #    never leaves the registry inconsistent with disk.
@@ -811,6 +1086,29 @@ async def add_model(request: Request) -> Response:
             #        mutating existing metadata is NOT append-only, so
             #        it must go through an explicit operation, not get
             #        smuggled into a profile-append request.
+            # The registry keeps the model's fields and profiles, filesystem
+            # ones included, and adds what the append lacks. Without a store,
+            # the NATS delta and export write the model it holds, so that model
+            # is checked before anything is written, when the append grows it.
+            appended = model_registry.appended_full_config(config, created_profiles)
+            if created_profiles and appended is not None:
+                broken_aliases = _aliases_broken_by_replacement(
+                    model_registry, aliases, model_id, existing_config or {}, appended
+                )
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The new routes may take over an alias target. Move the aliases first.",
+                        },
+                    )
+
+            if appended is not None:
+                _reject_past_stored_caps(appended)
+
             epoch = 0
             config_yaml = ""
             if config_store and created_profiles:
@@ -861,8 +1159,7 @@ async def add_model(request: Request) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
-
-                config_yaml = yaml.dump(merged_config, default_flow_style=False, sort_keys=False)
+                config_yaml = _stored_yaml(merged_config)
 
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -872,8 +1169,13 @@ async def add_model(request: Request) -> Response:
             #    succeed. If it does raise (e.g. OOM, bug), the on-disk
             #    YAML is still the source of truth and will be picked up
             #    by the next `reload()` or service restart.
+            # The registry checks the model again under its own lock, so the
+            # cap holds even if something changed the registry since the
+            # check above.
             try:
-                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(config)
+                applied_created, applied_skipped, applied_affected = model_registry.add_model_config(
+                    config, check_full_config=_reject_past_stored_caps
+                )
             except ValueError as e:  # pragma: no cover -- defense in depth
                 raise HTTPException(
                     status_code=422,
@@ -895,7 +1197,7 @@ async def add_model(request: Request) -> Response:
             if not config_store and created_profiles:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
-                    config_yaml = yaml.dump(merged, default_flow_style=False, sort_keys=False)
+                    config_yaml = _dump_stored_config(merged)
                 else:
                     # Registry did not retain the model (shouldn't happen,
                     # defensive). Fall back to the raw request body so
@@ -950,6 +1252,7 @@ async def add_model(request: Request) -> Response:
                             model_pool=model_pool,
                             bundle_pool_config_hashes=bundle_pool_config_hashes,
                             bundle_adapters=bundle_adapters,
+                            surfaces=model_registry.get_model_surfaces(model_id),
                         )
                     )
                 except PartialPublishError as e:
@@ -994,7 +1297,7 @@ async def add_model(request: Request) -> Response:
             "router_id": router_id,
         }
 
-        response_json = orjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
 
         if idempotency_key and idem is not None:
             await _await_committed(idem.lock.acquire())
@@ -1050,9 +1353,13 @@ def _canonical_config_for_compare(config: dict[str, Any]) -> Any:
 
     Sorts keys at every level so two YAML documents that differ only in key
     order / whitespace compare equal — the PUT no-op gate must not churn the
-    epoch just because the serializer reordered a mapping.
+    epoch just because the serializer reordered a mapping. A config holding a
+    NaN or infinity, which intake now refuses but an older stored config may
+    carry, compares unequal to everything, so a PUT can replace it.
     """
-    return orjson.dumps(config, option=orjson.OPT_SORT_KEYS)
+    if json_codec.first_non_finite(config) is not None:
+        return object()
+    return json_codec.dumps(config, sort_keys=True)
 
 
 @router.put("/models/{model_id:path}")
@@ -1087,15 +1394,9 @@ async def replace_model(request: Request, model_id: str) -> Response:
             detail={"error": "nats_unavailable", "message": "NATS not connected -- cannot distribute config changes."},
         )
 
-    body = await request.body()
-    if len(body) > _MAX_CONFIG_BODY_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "payload_too_large",
-                "message": f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit.",
-            },
-        )
+    body = await _read_capped_body(
+        request, _MAX_CONFIG_BODY_BYTES, f"Config body exceeds {_MAX_CONFIG_BODY_BYTES} bytes limit."
+    )
 
     idempotency_key = request.headers.get("Idempotency-Key")
     # Fold the request TARGET (method + model path) into the fingerprint: the
@@ -1130,7 +1431,12 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
     try:
         try:
-            config = yaml.safe_load(body.decode())
+            config = _load_request_yaml(body.decode())
+        except UnicodeDecodeError as e:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "parse_error", "message": f"Body is not valid UTF-8: {e.reason} at byte {e.start}"},
+            ) from e
         except yaml.YAMLError as e:
             raise HTTPException(
                 status_code=400,
@@ -1142,6 +1448,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 status_code=400,
                 detail={"error": "parse_error", "message": "Expected YAML mapping at top level"},
             )
+        _reject_values_json_cannot_carry(config)
         _reject_worker_schema_errors(config)
 
         body_sie_id = config.get("sie_id")
@@ -1158,6 +1465,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
 
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            aliases = await _current_aliases(model_registry, config_store)
+            _reject_alias_shadowing(aliases, model_id)
             # Validate WITHOUT the append-only conflict gate — replace is
             # deliberate — so a malformed/unroutable body is still rejected.
             try:
@@ -1169,11 +1478,11 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 ) from e
             written_profiles = config.get("profiles") or {}
             _reject_undeclared_upstreams(config["sie_id"], written_profiles, written_profiles)
+            existing_full = model_registry.get_full_config(model_id)
 
             # Unchanged-content no-op: compare the incoming config against the
             # registry's current merged config. Equal => no epoch bump, no
             # publish (a re-sync of an already-current catalog stays quiet).
-            existing_full = model_registry.get_full_config(model_id)
             changed = existing_full is None or _canonical_config_for_compare(
                 existing_full
             ) != _canonical_config_for_compare(config)
@@ -1182,7 +1491,21 @@ async def replace_model(request: Request, model_id: str) -> Response:
             epoch = 0
             config_yaml = ""
             if changed:
-                config_yaml = yaml.dump(config, default_flow_style=False, sort_keys=False)
+                broken_aliases = _aliases_broken_by_replacement(
+                    model_registry, aliases, model_id, existing_full or {}, config
+                )
+                if broken_aliases:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "model_aliased",
+                            "model_id": model_id,
+                            "aliases": broken_aliases,
+                            "message": "The replacement may remove or redirect an alias target. Move the aliases first.",
+                        },
+                    )
+                # The registry takes this config as it is, sie_id included.
+                config_yaml = _stored_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1197,7 +1520,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 # delta (matches add_model's no-store behaviour).
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
-                    config_yaml = yaml.dump(merged, default_flow_style=False, sort_keys=False)
+                    config_yaml = _dump_stored_config(merged)
                 if config_store:
                     epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
@@ -1235,6 +1558,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                             model_pool=model_pool,
                             bundle_pool_config_hashes=bundle_pool_config_hashes,
                             bundle_adapters=bundle_adapters,
+                            surfaces=model_registry.get_model_surfaces(model_id),
                         )
                     )
                 except PartialPublishError as e:
@@ -1272,7 +1596,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
             "warnings": warnings,
             "router_id": router_id,
         }
-        response_json = orjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
         status_code = 200
 
         if idempotency_key and idem is not None and owner_in_flight is not None:
@@ -1376,6 +1700,19 @@ async def delete_model(request: Request, model_id: str) -> Response:
     try:
         write_lock = _get_write_lock(request.app.state)
         async with write_lock:
+            aliases = await _current_aliases(model_registry, config_store)
+            targets = _alias_catalog_models(model_registry, aliases)
+            aliased_by = sorted(alias for alias, owner in targets.items() if owner.lower() == model_id.lower())
+            if aliased_by:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "model_aliased",
+                        "model_id": model_id,
+                        "aliases": aliased_by,
+                        "message": "Move or delete the aliases that point at this model before deleting it.",
+                    },
+                )
             fallback_config: dict[str, Any] | None = None
             fallback_yaml = await asyncio.to_thread(
                 _load_filesystem_yaml,
@@ -1449,7 +1786,7 @@ async def delete_model(request: Request, model_id: str) -> Response:
             "epoch": epoch,
             "distribution": "epoch_export",
         }
-        response_json = orjson.dumps(response_body).decode()
+        response_json = json_codec.dumps(response_body).decode()
         status_code = 200
 
         if idempotency_key and idem is not None and owner_in_flight is not None:
@@ -1494,6 +1831,343 @@ async def delete_model(request: Request, model_id: str) -> Response:
     return Response(content=response_json, status_code=status_code, media_type="application/json")
 
 
+def _normalize_alias(alias: str) -> str:
+    normalized = alias.strip().lower()
+    if (
+        len(normalized) > _MAX_ALIAS_LENGTH
+        or ".." in normalized
+        or "__" in normalized
+        or not _ALIAS_PATTERN.fullmatch(normalized)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_alias",
+                "message": (
+                    "Alias must start with a letter or digit and contain only letters, digits, "
+                    "'.', '_', '/' and '-', without '..' or '__'."
+                ),
+            },
+        )
+    return normalized
+
+
+async def _current_aliases(model_registry: ModelRegistry, config_store: ConfigStore | None) -> dict[str, str]:
+    """The authoritative alias map, installed in the registry. Call under the write lock.
+
+    With a store, the stored map is authoritative: the registry misses stored
+    aliases when a restore failed or was not requested, so it is brought in
+    line here. An unreadable store refuses the write that needs the map.
+    """
+    if config_store is None:
+        return model_registry.get_model_aliases()
+    try:
+        stored = await asyncio.to_thread(config_store.read_aliases)
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "aliases_unavailable", "message": f"Stored model aliases are unreadable: {e}"},
+        ) from e
+    if stored != model_registry.get_model_aliases():
+        model_registry.replace_model_aliases(stored)
+    return stored
+
+
+def _reject_alias_shadowing(aliases: dict[str, str], model_id: str) -> None:
+    """Refuse a model id that names an alias: the gateway resolves a model id first."""
+    if model_id.strip().lower() in aliases:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "model_id_is_alias",
+                "model_id": model_id,
+                "message": f"'{model_id}' is a model alias; delete the alias before publishing a model with its name.",
+            },
+        )
+
+
+def _split_alias_target(target: str) -> tuple[str, str | None]:
+    """The model spec of an alias target and the LoRA it selects, if any."""
+    spec, separator, lora = target.partition(_ALIAS_LORA_SEPARATOR)
+    return spec, lora if separator else None
+
+
+def _alias_catalog_models(model_registry: ModelRegistry, aliases: dict[str, str]) -> dict[str, str]:
+    """Map each alias to the catalog model that owns its serving route."""
+    found = {}
+    for alias, target in aliases.items():
+        try:
+            _bundle, model_name = parse_model_spec(_split_alias_target(target)[0])
+        except ValueError:
+            continue
+        found[alias] = model_registry.get_catalog_model_name(model_name)
+    return found
+
+
+def _aliases_displaced_by_routes(
+    model_registry: ModelRegistry, aliases: dict[str, str], model_id: str, profile_names: Iterable[str]
+) -> list[str]:
+    """Aliases displaced by a new route or by the gateway rebuilding the model variants."""
+    routes = {model_id.lower()} | {f"{model_id}:{name}".lower() for name in profile_names if name != "default"}
+    displaced = []
+    for alias, owner in _alias_catalog_models(model_registry, aliases).items():
+        if owner.lower() == model_id.lower():
+            continue
+        # Both append and replacement deltas rebuild every route under this prefix.
+        if owner.lower().startswith(f"{model_id.lower()}:"):
+            displaced.append(alias)
+            continue
+        target_name = parse_model_spec(_split_alias_target(aliases[alias])[0])[1]
+        if target_name.lower() in routes and owner.lower() != target_name.lower():
+            displaced.append(alias)
+    return sorted(displaced)
+
+
+def _aliases_broken_by_replacement(
+    model_registry: ModelRegistry,
+    aliases: dict[str, str],
+    model_id: str,
+    current: dict[str, Any],
+    config: dict[str, Any],
+) -> list[str]:
+    """Aliases that would lose their route or select a different generation LoRA.
+
+    A bare ``model_id`` target routes through the ``default`` profile.
+    Gateway deltas rebuild every route under ``model_id:``, including
+    independent catalog entries sharing that prefix.
+    """
+    profile_names = [str(name) for name in (config.get("profiles") or {})]
+    # The registry inserts sorted variants into its lowercase lookup, skipping the bare route.
+    declared = {name.lower(): name for name in sorted(profile_names) if name != "default"}
+    displaced = set(_aliases_displaced_by_routes(model_registry, aliases, model_id, profile_names))
+    # Write IDs are exact keys, but serving routes resolve case-insensitively.
+    current_by_owner = {model_id: current}
+    broken = []
+    for alias, owner in _alias_catalog_models(model_registry, aliases).items():
+        if alias in displaced:
+            broken.append(alias)
+            continue
+        if owner.lower() != model_id.lower():
+            continue
+        spec, lora = _split_alias_target(aliases[alias])
+        name = parse_model_spec(spec)[1]
+        if name.lower() == model_id.lower():
+            # The bare id routes only through the profile named exactly `default`.
+            current_profile = "default"
+            profile = "default" if "default" in profile_names else None
+        else:
+            (current_profile,) = model_registry.get_route_profile_names(name)
+            profile = declared.get(current_profile.lower())
+        if lora is not None and owner not in current_by_owner:
+            current_by_owner[owner] = model_registry.get_full_config(owner) or {}
+        if profile is None or (
+            lora is not None
+            and (
+                lora not in selectable_loras(config, profile)
+                or redirects_generation_lora(current_by_owner[owner], config, current_profile, profile, lora)
+            )
+        ):
+            broken.append(alias)
+    return sorted(broken)
+
+
+def _validate_alias_target(model_registry: ModelRegistry, alias: str, target: str) -> None:
+    """Refuse an alias that a model id shadows or whose target does not resolve."""
+    if model_registry.model_exists(alias):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "alias_conflicts_with_model",
+                "alias": alias,
+                "message": f"'{alias}' is a model id; a model id always resolves before an alias.",
+            },
+        )
+    spec, lora = _split_alias_target(target)
+    try:
+        bundle_override, model_name = parse_model_spec(spec)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_model_spec", "message": str(e)},
+        ) from e
+    try:
+        model_registry.resolve_bundle(model_name, bundle_override)
+    except ModelNotFoundError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "alias_target_not_found",
+                "target": target,
+                "message": f"Alias target model '{model_name}' is not routable in the catalog.",
+            },
+        ) from e
+    except BundleConflictError as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "alias_target_bundle_conflict",
+                "target": target,
+                "compatible_bundles": e.compatible_bundles,
+                "message": str(e),
+            },
+        ) from e
+    if lora is not None:
+        _validate_alias_lora(model_registry, target, model_name, lora)
+
+
+def _validate_alias_lora(model_registry: ModelRegistry, target: str, model_name: str, lora: str) -> None:
+    """Refuse a LoRA that requests to the alias's target could not select."""
+    model_id = model_registry.get_catalog_model_name(model_name)
+    if model_name.lower() == model_id.lower():
+        profile = "default"
+    else:
+        (profile,) = model_registry.get_route_profile_names(model_name)
+    selectable = selectable_loras(model_registry.get_full_config(model_id) or {}, profile)
+    if lora not in selectable or not _ALIAS_LORA_PATTERN.fullmatch(lora):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "alias_lora_not_declared",
+                "target": target,
+                "lora_adapters": sorted(name for name in selectable if _ALIAS_LORA_PATTERN.fullmatch(name)),
+                "message": f"Profile '{profile}' of model '{model_id}' declares no LoRA '{lora}' an alias can select.",
+            },
+        )
+
+
+@router.get("/aliases")
+async def list_aliases(request: Request) -> dict[str, Any]:
+    """List the model aliases this control plane distributes to gateways."""
+    _check_read_auth(request)
+    model_registry = _require_model_registry(request)
+    return {"aliases": dict(sorted(model_registry.get_model_aliases().items()))}
+
+
+async def _write_alias(request: Request, alias: str, target: str | None, *, event: str, body_bytes: int) -> Response:
+    """Set (``target`` given) or remove (``target`` None) one alias under the write lock.
+
+    The alias map is persisted first, then installed in the registry, then the
+    epoch is bumped. Gateways pick the change up through the epoch/export path
+    (and the ``model_aliases_hash`` fingerprint on ``/epoch`` when no store
+    keeps an epoch); there is no NATS delta for aliases.
+    """
+    start_time = time.monotonic()
+    model_registry = _require_model_registry(request)
+    config_store: ConfigStore | None = getattr(request.app.state, "config_store", None)
+
+    def commit(aliases: dict[str, str]) -> int:
+        if config_store:
+            config_store.write_aliases(aliases)
+        model_registry.replace_model_aliases(aliases)
+        return config_store.increment_epoch() if config_store else 0
+
+    async with _get_write_lock(request.app.state):
+        if target is not None:
+            _validate_alias_target(model_registry, alias, target)
+        aliases = dict(await _current_aliases(model_registry, config_store))
+        previous = aliases.get(alias)
+        changed = previous != target
+        if changed and previous is None and len(aliases) >= _MAX_ALIASES:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "too_many_aliases", "message": f"At most {_MAX_ALIASES} model aliases are stored."},
+            )
+        if changed:
+            if target is None:
+                aliases.pop(alias, None)
+            else:
+                aliases[alias] = target
+            # Persist, install and bump the epoch as one unit: a cancelled
+            # request must not leave the store ahead of the live registry.
+            committing = asyncio.ensure_future(asyncio.to_thread(commit, aliases))
+            try:
+                epoch = await asyncio.shield(committing)
+            except asyncio.CancelledError:
+                await asyncio.wait({committing})
+                raise
+        else:
+            epoch = await asyncio.to_thread(config_store.read_epoch) if config_store else 0
+        model_aliases_hash = model_registry.compute_model_aliases_hash()
+
+    response_body: dict[str, Any] = {
+        "alias": alias,
+        "target": target,
+        "previous_target": previous,
+        "changed": changed,
+        "epoch": epoch,
+        "model_aliases_hash": model_aliases_hash,
+        "distribution": "epoch_export",
+    }
+    _emit_audit_log(
+        request,
+        event=event,
+        status=200,
+        model=alias,
+        latency_ms=round((time.monotonic() - start_time) * 1000, 2),
+        body_bytes=body_bytes,
+    )
+    return Response(content=json_codec.dumps(response_body), status_code=200, media_type="application/json")
+
+
+@router.put("/aliases/{alias:path}")
+async def put_alias(request: Request, alias: str) -> Response:
+    """Point a model alias at a target model spec, creating or moving it.
+
+    The body is a YAML or JSON mapping with one key, ``target``: a model id, a
+    ``model:profile`` variant or a ``bundle:/model`` spec that resolves in the
+    catalog, optionally followed by ``?lora=<name>`` for a LoRA that its profile
+    declares. Writing the current target again is a no-op that keeps the epoch.
+    """
+    _check_write_auth(request)
+    return await _audited_alias_write(request, alias, "config.put_alias", _put_alias(request, alias))
+
+
+async def _audited_alias_write(request: Request, alias: str, event: str, write: Any) -> Response:
+    """Await an alias write, auditing a refusal with its status as model writes do."""
+    start_time = time.monotonic()
+    try:
+        return await write
+    except HTTPException as e:
+        _emit_audit_log(
+            request,
+            event=event,
+            status=e.status_code,
+            model=alias,
+            latency_ms=round((time.monotonic() - start_time) * 1000, 2),
+        )
+        raise
+
+
+async def _put_alias(request: Request, alias: str) -> Response:
+    normalized = _normalize_alias(alias)
+    body = await _read_capped_body(request, _MAX_ALIAS_BODY_BYTES, f"Alias body exceeds {_MAX_ALIAS_BODY_BYTES} bytes.")
+    try:
+        parsed = _load_request_yaml(body.decode()) if body else None
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": f"Invalid YAML: {e}"},
+        ) from e
+    target = parsed.get("target") if isinstance(parsed, dict) and set(parsed) == {"target"} else None
+    if not isinstance(target, str) or not target.strip():
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_alias_body", "message": "Body must be a mapping with exactly one key, 'target'."},
+        )
+    return await _write_alias(request, normalized, target.strip(), event="config.put_alias", body_bytes=len(body))
+
+
+@router.delete("/aliases/{alias:path}")
+async def delete_alias(request: Request, alias: str) -> Response:
+    """Remove a model alias. Removing an absent alias is a no-op."""
+    _check_write_auth(request)
+
+    async def delete() -> Response:
+        return await _write_alias(request, _normalize_alias(alias), None, event="config.delete_alias", body_bytes=0)
+
+    return await _audited_alias_write(request, alias, "config.delete_alias", delete())
+
+
 @router.post("/resolve")
 async def resolve_config(request: Request) -> Response:
     """Resolve a model spec to its bundle and routing info.
@@ -1504,20 +2178,33 @@ async def resolve_config(request: Request) -> Response:
     _check_read_auth(request)
     model_registry = _require_model_registry(request)
 
-    body = await request.body()
+    body = await _read_capped_body(
+        request, _MAX_RESOLVE_BODY_BYTES, f"Resolve body exceeds {_MAX_RESOLVE_BODY_BYTES} bytes limit."
+    )
     try:
-        data = orjson.loads(body) if body else {}
-    except (orjson.JSONDecodeError, UnicodeDecodeError) as e:
+        data = json_codec.loads(body) if body else {}
+    except json.JSONDecodeError as e:
         raise HTTPException(
             status_code=400,
             detail={"error": "parse_error", "message": f"Invalid JSON: {e}"},
         ) from e
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "parse_error", "message": "Expected a JSON object"},
+        )
 
     model_spec = data.get("model", "")
     if not model_spec:
         raise HTTPException(
             status_code=400,
             detail={"error": "missing_field", "message": "'model' field is required"},
+        )
+    bundle_field = data.get("bundle")
+    if not isinstance(model_spec, str) or not (bundle_field is None or isinstance(bundle_field, str)):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_model_spec", "message": "'model' must be a string and 'bundle' a string or null"},
         )
 
     try:
@@ -1530,7 +2217,7 @@ async def resolve_config(request: Request) -> Response:
 
     # Allow explicit bundle override from request body
     if not bundle_override:
-        bundle_override = data.get("bundle")
+        bundle_override = bundle_field
 
     try:
         resolved_bundle = model_registry.resolve_bundle(model_name, bundle_override)
@@ -1562,7 +2249,7 @@ async def resolve_config(request: Request) -> Response:
     }
 
     return Response(
-        content=orjson.dumps(result),
+        content=json_codec.dumps(result),
         status_code=200,
         media_type="application/json",
     )
@@ -1621,7 +2308,7 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
     """Return the current config epoch counter and control-plane fingerprints.
 
     Lightweight complement to `GET /v1/configs/export`. Called periodically
-    by the Rust gateway's `state::config_poller` to detect drift on three
+    by the Rust gateway's `state::config_poller` to detect drift on four
     independent axes:
 
     - ``epoch`` (int, monotonic): bumped on every model-config write. If the
@@ -1643,6 +2330,18 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
       no-store config drift where the epoch remains unchanged but workers and
       sie-config agree on a new ``bundle_config_hash`` or model pool
       assignment that stale gateways have not installed yet.
+    - ``model_aliases_hash`` (hex sha256, may be empty): fingerprint over
+      the model aliases (``ModelRegistry.compute_model_aliases_hash``). The
+      gateway compares it with the digest of the aliases it installed and
+      re-fetches the export on a mismatch, which also covers no-store
+      deployments whose epoch stays at zero.
+    - ``adapter_surfaces_hash`` (hex sha256 or a sentinel): fingerprint over
+      the adapter surfaces manifest beside the bundles
+      (``ModelRegistry.compute_adapter_surfaces_hash``). A gateway re-fetches
+      the export when it differs from the value installed with its last
+      export, so a manifest-only redeploy reaches running gateways.
+      ``compiled-fallback`` when no manifest is loaded, so a later restart
+      with one changes it. Empty only without a registry.
 
     Intentionally uses read auth rather than admin auth — the epoch is a
     monotonic integer counter and the hash is a one-way digest; neither
@@ -1661,10 +2360,14 @@ async def latest_epoch(request: Request) -> dict[str, int | str]:
     model_registry: ModelRegistry | None = getattr(request.app.state, "model_registry", None)
     bundles_hash = model_registry.compute_bundles_hash() if model_registry is not None else ""
     bundle_config_hashes_hash = model_registry.compute_bundle_config_hashes_hash() if model_registry is not None else ""
+    model_aliases_hash = model_registry.compute_model_aliases_hash() if model_registry is not None else ""
+    adapter_surfaces_hash = model_registry.compute_adapter_surfaces_hash() if model_registry is not None else ""
     return {
         "epoch": epoch,
         "bundles_hash": bundles_hash,
         "bundle_config_hashes_hash": bundle_config_hashes_hash,
+        "model_aliases_hash": model_aliases_hash,
+        "adapter_surfaces_hash": adapter_surfaces_hash,
     }
 
 
@@ -1715,7 +2418,7 @@ async def export_snapshot(request: Request) -> Response:
             full_config = model_registry.get_full_config(model_name)
             if config_store is None and full_config:
                 model_config = full_config
-                raw_yaml = yaml.dump(full_config, default_flow_style=False, sort_keys=False)
+                raw_yaml = _dump_stored_config(full_config)
             else:
                 raw_yaml = (await asyncio.to_thread(config_store.read_model, model_name)) if config_store else None
 
@@ -1738,10 +2441,21 @@ async def export_snapshot(request: Request) -> Response:
                 if not model_config or not model_config.get("profiles"):
                     if full_config:
                         model_config = full_config
-                        raw_yaml = yaml.dump(full_config, default_flow_style=False, sort_keys=False)
+                        raw_yaml = _dump_stored_config(full_config)
                     elif not model_config:
                         model_config = {"sie_id": model_name}
 
+            non_finite = json_codec.first_non_finite(model_config)
+            if non_finite is not None:
+                # Intake refuses these now, but an older stored or filesystem
+                # config may hold one. Export it as null, as meteorjson wrote it.
+                logger.warning(
+                    "Export writes null for non-finite values in model %s, first at %s",
+                    model_name,
+                    non_finite,
+                )
+                sie_metrics.record_export_non_finite()
+                model_config = json_codec.non_finite_as_null(model_config)
             models.append(
                 {
                     "model_id": model_name,
@@ -1750,6 +2464,7 @@ async def export_snapshot(request: Request) -> Response:
                     "affected_bundles": model_registry.get_model_export_bundles(model_name),
                     "pool": model_registry.get_model_pool_name(model_name),
                     "source": "api" if model_name in api_models else "filesystem",
+                    "surfaces": model_registry.get_model_surfaces(model_name),
                 }
             )
 
@@ -1759,6 +2474,7 @@ async def export_snapshot(request: Request) -> Response:
         }
         bundle_pool_config_hashes = model_registry.compute_bundle_pool_config_hashes()
         bundle_adapters = model_registry.get_bundle_adapters()
+        model_aliases = dict(sorted(model_registry.get_model_aliases().items()))
 
     snapshot = {
         "snapshot_version": 1,
@@ -1768,5 +2484,6 @@ async def export_snapshot(request: Request) -> Response:
         "bundle_pool_config_hashes": bundle_pool_config_hashes,
         "bundle_adapters": bundle_adapters,
         "models": models,
+        "model_aliases": model_aliases,
     }
-    return Response(content=orjson.dumps(snapshot), media_type="application/json")
+    return Response(content=json_codec.dumps(snapshot), media_type="application/json")

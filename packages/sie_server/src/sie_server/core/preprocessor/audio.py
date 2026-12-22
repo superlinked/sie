@@ -1,9 +1,18 @@
-"""Canonical audio preprocessing for direct, non-sidecar execution."""
+"""Canonical audio preprocessing for direct, non-sidecar execution.
+
+``AudioPreprocessor`` decodes and resamples. The functions below are the rest of
+the input stage the speech adapters share: reading the prepared payloads, the
+float waveform, pause windows for long recordings and length-bounded batches.
+"""
 
 from __future__ import annotations
 
 import importlib
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
+
+import numpy as np
 
 from sie_server.core.prepared import AudioPayload, PreparedBatch, PreparedItem
 from sie_server.types.inputs import media_bytes
@@ -111,3 +120,81 @@ class AudioPreprocessor:
         device: str,
     ) -> dict[str, Any]:
         return {"audio": [item.payload for item in prepared]}
+
+
+def audio_payloads(items: list[Item], prepared_items: list[Any] | None, *, adapter: str) -> list[AudioPayload]:
+    """Return the prepared audio payload of each item, or raise naming ``adapter``."""
+    if prepared_items is None or len(prepared_items) != len(items):
+        msg = f"{adapter} requires one Rust-prepared audio payload per item"
+        raise ValueError(msg)
+    payloads = []
+    for prepared in prepared_items:
+        payload = getattr(prepared, "payload", None)
+        if not isinstance(payload, AudioPayload):
+            msg = f"{adapter} received a non-audio prepared item"
+            raise TypeError(msg)
+        payloads.append(payload)
+    return payloads
+
+
+def float_waveform(payload: AudioPayload) -> np.ndarray:
+    """The payload's int16 PCM as float32 in ``[-1, 1)``."""
+    return np.frombuffer(payload.pcm_s16le, dtype="<i2").astype(np.float32) / 32_768.0
+
+
+@dataclass(frozen=True)
+class PauseWindows:
+    """Cut a long recording into pieces of at most ``piece_max_s`` seconds, each at a pause.
+
+    While more than ``piece_max_s`` remains, the next piece ends in the middle of
+    the quietest ``cut_frame_s`` frame (by RMS, the first on ties) among the frames
+    in the last ``cut_search_s`` before the ``piece_max_s`` mark. A recording of at
+    most ``piece_max_s`` is one piece.
+    """
+
+    piece_max_s: float
+    cut_search_s: float
+    cut_frame_s: float = 0.1
+
+    def split(self, waveform: np.ndarray, sample_rate: int) -> list[tuple[int, int]]:
+        """Contiguous, non-overlapping ``(start, end)`` sample spans covering ``waveform``."""
+        total = waveform.shape[0]
+        piece = round(self.piece_max_s * sample_rate)
+        if total <= piece:
+            return [(0, total)]
+        hop = round(self.cut_frame_s * sample_rate)
+        search = round(self.cut_search_s * sample_rate)
+        frames = total // hop
+        # RMS is taken at int16 scale, which is exact for a waveform of int16 / 32768.
+        # There the 1e-9 floor is far below one int16 step squared; on the [-1, 1)
+        # scale it is about one step squared and rounds near-equal quiet frames
+        # into ties.
+        scaled = waveform[: frames * hop].reshape(frames, hop) * np.float32(32_768.0)
+        rms = np.sqrt(np.mean(np.square(scaled), axis=1) + 1e-9)
+        windows: list[tuple[int, int]] = []
+        start = 0
+        while total - start > piece:
+            low = (start + piece - search) // hop
+            high = (start + piece) // hop
+            cut = (low + int(np.argmin(rms[low:high]))) * hop + hop // 2
+            windows.append((start, cut))
+            start = cut
+        windows.append((start, total))
+        return windows
+
+
+def length_chunks(lengths: Sequence[int], max_padded: int) -> list[list[int]]:
+    """Group indices, longest first, so ``rows * longest row`` stays within ``max_padded``.
+
+    A row longer than the budget is decoded on its own.
+    """
+    chunks: list[list[int]] = []
+    current: list[int] = []
+    for index in sorted(range(len(lengths)), key=lambda position: lengths[position], reverse=True):
+        if current and (len(current) + 1) * lengths[current[0]] > max_padded:
+            chunks.append(current)
+            current = []
+        current.append(index)
+    if current:
+        chunks.append(current)
+    return chunks

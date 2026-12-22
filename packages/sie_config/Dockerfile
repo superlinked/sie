@@ -8,12 +8,31 @@
 # Run:
 #   docker run -p 8080:8080 sie-config:latest
 
+ARG UV_VERSION=0.9.28
+
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+# =============================================================================
+# Lock export: pin every third-party dependency to the workspace uv.lock
+# =============================================================================
+FROM python:3.12-slim AS lock
+
+COPY --from=uv /uv /bin/uv
+WORKDIR /lock
+COPY pyproject.toml uv.lock ./
+COPY packages/sie_sdk/pyproject.toml packages/sie_sdk/pyproject.toml
+COPY packages/sie_config/pyproject.toml packages/sie_config/pyproject.toml
+RUN uv export --frozen --package sie-config --no-dev --no-emit-workspace --no-hashes \
+        --output-file /constraints.txt
+
 # =============================================================================
 # Dependency builder: install service dependencies
 # =============================================================================
 FROM python:3.12-slim AS builder
 
 WORKDIR /app
+
+COPY --from=lock /constraints.txt /tmp/constraints.txt
 
 # Copy sie-sdk first (dependency of sie-config)
 COPY packages/sie_sdk /tmp/sie_sdk
@@ -27,6 +46,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -m venv .venv \
     && .venv/bin/pip install --upgrade pip \
     && .venv/bin/pip install \
+        --constraint /tmp/constraints.txt \
         -e /tmp/sie_sdk \
         -e "."
 

@@ -1,9 +1,13 @@
 """Recompute a result's metrics from its predictions or requests file; print the deltas and any verdict."""
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import math
+import re
+import unicodedata
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -78,6 +82,26 @@ DEFAULT_EVAL_SPLIT = "test"
 QRELS_CONFIGS = {"mteb/NanoFiQA2018Retrieval": "qrels"}
 DEFAULT_QRELS_CONFIG = "default"
 IGNORE_IDENTICAL_IDS = frozenset({"mteb/FiQA2018"})
+LOCAL_FILES = ("corpus.jsonl", "queries.jsonl", "qrels/test.tsv")
+LOCAL_MAIN_SCORE = "ndcg_at_10"
+CLASSIFICATION_FILE = "test.jsonl"
+CLASSIFICATION_KIND = "own-data-classification"
+EXTRACTION_FILE = "entities.jsonl"
+EXTRACTION_KIND = "own-data-extraction"
+OCR_FILE = "ocr.jsonl"
+OCR_KIND = "own-data-ocr"
+IMAGE_FORMATS = {
+    ".png": ("png", b"\x89PNG\r\n\x1a\n"),
+    ".jpg": ("jpeg", b"\xff\xd8\xff"),
+    ".jpeg": ("jpeg", b"\xff\xd8\xff"),
+}
+# The word rule of examples/ocr-receipts-handwriting: Markdown and HTML around the words do not count against them.
+# A table separator line is whitespace around one run of `-`, `:`, `|` and spaces. Its pattern stays within the line
+# and no two of its repeats can take the same character, so a long run of whitespace is read in linear time.
+OCR_SEPARATOR_LINE = r"(?m)^(?:[^\S\n]*[-:|](?: *[-:|])*|[^\S\n ]* )[^\S\n]*$"
+OCR_MARKUP = (r"<[^>]+>", OCR_SEPARATOR_LINE, r"[|#*_`]|\$+")
+OCR_WORD_EDGE = "\"'`()[]{}<>,;:!?"
+QRELS_HEADER = ["query-id", "corpus-id", "score"]
 METRIC_UNIT = "ratio"
 AGGREGATION = "task_native"
 SCORER_ID = "pytrec-eval"
@@ -122,8 +146,10 @@ Rows = list[dict[str, Any]]
 def parse_task_key(task_key: str) -> tuple[str, dict[str, str]]:
     task_name, _, query = task_key.partition("?")
     task_name = TASK_ALIASES.get(task_name, task_name)
-    if task_name not in HF_DATASETS:
-        raise ValueError(f"unknown task {task_name!r}; known tasks: {', '.join(HF_DATASETS)}")
+    if task_name not in HF_DATASETS and not Path(task_name).is_dir():
+        raise ValueError(
+            f"unknown task {task_name!r}; known tasks: {', '.join(HF_DATASETS)}, or a folder in the BEIR layout"
+        )
     pairs = parse_qsl(query, keep_blank_values=True)
     params = dict(pairs)
     if len(params) != len(pairs):
@@ -133,6 +159,237 @@ def parse_task_key(task_key: str) -> tuple[str, dict[str, str]]:
 
 def eval_split(task_name: str) -> str:
     return EVAL_SPLITS.get(task_name, DEFAULT_EVAL_SPLIT)
+
+
+def is_local(task_name: str) -> bool:
+    """A task name that parse_task_key accepted and that names no published dataset is a local folder."""
+    return task_name not in HF_DATASETS
+
+
+def text_kind(task_name: str) -> str | None:
+    """The record kind of a folder of labelled texts, or None for a retrieval folder (one with corpus.jsonl)."""
+    folder = Path(task_name)
+    if (folder / LOCAL_FILES[0]).exists():
+        return None
+    if (folder / CLASSIFICATION_FILE).is_file():
+        return CLASSIFICATION_KIND
+    if (folder / EXTRACTION_FILE).is_file():
+        return EXTRACTION_KIND
+    if (folder / OCR_FILE).is_file():
+        return OCR_KIND
+    return None
+
+
+def _ocr_rows(task_name: str, text: str) -> list[dict[str, str]]:
+    folder = Path(task_name).resolve()
+    path = Path(task_name) / OCR_FILE
+    rows: list[dict[str, str]] = []
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        image, reference = (row.get("image"), row.get("text")) if isinstance(row, dict) else (None, None)
+        if not image or not isinstance(image, str) or not isinstance(reference, str) or not reference.strip():
+            raise ValueError(f"{path} line {number} needs an image path and a non-empty text")
+        if not (folder / image).resolve().is_relative_to(folder):
+            raise ValueError(f"{path} line {number} needs an image inside the folder")
+        if Path(image).suffix.lower() not in IMAGE_FORMATS:
+            raise ValueError(f"{path} line {number} needs a .png, .jpg or .jpeg image")
+        rows.append({"image": image, "text": reference})
+    if not rows:
+        raise ValueError(f"{path} names no image")
+    return rows
+
+
+def _folder_bytes(task_name: str) -> dict[str, bytes]:
+    contents: dict[str, bytes] = {}
+    files = {CLASSIFICATION_KIND: (CLASSIFICATION_FILE,), EXTRACTION_KIND: (EXTRACTION_FILE,), OCR_KIND: (OCR_FILE,)}
+    kind = text_kind(task_name)
+    for name in files.get(kind or "", LOCAL_FILES):
+        path = Path(task_name) / name
+        if not path.is_file():
+            raise ValueError(f"{task_name} is not a folder in the BEIR layout: {name} is missing")
+        contents[name] = path.read_bytes()
+    if kind == OCR_KIND:
+        for row in _ocr_rows(task_name, contents[OCR_FILE].decode("utf-8")):
+            path = Path(task_name) / row["image"]
+            if not path.is_file():
+                raise ValueError(f"{task_name}: the image {row['image']} is missing")
+            contents.setdefault(row["image"], path.read_bytes())
+    return contents
+
+
+def _revision(contents: Mapping[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for name, content in contents.items():
+        digest.update(f"{name}\n{hashlib.sha256(content).hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
+def folder_revision(task_name: str) -> str:
+    """SHA-256 over the folder's files, so a result names the exact data it scored."""
+    return _revision(_folder_bytes(task_name))
+
+
+def _checked_bytes(task_name: str, revision: str) -> dict[str, bytes]:
+    """Read the folder once and check it against the revision, so a loader parses the bytes that were hashed."""
+    contents = _folder_bytes(task_name)
+    current = _revision(contents)
+    if current != revision:
+        raise ValueError(f"{task_name} changed since the run: its files hash to {current}, the run used {revision}")
+    return contents
+
+
+def _local_file(task_name: str, revision: str, name: str) -> tuple[Path, str]:
+    return Path(task_name) / name, _checked_bytes(task_name, revision)[name].decode("utf-8")
+
+
+def _records(text: str) -> list[str]:
+    """Split at LF or CRLF only: JSON text may hold U+2028 and other characters `splitlines` breaks on."""
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
+def _jsonl_by_id(path: Path, text: str) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict) or "_id" not in row or not isinstance(row.get("text"), str):
+            raise ValueError(f"{path} line {number} needs an _id and a text string")
+        if str(row["_id"]) in rows:
+            raise ValueError(f"{path} line {number} repeats the _id {row['_id']}")
+        rows[str(row["_id"])] = row
+    return rows
+
+
+def _local_qrels(path: Path, text: str) -> Qrels:
+    qrels: Qrels = {}
+    for number, line in enumerate(_records(text), start=1):
+        fields = line.split("\t")
+        if not line.strip() or (number == 1 and [field.strip() for field in fields] == QRELS_HEADER):
+            continue
+        if len(fields) != 3 or not fields[2].strip().lstrip("-").isdigit():
+            raise ValueError(f"{path} line {number} must be query-id, corpus-id and an integer score, tab-separated")
+        qrels.setdefault(fields[0], {})[fields[1]] = int(fields[2])
+    return qrels
+
+
+def load_classification(task_name: str, revision: str) -> list[dict[str, str]]:
+    path, text = _local_file(task_name, revision, CLASSIFICATION_FILE)
+    rows: list[dict[str, str]] = []
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        label = row.get("label") if isinstance(row, dict) else None
+        if not label or not isinstance(label, str) or not isinstance(row.get("text"), str):
+            raise ValueError(f"{path} line {number} needs a text and a non-empty label string")
+        rows.append({"text": row["text"], "label": label})
+    if len({row["label"] for row in rows}) < 2:
+        raise ValueError(f"{path} needs texts of at least two labels")
+    return rows
+
+
+def _span(entity: Any, text: str) -> list[Any] | None:
+    if not isinstance(entity, dict) or not entity.get("label") or not isinstance(entity["label"], str):
+        return None
+    start, end = entity.get("start"), entity.get("end")
+    valid = all(isinstance(value, int) and not isinstance(value, bool) for value in (start, end))
+    return [start, end, entity["label"]] if valid and 0 <= start < end <= len(text) else None
+
+
+def load_extraction(task_name: str, revision: str) -> list[dict[str, Any]]:
+    path, text = _local_file(task_name, revision, EXTRACTION_FILE)
+    rows: list[dict[str, Any]] = []
+    for number, line in enumerate(_records(text), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        entities = row.get("entities") if isinstance(row, dict) else None
+        if entities is None or not isinstance(entities, list) or not isinstance(row.get("text"), str):
+            raise ValueError(f"{path} line {number} needs a text string and an entities list")
+        spans = [_span(entity, row["text"]) for entity in entities]
+        if None in spans:
+            raise ValueError(f"{path} line {number} needs start < end inside the text and a label on every entity")
+        rows.append({"text": row["text"], "entities": sorted(spans)})
+    if not any(row["entities"] for row in rows):
+        raise ValueError(f"{path} names no entity")
+    return rows
+
+
+def extraction_metrics(
+    gold: Sequence[Sequence[Sequence[Any]]], predicted: Sequence[Sequence[Sequence[Any]]]
+) -> dict[str, float]:
+    """Micro precision, recall and F1 over exact spans: the same start, end and label."""
+    if not gold or len(gold) != len(predicted):
+        raise ValueError("extraction metrics need one prediction per labelled text")
+    hits = found = expected = 0
+    for spans, guesses in zip(gold, predicted, strict=True):
+        wanted, got = {tuple(span) for span in spans}, {tuple(span) for span in guesses}
+        hits, found, expected = hits + len(wanted & got), found + len(got), expected + len(wanted)
+    precision, recall = hits / found if found else 0.0, hits / expected if expected else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {
+        "precision": round(precision, 5),
+        "recall": round(recall, 5),
+        "f1": round(f1, 5),
+        "main_score": round(f1, 5),
+    }
+
+
+def load_ocr(task_name: str, revision: str) -> list[dict[str, Any]]:
+    contents = _checked_bytes(task_name, revision)
+    rows: list[dict[str, Any]] = []
+    for row in _ocr_rows(task_name, contents[OCR_FILE].decode("utf-8")):
+        image_format, signature = IMAGE_FORMATS[Path(row["image"]).suffix.lower()]
+        if not contents[row["image"]].startswith(signature):
+            raise ValueError(f"{task_name}: {row['image']} is not a {image_format.upper()} image")
+        rows.append({"image": contents[row["image"]], "format": image_format, "text": row["text"]})
+    return rows
+
+
+def ocr_words(text: str, *, markup: bool) -> list[str]:
+    text = unicodedata.normalize("NFKC", text)
+    for pattern in OCR_MARKUP if markup else ():
+        text = re.sub(pattern, " ", text)
+    words = []
+    for raw in text.split():
+        word = raw.strip(OCR_WORD_EDGE)
+        if word.endswith("."):
+            word = word[:-1].strip(OCR_WORD_EDGE)
+        if word:
+            words.append(word)
+    return words
+
+
+def ocr_metrics(references: Sequence[str], outputs: Sequence[str]) -> dict[str, float]:
+    """Exact-word recall over the sample: each reference word counts once when the output holds it."""
+    if not references or len(references) != len(outputs):
+        raise ValueError("OCR metrics need one output per image")
+    expected = found = read = 0
+    for reference, output in zip(references, outputs, strict=True):
+        wanted, have = ocr_words(reference, markup=False), Counter(ocr_words(output, markup=True))
+        expected, found = expected + len(wanted), found + have.total()
+        for word in wanted:
+            if have[word] > 0:
+                have[word] -= 1
+                read += 1
+    recall, precision = read / expected if expected else 0.0, read / found if found else 0.0
+    return {"word_recall": round(recall, 5), "word_precision": round(precision, 5), "main_score": round(recall, 5)}
+
+
+def classification_metrics(labels: Sequence[str], predicted: Sequence[str | None]) -> dict[str, float]:
+    """Accuracy and the macro F1 over the labels of the sample; no prediction counts as wrong."""
+    if not labels or len(labels) != len(predicted):
+        raise ValueError("classification metrics need one prediction per labelled text")
+    f1s = []
+    for label in sorted(set(labels)):
+        hits = sum(gold == label and guess == label for gold, guess in zip(labels, predicted, strict=True))
+        guessed, actual = sum(guess == label for guess in predicted), sum(gold == label for gold in labels)
+        f1s.append(2 * hits / (guessed + actual) if guessed + actual else 0.0)
+    accuracy = sum(gold == guess for gold, guess in zip(labels, predicted, strict=True)) / len(labels)
+    return {"accuracy": round(accuracy, 5), "f1_macro": round(sum(f1s) / len(f1s), 5), "main_score": round(accuracy, 5)}
 
 
 def scorer_version() -> str:
@@ -147,6 +404,9 @@ def _rows(task_name: str, config: str, split: str, revision: str) -> Dataset:
 
 
 def load_corpus(task_name: str, revision: str) -> dict[str, dict[str, str]]:
+    if is_local(task_name):
+        documents = _jsonl_by_id(*_local_file(task_name, revision, "corpus.jsonl"))
+        return {doc_id: {"title": row.get("title") or "", "text": row["text"]} for doc_id, row in documents.items()}
     rows = _rows(task_name, "corpus", ROLE_SPLITS[task_name]["corpus"], revision)
     titles = rows["title"] if "title" in rows.column_names else [""] * len(rows)
     return {
@@ -156,11 +416,16 @@ def load_corpus(task_name: str, revision: str) -> dict[str, dict[str, str]]:
 
 
 def load_queries(task_name: str, revision: str) -> dict[str, str]:
+    if is_local(task_name):
+        queries = _jsonl_by_id(*_local_file(task_name, revision, "queries.jsonl"))
+        return {query_id: row["text"] for query_id, row in queries.items()}
     rows = _rows(task_name, "queries", ROLE_SPLITS[task_name]["queries"], revision)
     return {str(query_id): text for query_id, text in zip(rows["_id"], rows["text"], strict=True)}
 
 
 def load_qrels(task_name: str, revision: str, split: str | None = None) -> Qrels:
+    if is_local(task_name):
+        return _local_qrels(*_local_file(task_name, revision, "qrels/test.tsv"))
     config = QRELS_CONFIGS.get(task_name, DEFAULT_QRELS_CONFIG)
     rows = _rows(task_name, config, split or eval_split(task_name), revision)
     grades = rows["score"] if "score" in rows.column_names else [1] * len(rows)
@@ -221,7 +486,7 @@ def task_metrics(predictions: Predictions, qrels: Qrels, task_name: str) -> dict
             for query_id, doc_scores in predictions.items()
         }
     metrics = retrieval_metrics(predictions, qrels)
-    metrics["main_score"] = metrics[MAIN_SCORE[task_name]]
+    metrics["main_score"] = metrics[MAIN_SCORE.get(task_name, LOCAL_MAIN_SCORE)]
     return metrics
 
 
@@ -396,7 +661,7 @@ def write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in _records(path.read_text(encoding="utf-8")) if line.strip()]
 
 
 def _sibling(result_path: Path, record: Mapping[str, Any], key: str, label: str) -> Path:
@@ -430,6 +695,16 @@ def _performance_rows(result_path: Path, record: Mapping[str, Any]) -> Rows:
 
 def rescore(result_path: Path) -> tuple[dict[str, Any], Rows, Rows]:
     record = json.loads(result_path.read_text(encoding="utf-8"))
+    own_data = {
+        CLASSIFICATION_KIND: ("label", classification_metrics),
+        EXTRACTION_KIND: ("entities", extraction_metrics),
+        OCR_KIND: ("text", ocr_metrics),
+    }
+    if record.get("kind") in own_data:
+        gold_key, metrics_of = own_data[record["kind"]]
+        gold = [row[gold_key] for row in record["predictions"]]
+        guesses = [row["predicted"] for row in record["predictions"]]
+        return record, metric_rows(metrics_of(gold, guesses)), []
     if record.get("evaluation_mode") == PERFORMANCE_MODE:
         rows = _performance_rows(result_path, record)
     else:

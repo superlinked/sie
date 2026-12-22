@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 
 use super::error::{translate_error_body, ErrorContext};
 use super::response::{anthropic_usage, stop_reason, THINKING_SIGNATURE};
+use crate::handlers::worker_outcome::worker_error_http_status;
+use crate::queue::streaming::MODEL_LOAD_FAILED_ERROR_CODE;
 
 pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -77,21 +79,22 @@ fn zero_usage() -> Value {
 }
 
 /// The HTTP status a mid-stream chat error code stands for, which decides
-/// the Anthropic error type.
+/// the Anthropic error type. Shared codes take the buffered chat status. The
+/// rows here are the codes this stream answers differently and the codes the
+/// gateway itself writes on the stream.
 fn status_for_code(code: &str) -> u16 {
     match code {
-        "invalid_request" | "unsupported_field" | "context_exceeded" | "INPUT_TOO_LONG"
-        | "grammar_invalid" => 400,
-        "PAYLOAD_TOO_LARGE" => 413,
-        "rate_limit_exceeded" | "COLD_START_RATE_LIMITED" => 429,
-        "RESOURCE_EXHAUSTED" | "QUEUE_FULL" | "MODEL_LOADING" | "LORA_LOADING"
-        | "transport_failure" | "provisioning" | "QUEUE_UNAVAILABLE" => 503,
+        // OpenAI's code for a prompt over the context window, as the chat
+        // stream sends it.
+        "grammar_invalid" | "context_length_exceeded" => 400,
+        "provisioning" | "QUEUE_UNAVAILABLE" => 503,
         "first_chunk_timeout"
         | "inter_chunk_timeout"
         | "overall_timeout"
         | "GATEWAY_TIMEOUT"
         | "cancelled" => 504,
-        _ => 500,
+        MODEL_LOAD_FAILED_ERROR_CODE => 500,
+        _ => worker_error_http_status(code).as_u16(),
     }
 }
 

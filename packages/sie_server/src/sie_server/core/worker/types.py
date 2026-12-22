@@ -13,8 +13,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput, ScoreOutput
 from sie_server.core.oom import OomRecoveryConfig, OomRecoveryStats
 from sie_server.core.timing import RequestTiming
+from sie_server.types.inputs import LoraSelectionError
 
 if TYPE_CHECKING:
+    from sie_server.config.model import ProfileAdaptiveBatching
     from sie_server.types.inputs import Item
 
 # Type alias for worker output union
@@ -156,6 +158,34 @@ class LoraNotReadyError(RuntimeError):
         self.retry_after_s = retry_after_s
 
 
+class LoraLoadFailedError(LoraSelectionError):
+    """Raised on a request whose declared LoRA failed to load for a reason a retry does not fix.
+
+    A :class:`LoraSelectionError`, so every surface answers a terminal 400 for
+    this selection and nothing records the base model as failed. The text does
+    not name the LoRA, which can be a profile's declared source that the
+    caller never sent; :meth:`describe` names it for a caller who did.
+    """
+
+    def __init__(self, lora: str, *, model: str, reason: str) -> None:
+        super().__init__(f"The LoRA adapter this request selects failed to load on model '{model}': {reason}")
+        self.lora = lora
+        self.model = model
+        self.reason = reason
+
+    def describe(self, request_options: dict[str, Any] | None) -> str:
+        """The error text for a caller who sent ``request_options``."""
+        return f"{lora_subject(self.lora, request_options)} failed to load on model '{self.model}': {self.reason}"
+
+
+def lora_subject(lora: str, request_options: dict[str, Any] | None) -> str:
+    """Name ``lora`` only when the caller's own options carry it, otherwise the profile that selects it."""
+    options = request_options or {}
+    if lora in (options.get("lora_id"), options.get("lora"), options.get("lora_adapter")):
+        return f"LoRA '{lora}'"
+    return f"The LoRA adapter of profile '{options.get('profile') or 'default'}'"
+
+
 @dataclass
 class AdaptiveBatchingParams:
     """Parameters for adaptive batch wait control (passed from EngineConfig).
@@ -227,6 +257,12 @@ class WorkerConfig:
     max_queue_size: int = 1000  # Maximum pending items in queue (0 = unlimited)
     instrumentation: bool = False
     adaptive_batching: AdaptiveBatchingParams = field(default_factory=AdaptiveBatchingParams)
+    # The merged profile's adaptive-batching overrides (#1135): only the
+    # fields the operator actually set (``None`` = inherit). Reported to the
+    # worker-sidecar on EnsureModelReady so queue-mode batching honours the
+    # same per-model overrides as the direct HTTP path. ``None`` when the
+    # profile sets no adaptive batching.
+    adaptive_batching_profile: ProfileAdaptiveBatching | None = None
     # Reactive OOM recovery applied inside `_process_batch`. When disabled,
     # OOM exceptions propagate as before (legacy behaviour).
     oom_recovery: OomRecoveryConfig = field(default_factory=OomRecoveryConfig)

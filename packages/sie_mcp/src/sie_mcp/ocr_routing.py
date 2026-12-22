@@ -3,14 +3,13 @@
 Born-digital documents convert cleanly through Docling, but scanned / image-only
 pages carry no text layer for Docling to read — its built-in OCR is the baseline
 this path improves on. We rasterize such pages and route them to a vision-language
-OCR model (MinerU2.5-Pro, the provisional default pinned in
-:mod:`sie_mcp.config`), then stitch the per-page markdown back together in page
-order.
+OCR model (GLM-OCR, the default pinned in :mod:`sie_mcp.config`), then stitch the
+per-page markdown back together in page order.
 
 Two return shapes have to be reconciled here: Docling fills
-``ExtractResult["data"]["markdown"]``, whereas MinerU returns generated text in
-``ExtractResult["entities"]`` (each ``{text, label: "mineru_…", score}``) — see
-``sie_server.adapters.mineru_vl``. This module owns both the rendering mechanism
+``ExtractResult["data"]["markdown"]``, whereas the VL-OCR models (GLM-OCR,
+LightOnOCR, MinerU) return generated text in ``ExtractResult["entities"]`` (each
+``{text, label, score}``) — see ``sie_server.adapters.glm_ocr``. This module owns both the rendering mechanism
 and the engine-selection policy; orchestration stays client-side in the MCP edge
 so the gateway and workers remain stateless per request.
 """
@@ -81,23 +80,37 @@ class ExtractClient(Protocol):
 
 
 @dataclass(frozen=True)
+class OcrPage:
+    """One VL-OCR page of the stitched markdown.
+
+    ``markdown`` is ``RouteResult.markdown[start : start + len(markdown)]``.
+    """
+
+    number: int
+    markdown: str
+    start: int
+
+
+@dataclass(frozen=True)
 class RouteResult:
     """Outcome of routing a document to markdown.
 
     ``document`` carries Docling's per-item document dict (page metadata) when the
-    Docling path won; ``pages`` carries the rendered page count on the VL-OCR path.
+    Docling path won; ``pages`` carries the rendered page count on the VL-OCR path,
+    and ``ocr_pages`` each page's number, markdown and start offset in ``markdown``.
     """
 
     markdown: str
     engine: Literal["docling", "vl-ocr"]
     document: Any = None
     pages: int | None = None
+    ocr_pages: tuple[OcrPage, ...] = ()
 
 
 def entities_to_markdown(result: Any) -> str:
-    """Map a MinerU ``ExtractResult``'s ``entities`` to one page's markdown.
+    """Map a VL-OCR ``ExtractResult``'s ``entities`` to one page's markdown.
 
-    The default text-recognition task yields a single ``mineru_text`` entity per
+    The default text-recognition task yields a single text entity per
     page; concatenating every entity's text in order also preserves table/equation
     entities should a layout task be used. Returns ``""`` for a page with no text.
     """
@@ -241,6 +254,44 @@ def _docling_payload(result: Any) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+@dataclass(frozen=True)
+class DoclingTextItem:
+    """One text item of a Docling document and the page it starts on.
+
+    ``page`` is ``None`` for an item without provenance, as in formats that have no
+    pages (DOCX, HTML).
+    """
+
+    text: str
+    label: str
+    page: int | None
+
+
+def docling_text_items(document: Any) -> list[DoclingTextItem]:
+    """Read each text item, in document order, from a Docling ``export_to_dict()`` document.
+
+    This is the ``document`` the Docling path returns in ``RouteResult``. An item that
+    continues across a page break has one provenance entry per page and gets the first.
+    """
+    texts = document.get("texts") if isinstance(document, dict) else None
+    if not isinstance(texts, list):
+        return []
+    items: list[DoclingTextItem] = []
+    for item in texts:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        prov = item.get("prov")
+        pages = [
+            entry["page_no"]
+            for entry in (prov if isinstance(prov, list) else [])
+            if isinstance(entry, dict) and type(entry.get("page_no")) is int
+        ]
+        items.append(
+            DoclingTextItem(text=item["text"], label=str(item.get("label", "")), page=pages[0] if pages else None)
+        )
+    return items
+
+
 async def _vl_ocr_markdown(
     client: ExtractClient,
     *,
@@ -249,11 +300,11 @@ async def _vl_ocr_markdown(
     gpu: str | None,
     scale: float,
     render: Any,
-) -> tuple[str, int]:
+) -> tuple[str, tuple[OcrPage, ...]]:
     """Rasterize, OCR each page on the cluster, and stitch markdown in page order."""
     images = render(data, scale=scale)
     if not images:
-        return "", 0
+        return "", ()
     items = [{"images": [image]} for image in images]
     results = await client.extract(model, items, gpu=gpu)
     if not isinstance(results, list):
@@ -270,8 +321,17 @@ async def _vl_ocr_markdown(
     if failed:
         msg = f"VL-OCR model {model!r} failed on {len(failed)} of {len(images)} pages ({'; '.join(failed)})"
         raise DocsToMarkdownError(msg)
-    page_markdowns = [entities_to_markdown(result) for result in results]
-    return _PAGE_SEPARATOR.join(page_markdowns), len(images)
+    return stitch_pages([entities_to_markdown(result) for result in results])
+
+
+def stitch_pages(page_markdowns: list[str]) -> tuple[str, tuple[OcrPage, ...]]:
+    """Join per-page markdown with ``_PAGE_SEPARATOR`` and record where each page starts."""
+    pages: list[OcrPage] = []
+    start = 0
+    for number, markdown in enumerate(page_markdowns, start=1):
+        pages.append(OcrPage(number=number, markdown=markdown, start=start))
+        start += len(markdown) + len(_PAGE_SEPARATOR)
+    return _PAGE_SEPARATOR.join(page_markdowns), tuple(pages)
 
 
 def _item_error(result: Any) -> str:
@@ -326,18 +386,18 @@ async def route_to_markdown(
         msg = f"unknown engine {engine!r}; expected one of {', '.join(ENGINES)}"
         raise DocsToMarkdownError(msg)
 
-    async def _vl_ocr() -> tuple[str, int]:
+    async def _vl_ocr() -> tuple[str, tuple[OcrPage, ...]]:
         return await _vl_ocr_markdown(client, data=data, model=vlocr_model, gpu=gpu, scale=scale, render=render)
 
     if engine == "vl-ocr":
         try:
-            markdown, pages = await _vl_ocr()
+            markdown, ocr_pages = await _vl_ocr()
         except SIEError as exc:
             raise _vl_ocr_failed(vlocr_model, exc, docling="") from exc
         if not markdown.strip():
-            msg = f"VL-OCR model {vlocr_model!r} returned no text for {pages} page(s)"
+            msg = f"VL-OCR model {vlocr_model!r} returned no text for {len(ocr_pages)} page(s)"
             raise DocsToMarkdownError(msg)
-        return RouteResult(markdown=markdown, engine="vl-ocr", pages=pages)
+        return _vl_ocr_result(markdown, ocr_pages)
 
     # Honor ``ocr`` only when Docling is pinned; in ``auto`` VL-OCR is the OCR path.
     docling_ocr = ocr and engine == "docling"
@@ -355,18 +415,18 @@ async def route_to_markdown(
         if engine == "auto" and is_renderable(data):
             docling_note = f"Docling failed ({docling_error})"
             try:
-                vl_markdown, pages = await _vl_ocr()
+                vl_markdown, ocr_pages = await _vl_ocr()
             except (DocsToMarkdownError, SIEError) as exc:
                 raise _vl_ocr_failed(vlocr_model, exc, docling=docling_note) from exc
             if vl_markdown.strip():
-                return RouteResult(markdown=vl_markdown, engine="vl-ocr", pages=pages)
+                return _vl_ocr_result(vl_markdown, ocr_pages)
             msg = f"{docling_note}, and the VL-OCR fallback model {vlocr_model!r} returned no text"
             raise DocsToMarkdownError(msg) from docling_error
         raise
 
     if engine == "auto" and _looks_text_poor(markdown) and is_renderable(data):
         try:
-            vl_markdown, pages = await _vl_ocr()
+            vl_markdown, ocr_pages = await _vl_ocr()
         except (DocsToMarkdownError, SIEError) as exc:
             # Docling found almost no text, so this is most likely a scan and the
             # VL-OCR text was the real result. Returning Docling's near-empty
@@ -375,12 +435,16 @@ async def route_to_markdown(
             raise _vl_ocr_failed(vlocr_model, exc, docling=note) from exc
         # Only prefer VL-OCR when it actually recovered more text than Docling.
         if len(vl_markdown.strip()) > len(markdown.strip()):
-            return RouteResult(markdown=vl_markdown, engine="vl-ocr", pages=pages)
+            return _vl_ocr_result(vl_markdown, ocr_pages)
         if not markdown.strip():
             msg = f"neither Docling nor the VL-OCR fallback model {vlocr_model!r} returned any text"
             raise DocsToMarkdownError(msg)
 
     return RouteResult(markdown=markdown, engine="docling", document=document)
+
+
+def _vl_ocr_result(markdown: str, ocr_pages: tuple[OcrPage, ...]) -> RouteResult:
+    return RouteResult(markdown=markdown, engine="vl-ocr", pages=len(ocr_pages), ocr_pages=ocr_pages)
 
 
 def _vl_ocr_failed(model: str, exc: Exception, *, docling: str) -> DocsToMarkdownError:

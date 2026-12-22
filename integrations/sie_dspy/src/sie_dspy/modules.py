@@ -5,6 +5,9 @@ Provides reranking and extraction modules compatible with DSPy pipelines.
 
 from __future__ import annotations
 
+import contextlib
+import math
+import numbers
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -21,28 +24,49 @@ def _raise_for_item_error(result: Any) -> None:
         raise RequestError(msg, code=error.get("code"), request=result.get("request"))
 
 
-def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
+def _finite_score(value: Any) -> float | None:
+    """``value`` as a float when it is a finite real number other than a bool, else ``None``."""
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+            if math.isfinite(score):
+                return score
+    return None
+
+
+def _score(value: Any, kind: str) -> float:
+    """An extract result's score; one that is not a finite number is a malformed reply."""
+    score = _finite_score(value)
+    if score is None:
+        msg = f"Malformed extract response: {kind} score is not a finite number"
+        raise RequestError(msg)
+    return score
+
+
+def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float | None]:
     """Map ScoreResult entries back to input positions by item_id.
 
     Each input is sent with ``id=str(position)``, which the server echoes as
     the entry's ``item_id``. Only an exact echo of a sent id is used: an entry
-    whose ``item_id`` is missing, not a string, or not a sent id is skipped
-    (that passage keeps its 0.0 default), so a malformed entry can neither
-    crash the rerank nor mis-assign a score to the wrong passage.
+    whose ``item_id`` is missing, not a string, or not a sent id, or whose
+    ``score`` is not a finite number, is skipped (that passage stays
+    unscored), so a malformed entry can neither crash the rerank nor mis-assign
+    a score to the wrong passage.
 
     Args:
         results: ScoreResult envelope from ``SIEClient.score()``.
         count: Number of input passages.
 
     Returns:
-        Scores indexed by input position (0.0 for any unscored/invalid item).
+        Scores indexed by input position (``None`` for any unscored/invalid item).
     """
     positions = {str(index): index for index in range(count)}
-    scores = [0.0] * count
+    scores: list[float | None] = [None] * count
     for entry in results.get("scores", []):
         item_id = entry.get("item_id")
-        if isinstance(item_id, str) and item_id in positions:
-            scores[positions[item_id]] = float(entry.get("score", 0.0))
+        score = _finite_score(entry.get("score"))
+        if isinstance(item_id, str) and item_id in positions and score is not None:
+            scores[positions[item_id]] = score
     return scores
 
 
@@ -178,8 +202,11 @@ class SIEReranker(dspy.Module):
         # usage) are also available but intentionally not surfaced here.
         score_by_index = _scores_by_index(results, len(passages))
 
-        # Build scored passages
-        scored = [(score_by_index[idx], passage) for idx, passage in enumerate(passages)]
+        # Build scored passages. A passage the reply left unscored is dropped
+        # rather than given a score.
+        scored = [
+            (score, passage) for score, passage in zip(score_by_index, passages, strict=True) if score is not None
+        ]
 
         # Sort by score descending
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -317,7 +344,7 @@ class SIEExtractor(dspy.Module):
                     Entity(
                         text=item.get("text", ""),
                         label=item.get("label", ""),
-                        score=float(item.get("score", 0.0)),
+                        score=_score(item.get("score", 0.0), "entity"),
                         start=item.get("start", 0),
                         end=item.get("end", 0),
                     )
@@ -327,7 +354,7 @@ class SIEExtractor(dspy.Module):
                     Entity(
                         text=getattr(item, "text", ""),
                         label=getattr(item, "label", ""),
-                        score=float(getattr(item, "score", 0.0)),
+                        score=_score(getattr(item, "score", 0.0), "entity"),
                         start=getattr(item, "start", 0),
                         end=getattr(item, "end", 0),
                     )
@@ -346,7 +373,7 @@ class SIEExtractor(dspy.Module):
                         head=item.get("head", ""),
                         tail=item.get("tail", ""),
                         relation=item.get("relation", ""),
-                        score=float(item.get("score", 0.0)),
+                        score=_score(item.get("score", 0.0), "relation"),
                     )
                 )
             else:
@@ -355,7 +382,7 @@ class SIEExtractor(dspy.Module):
                         head=getattr(item, "head", ""),
                         tail=getattr(item, "tail", ""),
                         relation=getattr(item, "relation", ""),
-                        score=float(getattr(item, "score", 0.0)),
+                        score=_score(getattr(item, "score", 0.0), "relation"),
                     )
                 )
         return relations
@@ -368,7 +395,9 @@ class SIEExtractor(dspy.Module):
         return [
             Classification(
                 label=c.get("label", "") if isinstance(c, dict) else getattr(c, "label", ""),
-                score=float(c.get("score", 0.0) if isinstance(c, dict) else getattr(c, "score", 0.0)),
+                score=_score(
+                    c.get("score", 0.0) if isinstance(c, dict) else getattr(c, "score", 0.0), "classification"
+                ),
             )
             for c in items
         ]
@@ -379,7 +408,7 @@ class SIEExtractor(dspy.Module):
         return [
             DetectedObject(
                 label=o.get("label", "") if isinstance(o, dict) else getattr(o, "label", ""),
-                score=float(o.get("score", 0.0) if isinstance(o, dict) else getattr(o, "score", 0.0)),
+                score=_score(o.get("score", 0.0) if isinstance(o, dict) else getattr(o, "score", 0.0), "object"),
                 bbox=o.get("bbox", []) if isinstance(o, dict) else getattr(o, "bbox", []),
             )
             for o in items

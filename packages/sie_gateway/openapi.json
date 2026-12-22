@@ -830,6 +830,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "completion_tokens_details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionTokensDetails",
+                "description": "Omitted when the server does not know how many completion tokens went\nto reasoning."
+              }
+            ]
+          },
           "images": {
             "description": "Number of input images observed by the worker after successful execution.",
             "format": "int32",
@@ -893,6 +904,22 @@
         },
         "type": "object"
       },
+      "Classification": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "label",
+          "score"
+        ],
+        "type": "object"
+      },
       "ClusterSummary": {
         "properties": {
           "gpu_count": {
@@ -917,6 +944,21 @@
           "gpu_count",
           "models_loaded",
           "total_qps"
+        ],
+        "type": "object"
+      },
+      "CompletionTokensDetails": {
+        "description": "Breakdown of the completion tokens in one generation request.",
+        "properties": {
+          "reasoning_tokens": {
+            "description": "Completion tokens the model spent on reasoning, whether or not the\nrequest asked for the reasoning text. Included in `completion_tokens`\nand never exceeds it.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reasoning_tokens"
         ],
         "type": "object"
       },
@@ -1177,19 +1219,569 @@
         ],
         "type": "object"
       },
-      "DecisionRequest": {
+      "DecisionAnswer": {
+        "description": "One answer to a decision question (#1143): the `type` discriminator selects the closed shape. Schema-only — runtime answers pass through as `Value` and are published under this shape via `value_type`. Each variant is a closed object (`additionalProperties: false`) and always carries `name` (null for unnamed questions).",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DecisionPredicateAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionChoiceAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionScoreAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionRefusalAnswer"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionNotApplicableAnswer"
+          }
+        ]
+      },
+      "DecisionBatchResponse": {
         "additionalProperties": false,
-        "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
+        "description": "Answers to a fixed-question model's `inputs`, one entry per input.",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "results": {
+            "description": "One entry per input in request order: `{\"answers\": [...]}`, or\n`{\"error\": {\"message\", \"code\"}}` for an input the model could not read.\nAnswer counts can differ per input when `questions` is omitted: a\nlabel outside an input's segment is left out of that input's answers\nrather than answered `not_applicable`.",
+            "items": {
+              "$ref": "#/components/schemas/DecisionInputResult"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/DecisionUsage"
+          },
+          "version": {
+            "description": "The version id of the weights that answered, when the model has one.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "results",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "DecisionChoiceAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "$ref": "#/components/schemas/DecisionChoiceValue"
+          },
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionChoiceProbability"
+            },
+            "type": "array"
+          },
+          "type": {
+            "enum": [
+              "choice"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "choice",
+          "probabilities",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "DecisionChoiceProbability": {
+        "additionalProperties": false,
+        "properties": {
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "value": {
+            "$ref": "#/components/schemas/DecisionChoiceValue"
+          }
+        },
+        "required": [
+          "value",
+          "probability"
+        ],
+        "type": "object"
+      },
+      "DecisionChoiceValue": {
+        "description": "A choice identity: boolean or string (schema-only; runtime stays `Value`).",
+        "oneOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "DecisionInput": {
+        "additionalProperties": false,
+        "description": "One entry of a fixed-question request's `inputs`.",
         "properties": {
           "input": {
-            "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail."
+            "description": "The text to score.",
+            "type": "string"
+          },
+          "segment": {
+            "description": "The kind of content of `input`, one of the model's segments.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "type": "object"
+      },
+      "DecisionInputAnswers": {
+        "additionalProperties": false,
+        "description": "The answers to one of `inputs`, in question order.",
+        "properties": {
+          "answers": {
+            "description": "One answer per question, as in a single-input response.",
+            "items": {
+              "$ref": "#/components/schemas/DecisionAnswer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "answers"
+        ],
+        "type": "object"
+      },
+      "DecisionInputError": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "code"
+        ],
+        "type": "object"
+      },
+      "DecisionInputRefusal": {
+        "additionalProperties": false,
+        "description": "One of `inputs` that the model could not read.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/DecisionInputError"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "DecisionInputResult": {
+        "description": "The outcome for one of `inputs`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DecisionInputAnswers"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionInputRefusal"
+          }
+        ]
+      },
+      "DecisionInputValue": {
+        "description": "A text, or text-only messages for the decision models that read them.",
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "text": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "const": "input_text"
+                              }
+                            },
+                            "required": [
+                              "type",
+                              "text"
+                            ],
+                            "type": "object"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "phase": {
+                      "enum": [
+                        "commentary",
+                        "final_answer",
+                        null
+                      ]
+                    },
+                    "role": {
+                      "enum": [
+                        "user",
+                        "developer",
+                        "system"
+                      ]
+                    },
+                    "type": {
+                      "const": "message"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "items": {
+                            "oneOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "text": {
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "output_text"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "text"
+                                ],
+                                "type": "object"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "refusal": {
+                                    "type": "string"
+                                  },
+                                  "type": {
+                                    "const": "refusal"
+                                  }
+                                },
+                                "required": [
+                                  "type",
+                                  "refusal"
+                                ],
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        }
+                      ]
+                    },
+                    "phase": {
+                      "enum": [
+                        "commentary",
+                        "final_answer",
+                        null
+                      ]
+                    },
+                    "role": {
+                      "enum": [
+                        "assistant"
+                      ]
+                    },
+                    "type": {
+                      "const": "message"
+                    }
+                  },
+                  "required": [
+                    "role",
+                    "content"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          }
+        ]
+      },
+      "DecisionNotApplicableAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "not_applicable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
+        ],
+        "type": "object"
+      },
+      "DecisionPredicateAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "predicate"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "probability"
+        ],
+        "type": "object"
+      },
+      "DecisionRefusalAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "enum": [
+              "refusal"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
+        ],
+        "type": "object"
+      },
+      "DecisionRequest": {
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "segment"
+              ]
+            },
+            "then": {
+              "properties": {
+                "input": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "input": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "input"
+              ]
+            },
+            "then": {
+              "required": [
+                "questions"
+              ]
+            }
+          },
+          {
+            "if": {
+              "anyOf": [
+                {
+                  "required": [
+                    "inputs"
+                  ]
+                },
+                {
+                  "required": [
+                    "segment"
+                  ]
+                }
+              ]
+            },
+            "then": {
+              "properties": {
+                "questions": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "instructions": {
+                        "maxLength": 1048576,
+                        "type": "string"
+                      },
+                      "name": {
+                        "maxLength": 1048576,
+                        "type": "string"
+                      },
+                      "type": {
+                        "const": "predicate"
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "name"
+                    ],
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "OpenAI-compatible text decisions. Unsupported fields are rejected.",
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "inputs"
+              ]
+            },
+            "required": [
+              "input"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "input"
+                  ]
+                },
+                {
+                  "required": [
+                    "segment"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "inputs"
+            ]
+          }
+        ],
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/DecisionInputValue",
+            "description": "A text string or 1 to 4096 text-only messages. Roles: user, developer,\nsystem, assistant. User/developer/system parts use input_text; assistant\nparts use output_text or refusal. Images, tools, and cache fields fail.\nA fixed-question model reads text only. Exactly one of `input` and\n`inputs`."
+          },
+          "inputs": {
+            "description": "Fixed-question models only: 1 to 512 inputs scored in one request,\neach `{\"input\": <text>, \"segment\"?: <kind of content>}`; not with\n`segment`. Through the gateway each input is queued as its own work\nitem; on a standalone sie-server the inputs sent to the model count\ntoward its queue, and a queue that holds fewer refuses the batch with\n400 naming its limit.\nThe response then has one entry per input in `results`. Inputs times\nquestions is at most 16384; omitted `questions` count every label of\nthe model, before any segment applies; and inputs times the JSON-encoded\nbytes of those question names is at most 4 MiB.",
+            "items": {
+              "$ref": "#/components/schemas/DecisionInput"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array"
+          },
+          "lora": {
+            "description": "Compatibility alias for lora_adapter; supplied aliases must agree.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lora_adapter": {
+            "description": "SIE extension: declared LoRA name or source; null selects base,\nomission keeps the profile default.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lora_id": {
+            "description": "Compatibility alias restricted to a declared source id; supplied\naliases must agree.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "model": {
             "description": "SIE decision model id, e.g. `fastino/GLiNER2.5-Decide`.",
             "type": "string"
           },
           "questions": {
-            "description": "Ordered predicate, choice, or score questions with required instructions\nand optional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.",
+            "description": "Ordered predicate, choice, or score questions with instructions and an\noptional name. Choices contain 2 to 255 unique string/boolean values;\nscore levels contain 1 to 10 labels. Both accept optional descriptions.\nA model whose questions are fixed by its weights reads each question's\nname, which must be one of its labels, and does not read instructions,\nwhich are then optional; for such a model `questions` may be omitted,\nmeaning every question that applies, and inputs times questions is at\nmost 16384.",
             "items": {},
             "maxItems": 200,
             "minItems": 1,
@@ -1202,21 +1794,28 @@
               "string",
               "null"
             ]
+          },
+          "segment": {
+            "description": "Fixed-question models only: the kind of content of `input`, one of the\nmodel's segments. Required by a model that defines segments; a question\nwhose label does not apply in the segment is answered `not_applicable`.",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
-          "model",
-          "input",
-          "questions"
+          "model"
         ],
         "type": "object"
       },
       "DecisionResponse": {
+        "additionalProperties": false,
         "description": "Ordered OpenAI-style answers retaining boolean/string choice identities.",
         "properties": {
           "answers": {
-            "description": "One predicate, choice, score, or refusal answer per question. Names are\nechoed, including null for unnamed questions and repeated names.",
-            "items": {},
+            "description": "One predicate, choice, score, refusal, or `not_applicable` answer per\nquestion. Names are echoed, including null for unnamed questions and\nrepeated names. For a fixed-question model, a requested label outside the\ninput's segment is answered `not_applicable`; with `questions` omitted it\nis left out, so `answers` can be empty.",
+            "items": {
+              "$ref": "#/components/schemas/DecisionAnswer"
+            },
             "type": "array"
           },
           "model": {
@@ -1224,12 +1823,89 @@
           },
           "usage": {
             "$ref": "#/components/schemas/DecisionUsage"
+          },
+          "version": {
+            "description": "Models with a versioned scoring config: the version id of the weights\nthat answered.",
+            "type": "string"
           }
         },
         "required": [
           "model",
           "answers",
           "usage"
+        ],
+        "type": "object"
+      },
+      "DecisionResponses": {
+        "description": "The answers to `input`, or to each of `inputs`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DecisionResponse"
+          },
+          {
+            "$ref": "#/components/schemas/DecisionBatchResponse"
+          }
+        ]
+      },
+      "DecisionScoreAnswer": {
+        "additionalProperties": false,
+        "properties": {
+          "confidence": {
+            "format": "double",
+            "type": "number"
+          },
+          "name": {
+            "description": "The question's name, or null for an unnamed question.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probabilities": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionScoreProbability"
+            },
+            "type": "array"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": {
+            "enum": [
+              "score"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "score",
+          "probabilities",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "DecisionScoreProbability": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "probability": {
+            "format": "double",
+            "type": "number"
+          },
+          "value": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "value",
+          "label",
+          "probability"
         ],
         "type": "object"
       },
@@ -1309,6 +1985,33 @@
         ],
         "type": "object"
       },
+      "DetectedObject": {
+        "properties": {
+          "bbox": {
+            "description": "Bounding box `[x, y, w, h]` in pixels.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "label",
+          "score",
+          "bbox"
+        ],
+        "type": "object"
+      },
       "DocumentInput": {
         "properties": {
           "data": {
@@ -1333,6 +2036,18 @@
         "description": "An ``output_config`` with no fields, the only one accepted.",
         "type": "object"
       },
+      "EncodeOutputDtype": {
+        "description": "The `output_dtype` values an encode request may ask for. `ubinary` gives\nthe same packed bits as `binary`.",
+        "enum": [
+          "float32",
+          "float16",
+          "int8",
+          "uint8",
+          "binary",
+          "ubinary"
+        ],
+        "type": "string"
+      },
       "EncodeParams": {
         "properties": {
           "instruction": {
@@ -1348,7 +2063,7 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/OutputDtype"
+                "$ref": "#/components/schemas/EncodeOutputDtype"
               }
             ]
           },
@@ -1479,10 +2194,13 @@
       "Entity": {
         "properties": {
           "bbox": {
+            "description": "Bounding box `[x, y, w, h]` in pixels for image regions.",
             "items": {
-              "format": "double",
-              "type": "number"
+              "format": "int32",
+              "type": "integer"
             },
+            "maxItems": 4,
+            "minItems": 4,
             "type": [
               "array",
               "null"
@@ -1640,7 +2358,9 @@
       "ExtractResult": {
         "properties": {
           "classifications": {
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/Classification"
+            },
             "type": "array"
           },
           "data": {},
@@ -1662,6 +2382,12 @@
           },
           "id": {
             "type": "string"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/components/schemas/DetectedObject"
+            },
+            "type": "array"
           },
           "relations": {
             "items": {
@@ -1894,7 +2620,7 @@
             ]
           },
           "retry_after_s": {
-            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null\nfor other terminal errors.",
+            "description": "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and\nrate_limit_exceeded only; null for other terminal errors.",
             "format": "int32",
             "maximum": 60,
             "minimum": 1,
@@ -2113,6 +2839,17 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "completion_tokens_details": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CompletionTokensDetails",
+                "description": "Omitted when the server does not know how many completion tokens went\nto reasoning."
+              }
+            ]
           },
           "images": {
             "description": "Number of input images observed by the worker after successful execution.",
@@ -2769,6 +3506,19 @@
       "ModelInfoWire": {
         "description": "Wire shape aligned with ``sie_server`` ``ModelInfo`` for ``GET /v1/models``.",
         "properties": {
+          "alias_loras": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The LoRA adapter that each alias in ``aliases`` selects, by alias.\nOmitted when none of them selects one.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "aliases": {
             "description": "Short task-tier names that resolve to this model, for example\n``[\"rerank-fast\"]``. Send one anywhere a model id is accepted and it\nresolves to this entry, billed at this model's rate.\n\nAlways present, and empty when the model has none. Only names declared\nby the released catalog or by operator configuration appear here.",
             "items": {
@@ -2818,6 +3568,7 @@
           },
           "last_error": {},
           "loaded": {
+            "description": "Whether the model is currently loaded on at least one healthy worker.\nResidency only, not an inference-readiness guarantee: an id a healthy\nworker reports but this gateway's catalog does not know can read\n`loaded: true` while inference returns 404 `MODEL_NOT_FOUND`\n(`error.code` `model_not_found` for `generate` and `chat`).\n`false` means catalogued but not resident: the first request may\nwait while capacity starts (see `state`).",
             "type": "boolean"
           },
           "max_output_tokens": {
@@ -2881,6 +3632,7 @@
             ]
           },
           "state": {
+            "description": "Availability as seen by this gateway: `\"loaded\"` when resident on a healthy\nworker, otherwise `\"available\"` — catalogued, but not loaded yet. The\nfirst request to an `\"available\"` model can wait while capacity\nstarts: with no healthy worker in the resolved lane it is answered\nwith a retryable 503 `PROVISIONING` and `Retry-After` until a worker\nis ready (for `generate` and `chat` the body's `error.code` is\n`provisioning` and `x-sie-error-code` carries `PROVISIONING`); when a remote-fallback bridge is planned and a healthy\nlocal worker in the lane has not loaded the model, the bridge's\noriginal refusal is 503 `MODEL_LOADING` with `Retry-After: 5` (a\nworker-emitted `MODEL_LOADING` may carry the worker's own hint\ninstead). Remote fallback may serve the request through the remote\nprofile instead — only for a bare (no `:` selector) default-profile\nmodel whose routing permits the refusal's trigger\n(`provisioning`/`model_loading`, or `saturated`/`unhealthy` behind a\n`PROVISIONING` refusal on the cold path, or on the spill path a\n`QUEUE_UNAVAILABLE` refusal (`error.code` `transport_failure` for\n`generate` and `chat`), when the request neither forbids remote\n(`X-SIE-Remote: forbid`) nor pins a profile, bundle, machine profile,\npool or engine, and only if the remote attempt succeeds (a failed\nattempt before stream output re-surfaces the original 503; a failure\nafter the first stream event returns HTTP 200 with an in-band error\ninstead); it does not mean the model is broken or slow once loaded.\n`loaded` is a residency indicator, not a readiness guarantee; `state`\nis the wire-compatible string form (sie-server distinguishes\nloading/unloading/failed natively; the gateway reports only these\ntwo values).",
             "type": "string"
           }
         },
@@ -3433,6 +4185,187 @@
           "error"
         ],
         "type": "object"
+      },
+      "OpenAIModerationInput": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          }
+        ]
+      },
+      "OpenAIModerationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "input": {
+            "$ref": "#/components/schemas/OpenAIModerationInput",
+            "description": "Text: one string, or 1 to 4,096 strings. Image and multimodal input is\nrefused with 400."
+          },
+          "model": {
+            "description": "A guard model that scores each of its labels. Required: there is no default.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "input"
+        ],
+        "type": "object"
+      },
+      "OpenAIModerationResponse": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/OpenAIModerationResult"
+            },
+            "type": "array"
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Usage",
+                "description": "SIE extension. Omitted when the serving path could not count."
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "model",
+          "results"
+        ],
+        "type": "object"
+      },
+      "OpenAIModerationResult": {
+        "properties": {
+          "categories": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "description": "The guard model's policy-violation label, such as `unsafe`, equal to\n`flagged`. OpenAI's own categories are absent, so a check of one of\nthem, such as `violence`, never fires.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "category_applied_input_types": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "category_scores": {
+            "additionalProperties": {
+              "format": "double",
+              "type": "number"
+            },
+            "description": "The probability of that label, between 0 and 1.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "flagged": {
+            "description": "Whether the guard model gave the text its policy-violation label. This\nis the field a client must read.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "flagged",
+          "categories",
+          "category_scores",
+          "category_applied_input_types"
+        ],
+        "type": "object"
+      },
+      "OpenAISpeechAudio": {
+        "description": "The binary audio body of `POST /v1/audio/speech`. Documentation only.",
+        "format": "binary",
+        "type": "string"
+      },
+      "OpenAISpeechRequest": {
+        "properties": {
+          "input": {
+            "description": "The text to speak. The model bounds its length.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "model": {
+            "description": "A text-to-speech model, such as `hexgrad/Kokoro-82M`.",
+            "type": "string"
+          },
+          "response_format": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenAISpeechResponseFormat",
+                "description": "Defaults to `wav`."
+              }
+            ]
+          },
+          "speed": {
+            "description": "Defaults to 1.0.",
+            "format": "double",
+            "maximum": 2,
+            "minimum": 0.5,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stream_format": {
+            "description": "Only `audio`: the whole audio in one response body.",
+            "pattern": "^audio$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "voice": {
+            "description": "A voice id of the model, such as `af_heart`; the model's default when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "model",
+          "input"
+        ],
+        "type": "object"
+      },
+      "OpenAISpeechResponseFormat": {
+        "description": "Audio formats of `POST /v1/audio/speech`: a WAV file, or raw 24 kHz\n16-bit little-endian mono samples.",
+        "enum": [
+          "wav",
+          "pcm"
+        ],
+        "type": "string"
       },
       "OpenAITranscriptionRequest": {
         "properties": {
@@ -4196,6 +5129,13 @@
             },
             "type": "array"
           },
+          "lora": {
+            "description": "The LoRA adapter the requested alias selects. Omitted otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "model": {
             "type": "string"
           },
@@ -4952,7 +5892,7 @@
       "url": "https://www.apache.org/licenses/LICENSE-2.0.html"
     },
     "title": "SIE Gateway",
-    "version": "0.11.3"
+    "version": "0.13.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -5123,6 +6063,313 @@
         "security": [],
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/v1/audio/speech": {
+      "post": {
+        "description": "OpenAI-compatible text-to-speech backed by SIE native extract. Sends `input` as one extract item to a text-to-speech model such as hexgrad/Kokoro-82M, with `voice` (a voice id of the model) and `speed` (0.5 to 2.0) as runtime options, and returns the audio as the binary body: a WAV file for response_format=wav (the default) or raw 24 kHz 16-bit little-endian mono samples for pcm. Other formats, `instructions` and streaming are rejected explicitly. The request body is bounded at 64 KiB; the model bounds the input length.",
+        "operationId": "proxy_openai_speech",
+        "parameters": [
+          {
+            "description": "Preferred GPU or machine profile",
+            "in": "header",
+            "name": "X-SIE-MACHINE-PROFILE",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Explicit pool routing override",
+            "in": "header",
+            "name": "X-SIE-Pool",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Client SDK version for skew warnings",
+            "in": "header",
+            "name": "X-SIE-SDK-Version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Require local serving through a current worker execution fence. A selected remote profile returns 400; no verified local worker returns retryable 503. Duplicate or other values return 400.",
+            "in": "header",
+            "name": "X-SIE-Remote",
+            "required": false,
+            "schema": {
+              "enum": [
+                "forbid"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAISpeechRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "audio/pcm": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAISpeechAudio"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAISpeechAudio"
+                }
+              }
+            },
+            "description": "The speech audio",
+            "headers": {
+              "X-Inference-Time": {
+                "description": "Worker-reported inference time in milliseconds",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Payload-Fetch-Time": {
+                "description": "Worker-reported offloaded payload fetch time in milliseconds, when available",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Postprocessing-Time": {
+                "description": "Worker-reported postprocessing time in milliseconds, when available",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Queue-Publish-Time": {
+                "description": "Milliseconds spent publishing work to the queue",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Queue-Time": {
+                "description": "Worker-reported queue time in milliseconds",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Queue-Wait-Time": {
+                "description": "Milliseconds spent waiting for worker results",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Execution-Binding-SHA256": {
+                "description": "Worker-origin runtime-independent SHA-256 binding of the release and deployment route, when available on buffered responses. SSE carries optional execution evidence in the successful terminal event instead of headers.",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Execution-Identity-SHA256": {
+                "description": "Worker-origin SHA-256 identity of the immutable release and realized serving resources, when available on buffered responses. SSE carries optional execution evidence in the successful terminal event instead of headers.",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Model-Revision": {
+                "description": "Executed bundle/config SHA-256, distinct from the catalog weights revision (for example, a 40-hex Hugging Face commit). Buffered responses only: present when the routing snapshot has a model revision and all successful worker results report its expected config hash. Omitted when evidence is unavailable or mismatched, and always omitted on SSE because headers precede terminal execution evidence.",
+                "schema": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                }
+              },
+              "X-SIE-Request-Id": {
+                "description": "Gateway request id for queue-backed inference",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Worker": {
+                "description": "Logical queue worker tag that produced the response",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Tokenization-Time": {
+                "description": "Worker-reported tokenization time in milliseconds, when available",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid or unsupported field, a voice or input the model refuses, or a model that does not return speech"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Model not found"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request body too large"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed worker response or gateway internal error; gateway auth enabled but no tokens configured"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Model load failed",
+            "headers": {
+              "X-SIE-Error-Code": {
+                "description": "SDK-stable gateway or worker error code",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Version": {
+                "description": "Gateway package version associated with the error envelope",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Provisioning, queue, loading, or capacity unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "SDK-stable gateway or worker error code",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Result channel closed"
+          }
+        },
+        "tags": [
+          "inference"
         ]
       }
     },
@@ -5298,7 +6545,7 @@
                 }
               }
             },
-            "description": "Invalid or unsupported field"
+            "description": "Invalid or unsupported field, or a file the worker failed"
           },
           "401": {
             "content": {
@@ -6240,7 +7487,7 @@
     },
     "/v1/decisions": {
       "post": {
-        "description": "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions; choices preserve string and boolean values. Supports text or text-only messages. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
+        "description": "OpenAI-compatible text decisions over SIE decision models. Answers 1 to 200 ordered predicate, choice, or score questions given in `questions`; a fixed-question model called without `questions` answers each of its labels that applies, however many that is. Choices preserve string and boolean values. Supports text or text-only messages. A fixed-question model reads text only and takes named predicate questions; message lists, choice and score questions are for the other decision models. Images, tools, cache options, and backend fields are rejected. Oversized model inputs are refused rather than truncated.",
         "operationId": "proxy_decisions",
         "parameters": [
           {
@@ -6307,11 +7554,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DecisionResponse"
+                  "$ref": "#/components/schemas/DecisionResponses"
                 }
               }
             },
-            "description": "Answers in question order",
+            "description": "Answers in question order, for each input of `inputs`",
             "headers": {
               "X-Inference-Time": {
                 "description": "Worker-reported inference time in milliseconds",
@@ -6425,6 +7672,16 @@
             },
             "description": "Model not found"
           },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "A fixed-question input's worker request was cancelled (cancelled)"
+          },
           "413": {
             "content": {
               "application/json": {
@@ -6433,7 +7690,43 @@
                 }
               }
             },
-            "description": "Request body too large"
+            "description": "Request body too large, or a fixed-question input whose worker result exceeded the transport limit (PAYLOAD_TOO_LARGE)"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "A fixed-question input's worker was rate limited (rate_limit_exceeded, COLD_START_RATE_LIMITED)",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested retry delay in seconds, when retryable",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Error-Code": {
+                "description": "SDK-stable gateway or worker error code",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Server-Version": {
+                "description": "Gateway-compatible server version advertised by this gateway",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-SIE-Version": {
+                "description": "Gateway package version that handled the request",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {
@@ -6450,7 +7743,7 @@
                 }
               }
             },
-            "description": "Invalid model result; gateway auth enabled but no tokens configured"
+            "description": "Invalid model result or a failed inference; gateway auth enabled but no tokens configured"
           },
           "502": {
             "content": {
@@ -6460,7 +7753,7 @@
                 }
               }
             },
-            "description": "Model load failed",
+            "description": "Model load failed (MODEL_LOAD_FAILED)",
             "headers": {
               "X-SIE-Error-Code": {
                 "description": "SDK-stable gateway or worker error code",
@@ -6496,7 +7789,7 @@
                 }
               }
             },
-            "description": "Model loading or capacity exhausted; Retry-After at most 60 seconds",
+            "description": "Model loading, capacity exhausted, or a fixed-question request whose answers came from two checkpoint versions, or from versioned and unversioned weights, during a rollout (MODEL_VERSION_CONFLICT); Retry-After at most 60 seconds",
             "headers": {
               "Retry-After": {
                 "description": "Suggested retry delay in seconds, when retryable",
@@ -6532,7 +7825,7 @@
     },
     "/v1/embeddings": {
       "post": {
-        "description": "OpenAI-compatible embeddings proxy. A 200 response contains one embedding per input; partial or truncated internal encode success is treated as a 500 INTERNAL_ERROR instead of returning a partial 200. Every error path returns the OpenAI `{error:{message,type,param,code}}` envelope (inner SIE-native encode failures are translated), so an `openai`-client error handler works unchanged.",
+        "description": "OpenAI-compatible embeddings proxy. A 200 response contains one embedding per input, never a partial 200. When the worker fails some inputs and encodes the others, the request fails as the first failed input: 400 invalid_request_error with `param` naming it (`input` or `input[i]`), or the retryable status with Retry-After when the worker asks for a retry. A reply the gateway cannot read or render is a 500 INTERNAL_ERROR. Every error path returns the OpenAI `{error:{message,type,param,code}}` envelope (inner SIE-native encode failures are translated), so an `openai`-client error handler works unchanged.",
         "operationId": "proxy_openai_embeddings",
         "parameters": [
           {
@@ -6708,7 +8001,7 @@
                 }
               }
             },
-            "description": "Invalid request"
+            "description": "Invalid request, or an input the worker failed while it encoded the others"
           },
           "401": {
             "content": {
@@ -7900,7 +9193,7 @@
         "operationId": "proxy_messages",
         "parameters": [
           {
-            "description": "Absent or 2023-06-01",
+            "description": "Absent, 2023-06-01 or 2026-10-21. On 2026-10-21, temperature, top_p and top_k are refused with 400",
             "in": "header",
             "name": "anthropic-version",
             "required": false,
@@ -8330,9 +9623,89 @@
     },
     "/v1/moderations": {
       "post": {
-        "description": "OpenAI-compatible moderations endpoint. Not implemented: SIE serves operator-provided models only and has no moderation model or governance store yet (Tier 0). The route is registered so the surface is discoverable and returns an explicit 501 `not_implemented` rather than a 404 — never a silent 'not flagged', which would be an unsafe lie about content safety.",
+        "description": "OpenAI-compatible text moderations over SIE's native extract primitive. Served for guard models whose answer scores each of their labels. Any other model is refused with 400 and the models that work. A client must read `flagged`, the guard model's own verdict. `categories` and `category_scores` hold only the guard model's own label, such as `unsafe`, and never an OpenAI category, so a check of one OpenAI category such as `categories.violence` never fires. Image and multimodal input is refused with 400, and so is an empty or whitespace-only text, before dispatch, with `param` naming it. When the worker fails some inputs and scores the others, the request fails as the first failed input: 400 invalid_request_error with `param` naming it (`input` or `input[i]`), or the retryable status with Retry-After when the worker asks for a retry.",
         "operationId": "proxy_moderations",
+        "parameters": [
+          {
+            "description": "Preferred GPU or machine profile",
+            "in": "header",
+            "name": "X-SIE-MACHINE-PROFILE",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Explicit pool routing override",
+            "in": "header",
+            "name": "X-SIE-Pool",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Client SDK version for skew warnings",
+            "in": "header",
+            "name": "X-SIE-SDK-Version",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Require local serving through a current worker execution fence. A selected remote profile returns 400; no verified local worker returns retryable 503. Duplicate or other values return 400.",
+            "in": "header",
+            "name": "X-SIE-Remote",
+            "required": false,
+            "schema": {
+              "enum": [
+                "forbid"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAIModerationRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIModerationResponse"
+                }
+              }
+            },
+            "description": "One moderation result per input, in request order"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid request, a blank or image input, a model that does not score its labels, or an input the worker failed"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -8341,7 +9714,37 @@
                 }
               }
             },
-            "description": "Missing or invalid bearer token (inference token)"
+            "description": "Missing or invalid bearer token"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Model not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Bundle override conflicts with model routing"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request body too large"
           },
           "500": {
             "content": {
@@ -8351,9 +9754,9 @@
                 }
               }
             },
-            "description": "Gateway auth enabled but no tokens configured"
+            "description": "A native extract result the gateway cannot read; gateway auth enabled but no tokens configured"
           },
-          "501": {
+          "502": {
             "content": {
               "application/json": {
                 "schema": {
@@ -8361,7 +9764,27 @@
                 }
               }
             },
-            "description": "Moderations not implemented"
+            "description": "MODEL_LOAD_FAILED"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Provisioning, model loading, or capacity exhausted"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIErrorEnvelope"
+                }
+              }
+            },
+            "description": "Result channel closed"
           }
         },
         "tags": [

@@ -30,10 +30,12 @@ def test_qwen3_embedding_4b_keeps_four_batches_in_flight() -> None:
     assert _dispatch_width(adapter) == 4
 
 
-def test_lora_keeps_one_batch_at_a_time() -> None:
-    adapter = SGLangEmbeddingAdapter("test-model", max_concurrent_dispatch=4, lora_paths={"legal": "org/legal-lora"})
-    assert adapter.max_concurrent_dispatch() == 4
-    assert _dispatch_width(adapter) == 1
+def test_lora_selected_per_request_keeps_the_declared_width() -> None:
+    adapter = SGLangEmbeddingAdapter(
+        "test-model", max_concurrent_dispatch=4, max_loras_per_batch=3, lora_paths={"legal": "org/legal-lora"}
+    )
+    assert adapter.max_loras_per_batch() == 3
+    assert _dispatch_width(adapter) == 4
 
 
 @pytest.mark.parametrize("value", [0, -1, True, 2.0, "4"])

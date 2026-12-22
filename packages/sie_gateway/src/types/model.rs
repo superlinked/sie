@@ -700,7 +700,6 @@ impl RoutingConfig {
         self.fallback_profile.as_deref()
     }
 
-    #[allow(dead_code)] // Consumed by subsequent cluster fallback dispatch.
     pub fn permits(&self, trigger: FallbackTrigger) -> bool {
         matches!(
             self.policy,
@@ -802,7 +801,47 @@ pub struct ModelConfig {
     pub tasks: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl ModelConfig {
+    /// A model that declares only the given fields. Every other field is
+    /// `None`, the same as a model YAML that omits it.
+    ///
+    /// `hf_revision` has no default because it identifies the weights, and
+    /// `pool` has none because `None` assigns the model to the `default`
+    /// pool. The registry refuses a model without profiles.
+    ///
+    /// A caller sets the rest with struct update syntax. One that copies a
+    /// declared model must set each field the model declares: without
+    /// `routing` it has no fallback, and without `max_sequence_length` or
+    /// `tasks` the gateway does not know its limits or outputs.
+    pub fn new(
+        name: impl Into<String>,
+        hf_revision: Option<String>,
+        profiles: HashMap<String, ProfileConfig>,
+        pool: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            hf_revision,
+            description: None,
+            release_date: None,
+            routing: None,
+            adapter_module: None,
+            default_bundle: None,
+            pool,
+            profiles,
+            inputs: None,
+            max_sequence_length: None,
+            tasks: None,
+        }
+    }
+}
+
+/// `Default` is a profile that declares nothing, the same as an empty
+/// profile in a model YAML. It is not a valid profile: a caller must set
+/// `adapter_path`, or `extends` to inherit one, and the registry refuses a
+/// profile with neither. Every other `None` means undeclared, so a caller
+/// that copies a declared profile must set each field the profile declares.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ProfileConfig {
     #[serde(default)]
     pub kv_budget_tokens: Option<u32>,
@@ -879,6 +918,28 @@ pub struct ModelEntry {
 }
 
 impl ModelEntry {
+    /// An entry that no bundle serves, with no profiles and no model info.
+    /// The arguments identify the route, so they have no defaults. A caller
+    /// sets the rest with struct update syntax. An entry with `bundles` must
+    /// also set `pool`, because `None` means the `default` pool.
+    pub fn new(
+        name: impl Into<String>,
+        canonical_base_model: impl Into<String>,
+        canonical_profile: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            canonical_base_model: canonical_base_model.into(),
+            canonical_profile: canonical_profile.into(),
+            pool: None,
+            bundles: Vec::new(),
+            adapter_modules: HashSet::new(),
+            profile_names: HashSet::new(),
+            profile_configs: HashMap::new(),
+            info_extras: ModelInfoExtras::default(),
+        }
+    }
+
     /// Effective output-token cap for this concrete route. A profile override
     /// takes precedence only for that route; otherwise the model-level cap is
     /// retained as the worker-authoritative fallback.

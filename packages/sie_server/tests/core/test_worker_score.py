@@ -23,6 +23,12 @@ class LoraScoreAdapter:
     def supports_lora(self) -> bool:
         return self._supports_lora
 
+    def lora_capability(self):
+        return self if self.supports_lora() else None
+
+    def max_loras_per_batch(self) -> None:
+        return None
+
     def max_concurrent_dispatch(self) -> int:
         return 4
 

@@ -1,19 +1,19 @@
 [project]
 name = "sie-server"
-version = "0.11.3"
+version = "0.13.0"
 description = "Search Inference Engine - GPU inference server for search workloads"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.12,<3.14"
 license = { text = "Apache-2.0" }
 dependencies = [
     # SDK for shared types, storage, and cache utilities
-    "sie-sdk[storage]>=0.1",
+    "sie-sdk[storage]>=0.12",
     # Web framework
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.32,<1",
     # Serialization
     "msgpack>=1.2.1,<2",
     "msgpack-numpy>=0.4,<1",
-    "orjson>=3.10,<4",
+    "meteorjson[orjson]>=3.13,<4",
     # ML / Inference
     # torch 2.9.x required - flash-attn prebuilt wheels are version-specific
     "torch>=2.9,<2.10",
@@ -77,6 +77,14 @@ dependencies = [
     # opencv-python request is suppressed via [tool.uv] override-dependencies
     # in the root pyproject.toml.
     "opencv-python-headless>=4,<5",
+    # Kokoro-82M text-to-speech adapter: misaki's English G2P without extras,
+    # plus the English packages misaki.en imports. Mirrors bundles/default.yaml
+    # `deps`. spaCy 3.8.15 and later require click>=8.2.1, above the root lock's
+    # click. misaki also loads the en_core_web_sm model, a URL wheel the bundle
+    # declares; without it misaki runs `spacy download` at load.
+    "misaki==0.9.4",
+    "num2words>=0.5.14,<1",
+    "spacy>=3.8,<3.8.16",
     "loguru>=0.7,<1",
     # SigLIP (Marqo/marqo-ecommerce-embeddings-B native open_clip loader)
     "open-clip-torch>=2.24",
@@ -115,7 +123,7 @@ dependencies = [
     # tokenizer_id. Tiny (<200KB, pure-Rust via PyO3), mandatory for
     # the encode / score fast-path consumer — see
     # `sie_server.core.preprocessor.text.TextPreprocessor`.
-    "blake3>=0.4,<1",
+    "blake3>=0.4,<2",
     "python-multipart>=0.0.20,<1",
     "threadpoolctl>=3.6.0",
     "httpcore>=1.0.7,<2",

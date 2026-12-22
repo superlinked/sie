@@ -21,7 +21,9 @@ class ResponseEnvelope(msgspec.Struct, tag_field="kind", tag="response"):
     version: int
     request_id: str
     ok: bool
-    body: dict[str, Any] | None = None
+    # The response Struct itself (encoded directly by ``ipc_server``'s single
+    # msgpack encoder, #1137), a plain dict from legacy callers, or None.
+    body: Any = None
     error: str | None = None
 
 
@@ -82,6 +84,9 @@ METHOD_DRAIN = "Drain"
 
 class PingRequest(msgspec.Struct):
     timestamp_ms: float
+    # Answer with the process identity only. Not a heartbeat: readiness, which
+    # can wait for the GPU, is not computed.
+    identity_only: bool = False
 
 
 class PingResponse(msgspec.Struct):
@@ -94,6 +99,9 @@ class PingResponse(msgspec.Struct):
     # field still decodes; Ready, Failed, and Cancelled clear it because the
     # registry drops the id from ``_loading`` in ``finally``.
     loading_models: list[str] = msgspec.field(default_factory=list)
+    # Changes whenever the worker process is replaced. The sidecar re-applies
+    # configs and pins when it does. Empty from a peer that does not report it.
+    runtime_instance_id: str = ""
 
 
 # -----------------------------------------------------------------------------
@@ -169,6 +177,41 @@ class ModelDescriptor(msgspec.Struct):
     # and keeps up to this many in flight, as the worker does for direct
     # requests. ``None`` (older servers) and 1 keep sidecar batching.
     max_concurrent_dispatch: int | None = None
+    # True when the adapter answers every extract item of a batch in one engine
+    # call (``BaseAdapter.extract_items_share_batches()``): the sidecar then lets
+    # queued extract items share a ``RunBatch`` at any width. ``None`` (older
+    # servers) and False keep each item alone above width 1.
+    extract_items_share_batches: bool | None = None
+    # Set when the adapter selects LoRA per request (``BaseAdapter.
+    # max_loras_per_batch``): the sidecar may then put items for different
+    # LoRAs in one ``RunBatch``, at most this many distinct selections with the
+    # base model counting as one, and leaves ``lora_key`` empty so each item's
+    # own ``options["lora"]`` applies. ``None`` (older servers, adapter-global
+    # LoRA) keeps one LoRA per ``RunBatch``.
+    max_loras_per_batch: int | None = None
+
+
+class AdaptiveBatchingOverrides(msgspec.Struct):
+    """Per-model profile adaptive-batching overrides (#1135).
+
+    Mirrors ``ProfileAdaptiveBatching`` field-for-field: every field the
+    merged profile actually sets, ``None`` for the rest. The worker-sidecar
+    applies the set fields over its env/default controller for that model,
+    exactly as the direct HTTP path applies them in ``ModelWorker``; a
+    field left ``None`` inherits. ``None`` for the whole struct (older
+    servers, or a profile that sets no adaptive batching) changes nothing
+    on the Rust side.
+    """
+
+    enabled: bool | None = None
+    target_p50_ms: float | None = None
+    calibration_multiplier: float | None = None
+    min_target_p50_ms: float | None = None
+    max_target_p50_ms: float | None = None
+    min_wait_ms: float | None = None
+    max_wait_ms: float | None = None
+    gain: float | None = None
+    integral_gain: float | None = None
 
 
 class EnsureModelReadyResponse(msgspec.Struct):
@@ -191,6 +234,15 @@ class EnsureModelReadyResponse(msgspec.Struct):
     # from it, as ``ModelWorker`` does for its own batcher. ``None`` when the
     # model is not ready.
     max_batch_tokens: int | None = None
+    # The model's profile adaptive-batching overrides (#1135), as
+    # ``AdaptiveBatchingOverrides``. The worker-sidecar applies the set
+    # fields to that model's scheduler controller, as ``ModelWorker`` does
+    # on the direct HTTP path. ``None`` when the model is not ready, its
+    # profile sets no adaptive batching, or the peer is older. Note for
+    # producers: ``None`` after overrides were previously reported clears
+    # them on the sidecar (rebuild to env/default) — it does not mean
+    # "retain the previous profile".
+    adaptive_batching: AdaptiveBatchingOverrides | None = None
 
 
 # -----------------------------------------------------------------------------

@@ -27,8 +27,10 @@ from sentence_transformers import CrossEncoder
 from transformers import BertForSequenceClassification, XLMRobertaForSequenceClassification
 
 from sie_server.adapters._lora_source import resolve_lora_source
+from sie_server.adapters._peft_lora_runtime import read_peft_config
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraStateUncertainError, LoraUnavailableError
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin, tolerate_incompatible_torchao
+from sie_server.config.model import is_immutable_revision
 
 tolerate_incompatible_torchao()
 
@@ -86,6 +88,11 @@ class CrossEncoderLora:
         if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", alias) for alias in aliases):
             raise ValueError("LoRA served aliases must contain only letters, numbers, underscores, dots and hyphens")
         self._sources = set(aliases.values())
+        if any(
+            pin is not None and (not isinstance(pin, str) or not is_immutable_revision(pin))
+            for pin in (revisions or {}).values()
+        ):
+            raise ValueError("LoRA revisions must be immutable 40-hex commits")
         self._revisions = {source: (revisions or {}).get(source) for source in self._sources}
         for source in self._sources:
             if source in aliases and aliases[source] != source:
@@ -220,7 +227,7 @@ class CrossEncoderLora:
             # from changing the checkpoint after validation.
             for filename in _FILES:
                 shutil.copyfile(directory / filename, Path(temporary.name) / filename)
-            config = self._check_config(source, PeftConfig.from_pretrained(temporary.name, local_files_only=True))
+            config = self._check_config(source, read_peft_config(Path(temporary.name)))
             weights = self._validate_weights(config, load_file(str(Path(temporary.name) / _FILES[1])))
             with self._source_lock:
                 self._ready()
@@ -310,16 +317,18 @@ class CrossEncoderLora:
     def load(self, name: str, revision: str | None = None, *, source: str | None = None) -> int:
         self._ready()
         canonical = self._source(name)
+        if revision is not None and revision != self._revisions[canonical]:
+            raise ValueError("LoRA revision differs from the declared source revision")
         if canonical in self._loaded:
             return self._loaded[canonical]
         if len(self._loaded) >= self._max_loaded:
-            raise ValueError("CrossEncoder resident LoRA capacity is exhausted; evict an adapter first")
+            raise LoraUnavailableError("CrossEncoder resident LoRA capacity is exhausted; evict an adapter first")
         if source is None:
             source = self.fetch(canonical, revision)
         with self._source_lock:
             prepared = self._prepared.get(canonical)
             if prepared is None or prepared.directory.name != source:
-                raise ValueError("LoRA source must be the validated snapshot fetched for this declaration")
+                raise LoraUnavailableError("LoRA source must be the validated snapshot fetched for this declaration")
         adapter_name = PEFTLoRAMixin._peft_adapter_name(canonical)
         try:
             assert self._outer is not None
@@ -340,7 +349,7 @@ class CrossEncoderLora:
                 if not torch.isfinite(parameter).all() or not torch.equal(
                     parameter.detach(), weight.to(device=parameter.device, dtype=parameter.dtype)
                 ):
-                    raise ValueError(f"LoRA weight {key!r} was not installed exactly")
+                    raise LoraUnavailableError(f"LoRA weight {key!r} was not installed exactly")
                 parameter.requires_grad_(False)
                 parameters.append(parameter)
                 memory += parameter.numel() * parameter.element_size()

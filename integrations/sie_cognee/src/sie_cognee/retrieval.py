@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
+import numbers
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -104,9 +106,13 @@ def rerank_chunks(
         item_id, score = entry.get("item_id"), entry.get("score")
         if not isinstance(item_id, str) or item_id not in ids or item_id in scores:
             raise ValueError("Reranker returned unknown, missing or duplicate item identifiers")
-        if isinstance(score, bool) or not isinstance(score, int | float) or not math.isfinite(score):
+        number = math.nan
+        if isinstance(score, numbers.Real) and not isinstance(score, bool):
+            with contextlib.suppress(OverflowError):
+                number = float(score)
+        if not math.isfinite(number):
             raise ValueError("Reranker scores must be finite numbers")
-        scores[item_id] = float(score)
+        scores[item_id] = number
     if len(scores) != len(chunks):
         raise ValueError("Reranker did not score every candidate")
     ranked = [RankedChunk(chunk, scores[chunk.chunk_id]) for chunk in chunks]

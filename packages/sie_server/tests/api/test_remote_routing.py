@@ -378,6 +378,7 @@ async def test_a_remote_header_other_than_one_exact_forbid_is_refused(tmp_path: 
 
     assert refused.value.status_code == VECTORS["remote_header"]["refusal"]["status"]
     assert refused.value.detail["code"] == VECTORS["remote_header"]["refusal"]["code"]
+    assert refused.value.detail["message"] == "X-SIE-Remote accepts only one value: 'forbid'"
 
 
 @pytest.mark.parametrize("remote", VECTORS["remote_header"]["accepted"], ids=repr)

@@ -297,6 +297,92 @@ class TestColQwen2Adapter:
         assert max_active == 1
 
 
+def _seed_png(seed: int) -> dict[str, Any]:
+    """A one-pixel page whose red channel carries ``seed``."""
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (1, 1), (seed, 0, 0)).save(buffer, format="PNG")
+    return {"data": buffer.getvalue(), "format": "png"}
+
+
+def _seed_processor(*, text: list[str], images: list[Any] | None = None, **_: Any) -> dict[str, torch.Tensor]:
+    if images is not None:
+        seeds = [float(image.getpixel((0, 0))[0]) for image in images]
+        return {
+            "input_ids": torch.zeros((len(seeds), 1), dtype=torch.long),
+            "pixel_values": torch.tensor([[seed] for seed in seeds]),
+            "image_grid_thw": torch.ones((len(seeds), 3), dtype=torch.long),
+        }
+    return {"input_ids": torch.tensor([[ord(c) for c in text[0]]], dtype=torch.long)}
+
+
+def _seed_forward(**batch: Any) -> torch.Tensor:
+    """Three token rows per page derived from its seed; one row per text id, negated."""
+    if "pixel_values" in batch:
+        pixels = batch["pixel_values"]
+        seeds = pixels.reshape(len(pixels), -1)[:, 0]
+        rows = torch.arange(3, dtype=torch.float32).reshape(1, 3, 1)
+        return seeds.reshape(-1, 1, 1) + rows / 10 + torch.zeros(1, 1, 4)
+    ids = batch["input_ids"][0].float()
+    return (-ids).reshape(1, -1, 1).expand(1, len(ids), 4).clone()
+
+
+class TestColQwen2DocumentBatches:
+    """Document batches through the real ``encode`` with a stub processor and model."""
+
+    @pytest.fixture
+    def adapter(self) -> ColQwen2Adapter:
+        adapter = ColQwen2Adapter("vidore/colqwen2.5-v0.2", token_dim=4)
+        adapter._device = "cpu"
+        adapter._multivector_dim = 4
+        adapter._processor = _seed_processor
+        adapter._model = _seed_forward
+        return adapter
+
+    @staticmethod
+    def _alone(adapter: ColQwen2Adapter, item: Item, *, is_query: bool = False) -> np.ndarray:
+        output = adapter.encode([item], ["multivector"], is_query=is_query)
+        assert output.multivector is not None
+        return output.multivector[0]
+
+    def _assert_positional(self, adapter: ColQwen2Adapter, items: list[Item], *, is_query: bool = False) -> None:
+        output = adapter.encode(items, ["multivector"], is_query=is_query)
+        assert output.multivector is not None
+        assert len(output.multivector) == len(items)
+        for item, vectors in zip(items, output.multivector, strict=True):
+            np.testing.assert_array_equal(vectors, self._alone(adapter, item, is_query=is_query))
+
+    def test_mixed_batch_returns_each_item_at_its_position(self, adapter: ColQwen2Adapter) -> None:
+        items = [
+            Item(images=[_seed_png(7)]),
+            Item(text="a text page"),
+            Item(images=[_seed_png(3)]),
+            Item(text="b"),
+        ]
+        self._assert_positional(adapter, items)
+
+    def test_item_with_two_images_returns_one_multivector(self, adapter: ColQwen2Adapter) -> None:
+        items = [Item(images=[_seed_png(4), _seed_png(6)]), Item(text="c"), Item(images=[_seed_png(5)])]
+        output = adapter.encode(items, ["multivector"])
+        assert output.multivector is not None
+        assert len(output.multivector) == len(items)
+        first, second = (
+            self._alone(adapter, Item(images=[_seed_png(4)])),
+            self._alone(adapter, Item(images=[_seed_png(6)])),
+        )
+        np.testing.assert_array_equal(output.multivector[0], np.concatenate([first, second]))
+        np.testing.assert_array_equal(output.multivector[1], self._alone(adapter, items[1]))
+        np.testing.assert_array_equal(output.multivector[2], self._alone(adapter, items[2]))
+
+    def test_image_only_batch_is_unchanged(self, adapter: ColQwen2Adapter) -> None:
+        self._assert_positional(adapter, [Item(images=[_seed_png(seed)]) for seed in (9, 2, 6)])
+
+    def test_text_only_document_batch_is_unchanged(self, adapter: ColQwen2Adapter) -> None:
+        self._assert_positional(adapter, [Item(text="first"), Item(text="second page")])
+
+    def test_query_batch_is_unchanged(self, adapter: ColQwen2Adapter) -> None:
+        self._assert_positional(adapter, [Item(text="where"), Item(text="is the table")], is_query=True)
+
+
 class TestColQwen3Adapter:
     """Tests for ColQwen3Adapter with mocked model."""
 
@@ -427,11 +513,13 @@ class TestColQwen3Adapter:
         def fake_load_images(item: Any) -> list[Any]:
             return [f"img-{item.text}"] * (1 if item.images else 0)
 
-        def fake_encode_images(images: list[Any]) -> list[np.ndarray]:
-            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)]
+        def fake_encode_images(images: list[Any], **_: Any) -> tuple[list[np.ndarray], list[None]]:
+            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)], [None] * len(
+                images
+            )
 
-        def fake_encode_text(text: str) -> tuple[np.ndarray, int]:
-            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32), len(text) + 10
+        def fake_encode_text(text: str, **_: Any) -> tuple[np.ndarray, int, None]:
+            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32), len(text) + 10, None
 
         adapter._load_images = fake_load_images  # type: ignore[method-assign]
         adapter._encode_images = fake_encode_images  # type: ignore[method-assign]
@@ -468,7 +556,7 @@ class TestColQwen3Adapter:
             np.full((5, 4), 2.0, dtype=np.float32),
             np.full((7, 4), 3.0, dtype=np.float32),
         ]
-        adapter._encode_images = lambda images: per_image  # type: ignore[method-assign]
+        adapter._encode_images = lambda images, **_: (per_image, [None] * len(per_image))  # type: ignore[method-assign]
 
         items = [Item(images=[{"data": b"x", "format": "png"}] * 3)]
         out = adapter.encode(items, output_types=["multivector"])
@@ -485,7 +573,7 @@ class TestColQwen3Adapter:
     def test_captioned_images_do_not_process_text(self, processed_adapter: ColQwen3Adapter) -> None:
         processed_adapter._load_images = MagicMock(return_value=[MagicMock()])
         image_vectors = np.ones((7, 4), dtype=np.float32)
-        processed_adapter._encode_images = MagicMock(return_value=[image_vectors])
+        processed_adapter._encode_images = MagicMock(return_value=([image_vectors], [None]))
         out = processed_adapter.encode([Item(text="ignored caption", images=[{"data": b"x"}])], ["multivector"])
         assert out.extra["input_token_counts"] == [0]
         assert out.multivector is not None
@@ -641,11 +729,13 @@ class TestColSmolAdapter:
 
         adapter._load_images = lambda item: ["img"] * (1 if item.images else 0)  # type: ignore[method-assign]
 
-        def fake_encode_images(images: list[Any]) -> list[np.ndarray]:
-            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)]
+        def fake_encode_images(images: list[Any], **_: Any) -> tuple[list[np.ndarray], list[None]]:
+            return [np.full((2, 4), float(i + 100), dtype=np.float32) for i, _ in enumerate(images)], [None] * len(
+                images
+            )
 
-        def fake_encode_text(text: str) -> np.ndarray:
-            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32)
+        def fake_encode_text(text: str, **_: Any) -> tuple[np.ndarray, None]:
+            return np.full((1, 4), float(hash(text) % 1000), dtype=np.float32), None
 
         adapter._encode_images = fake_encode_images  # type: ignore[method-assign]
         adapter._encode_text = fake_encode_text  # type: ignore[method-assign]

@@ -17,6 +17,7 @@ use crate::queue::dispatch::{
     WorkResult,
 };
 use crate::queue::lane_admission::LaneKey;
+use crate::queue::publisher::UnitCounts;
 use crate::queue::streaming::{ChunkApplied, StreamCollector};
 use crate::server::AppState;
 use crate::state::config_epoch::ConfigEpoch;
@@ -32,7 +33,10 @@ pub(crate) const LOCAL_LANE: (&str, &str, &str) = ("default", "l4", "default");
 /// The remote lane's `(pool, machine_profile, bundle)`.
 pub(crate) const REMOTE_LANE: (&str, &str, &str) = ("default", "cpu", "remote");
 
-const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.remote.sie\n";
+const DEFAULT_BUNDLE: &str = "name: default\ndefault: true\nadapters:\n  - sie_server.adapters.bert_flash\n  - sie_server.adapters.sglang\n  - sie_server.adapters.whisper.adapter\n  - sie_server.adapters.gliner2.classification\n  - sie_server.adapters.gliner2.decide\n  - sie_server.adapters.sglang.label_token\n  - sie_server.adapters.decision.qwen_label_token\n  - sie_server.adapters.sequence_classification.adapter\n  - sie_server.adapters.kokoro.adapter\n  - sie_server.adapters.remote.sie\n";
+/// The adapter surfaces manifest shipped beside the bundles.
+pub(crate) const ADAPTER_SURFACES: &str =
+    include_str!("../../../sie_server/bundles/adapter_surfaces.json");
 const REMOTE_BUNDLE: &str =
     "name: remote\npriority: 1\ndefault: false\nadapters:\n  - sie_server.adapters.remote.sie\n";
 
@@ -175,10 +179,17 @@ pub(crate) struct RecordingDispatcher {
     generate_refused: AtomicBool,
     work_refused: AtomicBool,
     extract_data: Mutex<Option<serde_json::Value>>,
+    extract_failure: Mutex<Option<(&'static str, &'static str)>>,
+    extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
+    extract_undecodable: Mutex<Option<u32>>,
+    extract_results: Mutex<Option<Vec<serde_json::Value>>>,
     encode_items: Mutex<Option<Vec<serde_json::Value>>>,
+    encode_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
+    units: Mutex<Option<UnitCounts>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
+    stream_reasoning: Mutex<Option<&'static str>>,
     remote_refusal: Mutex<Option<(&'static str, Option<u32>)>>,
     remote_failure_reason: Mutex<Option<&'static str>>,
     remote_silence: Mutex<Option<bool>>,
@@ -189,7 +200,12 @@ pub(crate) struct RecordingDispatcher {
     dispatched: Mutex<Vec<Dispatched>>,
     execution_authority: Mutex<Vec<bool>>,
     fallback_reasons: Mutex<Vec<Option<FallbackTrigger>>>,
+    engines: Mutex<Vec<String>>,
     numerical_admissions: Mutex<Vec<Option<String>>>,
+    work: Mutex<Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)>>,
+    generate_loras: Mutex<Vec<Option<String>>>,
+    generate_params: Mutex<Vec<serde_json::Value>>,
+    lora_is_version: AtomicBool,
     on_model_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_remote_work: Mutex<Option<RemoteWorkAction>>,
     provisioning_estimates: Mutex<HashMap<LaneKey, Duration>>,
@@ -293,9 +309,49 @@ impl RecordingDispatcher {
         self.fallback_reasons.lock().unwrap().clone()
     }
 
+    /// The engine of each published work or generation request, in order.
+    pub(crate) fn engines(&self) -> Vec<String> {
+        self.engines.lock().unwrap().clone()
+    }
+
     /// The numerical admission each published work request named, in order.
     pub(crate) fn numerical_admissions(&self) -> Vec<Option<String>> {
         self.numerical_admissions.lock().unwrap().clone()
+    }
+
+    /// The items and options each published work request carried, in order.
+    pub(crate) fn work(&self) -> Vec<(Vec<rmpv::Value>, Option<serde_json::Value>)> {
+        self.work.lock().unwrap().clone()
+    }
+
+    /// Answer `question_0` of every extract item with the LoRA its options
+    /// select as the `version` (`v8` for `acme/policy-v8`), as a label-token
+    /// worker does for a LoRA slot.
+    pub(crate) fn answer_lora_versions(&self) {
+        self.lora_is_version.store(true, Ordering::SeqCst);
+    }
+
+    /// The LoRA each published generation selected, in order.
+    pub(crate) fn generate_loras(&self) -> Vec<Option<String>> {
+        self.generate_loras.lock().unwrap().clone()
+    }
+
+    /// The params each published generation carried, as serialized for the
+    /// worker, in order.
+    pub(crate) fn generate_params(&self) -> Vec<serde_json::Value> {
+        self.generate_params.lock().unwrap().clone()
+    }
+
+    fn record_generate(&self, params: &WorkParams) {
+        let lora = params
+            .generate
+            .as_ref()
+            .and_then(|generate| generate.lora_adapter.clone());
+        self.generate_loras.lock().unwrap().push(lora);
+        self.generate_params
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(params).unwrap());
     }
 
     /// Answer remote-lane work the way a remote worker whose backend asks for
@@ -343,10 +399,47 @@ impl RecordingDispatcher {
         *self.extract_data.lock().unwrap() = Some(data);
     }
 
+    /// Fail every extract item with `code` and `message`, as a worker reports
+    /// an input or option the model refuses.
+    pub(crate) fn fail_extract_items(&self, code: &'static str, message: &'static str) {
+        *self.extract_failure.lock().unwrap() = Some((code, message));
+    }
+
+    /// Answer extract item `i` with `results[i]` (its `data` and any `error`).
+    pub(crate) fn return_extract_results(&self, results: Vec<serde_json::Value>) {
+        *self.extract_results.lock().unwrap() = Some(results);
+    }
+
+    /// Answer the extract item at `index` successfully with bytes that do not decode.
+    pub(crate) fn corrupt_extract_item(&self, index: u32) {
+        *self.extract_undecodable.lock().unwrap() = Some(index);
+    }
+
+    /// Also fail the extract item at `index`; items not failed succeed.
+    pub(crate) fn fail_extract_item(&self, index: u32, code: &'static str, message: &'static str) {
+        self.extract_item_failures
+            .lock()
+            .unwrap()
+            .push((index, code, message));
+    }
+
     /// Answer encode work with these per-item result payloads, by item index,
     /// instead of the default dense vector.
     pub(crate) fn return_encode_items(&self, items: Vec<serde_json::Value>) {
         *self.encode_items.lock().unwrap() = Some(items);
+    }
+
+    /// Fail the encode item at `index`. The other items succeed.
+    pub(crate) fn fail_encode_item(&self, index: u32, code: &'static str, message: &'static str) {
+        self.encode_item_failures
+            .lock()
+            .unwrap()
+            .push((index, code, message));
+    }
+
+    /// Report `units` on every successful work result.
+    pub(crate) fn report_units(&self, units: UnitCounts) {
+        *self.units.lock().unwrap() = Some(units);
     }
 
     pub(crate) fn fail_stream(&self, after_output: bool) {
@@ -356,6 +449,12 @@ impl RecordingDispatcher {
 
     pub(crate) fn fail_stream_terminal(&self, reason: &'static str) {
         *self.stream_terminal_failure.lock().unwrap() = Some(reason);
+    }
+
+    /// Stream `reasoning` as a `reasoning_delta` chunk before the answer, as
+    /// a worker does for a request that sets `include_reasoning`.
+    pub(crate) fn stream_reasoning(&self, reasoning: &'static str) {
+        *self.stream_reasoning.lock().unwrap() = Some(reasoning);
     }
 
     fn record(&self, dispatched: Dispatched) {
@@ -408,6 +507,18 @@ fn successful_result(request_id: &str, item_index: u32, payload: serde_json::Val
     result
 }
 
+fn failed_result(request_id: &str, item_index: u32, code: &str, message: &str) -> WorkResult {
+    serde_json::from_value(json!({
+        "work_item_id": format!("{request_id}.{item_index}"),
+        "request_id": request_id,
+        "item_index": item_index,
+        "success": false,
+        "error": message,
+        "error_code": code,
+    }))
+    .unwrap()
+}
+
 fn refused_result(
     request_id: &str,
     item_index: u32,
@@ -432,7 +543,7 @@ fn terminal_chunk_collector(
     oneshot::Receiver<StreamOutcome>,
     broadcast::Receiver<ChunkEnvelope>,
 ) {
-    stream_chunk_collector(display_model, bundle_config_hash, None, false, None)
+    stream_chunk_collector(display_model, bundle_config_hash, None, false, None, None)
 }
 
 fn stream_chunk_collector(
@@ -441,6 +552,7 @@ fn stream_chunk_collector(
     error: Option<serde_json::Value>,
     after_output: bool,
     terminal_failure: Option<&str>,
+    reasoning: Option<&str>,
 ) -> (
     oneshot::Receiver<StreamOutcome>,
     broadcast::Receiver<ChunkEnvelope>,
@@ -449,17 +561,28 @@ fn stream_chunk_collector(
     let (tx, rx) = oneshot::channel();
     let mut collector = StreamCollector::new(tx, display_model.to_string(), "default".to_string());
     let tap = collector.install_chunk_tap();
-    if fail && after_output {
+    let mut seq = 0_u64;
+    if let Some(reasoning) = reasoning {
         let delta = serde_json::from_value(json!({
             "kind":"chunk", "request_id":"request-1", "attempt_id":"attempt-1",
-            "seq":0, "text_delta":"ok", "done":false, "is_first":true,
+            "seq":seq, "text_delta":"", "reasoning_delta":reasoning, "done":false, "is_first":true,
         }))
         .unwrap();
         assert_eq!(collector.apply(delta), ChunkApplied::Delta);
+        seq += 1;
+    }
+    if fail && after_output {
+        let delta = serde_json::from_value(json!({
+            "kind":"chunk", "request_id":"request-1", "attempt_id":"attempt-1",
+            "seq":seq, "text_delta":"ok", "done":false, "is_first":seq == 0,
+        }))
+        .unwrap();
+        assert_eq!(collector.apply(delta), ChunkApplied::Delta);
+        seq += 1;
     }
     let terminal = serde_json::from_value(json!({
         "kind": "chunk", "request_id": "request-1", "attempt_id": "attempt-1",
-        "seq": u64::from(fail && after_output), "text_delta": if fail || terminal_failure.is_some() {""} else {"ok"}, "done": true, "is_first": !(fail && after_output),
+        "seq": seq, "text_delta": if fail || terminal_failure.is_some() {""} else {"ok"}, "done": true, "is_first": seq == 0,
         "finish_reason": terminal_failure.unwrap_or(if fail {"error"} else {"stop"}),
         "error": error.unwrap_or(serde_json::Value::Null),
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
@@ -529,7 +652,7 @@ impl WorkDispatcher for RecordingDispatcher {
         endpoint: &str,
         _model: &str,
         _display_model: &str,
-        _engine: &str,
+        engine: &str,
         _bundle_config_hash: &str,
         items: Vec<rmpv::Value>,
         params: &WorkParams,
@@ -543,6 +666,7 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new(endpoint, &target));
+        self.engines.lock().unwrap().push(engine.to_string());
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -551,6 +675,10 @@ impl WorkDispatcher for RecordingDispatcher {
             .lock()
             .unwrap()
             .push(params.numerical_admission_sha256.clone());
+        self.work
+            .lock()
+            .unwrap()
+            .push((items.clone(), params.options.clone()));
         if self.work_refused.load(Ordering::SeqCst) {
             return Err(DispatchError::Other("private upstream failure".into()));
         }
@@ -581,7 +709,7 @@ impl WorkDispatcher for RecordingDispatcher {
             self.keep_unanswered(tx);
             return Ok((request_id, rx, DispatchDurability::accepted()));
         }
-        let results = if let RemoteAnswer::Refused(refusal) = answer {
+        let mut results: Vec<WorkResult> = if let RemoteAnswer::Refused(refusal) = answer {
             (0..items.len().max(1) as u32)
                 .map(|index| refused_result(&request_id, index, refusal))
                 .collect()
@@ -591,34 +719,80 @@ impl WorkDispatcher for RecordingDispatcher {
                 0,
                 json!([{"item_id": "0", "score": 0.5, "rank": 0}]),
             )]
+        } else if let Some((code, message)) = (endpoint == "extract")
+            .then(|| *self.extract_failure.lock().unwrap())
+            .flatten()
+        {
+            (0..items.len() as u32)
+                .map(|index| failed_result(&request_id, index, code, message))
+                .collect()
         } else if endpoint == "extract" {
-            let data = self
+            let mut data = self
                 .extract_data
                 .lock()
                 .unwrap()
                 .clone()
                 .unwrap_or_else(|| json!({"text":"hello world", "duration_ms":1234}));
+            if self.lora_is_version.load(Ordering::SeqCst) {
+                let lora = params
+                    .options
+                    .as_ref()
+                    .and_then(|options| options["lora"].as_str())
+                    .and_then(|source| source.rsplit('-').next())
+                    .unwrap_or("base");
+                data = json!({"question_0": {"type": "noul", "noul": 0.5, "version": lora}});
+            }
+            let item_failures = self.extract_item_failures.lock().unwrap().clone();
+            let undecodable = *self.extract_undecodable.lock().unwrap();
+            let per_item = self.extract_results.lock().unwrap().clone();
             (0..items.len() as u32)
-                .map(|index| {
-                    successful_result(
-                        &request_id,
-                        index,
-                        json!({"id":index.to_string(), "data":data}),
-                    )
-                })
+                .map(
+                    |index| match item_failures.iter().find(|(failed, _, _)| *failed == index) {
+                        Some((_, code, message)) => {
+                            failed_result(&request_id, index, code, message)
+                        }
+                        None => {
+                            let payload = match &per_item {
+                                Some(results) => {
+                                    let mut payload = results[index as usize].clone();
+                                    payload["id"] = json!(index.to_string());
+                                    payload
+                                }
+                                None => json!({"id":index.to_string(), "data":data}),
+                            };
+                            let mut result = successful_result(&request_id, index, payload);
+                            if undecodable == Some(index) {
+                                result.result_msgpack = vec![0xc1];
+                            }
+                            result
+                        }
+                    },
+                )
                 .collect()
         } else {
             let encode_items = self.encode_items.lock().unwrap().clone();
+            let item_failures = self.encode_item_failures.lock().unwrap().clone();
             (0..items.len() as u32)
-                .map(|index| {
-                    let payload = encode_items
-                        .as_ref()
-                        .and_then(|payloads| payloads.get(index as usize).cloned())
-                        .unwrap_or_else(|| json!({"dense": [0.5, 0.25]}));
-                    successful_result(&request_id, index, payload)
-                })
+                .map(
+                    |index| match item_failures.iter().find(|(failed, _, _)| *failed == index) {
+                        Some((_, code, message)) => {
+                            failed_result(&request_id, index, code, message)
+                        }
+                        None => {
+                            let payload = encode_items
+                                .as_ref()
+                                .and_then(|payloads| payloads.get(index as usize).cloned())
+                                .unwrap_or_else(|| json!({"dense": [0.5, 0.25]}));
+                            successful_result(&request_id, index, payload)
+                        }
+                    },
+                )
                 .collect()
         };
+        let units = self.units.lock().unwrap().clone();
+        for result in results.iter_mut().filter(|result| result.success) {
+            result.units.clone_from(&units);
+        }
         let (tx, rx) = oneshot::channel();
         tx.send(results).unwrap();
         Ok((request_id, rx, DispatchDurability::accepted()))
@@ -628,7 +802,7 @@ impl WorkDispatcher for RecordingDispatcher {
         &self,
         target: PublishTarget,
         display_model: &str,
-        _engine: &str,
+        engine: &str,
         bundle_config_hash: &str,
         params: &WorkParams,
         _admission_pool: &str,
@@ -649,6 +823,8 @@ impl WorkDispatcher for RecordingDispatcher {
         }
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
+        self.engines.lock().unwrap().push(engine.to_string());
+        self.record_generate(params);
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -660,6 +836,7 @@ impl WorkDispatcher for RecordingDispatcher {
                 bundle_config_hash,
                 Some(self.remote_generation_error(refusal)),
                 false,
+                None,
                 None,
             ),
             RemoteAnswer::Withheld => {
@@ -680,7 +857,7 @@ impl WorkDispatcher for RecordingDispatcher {
         &self,
         target: PublishTarget,
         display_model: &str,
-        _engine: &str,
+        engine: &str,
         bundle_config_hash: &str,
         params: &WorkParams,
         _admission_pool: &str,
@@ -695,6 +872,8 @@ impl WorkDispatcher for RecordingDispatcher {
     > {
         self.record_authority(&target, params);
         self.record(Dispatched::new("generate", &target));
+        self.engines.lock().unwrap().push(engine.to_string());
+        self.record_generate(params);
         self.fallback_reasons
             .lock()
             .unwrap()
@@ -731,6 +910,7 @@ impl WorkDispatcher for RecordingDispatcher {
             error,
             self.stream_mid_error.load(Ordering::SeqCst),
             *self.stream_terminal_failure.lock().unwrap(),
+            *self.stream_reasoning.lock().unwrap(),
         );
         Ok((
             "request-1".to_string(),
@@ -1297,6 +1477,171 @@ pub(crate) fn schema_with_shared_definition(
         "$defs": {"Shared": {"type": "object", "properties": shared_fields}},
         "properties": refs,
     })
+}
+
+/// The caller identity an edge layer attaches to a request before a dialect
+/// handler runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Caller;
+
+/// Shows every model only to a request that carries [`Caller`].
+pub(crate) struct CallerOnly;
+
+impl crate::server::ModelAccessPolicy for CallerOnly {
+    fn visible(&self, _: &str, ext: &axum::http::Extensions) -> bool {
+        ext.get::<Caller>().is_some()
+    }
+}
+
+/// The credential a dialect request sends, which its inner request carries.
+pub(crate) const REENTRY_TOKEN: &str = "reentry-token-1234";
+
+/// Headers outside the inner-request allowlist that a dialect request sends
+/// and its inner request must not carry. The dialects set no such header of
+/// their own, so each one present on an inner request came from the caller.
+const PLANTED_HEADERS: [(&str, &str); 4] = [
+    ("cookie", "session=drop"),
+    ("x-forwarded-for", "203.0.113.7"),
+    ("proxy-authorization", "Basic cGxhbnRlZA=="),
+    ("content-length", "7"),
+];
+
+/// Add the credential and the [`PLANTED_HEADERS`].
+pub(crate) fn add_reentry_headers(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{header, HeaderValue};
+    let bearer = format!("Bearer {REENTRY_TOKEN}");
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&bearer).unwrap(),
+    );
+    for (name, value) in PLANTED_HEADERS {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+}
+
+tokio::task_local! {
+    static INNER_REQUESTS: std::cell::RefCell<Vec<axum::http::HeaderMap>>;
+}
+
+/// Record the headers of a request entering the gateway's own routes, when
+/// the current task runs under [`with_inner_requests`].
+pub(crate) fn record_inner_request(headers: &axum::http::HeaderMap) {
+    let _ = INNER_REQUESTS.try_with(|seen| seen.borrow_mut().push(headers.clone()));
+}
+
+/// Run `call` and return its output with the headers of every inner request
+/// it re-entered the gateway with.
+pub(crate) async fn with_inner_requests<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<axum::http::HeaderMap>) {
+    INNER_REQUESTS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let output = call.await;
+            (output, INNER_REQUESTS.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+tokio::task_local! {
+    static ENTERED_REQUESTS: std::cell::RefCell<Vec<axum::http::request::Parts>>;
+}
+
+/// Record everything but the body of a request entering a route that a dialect
+/// handler re-enters, when the current task runs under [`with_entered_requests`].
+pub(crate) fn record_entered_request(request: &axum::extract::Request) {
+    let _ = ENTERED_REQUESTS.try_with(|seen| {
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        parts.method = request.method().clone();
+        parts.uri = request.uri().clone();
+        parts.version = request.version();
+        parts.headers = request.headers().clone();
+        parts.extensions = request.extensions().clone();
+        seen.borrow_mut().push(parts);
+    });
+}
+
+/// Run `call` and return its output with every request that entered such a
+/// route, in order. A call to `/v1/systemone` itself comes first.
+pub(crate) async fn with_entered_requests<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<axum::http::request::Parts>) {
+    ENTERED_REQUESTS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let output = call.await;
+            (output, ENTERED_REQUESTS.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+tokio::task_local! {
+    static INNER_BODIES: std::cell::RefCell<Vec<axum::body::Bytes>>;
+}
+
+/// Record the body of a request entering the gateway's own native routes, when
+/// the current task runs under [`with_inner_bodies`], and return the request.
+pub(crate) async fn record_inner_body(request: axum::extract::Request) -> axum::extract::Request {
+    if INNER_BODIES.try_with(|_| ()).is_err() {
+        return request;
+    }
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    INNER_BODIES.with(|seen| seen.borrow_mut().push(body.clone()));
+    axum::extract::Request::from_parts(parts, axum::body::Body::from(body))
+}
+
+/// Run `call` and return its output with the body of every request it
+/// re-entered a native route with.
+pub(crate) async fn with_inner_bodies<F: std::future::Future>(
+    call: F,
+) -> (F::Output, Vec<axum::body::Bytes>) {
+    INNER_BODIES
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let output = call.await;
+            (output, INNER_BODIES.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+tokio::task_local! {
+    static INNER_ANSWER: std::cell::RefCell<Option<axum::response::Response>>;
+}
+
+/// The answer planted by [`with_inner_answer`], for the first route the
+/// handler re-enters.
+pub(crate) fn planted_inner_answer() -> Option<axum::response::Response> {
+    INNER_ANSWER
+        .try_with(|answer| answer.borrow_mut().take())
+        .ok()
+        .flatten()
+}
+
+/// Run `call` with `answer` as what the route it re-enters answers, so a test
+/// can hand a dialect handler an answer the gateway itself does not build.
+pub(crate) async fn with_inner_answer<F: std::future::Future>(
+    answer: axum::response::Response,
+    call: F,
+) -> F::Output {
+    INNER_ANSWER
+        .scope(std::cell::RefCell::new(Some(answer)), async {
+            let output = call.await;
+            let unused = planted_inner_answer();
+            assert!(unused.is_none(), "the handler must re-enter the gateway");
+            output
+        })
+        .await
+}
+
+/// Every inner request carried the caller's credential and none of the
+/// [`PLANTED_HEADERS`].
+pub(crate) fn assert_inner_request_headers(inner: &[axum::http::HeaderMap]) {
+    assert!(!inner.is_empty(), "the handler must re-enter the gateway");
+    let bearer = format!("Bearer {REENTRY_TOKEN}");
+    for headers in inner {
+        assert_eq!(headers["authorization"], bearer.as_str(), "{headers:?}");
+        for (name, _) in PLANTED_HEADERS {
+            assert!(!headers.contains_key(name), "{name} reached {headers:?}");
+        }
+    }
 }
 
 #[cfg(test)]

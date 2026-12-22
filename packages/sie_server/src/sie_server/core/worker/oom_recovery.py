@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Protocol
@@ -9,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import torch
 
 from sie_server.adapters.base import released_bytes
+from sie_server.core import gc_heap
 from sie_server.core.oom import (
     OomRecoveryAction,
     OomRecoveryConfig,
@@ -73,6 +73,8 @@ class RegistryCallbacks(Protocol):
 
         Returns the seconds the caller should wait before retrying, or
         ``None`` when no load can make ``lora`` available on ``model``.
+        Raises ``LoraLoadFailedError`` while a load that failed for good waits
+        for its backoff.
         """
         ...
 
@@ -466,7 +468,7 @@ class BatchExecutor:
         """
         self._release_own_optional_memory()
         try:
-            gc.collect()
+            gc_heap.collect()
         except Exception:
             logger.exception("OOM recovery: gc.collect() raised; continuing")
         self._empty_cuda_cache()

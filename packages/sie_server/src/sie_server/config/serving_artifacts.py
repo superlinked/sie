@@ -488,6 +488,17 @@ def _rename_verified_nonempty_directory(source: Path, destination: Path) -> None
 
 def _publish_materialized_tree(source: Path, destination: Path) -> None:
     try:
+        _rename_materialized_tree(source, destination)
+    except PermissionError:
+        # macOS renames a directory only when its owner can write it. Lift the
+        # write bit of the staging root for the rename alone.
+        source.chmod(0o700)
+        _rename_materialized_tree(source, destination)
+        destination.chmod(0o555)
+
+
+def _rename_materialized_tree(source: Path, destination: Path) -> None:
+    try:
         atomic_rename_directory_noreplace(source, destination)
     except OSError as exc:
         unsupported_errors = {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}

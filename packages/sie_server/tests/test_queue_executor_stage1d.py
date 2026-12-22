@@ -656,6 +656,50 @@ class TestGetModelDescriptor:
         assert descriptor is not None
         assert descriptor.max_concurrent_dispatch == expected
 
+    @pytest.mark.parametrize(("shares", "expected"), [(True, True), (False, None), ("yes", None)])
+    def test_descriptor_reports_whether_extract_items_share_batches(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        shares: object,
+        expected: bool | None,
+    ) -> None:
+        monkeypatch.setattr(
+            "sie_server.queue_executor._TOKENIZER_STAGING_DIR",
+            tmp_path,
+        )
+        reg = self._descriptor_registry(tokenizer_id="abc", max_len=128, canonical=b'{"version":"1.0"}')
+        worker = MagicMock()
+        worker.adapter.extract_items_share_batches.return_value = shares
+        reg.get_worker.return_value = worker
+
+        descriptor = QueueExecutor(reg).get_model_descriptor(MODEL_ID)
+
+        assert descriptor is not None
+        assert descriptor.extract_items_share_batches is expected
+
+    @pytest.mark.parametrize(("limit", "expected"), [(8, 8), (None, None), (0, None), (True, None)])
+    def test_descriptor_reports_the_per_request_lora_limit(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        limit: object,
+        expected: int | None,
+    ) -> None:
+        monkeypatch.setattr(
+            "sie_server.queue_executor._TOKENIZER_STAGING_DIR",
+            tmp_path,
+        )
+        reg = self._descriptor_registry(tokenizer_id="abc", max_len=128, canonical=b'{"version":"1.0"}')
+        worker = MagicMock()
+        worker.max_loras_per_batch = limit
+        reg.get_worker.return_value = worker
+
+        descriptor = QueueExecutor(reg).get_model_descriptor(MODEL_ID)
+
+        assert descriptor is not None
+        assert descriptor.max_loras_per_batch == expected
+
     def test_descriptor_is_cached_per_model(
         self,
         monkeypatch: pytest.MonkeyPatch,

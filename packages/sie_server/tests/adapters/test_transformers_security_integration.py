@@ -20,7 +20,7 @@ from sie_server.adapters import _transformers_compat as compat
 from sie_server.adapters.cross_encoder import CrossEncoderAdapter
 from sie_server.adapters.cross_encoder.runtime_lora import CrossEncoderLoraAdapter
 from sie_server.adapters.docling.adapter import DoclingAdapter
-from sie_server.adapters.pytorch_embedding import PyTorchEmbeddingAdapter
+from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
 from sie_server.adapters.sglang import generation as sglang_generation
 from sie_server.adapters.sglang_vision_extract import adapter as sglang_vision
 from sie_server.adapters.siglip.adapter import SiglipAdapter

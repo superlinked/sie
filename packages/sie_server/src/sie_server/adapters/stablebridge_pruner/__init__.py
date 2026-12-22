@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 import logging
 import threading
 from pathlib import Path
@@ -15,6 +14,7 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
+from sie_server.core import gc_heap
 from sie_server.core.inference_output import ExtractOutput, ScoreOutput
 from sie_server.core.preprocessor import CharCountPreprocessor
 from sie_server.types.inputs import Item
@@ -231,7 +231,7 @@ class StablebridgePrunerAdapter(ModelAdapter):
 
         self._device = None
 
-        gc.collect()
+        gc_heap.collect()
         if device and device.startswith("cuda"):
             torch.cuda.empty_cache()
         elif device == "mps":

@@ -66,6 +66,7 @@ from sie_server.adapters._generation_base import (
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
     GenerationPreflightResult,
+    GenerationRateLimitedError,
     GenerationUnsupportedFieldError,
     ReasoningFormat,
     aclose_with_error_precedence,
@@ -85,6 +86,7 @@ from sie_server.api.routing import remote_routing, route_request
 from sie_server.api.streaming_response import prefetched_sse_response
 from sie_server.api.validation import validate_machine_profile_header, validate_signed_i64
 from sie_server.core.grammar_routing import resolve_grammar_serving_model
+from sie_server.core.model_suggestions import MAX_MODEL_ECHO_CHARS
 from sie_server.core.runtime_options import (
     GenerationTimeoutError,
     apply_generation_runtime_options,
@@ -100,6 +102,7 @@ from sie_server.types.openapi import (
     GenerateErrorResponse,
     GenerateInputTooLongErrorResponse,
     GenerateModelLoadFailedErrorResponse,
+    GenerateRequestModel,
     GenerateResponseModel,
 )
 from sie_server.types.responses import ErrorCode
@@ -114,13 +117,12 @@ _MAX_RETRY_AFTER_S = 60
 router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote_routing)])
 
 
-# Field whitelist — matches the gateway's ``proxy_generate`` validation
-# (see ``packages/sie_gateway/src/handlers/proxy.rs::generate_params_from_json``)
-# and the OpenAPI schema published at
-# ``packages/sie_gateway/openapi.json#/components/schemas/GenerateRequest``.
-# Fields beyond the original walking-skeleton subset are accepted to keep
-# the worker-local dev route from rejecting requests built against the
-# published contract.
+# Field whitelist. Its source is the request model: ``_SUPPORTED_FIELDS``
+# below is ``GenerateRequestModel``'s fields, so a field added to the model
+# is accepted here.
+# The set must match the gateway's accept-list
+# (``packages/sie_gateway/src/handlers/proxy.rs::GENERATE_ACCEPTED_FIELDS``)
+# and the gateway's published ``GenerateRequest`` schema.
 #
 # Three tiers of handling:
 #
@@ -134,27 +136,7 @@ router = APIRouter(prefix="/v1", tags=["generate"], dependencies=[Depends(remote
 #   ``GenerationResult`` has no logprob field.
 # * Inert / accept-and-drop transport hints: ``routing_key`` /
 #   ``prompt_cache_key`` / ``safety_identifier``.
-_SUPPORTED_FIELDS = {
-    "prompt",
-    "images",
-    "max_new_tokens",
-    "temperature",
-    "top_p",
-    "stop",
-    "stream",
-    "frequency_penalty",
-    "presence_penalty",
-    "grammar",
-    "seed",
-    "logit_bias",
-    "logprobs",
-    "top_logprobs",
-    "routing_key",
-    "prompt_cache_key",
-    "safety_identifier",
-    "options",
-    "lora_adapter",
-}
+_SUPPORTED_FIELDS = frozenset(GenerateRequestModel.model_fields)
 
 
 # Maximum prompt size accepted by this direct route, in UTF-8 bytes. The
@@ -758,7 +740,9 @@ def _generation_http_exception(error: GenerationError, registry: ModelRegistry |
         else:
             retry_after = str(oom_retry_after_from_registry(registry))
         return HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS
+            if isinstance(error, GenerationRateLimitedError)
+            else status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={
                 "code": client_safe_generation_error_code(error.code),
                 "message": client_safe_generation_error_message(error.code, str(error)),
@@ -1104,6 +1088,10 @@ async def _stream_generate_events(
             ),
             "model": GenerateModelLoadFailedErrorResponse,
         },
+        429: {
+            "description": "A remote upstream's request rate or concurrency cap is reached; retry after Retry-After",
+            "model": GenerateErrorResponse,
+        },
         500: {"description": "Generation failed", "model": GenerateErrorResponse},
         503: {"description": "Model loading or unavailable", "model": GenerateErrorResponse},
         504: {
@@ -1139,9 +1127,9 @@ async def generate(
     # otherwise happily accept ``Qwen/Qwen3-4B-Instruct``; we require the
     # SIE-safe (``__``) form to keep parity with the gateway path contract.
     if "/" in model:
-        sie_safe = model.replace("/", "__")
+        sie_safe = model.replace("/", "__")[:MAX_MODEL_ECHO_CHARS]
         raise _bad_request(
-            f"model path '{model}' uses HuggingFace-style slashes; "
+            f"model path '{model[:MAX_MODEL_ECHO_CHARS]}' uses HuggingFace-style slashes; "
             f"use the SIE-safe id '{sie_safe}' (double-underscore separator)",
             param="model",
             code=ErrorCode.MODEL_NOT_FOUND.value,

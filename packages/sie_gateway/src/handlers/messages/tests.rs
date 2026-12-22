@@ -20,7 +20,10 @@ use super::response::chat_completion_to_message;
 use super::stream::{stream_body, FrameParser, StreamMachine};
 use super::{messages_dispatch_inputs, proxy_messages};
 use crate::handlers::proxy::{chat_completions_dispatch_inputs, proxy_chat};
-use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE};
+use crate::handlers::test_support::{
+    add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
+    TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
+};
 
 const CODER_MODEL: &str = "\
 sie_id: acme/coder
@@ -45,11 +48,15 @@ fn vectors(name: &str) -> Value {
 }
 
 fn messages_request(body: Value) -> Request {
+    versioned_request(body, "2023-06-01")
+}
+
+fn versioned_request(body: Value, anthropic_version: &str) -> Request {
     Request::builder()
         .method(Method::POST)
         .uri("/v1/messages?beta=true")
         .header("content-type", "application/json")
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", anthropic_version)
         .header(
             "anthropic-beta",
             "claude-code-20250219,interleaved-thinking-2025-05-14",
@@ -124,11 +131,18 @@ fn request_vectors_translate_onto_the_chat_body() {
 }
 
 #[test]
-fn every_captured_claude_code_request_translates_or_fails_with_the_recovery_wording() {
-    let fixture = vectors("claude_code_requests.json");
-    let cases = fixture["cases"].as_array().unwrap();
-    assert!(!cases.is_empty());
-    for case in cases {
+fn every_captured_client_request_translates_or_fails_with_the_recovery_wording() {
+    let fixtures = [
+        vectors("claude_code_requests.json"),
+        vectors("anthropic_client_requests.json"),
+    ];
+    for fixture in &fixtures {
+        assert!(!fixture["cases"].as_array().unwrap().is_empty());
+    }
+    for case in fixtures
+        .iter()
+        .flat_map(|fixture| fixture["cases"].as_array().unwrap())
+    {
         let name = case["name"].as_str().unwrap();
         let version = case["headers"]["anthropic-version"].as_str();
         let expect = &case["expect"];
@@ -319,6 +333,119 @@ async fn stream_vectors_survive_the_sse_body_split_at_any_byte() {
             "{name}"
         );
     }
+}
+
+/// The Anthropic error type a mid-stream chat error turns into, for every
+/// code the queue admits from a worker and every code the gateway writes on
+/// the stream itself.
+const STREAMED_ERROR_TYPES: &[(&str, &str)] = &[
+    ("inference_error", "api_error"),
+    ("grammar_compile_failed", "api_error"),
+    ("INPUT_TOO_LONG", "invalid_request_error"),
+    ("MODEL_LOADING", "overloaded_error"),
+    ("MODEL_OUTPUT_PARSE_ERROR", "api_error"),
+    ("RESOURCE_EXHAUSTED", "overloaded_error"),
+    ("COLD_START_RATE_LIMITED", "rate_limit_error"),
+    ("LORA_LOADING", "overloaded_error"),
+    ("MODEL_LOAD_FAILED", "api_error"),
+    ("PAYLOAD_TOO_LARGE", "request_too_large"),
+    ("cancelled", "timeout_error"),
+    ("context_exceeded", "invalid_request_error"),
+    ("context_length_exceeded", "invalid_request_error"),
+    ("empty_model_output", "api_error"),
+    ("invalid_guard_verdict", "api_error"),
+    ("grammar_invalid", "invalid_request_error"),
+    ("invalid_request", "invalid_request_error"),
+    ("parallel_tool_calls_violated", "api_error"),
+    ("rate_limit_exceeded", "rate_limit_error"),
+    ("tool_call_parse_error", "api_error"),
+    ("transport_failure", "overloaded_error"),
+    ("unsupported_field", "invalid_request_error"),
+    ("QUEUE_FULL", "overloaded_error"),
+    ("provisioning", "overloaded_error"),
+    ("QUEUE_UNAVAILABLE", "overloaded_error"),
+    ("first_chunk_timeout", "timeout_error"),
+    ("inter_chunk_timeout", "timeout_error"),
+    ("overall_timeout", "timeout_error"),
+    ("GATEWAY_TIMEOUT", "timeout_error"),
+    ("SOMETHING_NEW", "api_error"),
+];
+
+/// Codes whose Messages stream status differs from the buffered chat table
+/// in a way the type comparison below cannot see or would reject.
+/// `grammar_invalid` is 400 here and 500 on chat. `cancelled` is 504 here and
+/// 408 on chat, which both render as `timeout_error`. `MODEL_LOAD_FAILED` is
+/// 500 here and 502 on chat, which both render as `api_error`, so it stays in
+/// the comparison. `context_length_exceeded` is the chat stream's own code for
+/// `INPUT_TOO_LONG` and `context_exceeded`, which the worker table does not
+/// list.
+const MESSAGES_ONLY_ROWS: &[&str] = &["cancelled", "grammar_invalid", "context_length_exceeded"];
+
+fn streamed_error_event(code: &str) -> Value {
+    let mut machine = StreamMachine::new("msg_1".to_string(), "acme/coder".to_string());
+    machine.start();
+    let chunk = json!({"error": {"message": "the worker failed", "code": code}});
+    let events = machine.on_data(&chunk.to_string());
+    assert!(machine.is_done(), "{code}");
+    let [event] = events.as_slice() else {
+        panic!("{code}: one error event expected, got {}", events.len());
+    };
+    assert_eq!(event.name, "error", "{code}");
+    event.data.clone()
+}
+
+#[test]
+fn a_streamed_chat_error_keeps_its_anthropic_type_for_every_code() {
+    for (code, error_type) in STREAMED_ERROR_TYPES {
+        let data = streamed_error_event(code);
+        assert_eq!(data["error"]["type"], *error_type, "{code}");
+        let message = match *code {
+            "INPUT_TOO_LONG" | "context_exceeded" | "context_length_exceeded" => {
+                "prompt is too long"
+            }
+            _ => "the worker failed",
+        };
+        assert_eq!(data["error"]["message"], message, "{code}");
+    }
+}
+
+/// Checks that the pinned Messages types are consistent with the buffered chat
+/// status table. `status_for_code` is private to `stream.rs`, so this does not
+/// call it. The guard for a change to `status_for_code` is
+/// `a_streamed_chat_error_keeps_its_anthropic_type_for_every_code`.
+#[test]
+fn pinned_messages_types_are_consistent_with_the_buffered_chat_status() {
+    for (code, error_type) in STREAMED_ERROR_TYPES {
+        if MESSAGES_ONLY_ROWS.contains(code) {
+            continue;
+        }
+        let buffered = crate::handlers::proxy::worker_error_http_status(code);
+        let gateway_only = matches!(
+            *code,
+            "provisioning"
+                | "QUEUE_UNAVAILABLE"
+                | "first_chunk_timeout"
+                | "inter_chunk_timeout"
+                | "overall_timeout"
+                | "GATEWAY_TIMEOUT"
+        );
+        if gateway_only {
+            // The gateway writes these on the stream. The buffered table has
+            // no row for them and answers 500.
+            assert_eq!(buffered, StatusCode::INTERNAL_SERVER_ERROR, "{code}");
+            continue;
+        }
+        let buffered_type = super::error::error_type_for_status(buffered);
+        assert_eq!(buffered_type, *error_type, "{code}");
+    }
+    assert_eq!(
+        crate::handlers::proxy::worker_error_http_status("grammar_invalid"),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        crate::handlers::proxy::worker_error_http_status("cancelled"),
+        StatusCode::REQUEST_TIMEOUT
+    );
 }
 
 #[test]
@@ -796,6 +923,84 @@ async fn a_streamed_message_is_served_by_the_chat_route() {
     assert_eq!(events[4]["data"]["delta"]["stop_reason"], "end_turn");
 }
 
+/// The test dispatcher answers every request as `request-1`, so no generated
+/// id differs between the two streams and their events are compared whole.
+#[tokio::test]
+async fn a_streamed_message_on_the_current_anthropic_version_is_the_same_stream() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.dispatcher.stream_reasoning("Answer briefly.");
+    let body = json!({
+        "model": "acme/chat",
+        "max_tokens": 16,
+        "stream": true,
+        "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let mut streams = Vec::new();
+    for version in ["2023-06-01", "2026-10-21"] {
+        let response = proxy_messages(
+            State(Arc::clone(&gateway.state)),
+            versioned_request(body.clone(), version),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "{version}");
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["request-id"], "request-1", "{version}");
+        streams.push(events_of(response).await);
+    }
+    let dispatched = gateway.dispatcher.dispatched();
+    let params = gateway.dispatcher.generate_params();
+    assert_eq!(dispatched.len(), 2);
+    assert_eq!(dispatched[1], dispatched[0]);
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[1], params[0]);
+    let (pinned, current) = (&streams[0], &streams[1]);
+    assert_eq!(current, pinned);
+    assert_eq!(
+        event_names(current),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(
+        current[0]["data"]["message"],
+        json!({
+            "id": "msg_request-1", "type": "message", "role": "assistant", "model": "acme/chat",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0},
+        })
+    );
+    assert_eq!(
+        current[1]["data"]["content_block"],
+        json!({"type": "thinking", "thinking": "", "signature": ""})
+    );
+    assert_eq!(
+        current[2]["data"]["delta"],
+        json!({"type": "thinking_delta", "thinking": "Answer briefly."})
+    );
+    assert_eq!(
+        current[5]["data"]["content_block"],
+        json!({"type": "text", "text": ""})
+    );
+    assert_eq!(
+        current[6]["data"]["delta"],
+        json!({"type": "text_delta", "text": "ok"})
+    );
+    assert_eq!(
+        current[8]["data"]["delta"],
+        json!({"stop_reason": "end_turn", "stop_sequence": null})
+    );
+}
+
 #[tokio::test]
 async fn a_worker_failure_after_output_is_an_error_event() {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
@@ -981,6 +1186,44 @@ async fn a_translation_refusal_publishes_nothing() {
 }
 
 #[tokio::test]
+async fn the_header_the_current_anthropic_clients_send_is_served() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let body = json!({"model": "acme/chat", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        versioned_request(body.clone(), "2026-10-21"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["content"][0]["text"], "ok");
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+
+    for version in ["2027-01-01", ""] {
+        let response = proxy_messages(
+            State(Arc::clone(&gateway.state)),
+            versioned_request(body.clone(), version),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{version}");
+        let answer = json_body(response).await;
+        assert_eq!(
+            answer["error"]["message"],
+            "anthropic-version: only 2023-06-01 and 2026-10-21 are supported",
+            "{version}"
+        );
+    }
+    let mut sampled = body;
+    sampled["temperature"] = json!(0.2);
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        versioned_request(sampled, "2026-10-21"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+}
+
+#[tokio::test]
 async fn a_publish_failure_is_an_overloaded_error() {
     let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
     gateway.dispatcher.refuse_generation();
@@ -1113,5 +1356,52 @@ async fn an_oversized_body_is_request_too_large() {
     assert_eq!(
         json_body(response).await["error"]["type"],
         "request_too_large"
+    );
+}
+
+fn short_message() -> Request {
+    messages_request(json!({
+        "model": "acme/chat",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+}
+
+#[tokio::test]
+async fn the_inner_request_carries_only_allowlisted_headers() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    let mut request = short_message();
+    add_reentry_headers(request.headers_mut());
+    let (response, inner) =
+        with_inner_requests(proxy_messages(State(Arc::clone(&gateway.state)), request)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_inner_request_headers(&inner);
+}
+
+#[tokio::test]
+async fn the_callers_extensions_reach_the_model_policy_of_the_inner_request() {
+    let mut gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.install_policy(Arc::new(CallerOnly));
+    let hidden = proxy_messages(State(Arc::clone(&gateway.state)), short_message()).await;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    assert!(gateway.dispatcher.dispatched().is_empty());
+    let mut request = short_message();
+    request.extensions_mut().insert(Caller);
+    let response = proxy_messages(State(Arc::clone(&gateway.state)), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(gateway.dispatcher.dispatched().len(), 1);
+}
+
+#[tokio::test]
+async fn a_translation_fault_is_gateway_owned() {
+    let answer = Response::new(Body::from("not json"));
+    let fault = super::buffered_message(answer, "acme/chat", "request-9").await;
+    assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fault
+            .extensions()
+            .get::<crate::http_error::GatewayOwnedFault>()
+            .map(|fault| fault.stage),
+        Some("translate_chat_response")
     );
 }

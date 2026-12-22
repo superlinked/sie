@@ -5,6 +5,9 @@ Provides tools for reranking and entity extraction using SIE.
 
 from __future__ import annotations
 
+import contextlib
+import math
+import numbers
 from collections.abc import Mapping
 from typing import Any
 
@@ -21,28 +24,49 @@ def _raise_for_item_error(result: Any) -> None:
         raise RequestError(msg, code=error.get("code"), request=result.get("request"))
 
 
-def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float]:
+def _finite_score(value: Any) -> float | None:
+    """``value`` as a float when it is a finite real number other than a bool, else ``None``."""
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        with contextlib.suppress(OverflowError):
+            score = float(value)
+            if math.isfinite(score):
+                return score
+    return None
+
+
+def _score(value: Any, kind: str) -> float:
+    """An extract result's score; one that is not a finite number is a malformed reply."""
+    score = _finite_score(value)
+    if score is None:
+        msg = f"Malformed extract response: {kind} score is not a finite number"
+        raise RequestError(msg)
+    return score
+
+
+def _scores_by_index(results: Mapping[str, Any], count: int) -> list[float | None]:
     """Map ScoreResult entries back to input positions by item_id.
 
     Each input is sent with ``id=str(position)``, which the server echoes as
     the entry's ``item_id``. Only an exact echo of a sent id is used: an entry
-    whose ``item_id`` is missing, not a string, or not a sent id is skipped
-    (that document keeps its 0.0 default), so a malformed entry can neither
-    crash the rerank nor mis-assign a score to the wrong document.
+    whose ``item_id`` is missing, not a string, or not a sent id, or whose
+    ``score`` is not a finite number, is skipped (that document stays
+    unscored), so a malformed entry can neither crash the rerank nor mis-assign
+    a score to the wrong document.
 
     Args:
         results: ScoreResult envelope from ``SIEClient.score()``.
         count: Number of input documents.
 
     Returns:
-        Scores indexed by input position (0.0 for any unscored/invalid item).
+        Scores indexed by input position (``None`` for any unscored/invalid item).
     """
     positions = {str(index): index for index in range(count)}
-    scores = [0.0] * count
+    scores: list[float | None] = [None] * count
     for entry in results.get("scores", []):
         item_id = entry.get("item_id")
-        if isinstance(item_id, str) and item_id in positions:
-            scores[positions[item_id]] = float(entry.get("score", 0.0))
+        score = _finite_score(entry.get("score"))
+        if isinstance(item_id, str) and item_id in positions and score is not None:
+            scores[positions[item_id]] = score
     return scores
 
 
@@ -144,8 +168,9 @@ class SIERerankerTool(BaseTool):
         # Build scored documents
         scored = [(score_by_index[idx], doc) for idx, doc in enumerate(documents)]
 
-        # Sort by score descending
-        scored.sort(key=lambda x: x[0], reverse=True)
+        # Sort by score descending. A document the reply left unscored ranks
+        # after every scored one, in input order, and shows no score.
+        scored.sort(key=lambda x: (x[0] is not None, x[0] or 0.0), reverse=True)
 
         # Apply top_k
         if top_k is not None:
@@ -157,7 +182,8 @@ class SIERerankerTool(BaseTool):
         for i, (score, doc) in enumerate(scored, 1):
             # Truncate long documents for readability
             doc_preview = doc[:max_preview_len] + "..." if len(doc) > max_preview_len else doc
-            lines.append(f"{i}. [Score: {score:.4f}] {doc_preview}")
+            shown = "n/a" if score is None else f"{score:.4f}"
+            lines.append(f"{i}. [Score: {shown}] {doc_preview}")
 
         return "\n".join(lines)
 
@@ -260,7 +286,7 @@ class SIEExtractorTool(BaseTool):
         if entities:
             lines.append("Extracted entities:")
             lines.extend(
-                f"- {e.get('text', '')} ({e.get('label', '')}) [confidence: {e.get('score', 0.0):.2f}]"
+                f"- {e.get('text', '')} ({e.get('label', '')}) [confidence: {_score(e.get('score', 0.0), 'entity'):.2f}]"
                 for e in entities
             )
 
@@ -268,18 +294,21 @@ class SIEExtractorTool(BaseTool):
             lines.append("Extracted relations:")
             lines.extend(
                 f"- {r.get('head', '')} --[{r.get('relation', '')}]--> {r.get('tail', '')} "
-                f"[confidence: {r.get('score', 0.0):.2f}]"
+                f"[confidence: {_score(r.get('score', 0.0), 'relation'):.2f}]"
                 for r in relations
             )
 
         if classifications:
             lines.append("Classifications:")
-            lines.extend(f"- {c.get('label', '')} [confidence: {c.get('score', 0.0):.2f}]" for c in classifications)
+            lines.extend(
+                f"- {c.get('label', '')} [confidence: {_score(c.get('score', 0.0), 'classification'):.2f}]"
+                for c in classifications
+            )
 
         if objects:
             lines.append("Detected objects:")
             lines.extend(
-                f"- {o.get('label', '')} at {o.get('bbox', [])} [confidence: {o.get('score', 0.0):.2f}]"
+                f"- {o.get('label', '')} at {o.get('bbox', [])} [confidence: {_score(o.get('score', 0.0), 'object'):.2f}]"
                 for o in objects
             )
 

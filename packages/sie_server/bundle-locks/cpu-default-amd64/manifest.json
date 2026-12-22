@@ -22,12 +22,12 @@
     "unsafe-best-match"
   ],
   "inputs": {
-    "requirements_sha256": "80006e6e0fb7d92e02da60e0c152752ec9b972782c6714218e9a4217e7f028a0",
-    "root_versions_sha256": "baaee3f4ed167d22897e99edc787077a74b2ce56dbbf986ebc4e1a80bdde6f24"
+    "requirements_sha256": "a3dd310b3c1aaf7a3d3fc3243b187699f44b109c40f4e125c51d1b559c44d06e",
+    "root_versions_sha256": "feb3ac2487e2d97581ccc55456819f687fa77955fb583c2b9300a2228448bef8"
   },
-  "lock_sha256": "d0fade75e5e3f71d905fd4b07bc5da0c7e6411df624aa76fe9b8b57110125e82",
-  "policy_sha256": "63f7cb65d9bcfc5ce9d06397da86a90d8d50e05db0eb367824d599eba0459590",
-  "root_exclude_newer": "2026-11-06T20:00:00Z",
+  "lock_sha256": "30f9839de007a77e11038cbfb3643e55b0c1b37d93755c299a1d2a09c071a2b4",
+  "policy_sha256": "e3b8edd43ded20e16cdb69dfe2fe61c678986a5f7f64684e9551ca5304b8131e",
+  "root_exclude_newer": "2026-12-10T00:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
   "target": {

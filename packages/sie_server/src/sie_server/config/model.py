@@ -5,7 +5,7 @@ import warnings
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -1027,6 +1027,8 @@ class ModelConfig(BaseModel):
     hf_id: str | None = None
     hf_revision: str | None = None
     hf_tokenizer_dependencies: dict[str, str] = Field(default_factory=dict)
+    # Replaces the default Hub download ignore list for hf_id; None keeps it.
+    hf_ignore_patterns: list[Annotated[str, Field(min_length=1)]] | None = None
     weights_path: Path | None = None
     package_backed: bool = False
     remote_backed: bool = False
@@ -1040,6 +1042,15 @@ class ModelConfig(BaseModel):
     @property
     def synthetic_profile_variant_source(self) -> tuple[str, str] | None:
         return self._synthetic_profile_variant_source
+
+    @model_serializer(mode="wrap")
+    def _serialize_model(self, handler: SerializerFunctionWrapHandler):  # noqa: ANN202 -- retain field-level serialization schema
+        data = handler(self)
+        # Preserve existing serialized configs / equivalence digests when the
+        # download ignore list is not overridden.
+        if data.get("hf_ignore_patterns") is None:
+            data.pop("hf_ignore_patterns", None)
+        return data
 
     @model_validator(mode="after")
     def validate_pool_name(self) -> "ModelConfig":

@@ -30,17 +30,21 @@ Design rationale — why this isn't just a method on ``QueueExecutor``:
 
 LoRA plumbing (single source of truth for the wire-boundary contract):
 
-* The Rust scheduler hands us **one** ``RunBatchRequest.lora_key`` per
-  batch — items inside the batch are guaranteed homogeneous by the
-  upstream FCFS-across-LoRAs scheduler. We forward that key into each
+* For a model whose adapter keeps adapter-global LoRA state, the Rust
+  scheduler hands us **one** ``RunBatchRequest.lora_key`` per batch — items
+  inside the batch are homogeneous by the upstream FCFS-across-LoRAs
+  scheduler. We forward that key into each
   ``EncodeBatchItem.options["lora"]`` / ``ExtractBatchItem.options["lora"]``
   before fanning out to the per-op handler. From there the pre-formed
   ``ModelWorker`` entrypoint picks it up via ``options.get("lora")`` and
   sets the adapter's active LoRA immediately before the forward pass.
-* Empty / missing ``lora_key`` → no injection → ``options.get("lora")``
-  resolves to ``None`` → base-model batcher. The empty-string-to-``None``
-  coercion is the wire-boundary contract; a future native adapter must
-  apply the same normalisation.
+* Empty / missing ``lora_key`` → no injection: each item keeps its own
+  ``options.get("lora")``, ``None`` being the base model. That is how a batch
+  for an adapter that selects LoRA per request (the descriptor's
+  ``max_loras_per_batch``) arrives: it may mix LoRAs, and the per-op handler
+  splits it by LoRA. The empty-string-to-``None`` coercion is the
+  wire-boundary contract; a future native adapter must apply the same
+  normalisation.
 * Score is base-only — Python's ``ModelWorker.submit_score_preformed`` documents
   this as "Score operations use base model batcher (no LoRA support
   for reranking)". When ``RunBatch`` arrives with ``op="score"`` and a
@@ -50,9 +54,8 @@ LoRA plumbing (single source of truth for the wire-boundary contract):
   silently overwritten — if a caller has already set it (e.g. legacy
   client code that constructs ``EncodeBatchItem`` directly) and it
   conflicts with the batch-level ``lora_key``, we log and trust the
-  per-item value. The Rust scheduler never produces this combination
-  today, so the warning surfaces a real protocol bug rather than
-  papering over one.
+  per-item value. The Rust scheduler never produces this combination, so
+  the warning surfaces a real protocol bug rather than papering over one.
 
 Fallback contract:
 
@@ -175,14 +178,14 @@ def _merge_lora_into_options(
     Matches the ``ModelWorker.submit_preformed`` contract where the
     batcher selection is sourced from ``options.get("lora")``. Returns
     ``existing`` unchanged when ``lora_key`` is empty (the base-model
-    case — leaving ``options["lora"]`` unset rather than setting it to
-    ``None`` keeps the two paths byte-identical).
+    case, and every batch that may mix LoRAs, whose items carry their own
+    ``options["lora"]``).
 
     Pre-existing per-item ``options["lora"]`` is never silently
     overwritten: if it conflicts with the batch-level key we log and
     trust the per-item value. The Rust scheduler never produces this
-    combination today (it partitions by lora_key before forming the
-    batch), so any conflict is a real upstream bug worth a WARN.
+    combination (a batch with a ``lora_key`` was formed from that LoRA's
+    queue alone), so any conflict is a real upstream bug worth a WARN.
     """
     if not lora_key:
         return existing
@@ -194,8 +197,8 @@ def _merge_lora_into_options(
     if prior is not None and prior != lora_key:
         logger.warning(
             "run_batch (%s) item=%r batch_id=%d has options['lora']=%r but "
-            "RunBatchRequest.lora_key=%r — keeping per-item value; the Rust "
-            "scheduler should not produce mixed-LoRA batches",
+            "RunBatchRequest.lora_key=%r — keeping per-item value; a batch "
+            "with a lora_key should hold that LoRA's items only",
             op,
             item_id,
             batch_id,

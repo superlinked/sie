@@ -167,6 +167,75 @@ describe("SIEReranker", () => {
     ]);
   });
 
+  it.each([
+    true,
+    "0.8",
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    null,
+    undefined,
+    {},
+  ])(
+    "compressDocuments skips a score entry whose score is not a finite number: %j",
+    async (score) => {
+      const { SIEClient } = await import("@superlinked/sie-sdk");
+      const mockScore = vi.fn().mockResolvedValue({
+        scores: [
+          { itemId: "0", score, rank: 0 },
+          { itemId: "1", score: 0.5, rank: 1 },
+        ],
+      });
+      (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+        asConstructor({
+          score: mockScore,
+          close: vi.fn(),
+        }),
+      );
+
+      const documents = [
+        { pageContent: "Doc A", metadata: {} },
+        { pageContent: "Doc B", metadata: {} },
+      ];
+
+      const reranker = new SIEReranker();
+      const result = await reranker.compressDocuments(documents, "query");
+
+      expect(result.map((doc) => [doc.pageContent, doc.metadata.relevance_score])).toEqual([
+        ["Doc B", 0.5],
+      ]);
+    },
+  );
+
+  it("compressDocuments lets an invalid first entry use up its itemId", async () => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const mockScore = vi.fn().mockResolvedValue({
+      scores: [
+        { itemId: "0", score: Number.NaN, rank: 0 },
+        { itemId: "0", score: 0.9, rank: 1 },
+        { itemId: "1", score: 0.5, rank: 2 },
+      ],
+    });
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({
+        score: mockScore,
+        close: vi.fn(),
+      }),
+    );
+
+    const documents = [
+      { pageContent: "Doc A", metadata: {} },
+      { pageContent: "Doc B", metadata: {} },
+    ];
+
+    const reranker = new SIEReranker();
+    const result = await reranker.compressDocuments(documents, "query");
+
+    expect(result.map((doc) => [doc.pageContent, doc.metadata.relevance_score])).toEqual([
+      ["Doc B", 0.5],
+    ]);
+  });
+
   it("compressDocuments applies topK client-side", async () => {
     const { SIEClient } = await import("@superlinked/sie-sdk");
     const mockScore = vi.fn().mockResolvedValue({

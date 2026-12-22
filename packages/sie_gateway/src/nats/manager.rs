@@ -13,7 +13,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_nats::Client;
 use futures_util::StreamExt;
@@ -22,9 +21,10 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::config::{redact_url_userinfo, NatsCredentials};
+use crate::nats::{reconnect_delay, CONNECT_TIMEOUT, PING_INTERVAL};
 use crate::observability::metrics::{self as telemetry, ConfigOperation, ConfigOutcome};
 use crate::state::config_epoch::ConfigEpoch;
-use crate::state::model_registry::ModelRegistry;
+use crate::state::model_registry::{AdapterSurfaces, ModelRegistry};
 use crate::types::model::ModelConfig;
 
 const SUBJECT_ALL: &str = "sie.config.models._all";
@@ -67,13 +67,12 @@ pub(crate) fn server_originated(msg: &async_nats::Message) -> Option<&'static st
 /// equality **or** K8s pod-name prefix (`sie-config` also matches
 /// `sie-config-5f7b6d8c-kxwvr` / `sie-config-0`) — see
 /// `is_trusted_producer`. Override via `new_with_trusted_producers`;
-/// pass an empty `Vec` to disable validation (`main.rs` does this
+/// pass an empty `Vec` to disable validation (`run.rs` does this
 /// behind `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER=true`).
 ///
 /// Used only by `NatsManager::new` (a test convenience); the release
-/// binary constructs the manager with a config-driven list. Annotated
-/// `allow(dead_code)` outside `cfg(test)` so strict clippy passes.
-#[cfg_attr(not(test), allow(dead_code))]
+/// binary constructs the manager with a config-driven list.
+#[cfg(test)]
 pub const DEFAULT_TRUSTED_PRODUCERS: &[&str] = &["sie-config"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +97,11 @@ pub struct ConfigNotification {
     pub pool: Option<String>,
     #[serde(default)]
     pub bundle_pool_config_hashes: HashMap<String, HashMap<String, String>>,
+    /// Question surfaces of the adapter classes the model's profiles name.
+    /// Absent or `null` from a `sie-config` that predates them or has no
+    /// manifest: the compiled-in manifest then answers for this model.
+    #[serde(default)]
+    pub surfaces: Option<AdapterSurfaces>,
 }
 
 pub struct NatsManager {
@@ -115,9 +119,9 @@ pub struct NatsManager {
 
 impl NatsManager {
     /// Construct a manager with the default trusted-producer allowlist.
-    /// Test convenience; the release binary uses
-    /// `new_with_trusted_producers` with the operator-driven list.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Test-only; the release binary uses `new_with_trusted_producers` with
+    /// the operator-driven list.
+    #[cfg(test)]
     pub fn new(
         gateway_id: String,
         nats_url: String,
@@ -198,8 +202,9 @@ impl NatsManager {
         }
         let client = options
             .retry_on_initial_connect()
-            .connection_timeout(Duration::from_secs(5))
-            .reconnect_delay_callback(|_attempts| Duration::from_secs(2))
+            .connection_timeout(CONNECT_TIMEOUT)
+            .ping_interval(PING_INTERVAL)
+            .reconnect_delay_callback(reconnect_delay)
             .event_callback(move |event| {
                 let notify = reconnect_notify_clone.clone();
                 async move {
@@ -391,7 +396,10 @@ impl NatsManager {
             }
         };
 
-        match self.model_registry.add_model_config(config) {
+        match self
+            .model_registry
+            .add_model_config_with_surfaces(config, notification.surfaces.clone())
+        {
             Ok(_) => {
                 if !notification.bundle_config_hash.is_empty() {
                     self.model_registry
@@ -485,6 +493,7 @@ mod tests {
                 "default".to_string(),
                 HashMap::from([("default".to_string(), "pool-hash".to_string())]),
             )]),
+            surfaces: None,
         };
 
         let json = serde_json::to_string(&notification).unwrap();
@@ -521,6 +530,7 @@ mod tests {
             affected_bundles: Vec::new(),
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
         assert_eq!(
             notification_operation(&notification),
@@ -552,6 +562,80 @@ mod tests {
         assert!(parsed.affected_bundles.is_empty());
         assert!(parsed.pool.is_none());
         assert!(parsed.bundle_pool_config_hashes.is_empty());
+        assert!(parsed.surfaces.is_none());
+        let null: ConfigNotification =
+            serde_json::from_str(&json.replace("\"x\"", "\"x\", \"surfaces\": null")).unwrap();
+        assert!(null.surfaces.is_none());
+    }
+
+    /// A delta installs the surfaces it carries together with its model, and
+    /// a class it lists with none stops answering. A delta that carries none,
+    /// from a `sie-config` that predates them, defers to the compiled-in
+    /// manifest.
+    #[tokio::test]
+    async fn test_apply_notification_installs_the_surfaces_it_carries() {
+        use crate::state::model_registry::{SURFACE_DECISIONS, SURFACE_FIXED_QUESTIONS};
+        const DECIDER: &str = "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter";
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("default.yaml"),
+            "name: default\nadapters:\n  - sie_server.adapters.gliner2.decide\n",
+        )
+        .unwrap();
+        // The manifest beside the bundles lists nothing, so only deltas answer.
+        fs::write(
+            temp_dir.path().join("adapter_surfaces.json"),
+            r#"{"adapters": {}}"#,
+        )
+        .unwrap();
+        let registry = Arc::new(crate::state::model_registry::ModelRegistry::new(
+            temp_dir.path(),
+            temp_dir.path(),
+            true,
+        ));
+        let manager = NatsManager::new(
+            "gw1".to_string(),
+            String::new(),
+            Arc::clone(&registry),
+            ConfigEpoch::new(),
+        );
+        let delta =
+            |model: &str, epoch: u64, surfaces: Option<AdapterSurfaces>| ConfigNotification {
+                producer_id: "sie-config".to_string(),
+                bundle_id: "default".to_string(),
+                epoch,
+                bundle_config_hash: String::new(),
+                model_id: model.to_string(),
+                profiles_added: vec!["default".to_string()],
+                model_config: format!(
+                    "sie_id: {model}\nprofiles:\n  default:\n    adapter_path: {DECIDER}\n"
+                ),
+                affected_bundles: vec!["default".to_string()],
+                pool: None,
+                bundle_pool_config_hashes: HashMap::new(),
+                surfaces,
+            };
+        let answers = || registry.adapter_answers(DECIDER, SURFACE_DECISIONS);
+        assert!(!answers());
+
+        let stamped = HashMap::from([(DECIDER.to_string(), vec!["decisions".to_string()])]);
+        manager
+            .apply_notification(&delta("acme/one", 1, Some(stamped)))
+            .await;
+        assert!(answers());
+        assert!(!registry.adapter_answers(DECIDER, SURFACE_FIXED_QUESTIONS));
+
+        manager
+            .apply_notification(&delta("acme/two", 2, Some(AdapterSurfaces::new())))
+            .await;
+        assert!(registry.get_model_info("acme/two").is_some());
+        assert!(!answers());
+
+        manager
+            .apply_notification(&delta("acme/three", 3, None))
+            .await;
+        assert!(answers());
     }
 
     #[test]
@@ -713,6 +797,7 @@ mod tests {
             affected_bundles: Vec::new(),
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
         manager.apply_notification(&notification).await;
         assert_eq!(
@@ -740,6 +825,7 @@ profiles:
             affected_bundles: vec!["default".to_string()],
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
         manager.apply_notification(&notification_with_body).await;
         assert_eq!(
@@ -847,6 +933,7 @@ profiles:
                 "default".to_string(),
                 HashMap::from([("default".to_string(), "pool-hash3".to_string())]),
             )]),
+            surfaces: None,
         };
 
         manager.apply_notification(&notification).await;
@@ -897,6 +984,7 @@ profiles:
             affected_bundles: vec![],
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
 
         manager.apply_notification(&notification).await;
@@ -939,6 +1027,7 @@ profiles:
             affected_bundles: vec![],
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
 
         manager.apply_notification(&notification).await;
@@ -1001,6 +1090,7 @@ profiles:
             affected_bundles: vec![],
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
         manager.apply_notification(&notification).await;
         assert_eq!(epoch.get(), 42);
@@ -1054,6 +1144,7 @@ profiles:
             affected_bundles: vec!["default".to_string()],
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
         manager.apply_notification(&notification).await;
         assert_eq!(
@@ -1114,6 +1205,7 @@ profiles:
             affected_bundles: vec!["default".to_string()],
             pool: None,
             bundle_pool_config_hashes: HashMap::new(),
+            surfaces: None,
         };
         manager.apply_notification(&notification).await;
         assert_eq!(

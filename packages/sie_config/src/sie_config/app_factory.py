@@ -206,6 +206,12 @@ class AppFactory:
                             logger.exception("Failed to restore model: %s", model_id)
                     if stored_models:
                         logger.info("Restored %d models from config store", len(stored_models))
+                    # An unreadable alias map fails startup: serving an empty
+                    # one would make every gateway drop the stored aliases.
+                    stored_aliases = store.read_aliases()
+                    model_registry.replace_model_aliases(stored_aliases)
+                    if stored_aliases:
+                        logger.info("Restored %d model aliases from config store", len(stored_aliases))
                     # Recompute the split now that API-added models
                     # have been folded back into the registry.
                     api_count = len(store.list_models())

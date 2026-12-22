@@ -93,6 +93,36 @@ def numerical_evidence_refusal(
     return check(config, device=device, engine_config=engine_config)
 
 
+# The adapter classes whose questions are fixed by their weights (sie_server.api.systemone.FIXED_QUESTION_ADAPTERS).
+_FIXED_QUESTION_ADAPTERS = frozenset(
+    {
+        "sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter",
+        "sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter",
+        "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter",
+    }
+)
+
+
+def fixed_question_fallback_refusal(config: ModelConfig) -> str | None:
+    """Why a fixed-question model may not fall back to its routing profile, or ``None``.
+
+    Its requests carry the ``default`` profile's labels as their questions, and a remote
+    fallback profile cannot declare labels, so nothing shows it answers the same questions.
+    A profile without ``labels`` asks no fixed questions: a sequence classifier without them
+    serves ``extract`` only, and may fall back.
+    """
+    routing = config.routing
+    if routing is None or routing.fallback_profile is None:
+        return None
+    default = config._resolve_profile_uncached("default")
+    if default.adapter_path not in _FIXED_QUESTION_ADAPTERS or default.loadtime.get("labels") is None:
+        return None
+    return (
+        f"Model '{config.sie_id}': a fixed-question model cannot fall back to '{routing.fallback_profile}', "
+        "whose labels cannot be checked against the default profile's"
+    )
+
+
 def validate_model_routing(
     config: ModelConfig, *, device: str | None = None, engine_config: EngineConfig | None = None
 ) -> None:
@@ -126,6 +156,6 @@ def validate_model_routing(
     elif refusal is not None and device is not None:
         reason = numerical_evidence_refusal(config, device=device, engine_config=engine_config)
         refusal = f"{refusal}: {reason}" if reason is not None else None
-    refusal = refusal or remote_output_refusal(config)
+    refusal = refusal or remote_output_refusal(config) or fixed_question_fallback_refusal(config)
     if refusal is not None:
         raise ValueError(refusal)

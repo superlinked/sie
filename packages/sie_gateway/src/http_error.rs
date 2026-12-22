@@ -13,10 +13,13 @@
 
 use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::Request;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde_json::{json, Map, Value};
+
+use crate::handlers::model_suggestions::shown_model;
 
 /// Response-extension marker: this error response is a fault the GATEWAY owns,
 /// produced AFTER the worker already ran, and the client receives none of the
@@ -80,6 +83,7 @@ pub mod code {
     pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
     pub const FORBIDDEN: &str = "FORBIDDEN";
     pub const NOT_FOUND: &str = "NOT_FOUND";
+    pub const METHOD_NOT_ALLOWED: &str = "METHOD_NOT_ALLOWED";
     pub const RATE_LIMIT: &str = "RATE_LIMIT";
     pub const GATEWAY_AUTH_MISCONFIGURED: &str = "GATEWAY_AUTH_MISCONFIGURED";
     pub const DEFAULT_POOL_DELETE_FORBIDDEN: &str = "DEFAULT_POOL_DELETE_FORBIDDEN";
@@ -96,6 +100,57 @@ pub fn json_detail(code: &str, message: impl Into<String>) -> Value {
             "message": message.into(),
         }
     })
+}
+
+/// `404 NOT_FOUND` for a request whose path no route serves.
+///
+/// The router installs it as its fallback, inside the auth layer, so only a
+/// caller that auth already admitted reaches it. The message names the
+/// method and path the caller sent. On an OpenAI-compatible or Messages path
+/// the outer envelope layers re-render it in that family's shape.
+pub fn route_not_found(method: &Method, path: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json_detail(
+            code::NOT_FOUND,
+            format!(
+                "No route matches {} {}.",
+                shown_model(method.as_str()),
+                shown_model(path)
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// `405 METHOD_NOT_ALLOWED` for a path that is served, but not for `method`.
+///
+/// `allow` is the route's `Allow` header value (`GET,HEAD`); the message
+/// lists those methods. The caller keeps the `Allow` header on the response.
+pub fn method_not_allowed(method: &Method, path: &str, allow: Option<&HeaderValue>) -> Response {
+    let allowed = allow
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|method| !method.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|allowed| !allowed.is_empty());
+    let (method, path) = (shown_model(method.as_str()), shown_model(path));
+    let message = match allowed {
+        Some(allowed) => {
+            format!("Method {method} is not allowed on {path}. Allowed methods: {allowed}.")
+        }
+        None => format!("Method {method} is not allowed on {path}."),
+    };
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json_detail(code::METHOD_NOT_ALLOWED, message)),
+    )
+        .into_response()
 }
 
 /// ``{"detail": { "code", "message", ...extra }}`` — merge extra keys into ``detail``.
@@ -116,7 +171,6 @@ pub fn json_detail_merge(
 pub mod openai_type {
     pub const INVALID_REQUEST: &str = "invalid_request_error";
     pub const MODEL_NOT_FOUND: &str = "model_not_found";
-    pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
     /// OpenAI's rate-limit type. Surfaced by the chat handler when the
     /// gateway returns 429 — currently emitted when a NAKed request
     /// also fails to republish to the pool (KV budget exhausted across
@@ -135,6 +189,8 @@ pub mod openai_code {
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
     pub const MODEL_NOT_FOUND: &str = "model_not_found";
     pub const CONTEXT_EXCEEDED: &str = "context_exceeded";
+    /// OpenAI's code for an input over the model's context window.
+    pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
     pub const TRANSPORT_FAILURE: &str = "transport_failure";
     pub const CANCELLED: &str = "cancelled";
     pub const INVALID_REQUEST: &str = "invalid_request";
@@ -144,7 +200,6 @@ pub mod openai_code {
     /// Surfaced by ``proxy_chat`` when the worker's terminal chunk is
     /// missing the ``usage`` block — the OpenAI envelope requires it,
     /// so we cannot synthesize a valid response.
-    #[allow(dead_code)]
     pub const MALFORMED_WORKER_RESPONSE: &str = "malformed_worker_response";
     pub const FIRST_CHUNK_TIMEOUT: &str = "first_chunk_timeout";
     pub const INTER_CHUNK_TIMEOUT: &str = "inter_chunk_timeout";
@@ -200,9 +255,13 @@ pub fn json_openai_error(
 pub fn openai_error_from_detail_code(code: &str) -> (&'static str, &'static str) {
     match code {
         // 400 / 413 — caller-fixable input problems.
-        "INVALID_REQUEST" | "INVALID_INPUT" | "INPUT_TOO_LONG" => {
+        "INVALID_REQUEST" | "INVALID_INPUT" => {
             (openai_type::INVALID_REQUEST, openai_code::INVALID_REQUEST)
         }
+        "INPUT_TOO_LONG" => (
+            openai_type::INVALID_REQUEST,
+            openai_code::CONTEXT_LENGTH_EXCEEDED,
+        ),
         "PAYLOAD_TOO_LARGE" => (openai_type::INVALID_REQUEST, openai_code::PAYLOAD_TOO_LARGE),
         // 404 — model id not routable.
         "MODEL_NOT_FOUND" => (openai_type::INVALID_REQUEST, openai_code::MODEL_NOT_FOUND),
@@ -216,6 +275,12 @@ pub fn openai_error_from_detail_code(code: &str) -> (&'static str, &'static str)
             (openai_type::SERVER_ERROR, openai_code::TRANSPORT_FAILURE)
         }
         "PROVISIONING" => (openai_type::SERVER_ERROR, openai_code::PROVISIONING),
+        // 503 — retryable refusals keep the SIE code, as on the chat routes,
+        // so clients can tell them apart and honour `Retry-After`.
+        "MODEL_LOADING" => (openai_type::SERVER_ERROR, "MODEL_LOADING"),
+        "LORA_LOADING" => (openai_type::SERVER_ERROR, "LORA_LOADING"),
+        "RESOURCE_EXHAUSTED" => (openai_type::SERVER_ERROR, "RESOURCE_EXHAUSTED"),
+        "QUEUE_FULL" => (openai_type::SERVER_ERROR, "QUEUE_FULL"),
         // 504 — overall deadline blown.
         "GATEWAY_TIMEOUT" => (openai_type::SERVER_ERROR, openai_code::OVERALL_TIMEOUT),
         // 429 — forward-compatible with Tier 0 rate limiting.
@@ -235,13 +300,14 @@ pub fn embeddings_error(sie_code: &str, param: Option<&str>, message: impl Into<
     json_openai_error(message, err_type, param, err_code)
 }
 
-const OPENAI_COMPATIBLE_PATHS: [&str; 7] = [
+const OPENAI_COMPATIBLE_PATHS: [&str; 8] = [
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/responses",
     "/v1/embeddings",
     "/v1/models",
     "/v1/audio/transcriptions",
+    "/v1/audio/speech",
     "/v1/moderations",
 ];
 
@@ -249,8 +315,8 @@ const MAX_ERROR_BODY: usize = 1024 * 1024;
 
 /// Whether a path is one of the gateway's OpenAI-compatible routes or below
 /// one: `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
-/// `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions` and
-/// `/v1/moderations`. `/v1/messages` and the SIE-native routes are not.
+/// `/v1/embeddings`, `/v1/models`, `/v1/audio/transcriptions`,
+/// `/v1/audio/speech` and `/v1/moderations`. `/v1/messages` and the SIE-native routes are not.
 pub fn is_openai_path(path: &str) -> bool {
     OPENAI_COMPATIBLE_PATHS.iter().any(|base| {
         path.strip_prefix(base)
@@ -424,6 +490,43 @@ pub async fn openai_error_envelope(request: Request, next: Next) -> Response {
     openai_error_response(next.run(request).await).await
 }
 
+/// Middleware that gives every error answer an `X-SIE-Request-Id` header, so
+/// a caller can quote it and an operator can find the request in the logs.
+///
+/// An answer that already carries the header, such as a refusal from work the
+/// gateway dispatched, keeps its id. Any other 4xx or 5xx answer (an auth
+/// refusal, an unknown route, a request refused before it was queued) gets a
+/// new id, logged with the method, path and status. Successful answers pass
+/// through untouched.
+///
+/// Apply it inside `anthropic_error_envelope`, which copies the header into
+/// the Anthropic envelope's `request_id` field.
+pub async fn request_id_on_error(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error())
+        || response.headers().contains_key(REQUEST_ID_HEADER)
+    {
+        return response;
+    }
+    let request_id = uuid::Uuid::now_v7().to_string();
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        path = %uri.path(),
+        status = status.as_u16(),
+        "error response"
+    );
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
+}
+
+const REQUEST_ID_HEADER: header::HeaderName = header::HeaderName::from_static("x-sie-request-id");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,7 +570,11 @@ mod tests {
                 "invalid_request",
             ),
             ("INVALID_INPUT", "invalid_request_error", "invalid_request"),
-            ("INPUT_TOO_LONG", "invalid_request_error", "invalid_request"),
+            (
+                "INPUT_TOO_LONG",
+                "invalid_request_error",
+                "context_length_exceeded",
+            ),
             (
                 code::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
@@ -485,6 +592,10 @@ mod tests {
                 "transport_failure",
             ),
             (code::PROVISIONING, "server_error", "provisioning"),
+            ("MODEL_LOADING", "server_error", "MODEL_LOADING"),
+            ("LORA_LOADING", "server_error", "LORA_LOADING"),
+            ("RESOURCE_EXHAUSTED", "server_error", "RESOURCE_EXHAUSTED"),
+            ("QUEUE_FULL", "server_error", "QUEUE_FULL"),
             (code::GATEWAY_TIMEOUT, "server_error", "overall_timeout"),
             ("RATE_LIMIT", "rate_limit_error", "rate_limit_exceeded"),
             (code::INTERNAL_ERROR, "server_error", "transport_failure"),
@@ -530,7 +641,7 @@ mod tests {
         use axum::Router;
         use tower::ServiceExt;
 
-        const OPENAI_PATHS: [&str; 11] = [
+        const OPENAI_PATHS: [&str; 12] = [
             "/v1/chat/completions",
             "/v1/completions",
             "/v1/responses",
@@ -539,6 +650,7 @@ mod tests {
             "/v1/models",
             "/v1/models/BAAI/bge-m3",
             "/v1/audio/transcriptions",
+            "/v1/audio/speech",
             "/v1/moderations",
             "/v1/chat/completions/chatcmpl_1",
             "/v1/completions/",
@@ -967,3 +1079,105 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod request_id_on_error_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn app() -> Router {
+        Router::new()
+            .route(
+                "/dispatched",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("x-sie-request-id", "req-1")],
+                        "busy",
+                    )
+                }),
+            )
+            .route(
+                "/refused",
+                get(|| async { (StatusCode::BAD_REQUEST, "bad") }),
+            )
+            .layer(axum::middleware::from_fn(request_id_on_error))
+    }
+
+    async fn get_path(path: &str) -> Response {
+        app()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_existing_request_id_is_kept() {
+        let response = get_path("/dispatched").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ids: Vec<_> = response
+            .headers()
+            .get_all("x-sie-request-id")
+            .iter()
+            .collect();
+        assert_eq!(ids, ["req-1"]);
+    }
+
+    #[tokio::test]
+    async fn an_assigned_request_id_is_logged() {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(captured.clone())
+            .finish();
+        let response = get_path("/refused?token=x")
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let id = response.headers()["x-sie-request-id"].to_str().unwrap();
+
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|record| record["fields"].clone())
+            .filter(|fields| fields["request_id"] == id)
+            .collect();
+        assert_eq!(records.len(), 1, "{text}");
+        assert_eq!(records[0]["method"], "GET");
+        assert_eq!(records[0]["path"], "/refused");
+        assert_eq!(records[0]["status"], 400);
+    }
+}
+
+#[cfg(test)]
+mod echo_tests;

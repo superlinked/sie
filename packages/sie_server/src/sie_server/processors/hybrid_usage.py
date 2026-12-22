@@ -3,18 +3,22 @@
 Such a model is counted as if it had run locally. The worker renders the
 model's chat template and counts the prompt with the model's tokenizer. This
 wrapper counts every generated text the upstream returned, private reasoning
-included, with the same tokenizer. The terminal chunk then reports that count,
-and the upstream's own counts ride beside it in ``upstream_usage``.
+included, with the same tokenizer. The terminal chunk then reports that count
+with the upstream's cached prompt tokens and the counted reasoning, and the
+upstream's own counts ride beside it in ``upstream_usage``.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
 from sie_server.adapters._generation_base import GenerationChunk, UpstreamTokenUsage, aclose_with_error_precedence
 from sie_server.adapters.remote._http import RemoteUpstreamError, generation_error
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,19 +52,30 @@ async def count_hybrid_usage(
     """Report the worker's count on the terminal chunk and drop private reasoning.
 
     A terminal that carries the upstream's counts is reported with
-    ``count.prompt_tokens``, the counted completion, no cached tokens, and the
-    upstream's counts in ``upstream_usage``. A completion the upstream counted
+    ``count.prompt_tokens``, the counted completion, the upstream's cached
+    prompt tokens, and the upstream's counts in ``upstream_usage``. The cached
+    figure is in the upstream's tokens, so it is clamped to the counted prompt
+    to keep ``0 <= cached_tokens <= prompt_tokens``; it stays absent when the
+    upstream reported none. A completion the upstream counted
     but that returned no text counts as one token, and no completion counts
-    above ``count.completion_limit``. Any other terminal passes through.
+    above ``count.completion_limit``. The reasoning the upstream returned
+    separately is counted with the same tokenizer and clamped to the counted
+    completion, replacing any reasoning count the upstream reported; it stays
+    absent when the upstream returned no reasoning and reported no count, or
+    when counting the reasoning fails.
+    Any other terminal passes through.
     ``keep_reasoning`` leaves the counted reasoning on the chunks; otherwise a
     chunk that carried only reasoning stays in the stream, empty, as progress.
     """
     texts: dict[int, list[str]] = {}
+    reasoning: dict[int, list[str]] = {}
     outcome_selected = False
     try:
         async for chunk in chunks:
             choice = texts.setdefault(chunk.choice_index, [])
             choice.extend((chunk.reasoning_delta, chunk.text_delta))
+            if chunk.reasoning_delta:
+                reasoning.setdefault(chunk.choice_index, []).append(chunk.reasoning_delta)
             if chunk.tool_call_delta is not None:
                 choice.extend((chunk.tool_call_delta.function_name or "", chunk.tool_call_delta.arguments_delta))
             for index, candidate in enumerate(chunk.candidates or ()):
@@ -78,11 +93,23 @@ async def count_hybrid_usage(
                     completion += await count.count_tokens("".join(parts))
                 if chunk.completion_tokens > 0:
                     completion = max(completion, 1)
+                completion = min(completion, count.completion_limit)
+                reasoning_tokens = None
+                if reasoning or chunk.reasoning_tokens is not None:
+                    try:
+                        counted = 0
+                        for parts in reasoning.values():
+                            counted += await count.count_tokens("".join(parts))
+                    except Exception:  # noqa: BLE001 - an uncountable reasoning text leaves the count unknown
+                        logger.debug("Reasoning token count failed; reporting no reasoning count", exc_info=True)
+                    else:
+                        reasoning_tokens = min(counted, completion)
                 chunk = replace(
                     chunk,
                     prompt_tokens=prompt,
-                    completion_tokens=min(completion, count.completion_limit),
-                    cached_tokens=None,
+                    completion_tokens=completion,
+                    reasoning_tokens=reasoning_tokens,
+                    cached_tokens=None if chunk.cached_tokens is None else min(chunk.cached_tokens, prompt),
                     image_tokens=None,
                     upstream_usage=UpstreamTokenUsage(
                         prompt_tokens=chunk.prompt_tokens,

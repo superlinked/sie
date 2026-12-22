@@ -7,6 +7,7 @@ import ssl
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +23,7 @@ import certifi
 import httpx
 from sie_placement import cli, keda, pools
 from sie_sdk import SIEError
+from sie_sdk.client._shared import check_header_value
 
 FIXTURES = Path(__file__).parent / "fixtures"
 READ_TOKEN = "read-token-for-tests"  # noqa: S105 - a test value
@@ -496,27 +498,15 @@ def test_an_sdk_client_token_that_a_header_cannot_carry_is_refused(
     assert gateway.requests == []
 
 
-def test_a_transport_failure_is_reported_without_the_header_it_carried(gateway):
-    reader = pools.connect(gateway.url, TWO_LINE_SECRET)
-    try:
-        with pytest.raises(keda.GatewayError) as raised:
-            reader.get_pool("placement-floor-default-l4-default")
-    finally:
-        reader.close()
-    assert str(raised.value) == "the request failed (LocalProtocolError)"
-    writer = pools.connect(gateway.url, TWO_LINE_SECRET)
-    try:
-        with pytest.raises(keda.GatewayError) as raised:
-            writer.create_pool(
-                "placement-floor-default-l4-default",
-                {"l4": 0},
-                bundle="default",
-                minimum_worker_count=1,
-                queue_pool="default",
-            )
-    finally:
-        writer.close()
-    assert str(raised.value) == "the request failed (LocalProtocolError)"
+def test_a_client_token_a_header_cannot_carry_is_refused_before_any_request(gateway):
+    with pytest.raises(
+        ValueError, match=r"^a gateway token holds a character that an HTTP header cannot carry$"
+    ) as raised:
+        pools.connect(gateway.url, TWO_LINE_SECRET)
+    for part in (TWO_LINE_SECRET, *TWO_LINE_SECRET.split("\n")):
+        assert part not in str(raised.value)
+        assert part not in repr(raised.value)
+    assert gateway.requests == []
     assert gateway.pools == {}
 
 
@@ -574,9 +564,36 @@ def test_a_gateway_url_httpx_cannot_parse_is_refused_without_echoing_it():
         pools.connect(f"http://user:{PASSWORD}@sie-gateway:notaport", READ_TOKEN)
 
 
-def test_a_token_an_http_header_cannot_encode_is_refused_without_echoing_it(gateway):
-    with pytest.raises(ValueError, match=r"^a gateway token holds a character that an HTTP header cannot carry$"):
-        pools.connect(gateway.url, "caf\u00e9-secret")
+# The token becomes a header value. One a transport cannot send is refused
+# in the applier's own words, with nothing of it in the error or its chain.
+@pytest.mark.parametrize("token", ["caf\u00e9-secret", "tok-secret\r\nX-Injected: 1", "tok-secret ", "tok-secret\t"])
+def test_a_token_an_http_header_cannot_encode_is_refused_without_echoing_it(gateway, token):
+    with pytest.raises(
+        ValueError, match=r"^a gateway token holds a character that an HTTP header cannot carry$"
+    ) as raised:
+        pools.connect(gateway.url, token)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    shown = "".join(traceback.format_exception(raised.value)) + repr(raised.value)
+    assert "secret" not in shown
+
+
+# The applier refuses a token before the SDK sees it, so the two rules must
+# be the same: every character in each position, plus a few whole values.
+_TOKEN_CHARACTERS = [chr(code) for code in range(0x80)] + ["\u00e9", "\u00a0", "\u201c", "\u2028", "\ud800"]
+_TOKENS = [f"{c}tok" for c in _TOKEN_CHARACTERS] + [f"t{c}ok" for c in _TOKEN_CHARACTERS]
+_TOKENS += [f"tok{c}" for c in _TOKEN_CHARACTERS] + ["", " ", "\t", "tok", "a b", "a\tb"]
+
+
+def test_the_applier_token_rule_is_the_sdk_header_value_rule():
+    for token in _TOKENS:
+        try:
+            check_header_value(token, "token")
+        except ValueError:
+            sdk_sends = False
+        else:
+            sdk_sends = True
+        assert pools._sendable_token(token) is sdk_sends, repr(token)
 
 
 CARRIER = "placement-floor-default-l4-default"

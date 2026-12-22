@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from sie_sdk.bundle_utils import match_bundle_models
+from sie_server.bundle_requirements import resolve_bundle_requirements
 from sie_server.core.loader import load_model_config
 
 SIE_SERVER_ROOT = Path(__file__).resolve().parents[2]
@@ -121,6 +125,36 @@ def test_bundle_and_model_dirs_are_non_empty() -> None:
     # a loud failure regardless of what the parametrized test does.
     assert sorted(BUNDLES_DIR.glob("*.yaml")), f"No bundle YAML files found in {BUNDLES_DIR}"
     assert sorted(MODELS_DIR.glob("*.yaml")), f"No model YAML files found in {MODELS_DIR}"
+
+
+def test_default_bundle_packages_ship_with_the_server_distribution() -> None:
+    # The default bundle's `deps` mirror the server distribution. A package
+    # declared in the bundle alone is absent from any environment built from
+    # the server distribution's lock, and its adapter fails at load with
+    # ModuleNotFoundError. URL wheels stay bundle-only: a published
+    # distribution cannot carry a direct URL requirement.
+    bundle = yaml.safe_load((BUNDLES_DIR / "default.yaml").read_text())
+    requirements = [Requirement(line) for line in resolve_bundle_requirements(bundle["deps"])]
+    indexed = {canonicalize_name(item.name): item for item in requirements if item.url is None}
+    assert len(indexed) >= 10, "default bundle deps unexpectedly small"
+    assert any(item.url for item in requirements), "expected the URL wheels to be parsed as URL requirements"
+
+    project = tomllib.loads((SIE_SERVER_ROOT / "pyproject.toml").read_text())["project"]
+    declared = {canonicalize_name(Requirement(line).name) for line in project["dependencies"]}
+    locked = tomllib.loads((SIE_SERVER_ROOT.parents[1] / "uv.lock").read_text())["package"]
+    locked_versions: dict[str, set[str]] = {}
+    for package in locked:
+        locked_versions.setdefault(canonicalize_name(package["name"]), set()).add(package["version"])
+    assert declared, "server project.dependencies is empty"
+
+    assert sorted(indexed.keys() - declared) == [], "add these to sie-server project.dependencies"
+    assert sorted(indexed.keys() - locked_versions.keys()) == [], "the root uv.lock does not resolve these"
+    unsatisfied = {
+        name: sorted(locked_versions[name])
+        for name, item in indexed.items()
+        if not any(item.specifier.contains(version, prereleases=True) for version in locked_versions[name])
+    }
+    assert unsatisfied == {}, "the root lock's version is outside the default bundle's range"
 
 
 def test_tensorrt_llm_bundle_pins_qualified_cuda_tile() -> None:

@@ -36,7 +36,14 @@ def main() -> None:
         subprocess.run(["git", "checkout", "--detach", revision], cwd=baseline, check=True)
         source = (root / test_path).read_text()
         (baseline / test_path).parent.mkdir(parents=True, exist_ok=True)
-        (baseline / test_path).write_text(source.replace("use serde_saphyr as yaml;", "use serde_yaml as yaml;"))
+        # The baseline predates `composition` and exported the defining modules.
+        for current, legacy in (
+            ("use serde_saphyr as yaml;", "use serde_yaml as yaml;"),
+            ("sie_gateway::composition::state::", "sie_gateway::state::model_registry::"),
+            ("sie_gateway::composition::types::", "sie_gateway::types::model::"),
+        ):
+            source = source.replace(current, legacy)
+        (baseline / test_path).write_text(source)
         snapshots = []
         for name, checkout in [("baseline", baseline), ("candidate", root)]:
             destination = scratch / f"{name}.json"

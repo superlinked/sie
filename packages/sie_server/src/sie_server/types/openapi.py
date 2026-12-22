@@ -111,7 +111,7 @@ class EncodeParamsModel(BaseModel):
         default=None, description="Output types to return"
     )
     instruction: str | None = Field(default=None, description="Task instruction for instruction-tuned models")
-    output_dtype: Literal["float32", "float16", "int8", "binary"] | None = Field(
+    output_dtype: Literal["float32", "float16", "int8", "uint8", "binary", "ubinary"] | None = Field(
         default=None, description="Output dtype"
     )
     options: dict[str, Any] | None = Field(default=None, description="Runtime options")
@@ -254,6 +254,13 @@ class ExtractRequestModel(BaseModel):
     }
 
 
+# A pixel box [x, y, w, h]: every producer emits exactly four 32-bit integers.
+_PixelBox = Annotated[
+    list[Annotated[int, Field(json_schema_extra={"format": "int32"})]],
+    Field(min_length=4, max_length=4),
+]
+
+
 class EntityModel(BaseModel):
     """Extracted entity."""
 
@@ -262,7 +269,7 @@ class EntityModel(BaseModel):
     score: float = Field(..., description="Confidence score")
     start: int | None = Field(default=None, description="Start character offset")
     end: int | None = Field(default=None, description="End character offset")
-    bbox: list[float] | None = Field(default=None, description="Bounding box for document entities")
+    bbox: _PixelBox | None = Field(default=None, description="Bounding box [x, y, w, h] in pixels for image regions")
 
 
 class RelationModel(BaseModel):
@@ -281,6 +288,14 @@ class ClassificationModel(BaseModel):
     score: float = Field(..., description="Confidence score")
 
 
+class DetectedObjectModel(BaseModel):
+    """Detected object with a bounding box."""
+
+    label: str = Field(..., description="Object class label")
+    score: float = Field(..., description="Confidence score")
+    bbox: _PixelBox = Field(..., description="Bounding box [x, y, w, h] in pixels")
+
+
 class ExtractItemErrorModel(BaseModel):
     """Stable per-item extraction failure."""
 
@@ -295,6 +310,7 @@ class ExtractResultModel(BaseModel):
     entities: list[EntityModel] = Field(default_factory=list, description="Extracted entities")
     relations: list[RelationModel] = Field(default_factory=list, description="Extracted relations")
     classifications: list[ClassificationModel] = Field(default_factory=list, description="Classification results")
+    objects: list[DetectedObjectModel] = Field(default_factory=list, description="Detected objects")
     data: dict[str, Any] = Field(default_factory=dict, description="Structured extraction data")
     error: ExtractItemErrorModel | None = Field(default=None, description="Per-item extraction failure")
 
@@ -314,6 +330,7 @@ class ScoreRequestModel(BaseModel):
     query: ItemModel = Field(..., description="Query item to score against")
     items: list[ItemModel] = Field(..., min_length=1, max_length=MAX_SCORE_ITEMS, description="Items to score")
     instruction: str | None = Field(default=None, description="Optional scoring instruction")
+    options: dict[str, Any] | None = Field(default=None, description="Runtime options")
 
     model_config = {
         "json_schema_extra": {
@@ -488,6 +505,15 @@ class GenerateRequestModel(BaseModel):
     )
     routing_key: str | None = Field(default=None, description="Optional routing hint")
     prompt_cache_key: str | None = Field(default=None, description="Optional prompt-cache routing hint")
+    lora_adapter: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Served name of a LoRA adapter declared by the selected profile. Omission and null both select "
+            "the base model. An empty string, a non-string or a name the profile does not declare rejects "
+            "with 400 invalid_request and param lora_adapter."
+        ),
+    )
     safety_identifier: str | None = Field(
         default=None,
         description="Sensitive client identifier; validated and dropped without logging or forwarding",
@@ -727,7 +753,10 @@ class GenerateChunkErrorModel(BaseModel):
         default=None,
         ge=1,
         le=60,
-        description=("Authoritative retry hint in seconds for RESOURCE_EXHAUSTED only; null for other terminal errors"),
+        description=(
+            "Authoritative retry hint in seconds for RESOURCE_EXHAUSTED and rate_limit_exceeded only; "
+            "null for other terminal errors"
+        ),
     )
     reason: UpstreamFailureReason | None = Field(
         default=None,

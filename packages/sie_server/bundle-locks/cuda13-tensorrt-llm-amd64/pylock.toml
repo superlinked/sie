@@ -123,9 +123,9 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/1a/39/47f9197bdd44df2
 
 [[packages]]
 name = "blake3"
-version = "0.4.1"
-sdist = { url = "https://files.pythonhosted.org/packages/b0/8d/43eafa8a785547c33b611068ffd6d914f5c5f96637d5b453abc556f095a0/blake3-0.4.1.tar.gz", upload-time = 2024-02-04T21:52:52Z, size = 117686, hashes = { sha256 = "0625c8679203d5a1d30f859696a3fd75b2f50587984690adab839ef112f4c043" } }
-wheels = [{ url = "https://files.pythonhosted.org/packages/ec/c6/8f6717fbea55ec9eb21543aa6d8e1bd904d6d2dcc886b555aa3d3f450ba7/blake3-0.4.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", upload-time = 2024-02-04T21:52:22Z, size = 1275086, hashes = { sha256 = "a51f48ec21706a22b4954fc17da72bd177d82d22ee434da0c5dc3aafeef5b8d3" } }]
+version = "1.0.12"
+sdist = { url = "https://files.pythonhosted.org/packages/3d/0a/9a90b16517890b7e16de25ad51bc9ce956d1ec288fed5975f9822845dfb4/blake3-1.0.12.tar.gz", upload-time = 2026-12-06T22:12:16Z, size = 117832, hashes = { sha256 = "6eca83e10558cd387d895bcad7b3202c84c92f03fa6d19d0dc63e98a9e8d0915" } }
+wheels = [{ url = "https://files.pythonhosted.org/packages/db/81/69b8ef1d2766b2658657ebc2708a0b4de771b63cd6ac1ef263d6092ed910/blake3-1.0.12-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", upload-time = 2026-12-06T22:10:27Z, size = 381044, hashes = { sha256 = "eb6d54ee4e770d6e486cc5a1a3d9894c0789b19ea961c04956d6d3891e7bda7b" } }]
 
 [[packages]]
 name = "bleach"

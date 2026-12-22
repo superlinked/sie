@@ -254,11 +254,9 @@ struct HealthView {
 
 impl WorkerRegistry {
     /// Construct without a degrade callback. The main gateway uses
-    /// [`Self::with_callbacks`] directly so the dead-code lint fires
-    /// here under default-feature builds; tests and other binaries
-    /// still use this wrapper as the ergonomic no-degrade-callback
+    /// [`Self::with_callbacks`] directly; tests and other binaries
+    /// use this wrapper as the ergonomic no-degrade-callback
     /// entry point.
-    #[allow(dead_code)]
     pub fn new(heartbeat_timeout: Duration, on_worker_healthy: Option<OnWorkerHealthy>) -> Self {
         Self::with_callbacks(heartbeat_timeout, on_worker_healthy, None)
     }
@@ -1075,8 +1073,6 @@ impl WorkerRegistry {
         let key = crate::routing::key::RoutingKeyResolved {
             hash: Some(crate::routing::key::hash_bytes(&seed)),
             source: crate::routing::key::KeySource::RoutingKey,
-            #[cfg(feature = "raw-routing-logs")]
-            raw_for_debug: None,
         };
         crate::routing::pick_worker(&ring, &key).map(str::to_owned)
     }

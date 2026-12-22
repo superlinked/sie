@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from sie_server.adapters.base import released_bytes
+from sie_server.adapters.lora import LoraCapability, LoraUnavailableError
 from sie_server.core.adaptive_batching import (
     AdaptiveBatchController,
     AdaptiveBatchState,
@@ -38,6 +39,7 @@ from sie_server.core.timing import RequestTiming
 from sie_server.core.worker.handlers import EncodeHandler, ExtractHandler, OperationHandler, ScoreHandler
 from sie_server.core.worker.oom_recovery import BatchExecutor, RegistryCallbacks
 from sie_server.core.worker.types import (
+    LoraLoadFailedError,
     LoraNotReadyError,
     QueueFullError,
     RequestMetadata,
@@ -47,7 +49,7 @@ from sie_server.core.worker.types import (
     WorkerStats,
 )
 from sie_server.observability.worker_telemetry import worker_telemetry, worker_telemetry_enabled
-from sie_server.types.inputs import InvalidInputError
+from sie_server.types.inputs import InvalidInputError, LoraSelectionError
 
 if TYPE_CHECKING:
     from sie_server.adapters.base import ModelAdapter
@@ -165,11 +167,53 @@ def _slots_can_acquire_all(slots: asyncio.Semaphore, needed: int) -> bool:
     return isinstance(available, int) and not isinstance(available, bool) and available >= needed
 
 
+def _lora_capability(adapter: object) -> LoraCapability | None:
+    """The adapter's LoRA capability, or ``None`` without LoRA support. See ``ModelAdapter.lora_capability``."""
+    accessor = getattr(adapter, "lora_capability", None)
+    return accessor() if callable(accessor) else None
+
+
+def _per_request_lora_limit(adapter: object) -> int | None:
+    """Distinct LoRAs one batch may mix when ``adapter`` selects LoRA per request, else ``None``.
+
+    ``None`` also for an adapter without LoRA support. See
+    ``LoraCapability.max_loras_per_batch``.
+    """
+    capability = _lora_capability(adapter)
+    if capability is None:
+        return None
+    limit = capability.max_loras_per_batch()
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        return None
+    return limit
+
+
+def _lora_is_adapter_global(adapter: object) -> bool:
+    return _lora_capability(adapter) is not None and _per_request_lora_limit(adapter) is None
+
+
+def _requested_loras(batch: FormattedBatch[HasCost, RequestMetadata]) -> list[str]:
+    """Distinct LoRAs the batch's requests select in ``options["lora"]``, in order of first use."""
+    names: dict[str, None] = {}
+    for metadata in batch.metadata:
+        name = metadata.options.get("lora") if metadata.options else None
+        if isinstance(name, str):
+            names[name] = None
+    return list(names)
+
+
+def _extract_groups_share_one_call(adapter: object) -> bool:
+    declared = getattr(adapter, "extract_groups_share_one_call", None)
+    try:
+        return callable(declared) and declared() is True
+    except Exception:  # noqa: BLE001 - a broken hint keeps priming off
+        return False
+
+
 def _dispatch_width(adapter: object) -> int:
     """Batches a worker may run at once through ``adapter`` (see ``BaseAdapter``)."""
     declared = getattr(adapter, "max_concurrent_dispatch", None)
-    supports_lora = getattr(adapter, "supports_lora", None)
-    if not callable(declared) or (callable(supports_lora) and supports_lora()):
+    if not callable(declared) or _lora_is_adapter_global(adapter):
         return 1
     try:
         width = int(declared())
@@ -269,14 +313,21 @@ class ModelWorker:
         # dispatch, so the set_lora -> forward pair must be atomic.
         self._adapter_dispatch_lock = asyncio.Lock()
 
+        # Set when the adapter selects LoRA per request: each call carries
+        # its own selection, so set_active_lora only checks that a batch's
+        # LoRA can be selected and no LoRA state needs the dispatch lock.
+        self._max_loras_per_batch = _per_request_lora_limit(adapter)
+
         # Batches this worker may run at once. 1 (the default) is the classic
         # single-batch dispatch. An adapter that fronts an out-of-process engine
         # with its own continuous batching may declare more, so one batch
         # waiting on its longest sequence does not hold back the queue behind
-        # it. Never for LoRA adapters: LoRA selection is adapter-global state.
+        # it. Never while LoRA selection is adapter-global state.
         self._dispatch_width = _dispatch_width(adapter)
         self._dispatch_slots = asyncio.Semaphore(self._dispatch_width)
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
+
+        self._eager_forwards_reported = 0
 
         # Initialize operation handlers (dependency injection point)
         if handlers is not None:
@@ -299,8 +350,10 @@ class ModelWorker:
 
         # Per-LoRA batchers: None = base model, "lora-name" = specific LoRA.
         # Each LoRA gets its own batcher for FCFS fairness on the direct
-        # Python HTTP path. Sidecar IPC uses submit_preformed* below and
-        # bypasses these batchers explicitly.
+        # Python HTTP path; with a dispatch width above 1 their batches run
+        # side by side, so an engine that selects LoRA per request mixes them.
+        # Sidecar IPC uses submit_preformed* below and bypasses these batchers
+        # explicitly.
         self._batcher_type = ProgressBatchFormer if self._config.bounded_batch_progress else BatchFormer
         self._batchers: dict[str | None, BatchFormer[HasCost, RequestMetadata]] = {
             None: self._batcher_type(self._batch_config)
@@ -410,6 +463,11 @@ class ModelWorker:
     def dispatch_width(self) -> int:
         """Return how many batches this worker runs through its adapter at once."""
         return self._dispatch_width
+
+    @property
+    def max_loras_per_batch(self) -> int | None:
+        """Distinct LoRAs one batch may mix, or ``None`` when every batch carries one LoRA."""
+        return self._max_loras_per_batch
 
     @property
     def stats(self) -> WorkerStats:
@@ -619,9 +677,11 @@ class ModelWorker:
 
         For changes to adapter state that a forward reads, such as loading or
         unloading a LoRA: the dispatch lock keeps them out of the span between
-        ``set_active_lora`` and the end of the batch that follows it. A stopped
-        worker has shut its inference executor down, so the mutation runs on
-        the default executor instead.
+        ``set_active_lora`` and the end of the batch that follows it. A
+        concurrent dispatch takes no such lock, so an adapter that selects LoRA
+        per request keeps a LoRA in use resident itself while a mutation runs.
+        A stopped worker has shut its inference executor down, so the mutation
+        runs on the default executor instead.
         """
         async with self._adapter_dispatch_lock:
             executor = self._inference_executor if self._running else None
@@ -728,6 +788,24 @@ class ModelWorker:
         )
         return 1
 
+    def _select_lora(self, batch: FormattedBatch[HasCost, RequestMetadata], lora: str | None) -> bool:
+        """Make ``lora`` active for ``batch``, or fail its requests and return False.
+
+        For an adapter that selects LoRA per request this only checks that
+        ``lora`` can be selected now; the batch's calls carry it themselves.
+        """
+        try:
+            self._adapter.set_active_lora(lora)
+        except Exception as exc:  # noqa: BLE001
+            self._fail_unselectable_batch(batch, lora, exc)
+            return False
+        if self._registry_callbacks is not None and self._model_name is not None:
+            # A batch without one LoRA can still mix requests that each select
+            # one (``extract_groups_share_one_call``); each of those is in use.
+            for name in [lora] if lora is not None else _requested_loras(batch):
+                self._registry_callbacks.touch_lora_lru(self._model_name, name, self._adapter)
+        return True
+
     def _fail_unselectable_batch(
         self,
         batch: FormattedBatch[HasCost, RequestMetadata],
@@ -738,32 +816,52 @@ class ModelWorker:
 
         When the registry can load that LoRA, it starts the load and the
         requests fail with the retryable :class:`LoraNotReadyError`; otherwise
-        they fail with :class:`InvalidInputError`. Neither message names an
+        they fail with :class:`LoraSelectionError`. Neither message names an
         adapter: a batch's LoRA can be a profile's declared source that its
         callers never sent.
         """
-        model = self._model_name or "unknown"
-        logger.warning("LoRA '%s' cannot be made active on model '%s': %s", lora, model, error)
-        retry_after_s = None
-        if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
-            retry_after_s = self._registry_callbacks.request_lora_load(self._model_name, lora)
+        make_failure = self._unselectable_lora_failure(lora, error)
         seen: set[int] = set()
         for metadata in batch.metadata:
             if id(metadata) in seen or metadata.future.done():
                 continue
             seen.add(id(metadata))
+            metadata.future.set_exception(make_failure())
+
+    def _unselectable_lora_failure(self, lora: str | None, error: Exception) -> Callable[[], Exception]:
+        """Start reloading ``lora`` if the registry can, and return a factory for the requests' error.
+
+        The error is the retryable :class:`LoraNotReadyError` while the load
+        runs, otherwise :class:`LoraSelectionError`, caused by ``error``. A LoRA
+        that cannot load fails with its :class:`LoraLoadFailedError` subclass.
+        """
+        model = self._model_name or "unknown"
+        logger.warning("LoRA '%s' cannot be made active on model '%s': %s", lora, model, error)
+        retry_after_s = None
+        broken: LoraLoadFailedError | None = None
+        if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
+            try:
+                retry_after_s = self._registry_callbacks.request_lora_load(self._model_name, lora)
+            except LoraLoadFailedError as load_error:
+                broken = load_error
+
+        def make() -> Exception:
             failure: Exception
             if retry_after_s is not None:
                 failure = LoraNotReadyError(
                     f"The LoRA adapter this request selects is loading on model '{model}', please retry",
                     retry_after_s=retry_after_s,
                 )
+            elif broken is not None:
+                failure = LoraLoadFailedError(broken.lora, model=broken.model, reason=broken.reason)
             else:
-                failure = InvalidInputError(
+                failure = LoraSelectionError(
                     f"The LoRA adapter this request selects is not available on model '{model}'"
                 )
             failure.__cause__ = error
-            metadata.future.set_exception(failure)
+            return failure
+
+        return make
 
     def _register_in_flight(self, batch: FormattedBatch[HasCost, RequestMetadata]) -> _InFlightBatch:
         """Record a batch as in flight and return its registration."""
@@ -1165,8 +1263,14 @@ class ModelWorker:
             raise InvalidInputError("Score LoRA selection must be a non-empty string or null")
         supports_lora = getattr(self._adapter, "supports_lora", None)
         if not callable(supports_lora) or not supports_lora():
-            raise InvalidInputError("This adapter does not support LoRA scoring")
+            raise LoraSelectionError("This adapter does not support LoRA scoring")
         return lora
+
+    def _check_lora_support(self, lora: str | None) -> None:
+        """Refuse a LoRA for an adapter that has none: it would answer with the base weights."""
+        supports_lora = getattr(self._adapter, "supports_lora", None)
+        if lora is not None and callable(supports_lora) and not supports_lora():
+            raise LoraSelectionError("This model does not support LoRA adapters")
 
     def _get_batcher(self, lora: str | None) -> BatchFormer[HasCost, RequestMetadata]:
         """Get or create batcher for a LoRA.
@@ -1243,6 +1347,7 @@ class ModelWorker:
         Returns:
             The future from metadata that will resolve to WorkerResult.
         """
+        self._check_lora_support(lora)
         batcher = self._get_batcher(lora)
         await batcher.submit_many([(item, metadata) for item in prepared_items])
         self._work_available.set()
@@ -1288,8 +1393,11 @@ class ModelWorker:
         ``_process_batch``) pair, which otherwise races on the adapter's
         active-LoRA state. The single-thread inference executor would
         already serialise the GPU work — the lock specifically protects
-        the LoRA-set-then-forward atomicity.
+        the LoRA-set-then-forward atomicity. A worker with a dispatch width
+        above 1 has no such state and bounds batches in flight with its
+        dispatch slots instead.
         """
+        self._check_lora_support(lora)
         items_list: list[HasCost] = []
         metadata_per_item: list[RequestMetadata] = []
         futures: list[asyncio.Future[WorkerResult]] = []
@@ -1323,20 +1431,42 @@ class ModelWorker:
         if self._dispatch_width > 1:
             # No LoRA state to protect (see ``_dispatch_width``); bound the
             # batches in flight instead of serialising them.
+            if self._max_loras_per_batch is not None and not self._select_lora(synthetic_batch, lora):
+                return futures
             async with self._dispatch_slots:
                 await self._process_batch(synthetic_batch)
             return futures
 
+        # #1136: group before taking the adapter lock, so a waiting batch's
+        # grouping overlaps the running forward instead of queueing behind
+        # it; complete after releasing the lock, yielding once so a waiting
+        # batch is submitted first. Completion work on the event loop while
+        # the lock is held starves the inference thread of the GIL between
+        # forwards. Grouping first only changes which error a request that
+        # is both ungroupable and unselectable-LoRA sees; either way it
+        # fails without running.
+        config_groups = self._group_by_inference_config(synthetic_batch)
         async with self._adapter_dispatch_lock:
-            try:
-                self._adapter.set_active_lora(lora)
-            except Exception as exc:  # noqa: BLE001
-                self._fail_unselectable_batch(synthetic_batch, lora, exc)
+            if not self._select_lora(synthetic_batch, lora):
                 return futures
-            if lora is not None and self._registry_callbacks is not None and self._model_name is not None:
-                self._registry_callbacks.touch_lora_lru(self._model_name, lora, self._adapter)
-            await self._process_batch(synthetic_batch)
+            await self._process_batch(
+                synthetic_batch,
+                precomputed_groups=config_groups,
+                defer_completion=True,
+            )
 
+        # Yield before completing (#1136 review): a batch waiting on the
+        # lock resumes and submits its forward before this batch's
+        # completion work (which can include array concatenation in the
+        # handlers) runs on the event loop and delays it. Only reached
+        # when dispatch succeeded — a cancellation above propagates
+        # without completing, preserving the in-flight registration
+        # handoff in ``_process_batch`` — and completion is preserved if
+        # the yield itself is cancelled (drain/stop) via the finally.
+        try:
+            await asyncio.sleep(0)
+        finally:
+            self._complete_requests(synthetic_batch)
         return futures
 
     # =========================================================================
@@ -1506,18 +1636,9 @@ class ModelWorker:
                     # immediate drains. The lock also excludes sidecar
                     # pre-formed batches from interleaving a different LoRA
                     # selection between set_active_lora and adapter inference.
-                    try:
-                        self._adapter.set_active_lora(active_lora)
-                    except Exception as exc:  # noqa: BLE001
-                        self._fail_unselectable_batch(batch, active_lora, exc)
+                    if not self._select_lora(batch, active_lora):
                         was_idle = True
                         continue
-                    if (
-                        active_lora is not None
-                        and self._registry_callbacks is not None
-                        and self._model_name is not None
-                    ):
-                        self._registry_callbacks.touch_lora_lru(self._model_name, active_lora, self._adapter)
 
                     # Process the batch and track inference time.
                     await self._process_batch(batch, engine_queue_owned=True)
@@ -1618,18 +1739,22 @@ class ModelWorker:
         """Dispatch batches as soon as they form, up to ``_dispatch_width`` at once.
 
         Used only for adapters that declare ``max_concurrent_dispatch() > 1``
-        and have no LoRA support, so there is no active-LoRA state to protect
-        and no ``set_active_lora`` call. Each batch is pulled as an idle worker
-        would, without waiting to coalesce: the engine behind the adapter does
-        the batching. A slot is taken only once a batch exists, so an idle
-        direct queue never holds a slot the pre-formed (sidecar) path needs.
+        and keep no active-LoRA state: either no LoRA support, or LoRA
+        selected per request, where ``set_active_lora`` only checks each
+        batch's LoRA and batches for different LoRAs run side by side. Each
+        batch is pulled as an idle worker would, without waiting to coalesce:
+        the engine behind the adapter does the batching. A slot is taken only
+        once a batch exists, so an idle direct queue never holds a slot the
+        pre-formed (sidecar) path needs.
         While a pulled batch waits for a slot it is registered in flight, so
         ``stop()`` fails its requests instead of losing them.
         """
         while self._running:
             try:
-                _active_lora, batch, _ = await self._get_next_batch_fcfs(True)
+                active_lora, batch, _ = await self._get_next_batch_fcfs(True)
                 if batch.size == 0:
+                    continue
+                if self._max_loras_per_batch is not None and not self._select_lora(batch, active_lora):
                     continue
                 waiting = self._register_in_flight(batch)
                 try:
@@ -1671,6 +1796,12 @@ class ModelWorker:
         batch: FormattedBatch[HasCost, RequestMetadata],
         *,
         engine_queue_owned: bool = False,
+        precomputed_groups: dict[
+            tuple[Any, ...],
+            tuple[list[Item], list[RequestMetadata], list[int], list[HasCost]],
+        ]
+        | None = None,
+        defer_completion: bool = False,
     ) -> None:
         """Process a single batch, tracking it as in flight while it runs.
 
@@ -1705,7 +1836,12 @@ class ModelWorker:
 
         registration = self._register_in_flight(batch)
         try:
-            await self._dispatch_batch(batch, engine_queue_owned=engine_queue_owned)
+            await self._dispatch_batch(
+                batch,
+                engine_queue_owned=engine_queue_owned,
+                precomputed_groups=precomputed_groups,
+                defer_completion=defer_completion,
+            )
         except asyncio.CancelledError:
             registration.orphaned = not self._running
             raise
@@ -1718,6 +1854,12 @@ class ModelWorker:
         batch: FormattedBatch[HasCost, RequestMetadata],
         *,
         engine_queue_owned: bool = False,
+        precomputed_groups: dict[
+            tuple[Any, ...],
+            tuple[list[Item], list[RequestMetadata], list[int], list[HasCost]],
+        ]
+        | None = None,
+        defer_completion: bool = False,
     ) -> None:
         """Run one batch: group, dispatch per config, fan results out.
 
@@ -1727,6 +1869,12 @@ class ModelWorker:
 
         Args:
             batch: Formatted batch ready for inference.
+            precomputed_groups: Groups already computed by the caller (the
+                width-1 pre-formed path groups before taking the adapter
+                lock, #1136); grouped here when ``None``.
+            defer_completion: Skip the final ``_complete_requests`` fan-out;
+                the caller completes the batch after releasing the adapter
+                lock (width-1 pre-formed path only, #1136).
         """
         logger.debug(
             "Processing batch: size=%d, tokens=%d",
@@ -1735,7 +1883,7 @@ class ModelWorker:
         )
 
         # Group items by inference configuration
-        config_groups = self._group_by_inference_config(batch)
+        config_groups = precomputed_groups if precomputed_groups is not None else self._group_by_inference_config(batch)
 
         # Mark inference start for all requests in this batch
         telemetry = worker_telemetry() if engine_queue_owned and worker_telemetry_enabled() else None
@@ -1792,13 +1940,22 @@ class ModelWorker:
                 group: tuple[list[Item], list[RequestMetadata], list[int], list[HasCost]],
             ) -> Any:
                 sub_items, sub_metadata, _sub_indices, sub_prepared = group
-                return await self._run_handler_inference(
-                    h,
-                    sub_items,
-                    handler_config_key,
-                    sub_prepared,
-                    sub_metadata,
-                )
+                try:
+                    return await self._run_handler_inference(
+                        h,
+                        sub_items,
+                        handler_config_key,
+                        sub_prepared,
+                        sub_metadata,
+                    )
+                except LoraUnavailableError as error:
+                    # A per-request-LoRA adapter leases the LoRA when the call
+                    # runs; it can start draining after the batch's
+                    # ``_select_lora`` check, while the batch waited for a slot.
+                    options = sub_metadata[0].options if sub_metadata else None
+                    lora = options.get("lora") if options else None
+                    failure = self._unselectable_lora_failure(lora, error)()
+                    raise failure from error
 
             try:
                 await self._batch_executor.run(
@@ -1871,12 +2028,28 @@ class ModelWorker:
             # Count successfully-dispatched items (partial result present).
             self._stats.items_processed += items_with_partial
 
-        # Complete requests that have all their results
-        self._complete_requests(batch)
+        # Complete requests that have all their results (deferred to the
+        # caller on the width-1 pre-formed path, #1136: completion runs
+        # after the adapter lock is released, off the inference thread's
+        # critical path to the next forward).
+        if not defer_completion:
+            self._complete_requests(batch)
+
+        self._report_eager_forwards()
 
         # Update batch stats
         self._stats.batches_processed += 1
         self._stats.total_tokens_processed += batch.total_tokens
+
+    def _report_eager_forwards(self) -> None:
+        """Report the forwards an adapter with CUDA graphs ran without one since the last report."""
+        total = getattr(self._adapter, "eager_forwards", 0)
+        if type(total) is not int or total <= self._eager_forwards_reported:
+            return
+        worker_telemetry().eager_forwards_run(
+            model=self._model_name or "other", forwards=total - self._eager_forwards_reported
+        )
+        self._eager_forwards_reported = total
 
     async def _prime_extract_groups(
         self,
@@ -1889,10 +2062,14 @@ class ModelWorker:
 
         Only for a batch that holds more than one extract configuration, and
         only when the worker runs one batch at a time, so what the adapter
-        keeps belongs to this batch. It is an optimisation: whatever goes wrong
-        here, each configuration's own call still runs and reports.
+        keeps belongs to this batch, or when the adapter keys what it keeps to
+        each batch's own items (``extract_groups_share_one_call``). It is an
+        optimisation: whatever goes wrong here, each configuration's own call
+        still runs and reports.
         """
-        if self._dispatch_width != 1 or len(config_groups) < 2:
+        if len(config_groups) < 2:
+            return
+        if self._dispatch_width != 1 and not _extract_groups_share_one_call(self._adapter):
             return
         prime = getattr(self._handlers.get("extract"), "prime", None)
         if not callable(prime) or not callable(getattr(self._adapter, "prime_extract_groups", None)):
