@@ -576,11 +576,39 @@ def test_an_attach_uses_the_files_fetch_read_not_what_the_directory_holds_now(
     assert engine.m.heads[slot] is None
 
 
+def test_an_attach_uses_the_staged_label_head_not_the_overwritten_one(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    # Give the adapter its own head files so fetch stages a reordered label head.
+    order = list(reversed(adapter._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    torch.save({"weight": weight}, sources["a"] / "head.pt")
+    (sources["a"] / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+    source = adapter.fetch_lora("a")
+    staged_head = adapter._lora_staged[str(sources["a"])].head
+    assert staged_head is not None
+    # Overwrite the head after the fetch; the attach must keep the staged rows.
+    torch.save({"weight": weight + 1}, sources["a"] / "head.pt")
+
+    def refuse(directory):
+        raise AssertionError("the attach re-read the adapter weights")
+
+    monkeypatch.setattr(engine.m, "read_lora", refuse)
+    adapter.load_lora("a", source=source)
+
+    slot = adapter._lora_slots[str(sources["a"])]
+    assert engine.m.placed[slot] == "a"
+    assert torch.equal(engine.m.heads[slot], staged_head)
+
+
 def test_discarding_a_fetched_source_forgets_it(cuda_free, checkpoint, tmp_path):
     adapter, _, sources = loaded(checkpoint, tmp_path)
     source = adapter.fetch_lora("a")
     adapter.discard_lora_source("a")
 
+    assert "a" not in adapter._lora_staged
+    assert str(sources["a"]) not in adapter._lora_staged
     with pytest.raises(ValueError, match="fetched"):
         adapter.load_lora("a", source=source)
     assert adapter._lora_slots == {}
