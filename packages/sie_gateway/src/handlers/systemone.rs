@@ -32,7 +32,7 @@ use tracing::warn;
 
 use super::model_suggestions::shown_model;
 use crate::http_error::GatewayOwnedFault;
-use crate::server::AppState;
+use crate::server::{AppState, SealedAdapter};
 use crate::state::model_registry::{SURFACE_DECISIONS, SURFACE_FIXED_QUESTIONS};
 
 use super::model_suggestions::{unknown_model_message, NotFoundHint};
@@ -529,6 +529,23 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
     }))
 }
 
+/// The adapter of `resolved` when the access policy serves it from a sealed
+/// lane and knows its adapter. `resolved` must have passed the model gate for
+/// this request, as `ModelAccessPolicy::sealed_route` requires.
+#[allow(clippy::result_large_err)]
+async fn sealed_adapter(
+    state: &AppState,
+    resolved: &str,
+    ext: &axum::http::Extensions,
+) -> Result<Option<SealedAdapter>, Response> {
+    match state.model_access_policy.as_ref() {
+        Some(policy) if policy.sealed_route(resolved, ext).is_some() => {
+            policy.sealed_adapter(resolved, ext).await
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The model `model` resolves to for this caller and its question names, when
 /// its questions are fixed by its weights: the `labels` of its profile, in
 /// their configured order. `None` for any other model, and for a hidden or
@@ -536,9 +553,10 @@ fn is_decision_model(state: &AppState, model: &str) -> Option<bool> {
 /// not serve to this caller. A request dispatches to the returned `bundle:/model`, so an
 /// alias that moves mid-request cannot pair these labels with another model or
 /// bundle. That spec no longer names the alias: the caller selects the LoRA of
-/// the returned resolution itself.
+/// the returned resolution itself. A sealed model is returned without a
+/// bundle: its id alone selects its lane.
 #[allow(clippy::result_large_err)]
-pub(crate) fn fixed_question_labels(
+pub(crate) async fn fixed_question_labels(
     state: &AppState,
     model: &str,
     ext: &axum::http::Extensions,
@@ -556,11 +574,20 @@ pub(crate) fn fixed_question_labels(
             }
             Err(_) => return Ok(None),
         };
-    let Some(labels) = fixed_labels(state, &resolved.model) else {
+    let sealed = sealed_adapter(state, &resolved.model, ext).await?;
+    let is_sealed = sealed.is_some();
+    let labels = match sealed {
+        Some(adapter) => state
+            .model_registry
+            .unregistered_adapter_answers(&adapter.adapter_path, SURFACE_FIXED_QUESTIONS)
+            .then_some(adapter.labels),
+        None => fixed_labels(state, &resolved.model),
+    };
+    let Some(labels) = labels else {
         return Ok(None);
     };
     // Pin the bundle the alias or caller selected along with the model.
-    let target = if bundle.is_empty() {
+    let target = if bundle.is_empty() || is_sealed {
         resolved.model.clone()
     } else {
         format!("{bundle}:/{}", resolved.model)
@@ -657,7 +684,16 @@ pub(crate) async fn dispatch_extract(
         Ok(resolved) => resolved,
         Err(response) => return Err(translate_error(response).await),
     };
-    match is_decision_model(&state, &resolved.model) {
+    let answers_decisions = match sealed_adapter(&state, &resolved.model, &extensions).await {
+        Ok(Some(adapter)) => Some(
+            state
+                .model_registry
+                .unregistered_adapter_answers(&adapter.adapter_path, SURFACE_DECISIONS),
+        ),
+        Ok(None) => is_decision_model(&state, &resolved.model),
+        Err(response) => return Err(translate_error(response).await),
+    };
+    match answers_decisions {
         None => {
             return Err(api_error(
                 StatusCode::NOT_FOUND,
@@ -1458,6 +1494,7 @@ profiles:
         );
         assert_eq!(
             fixed_question_labels(&gateway.state, "acme/clauses", &none)
+                .await
                 .ok()
                 .flatten()
                 .map(|(_, labels, _)| labels),
@@ -1488,7 +1525,7 @@ profiles:
             Some(false)
         );
         assert!(matches!(
-            fixed_question_labels(&gateway.state, "acme/custom", &none),
+            fixed_question_labels(&gateway.state, "acme/custom", &none).await,
             Ok(None)
         ));
     }

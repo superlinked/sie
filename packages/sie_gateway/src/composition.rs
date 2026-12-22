@@ -122,7 +122,7 @@ pub mod server {
     pub use crate::server::{
         create_router_core, spawn_keda_capacity_reconciler, AppState, AuditPlacement,
         GenerationRequestIntent, GenerationRoutePolicy, GovernedGenerationRoute, LaneBacklogMode,
-        ModelAccessPolicy, RemoteRouteReason, SealedRoute,
+        ModelAccessPolicy, RemoteRouteReason, SealedAdapter, SealedAdapterFuture, SealedRoute,
     };
 }
 
