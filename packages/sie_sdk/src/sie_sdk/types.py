@@ -306,6 +306,13 @@ class EncodeResult(TypedDict, total=False):
             supplied by the gateway.
         gateway_timing: Optional terminal response-header durations,
             distinct from the response body's timing breakdown.
+        truncated: Present and ``True`` only when the item's text was longer
+            than the model's input window and was cut to fit before encoding.
+            Absent otherwise. A missing key does not prove that the input fit:
+            some backends never set it, such as the Candle worker and
+            embeddings served through SGLang. A cut made only because of a
+            shorter query limit, a lower per-request limit, or an added prefix,
+            template or instruction is not reported either.
     """
 
     model: str
@@ -313,6 +320,7 @@ class EncodeResult(TypedDict, total=False):
     dense: NDArray[np.float32]
     sparse: SparseResult
     multivector: NDArray[np.float16] | NDArray[np.float32]
+    truncated: bool
     timing: TimingInfo
     gateway_timing: GatewayTimingInfo
     request: RequestMetadata

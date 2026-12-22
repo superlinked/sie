@@ -3,7 +3,9 @@
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
+use axum::http::{
+    header, Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
+};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{Map, Value};
@@ -170,8 +172,14 @@ pub(crate) async fn read_inner_answer(body: Body) -> Result<Value, UnreadAnswer>
     }
 }
 
+/// `X-SIE-Input-Truncated: true` on a `/v1/embeddings` answer means at least
+/// one input was longer than the model's input window and was cut to fit. The
+/// OpenAI body has no field for it. The native encode answer reports the same
+/// fact per item as `truncated: true`.
+const INPUT_TRUNCATED_HEADER: HeaderName = HeaderName::from_static("x-sie-input-truncated");
+
 /// An inner `200` translated for the client. It is always a `200` and carries
-/// only the forwarded headers.
+/// only the forwarded headers and, when set, [`INPUT_TRUNCATED_HEADER`].
 pub(crate) struct Delivered {
     headers: HeaderMap,
     body: Value,
@@ -183,6 +191,13 @@ impl Delivered {
         let mut headers = HeaderMap::new();
         copy_native_response_headers(inner_headers, &mut headers);
         Self { headers, body }
+    }
+
+    /// Report that at least one input was cut to the model's input window.
+    pub(crate) fn with_input_truncated(mut self) -> Self {
+        self.headers
+            .insert(INPUT_TRUNCATED_HEADER, HeaderValue::from_static("true"));
+        self
     }
 }
 

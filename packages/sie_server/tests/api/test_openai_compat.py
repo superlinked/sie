@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._spec import AdapterSpec
 from sie_server.api.encode import router as encode_router
 from sie_server.api.openai_compat import router as openai_router
 from sie_server.config.model import AdapterOptions, EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
@@ -117,6 +119,41 @@ def client(mock_registry: MagicMock) -> TestClient:
     app.include_router(openai_router)
     app.state.registry = mock_registry
     return TestClient(app)
+
+
+class _WindowedAdapter(BaseAdapter):
+    """Cuts every text to four tokens, one per word."""
+
+    spec = AdapterSpec(inputs=("text",), outputs=("dense",), unload_fields=())
+
+    def __init__(self) -> None:
+        self._max_seq_length = 4
+
+    def _metering_tokenizer(self) -> Any:
+        return _tokenize_words
+
+    def load(self, device: str) -> None:
+        _ = device
+
+    def encode(self, items: list[Any], output_types: list[str], **kwargs: Any) -> Any:
+        return _mock_encode_impl(items, output_types, **kwargs)
+
+
+def _tokenize_words(texts: list[str], *, truncation: bool, max_length: int) -> dict[str, list[list[str]]]:
+    return {"input_ids": [text.split()[:max_length] for text in texts]}
+
+
+class TestInputTruncatedHeader:
+    @pytest.mark.parametrize(
+        ("texts", "expected"), [(["one two", "one two three four five"], "true"), (["one two three four"], None)]
+    )
+    def test_set_only_when_an_input_was_cut(
+        self, client: TestClient, mock_registry: MagicMock, texts: list[str], expected: str | None
+    ) -> None:
+        mock_registry.get.return_value = _WindowedAdapter()
+        response = client.post("/v1/embeddings", json={"model": "text-embedding-3-small", "input": texts})
+        assert response.status_code == 200
+        assert response.headers.get("X-SIE-Input-Truncated") == expected
 
 
 class TestOpenAIEmbeddings:

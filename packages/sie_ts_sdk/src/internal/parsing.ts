@@ -617,6 +617,7 @@ interface WireEncodeResult {
   dense?: WireDenseResult; // Nested: {"values": Float32Array}
   sparse?: WireSparseResult;
   multivector?: WireMultivectorResult; // Nested: {"values": Float32Array[]}
+  truncated?: boolean;
   timing?: {
     total_ms?: number;
     queue_ms?: number;
@@ -712,6 +713,11 @@ export function parseEncodeResult(data: WireEncodeResult): EncodeResult {
   // Multivector is nested: {"values": Float32Array[]}
   if (data.multivector) {
     result.multivector = data.multivector.values;
+  }
+
+  // Only an explicit `true` is reported; absence means "not reported".
+  if (data.truncated === true) {
+    result.truncated = true;
   }
 
   if (data.timing) {
