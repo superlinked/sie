@@ -196,6 +196,9 @@ def _echo_generated_token(stored: StoredToken, port: int) -> None:
     lines += [
         '  curl -H "Authorization: Bearer $SIE_API_KEY" $SIE_BASE_URL/v1/models',
         "",
+        f"The server listens on port {port}. When a container publishes it on another host port,",
+        "use the host port in SIE_BASE_URL.",
+        "",
         f"To serve without a token, set {AUTH_MODE_ENV}=none.",
     ]
     typer.echo("\n".join([rule, *lines, rule]), err=True)

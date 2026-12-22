@@ -65,6 +65,7 @@ _ACL_NEXT_ENTRY = -1
 _ACL_EXTENDED_DENY = 2
 _HOST_NAME = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*")
 _ORIGIN_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*")
+_PORT_SUFFIX = re.compile(r":[0-9]+")
 _LINK_SCAN_ATTEMPTS = 3
 
 
@@ -212,7 +213,7 @@ def _host_without_port(raw: str) -> str | None:
     else:
         host, _, port = raw.partition(":")
         rest = f":{port}" if port else ""
-    if not host or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+    if not host or (rest and not _PORT_SUFFIX.fullmatch(rest)):
         return None
     return host
 

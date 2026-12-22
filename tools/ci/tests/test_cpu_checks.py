@@ -155,7 +155,7 @@ def test_read_scoped_catalog_requires_reads_and_a_refused_write(monkeypatch):
         ("/v1/configs/models", "read"): 403,
     }
     monkeypatch.setattr(
-        cpu_stack_smoke, "config_status", lambda _url, path, token=None, body=None: statuses[(path, token)]
+        cpu_stack_smoke, "http_status", lambda _url, path, token=None, body=None: statuses[(path, token)]
     )
     monkeypatch.setattr(cpu_stack_smoke, "config_models", lambda _url, _token: {"model"})
     assert cpu_stack_smoke.require_read_scoped_catalog("http://config", "read") == {"model"}
@@ -163,6 +163,27 @@ def test_read_scoped_catalog_requires_reads_and_a_refused_write(monkeypatch):
     statuses[("/v1/configs/models", "read")] = 201
     with pytest.raises(RuntimeError, match="read-token write"):
         cpu_stack_smoke.require_read_scoped_catalog("http://config", "read")
+
+
+@pytest.mark.parametrize(
+    ("override", "log", "error"),
+    [
+        ({}, "", None),
+        ({None: 200}, "", "'no token': 200"),
+        ({"wrong": 200}, "", "'wrong token': 200"),
+        ({"generated": 401}, "", "'generated token': 401"),
+        ({}, "token: generated", "container log"),
+    ],
+)
+def test_the_server_image_must_require_its_token_by_default(monkeypatch, override, log, error):
+    statuses = {None: 401, "wrong": 401, "generated": 200, **override}
+    monkeypatch.setattr(cpu_stack_smoke, "http_status", lambda _url, _path, token=None: statuses[token])
+    monkeypatch.setattr(cpu_stack_smoke, "docker", lambda *args: "generated" if args[0] == "exec" else log)
+    if error is None:
+        cpu_stack_smoke.require_token_by_default("http://server", "server")
+        return
+    with pytest.raises(RuntimeError, match=error):
+        cpu_stack_smoke.require_token_by_default("http://server", "server")
 
 
 @pytest.mark.parametrize(

@@ -154,6 +154,8 @@ def test_token_mode_generates_and_prints_the_token_once(
     token = token_path(tmp_path / "data").read_text().strip()
     assert f"export SIE_API_KEY={token}" in first.output
     assert "export SIE_BASE_URL=http://localhost:9090\n" in first.output
+    assert "listens on port 9090" in first.output
+    assert "use the host port in SIE_BASE_URL" in first.output
 
     second = serve()
 
@@ -178,6 +180,7 @@ def test_a_generated_token_is_not_printed_into_logs(
     assert f"export SIE_API_KEY=$(cat '{path}')" in result.output
     assert f"export SIE_API_KEY=$(docker exec <container> cat '{path}')" in result.output
     assert "export SIE_BASE_URL=http://localhost:8080\n" in result.output
+    assert "use the host port in SIE_BASE_URL" in result.output
     assert "set SIE_AUTH_TOKEN yourself" in result.output
 
 
