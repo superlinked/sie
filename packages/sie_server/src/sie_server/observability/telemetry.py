@@ -37,16 +37,8 @@ _MAX_WORKER_ID_BYTES = 64
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CONSECUTIVE_FAILURE_WARN_THRESHOLD = 3
 
-_DEFAULT_ENABLED = True
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
-_DEFAULT_ON_NOTICE = (
-    "Anonymous usage telemetry is on by default. From 0.13.0 it is off unless SIE_TELEMETRY_ENABLED=1. "
-    "Set SIE_TELEMETRY_ENABLED=1 to keep sending it, or SIE_TELEMETRY_DISABLED=1 to stop now. "
-    "What is sent: https://github.com/superlinked/sie#telemetry"
-)
-
-_default_on_notice_shown = False
 
 
 def _warn_unrecognised(name: str) -> None:
@@ -66,20 +58,12 @@ def _resolve_telemetry() -> tuple[bool, str]:
         return False, "DO_NOT_TRACK"
     enabled = os.environ.get("SIE_TELEMETRY_ENABLED", "").strip().lower()
     if not enabled:
-        return _DEFAULT_ENABLED, "default"
+        return False, "default"
     if enabled in _TRUE_VALUES:
         return True, "SIE_TELEMETRY_ENABLED"
     if enabled not in _FALSE_VALUES:
         _warn_unrecognised("SIE_TELEMETRY_ENABLED")
     return False, "SIE_TELEMETRY_ENABLED"
-
-
-def _warn_default_on_once() -> None:
-    global _default_on_notice_shown
-    if _default_on_notice_shown:
-        return
-    _default_on_notice_shown = True
-    logger.warning(_DEFAULT_ON_NOTICE)
 
 
 def _read_worker_id(path: Path) -> str | None:
@@ -238,8 +222,6 @@ async def telemetry_sender() -> AsyncGenerator[None, None]:
     if not enabled:
         yield
         return
-    if source == "default":
-        _warn_default_on_once()
 
     url = os.environ.get("SIE_TELEMETRY_URL", _DEFAULT_TELEMETRY_URL)
     worker_id = _get_or_create_worker_id()

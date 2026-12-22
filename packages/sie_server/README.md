@@ -1513,7 +1513,7 @@ as a profile an operator chooses.
 
 | Env var | Default | Effect |
 |--|--|--|
-| `SIE_SERVER_HOST` | `0.0.0.0` | Address `sie-server serve` binds, same as `--host`. `127.0.0.1` accepts connections from this machine only. The default becomes `127.0.0.1` in 0.13.0. |
+| `SIE_SERVER_HOST` | `127.0.0.1` | Address `sie-server serve` binds, same as `--host`. The default accepts connections from this machine only; `0.0.0.0` listens on every interface, as the images do. Before 0.14.0 the default was `0.0.0.0`. |
 | `SIE_AUTH_MODE` | unset | `token` (alias `static`) requires a token on every route of the HTTP port except `/healthz`, `/livez` and `/readyz`, including `/ws/status`. `none` turns authentication off. `auto` requires a token when the bind address is not loopback; it is a `sie-server` value, which the gateway refuses. Unset behaves as `none`, or as `token` when a token is configured. Values are lowercase and case-sensitive, as on the gateway; any other value stops startup. |
 | `SIE_AUTH_TOKENS` | unset | Comma-separated accepted tokens. `SIE_AUTH_TOKEN` is read when it is unset. Setting a token with `SIE_AUTH_MODE=none` stops startup, and so does a token variable that is set but holds no token, unless `SIE_AUTH_MODE=none`. |
 | `SIE_DATA_DIR` | `$XDG_DATA_HOME/sie`, else `~/.local/share/sie` | Holds the generated token (`auth-token`, mode `0600`) and the telemetry worker id. Images set `/app/.cache/sie`. |

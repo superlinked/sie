@@ -199,6 +199,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/huggingface \
     SIE_DATA_DIR=/app/.cache/sie \
+    SIE_SERVER_HOST=0.0.0.0 \
     OMP_NUM_THREADS=4 \
     MKL_NUM_THREADS=4
 
