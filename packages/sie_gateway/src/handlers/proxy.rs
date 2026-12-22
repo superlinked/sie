@@ -3328,6 +3328,9 @@ pub(crate) async fn proxy_request(
     #[cfg(test)]
     {
         req = super::test_support::record_inner_body(req).await;
+        if let Some(answer) = super::test_support::planted_inner_answer() {
+            return answer;
+        }
     }
     // SDK version skew detection
     check_sdk_version(req.headers());
@@ -9755,6 +9758,10 @@ pub async fn proxy_chat(State(state): State<Arc<AppState>>, mut req: Request) ->
     super::test_support::record_inner_request(req.headers());
     #[cfg(test)]
     super::test_support::record_entered_request(&req);
+    #[cfg(test)]
+    if let Some(answer) = super::test_support::planted_inner_answer() {
+        return answer;
+    }
     if let Some(response) = invalid_remote_header_response("generate", req.headers()) {
         return response;
     }

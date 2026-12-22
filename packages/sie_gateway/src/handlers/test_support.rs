@@ -1590,6 +1590,35 @@ pub(crate) async fn with_inner_bodies<F: std::future::Future>(
         .await
 }
 
+tokio::task_local! {
+    static INNER_ANSWER: std::cell::RefCell<Option<axum::response::Response>>;
+}
+
+/// The answer planted by [`with_inner_answer`], for the first route the
+/// handler re-enters.
+pub(crate) fn planted_inner_answer() -> Option<axum::response::Response> {
+    INNER_ANSWER
+        .try_with(|answer| answer.borrow_mut().take())
+        .ok()
+        .flatten()
+}
+
+/// Run `call` with `answer` as what the route it re-enters answers, so a test
+/// can hand a dialect handler an answer the gateway itself does not build.
+pub(crate) async fn with_inner_answer<F: std::future::Future>(
+    answer: axum::response::Response,
+    call: F,
+) -> F::Output {
+    INNER_ANSWER
+        .scope(std::cell::RefCell::new(Some(answer)), async {
+            let output = call.await;
+            let unused = planted_inner_answer();
+            assert!(unused.is_none(), "the handler must re-enter the gateway");
+            output
+        })
+        .await
+}
+
 /// Every inner request carried the caller's credential and none of the
 /// [`PLANTED_HEADERS`].
 pub(crate) fn assert_inner_request_headers(inner: &[axum::http::HeaderMap]) {
