@@ -1050,7 +1050,7 @@ class ModelConfig(BaseModel):
     @property
     def has_non_commercial_license(self) -> bool:
         """Whether ``license`` is one known to forbid commercial use of the weights."""
-        license_id = (self.license or "").lower()
+        license_id = (self.license or "").strip().lower()
         return license_id.startswith("cc-by-nc") or license_id in _NON_COMMERCIAL_LICENSES
 
     @property

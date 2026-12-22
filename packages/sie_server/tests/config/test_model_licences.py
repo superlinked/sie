@@ -63,6 +63,7 @@ def test_docs_list_the_non_commercial_and_unknown_models(shipped: list[ModelConf
         ("cc-by-4.0", False),
         ("cc-by-sa-4.0", False),
         ("apache-2.0", False),
+        (" CC-BY-NC-4.0 ", True),
         ("unknown", False),
         (None, False),
     ],

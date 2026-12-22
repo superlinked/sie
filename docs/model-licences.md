@@ -25,6 +25,7 @@ serves the models, and logs one warning each time it loads one.
 | `Linq-AI-Research/Linq-Embed-Mistral` | `cc-by-nc-4.0` |
 | `Salesforce/SFR-Embedding-2_R` | `cc-by-nc-4.0` |
 | `Salesforce/SFR-Embedding-Mistral` | `cc-by-nc-4.0` |
+| `jackboyla/glirel-large-v0` | `cc-by-nc-sa-4.0` |
 | `jinaai/jina-colbert-v2` | `cc-by-nc-4.0` |
 | `jinaai/jina-reranker-v2-base-multilingual` | `cc-by-nc-4.0` |
 | `lightonai/Reason-ModernColBERT` | `cc-by-nc-4.0` |
@@ -44,7 +45,6 @@ These model cards give no licence. Loading them logs no warning.
 
 | Model | `license` |
 |---|---|
-| `jackboyla/glirel-large-v0` | `unknown` |
 | `openai/clip-vit-base-patch32` | `unknown` |
 | `openai/clip-vit-large-patch14` | `unknown` |
 
