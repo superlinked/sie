@@ -862,10 +862,9 @@ with that hash. It also mirrors the latest `loaded_models` list reported by
 the backend IPC heartbeat so gateway pool/model gauges reflect live residency in
 NATS health mode. It publishes at its interval, and at once when the set of
 loading models changes or the worker becomes ready, also after a stalled ping.
-The Helm chart points the pod's readiness probe at `/readyz`, so Kubernetes stops
-the next worker of a rolling update only after this one has reported itself ready
-to the gateway. The gateway does not confirm the message; if it is lost, the next
-one follows after one interval.
+The Helm chart points the sidecar's readiness probe at `/readyz`, so the gateway
+normally knows a new worker before Kubernetes stops the next one in a rolling
+update. The gateway does not confirm the message, so this order is not guaranteed.
 
 Source: [`runtime_state.rs`](../src/runtime_state.rs),
 [`readiness.rs`](../src/readiness.rs), and
@@ -909,7 +908,10 @@ export's `bundle_adapters` list for this bundle.
 A starting worker is not ready before its first export has an outcome. If
 `sie-config` does not answer, the reconciler asks again every second for about
 30 s. After that the worker becomes ready with the models of its image, and the
-reconciler asks again at `SIE_WORKER_CONFIG_POLL_INTERVAL_MS`.
+reconciler asks again at `SIE_WORKER_CONFIG_POLL_INTERVAL_MS`. The same happens at
+once when the export holds a config the sidecar cannot pass on, for example one
+over the size limit. The gateway sends such a worker no work while its config hash
+differs from the one of `sie-config`.
 
 The reconciler authenticates with `SIE_CONFIG_SERVICE_TOKEN`
 (`--config-service-token`), `sie-config`'s read-scoped `SIE_CONFIG_READ_TOKEN`,

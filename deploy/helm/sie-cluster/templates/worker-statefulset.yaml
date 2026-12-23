@@ -828,8 +828,12 @@ spec:
             {{- end }}
           {{- if $rs.probes.enabled }}
           # The pod is ready when the adapter container and the sidecar are. The
-          # sidecar is ready later: it first applies the config export, or gives
-          # up after about 30 s without an answer from the config service.
+          # sidecar is ready later: it first applies the config export. It stops
+          # waiting after about 30 s without an answer from the config service, and
+          # at once when the export holds a config it cannot pass on, for example
+          # one that is too large. The pod is then ready with the configs of its
+          # image, and the gateway sends it no work while their hash differs from
+          # the hash of the config service.
           startupProbe:
             httpGet:
               path: /healthz
