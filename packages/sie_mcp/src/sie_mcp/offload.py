@@ -383,7 +383,8 @@ def assign_pages(entities: Iterable[dict[str, Any]], page_spans: Sequence[Mappin
 
 def _table_cell(value: Any) -> str:
     """Keep ``value`` in one markdown cell: a line break or a bare ``|`` would end it."""
-    return " ".join(str(value).split()).replace("|", "\\|")
+    # Backslashes right before a ``|`` are doubled, or they would escape the escape.
+    return re.sub(r"(?<!\\)(\\*)\|", r"\1\1\\|", " ".join(str(value).split()))
 
 
 def entities_table(entities: Sequence[Mapping[str, Any]], labels: list[str]) -> str:
