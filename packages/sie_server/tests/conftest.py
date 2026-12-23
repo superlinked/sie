@@ -25,6 +25,19 @@ import pytest
 from sie_sdk import SIEClient
 from sie_sdk.client.async_ import SIEAsyncClient
 
+# starlette's TestClient is an httpx2 client when httpx2 is installed, which the
+# workspace is through a development dependency. These tests pass the TestClient
+# to the SIE and OpenAI SDKs, which use httpx, so load it without httpx2.
+_httpx2 = sys.modules.get("httpx2")
+sys.modules["httpx2"] = None  # type: ignore[assignment]
+try:
+    import starlette.testclient  # noqa: F401
+finally:
+    if _httpx2 is None:
+        del sys.modules["httpx2"]
+    else:
+        sys.modules["httpx2"] = _httpx2
+
 logger = logging.getLogger(__name__)
 
 # Project root (for finding models directory, Dockerfiles, etc.)

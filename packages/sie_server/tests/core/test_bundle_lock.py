@@ -14,6 +14,7 @@ from sie_server.bundle_lock import (
     canonical_digest,
     check_lock,
     digest,
+    override_requirements,
     policy_digest,
     read_packages,
     required_exceptions,
@@ -21,6 +22,7 @@ from sie_server.bundle_lock import (
     root_versions_digest,
     source_constraints,
     validate_exceptions,
+    validate_overrides,
     validate_source_pins,
     verify_inventory,
 )
@@ -28,6 +30,7 @@ from sie_server.bundle_lock import (
 TARGET = Target("cpu", "default", "amd64")
 HASH = "a" * 64
 WHEEL_URL = "https://files.pythonhosted.org/packages/demo-1.0-py3-none-any.whl"
+REMOVED = {"requirement": "absent; sys_platform == 'never'", "reason": "replaced by an import hook"}
 
 
 def write_distribution(installed: Path, name="demo", version="1.0", *, requires=(), direct=None):
@@ -72,6 +75,7 @@ def locked(tmp_path):
         "lock_sha256": digest(lock),
         "exceptions_sha256": canonical_digest({}),
         "source_pins_sha256": canonical_digest({}),
+        "dependency_overrides_sha256": canonical_digest({}),
     }
     (folder / "manifest.json").write_text(json.dumps(manifest))
     (locks / "exceptions.json").write_text(json.dumps({"schema_version": 1, "targets": {}}))
@@ -88,7 +92,9 @@ def test_clean_metadata_inventory_is_checked_without_importing_package(locked, t
     assert receipt["lock_sha256"] == checked["manifest"]["lock_sha256"]
 
 
-@pytest.mark.parametrize("mutation", ["root", "requirements", "target", "lock", "exception", "source_pin", "policy"])
+@pytest.mark.parametrize(
+    "mutation", ["root", "requirements", "target", "lock", "exception", "source_pin", "override", "policy"]
+)
 def test_stale_inputs_and_wrong_target_fail_before_install(locked, mutation):
     locks, bundles, root_lock = locked
     manifest_path = locks / TARGET.name / "manifest.json"
@@ -112,6 +118,10 @@ def test_stale_inputs_and_wrong_target_fail_before_install(locked, mutation):
     elif mutation == "source_pin":
         (locks / "exceptions.json").write_text(
             json.dumps({"schema_version": 1, "targets": {}, "source_pins": {TARGET.name: {"demo": {}}}})
+        )
+    elif mutation == "override":
+        (locks / "exceptions.json").write_text(
+            json.dumps({"schema_version": 1, "targets": {}, "dependency_overrides": {"absent": REMOVED}})
         )
     else:
         (locks / "exceptions.json").write_text(
@@ -354,3 +364,48 @@ def test_direct_root_artifact_is_not_silently_omitted(locked):
     assert required_exceptions(packages, root_lock) == {}
     packages["demo"]["wheels"][0]["hashes"]["sha256"] = "b" * 64
     assert "demo" in required_exceptions(packages, root_lock)
+
+
+def test_removed_dependency_is_accepted_missing_and_refused_present(locked, tmp_path):
+    checked = check_lock(*locked, TARGET)
+    installed = tmp_path / "installed"
+    write_distribution(installed, requires=("absent>=1",))
+    with pytest.raises(ValueError, match="requires absent"):
+        verify_inventory(checked, installed, TARGET)
+    checked["overrides"] = {"absent": REMOVED}
+    verify_inventory(checked, installed, TARGET)
+    with pytest.raises(ValueError, match="contradicts its dependency override"):
+        validate_overrides({"absent": {"version": "1.0"}}, checked["overrides"], TARGET)
+
+
+def test_pinned_override_replaces_only_that_requirement(locked, tmp_path):
+    checked = check_lock(*locked, TARGET)
+    installed = tmp_path / "installed"
+    write_distribution(installed, requires=("demo<1",))
+    with pytest.raises(ValueError, match="requires demo"):
+        verify_inventory(checked, installed, TARGET)
+    checked["overrides"] = {"demo": {"requirement": "demo==1.0", "reason": "security fix"}}
+    verify_inventory(checked, installed, TARGET)
+    checked["overrides"] = {"demo": {"requirement": "demo==1.1", "reason": "security fix"}}
+    with pytest.raises(ValueError, match="requires demo"):
+        verify_inventory(checked, installed, TARGET)
+    with pytest.raises(ValueError, match="contradicts its dependency override"):
+        validate_overrides(checked["packages"], checked["overrides"], TARGET)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"requirement": "demo==1.0"},
+        {"requirement": "demo==1.0", "reason": " "},
+        {"requirement": "demo", "reason": "r"},
+        {"requirement": "demo>=1", "reason": "r"},
+        {"requirement": "demo==1.*", "reason": "r"},
+        {"requirement": "other==1.0", "reason": "r"},
+        {"requirement": "demo; sys_platform == 'linux'", "reason": "r"},
+        {"requirement": "demo @ https://example.com/demo-1.0-py3-none-any.whl", "reason": "r"},
+    ],
+)
+def test_inexact_or_unexplained_override_is_refused(override):
+    with pytest.raises(ValueError, match="override is not exact or documented"):
+        override_requirements({"demo": override})

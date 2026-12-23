@@ -1,0 +1,90 @@
+# Critical and high advisories that the Python locks still match, and why.
+#
+# `python tools/ci/python_advisories.py` checks uv.lock and every server image
+# lock against OSV. It fails on an advisory that is not listed here and on an
+# entry that no lock needs any more. The daily Advisories workflow runs it.
+# deny.toml does the same for the Rust locks.
+
+# --- In the server images ---------------------------------------------------
+
+[[ignore]]
+ids = ["GHSA-29pf-2h5f-8g72"]
+packages = ["transformers"]
+reason = "Fixed in 5.3.0. The default bundle needs 4.57.6 and carries a backport of the upstream fix, adapters/_transformers_compat.py, which is installed before any model loads. Every other bundle has 5.3.0 or later."
+
+[[ignore]]
+ids = ["GHSA-fgcw-684q-jj6r", "GHSA-x9r9-c232-4q39", "GHSA-xrqw-3rrv-vx5w"]
+packages = ["transformers"]
+reason = "Each needs a hostile model repository and a call the server does not make: loading a LightGlue model, load_custom_generate(), or save_pretrained(). Models come only from the configured catalogue; a LoRA repository that a request names is read as adapter_config.json and safetensors weights. The engines pin exact transformers versions, so the fix arrives with an engine upgrade."
+
+[[ignore]]
+ids = ["GHSA-p9cj-vqc4-6qf6"]
+packages = ["transformers"]
+reason = "Affects the `transformers serve` command, which SIE does not run. Fixed in 5.25.0; the default bundle needs 4.57.6 and the engines pin exact versions."
+
+[[ignore]]
+ids = ["GHSA-63cw-57p8-fm3p"]
+packages = ["torch"]
+reason = "Needs a hostile pickle checkpoint. The server loads those only for models in the configured catalogue; LoRA weights must be safetensors. Fixed in 2.10.0, but the prebuilt flash-attn wheel requires torch 2.9."
+
+[[ignore]]
+ids = ["PYSEC-2026-139"]
+packages = ["torch"]
+reason = "No fixed release is recorded. Needs a hostile .pt2 archive; the server never loads one."
+
+[[ignore]]
+ids = ["PYSEC-2025-217"]
+packages = ["transformers"]
+reason = "Affects the script that converts original X-CLIP checkpoints, which the server does not run. Only the default bundle, which needs 4.57.6, matches."
+
+[[ignore]]
+ids = ["GHSA-7g5w-pq96-8c5w"]
+packages = ["flash-attn"]
+reason = "No fixed release. The flaw is in the training and evaluation scripts of the flash-attention repository, which the server does not call."
+
+[[ignore]]
+ids = ["GHSA-x3q2-h9hx-4r4j"]
+packages = ["docling", "docling-slim"]
+reason = "Needs LatexBackendOptions(tikz_engine=\"tectonic\"), which is off by default and which the docling adapter does not set. Fixed in 2.132.0; docling 2.99 is paired with the pinned model artifacts in models/docling.yaml."
+
+[[ignore]]
+ids = ["GHSA-36m8-w8qf-g76p"]
+packages = ["sglang"]
+reason = "Needs a request that carries its own serialized logit processor. SGLang listens on the loopback interface only, and the adapter sends one constant processor; no SIE request field reaches it. Versions after 0.5.12 are not affected; the upgrade needs a GPU qualification run."
+
+[[ignore]]
+ids = ["GHSA-gwv6-pq6m-p3rq", "GHSA-qwrp-wghp-94q2"]
+packages = ["sglang"]
+reason = "Affects SGLang's multimodal generation runtime (image and video output), which SIE does not start. Versions after 0.5.12 are not affected; the upgrade needs a GPU qualification run."
+
+[[ignore]]
+ids = ["GHSA-hvwj-8w5g-28rg", "GHSA-jx93-g359-86wm", "GHSA-rgq9-fqf5-fv58"]
+packages = ["sglang"]
+reason = "Fixed in 0.5.10. Only the sglang-qwen4 bundle matches, because it builds a later SGLang commit whose Git tag yields the version 0.5.6.post3.dev15657."
+
+[[ignore]]
+ids = ["GHSA-27vj-qcqg-25rc"]
+packages = ["fsspec"]
+reason = "Needs a caller-supplied Kerchunk reference document, which the server never opens. Only the tensorrt-llm bundle matches: TensorRT-LLM pins datasets 3.1.0, which requires fsspec 2024.9.0 or earlier."
+
+# --- Only in the development lock -------------------------------------------
+
+[[ignore]]
+ids = ["GHSA-x24x-6cph-g679", "GHSA-8w9h-qcf8-jg86"]
+packages = ["orjson"]
+reason = "No fixed release. Only chromadb, which sie-chroma integrates with, still requires orjson. The server, the configuration service and the images use meteorjson, a patched fork."
+
+[[ignore]]
+ids = ["GHSA-2wm9-hf6c-p5cr", "GHSA-36p7-vc44-83pf", "GHSA-f4j7-r4q5-qw2c", "GHSA-xph7-9rjv-w5fr"]
+packages = ["chromadb"]
+reason = "No fixed release. All four affect the Chroma server; sie-chroma uses the client library and does not start a server."
+
+[[ignore]]
+ids = ["GHSA-mr4r-hcgx-8p4h"]
+packages = ["crewai-tools"]
+reason = "Fixed in 1.15.1, which sie-crewai already admits. The development lock holds an older version because crewai 1.15 requires a newer uv than the workspace pins."
+
+[[ignore]]
+ids = ["GHSA-hq85-5cpj-mr62"]
+packages = ["uv"]
+reason = "A development tool, not part of any package or image. It moves together with the uv version in mise.toml."

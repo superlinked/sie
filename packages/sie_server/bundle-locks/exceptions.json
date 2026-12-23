@@ -1,6 +1,24 @@
 {
   "schema_version": 1,
   "scope": "Exact version and artifact-source departures for the bundle-libs overlay only. Root-compatible overlaps remain pinned.",
+  "dependency_overrides": {
+    "fastapi": {
+      "reason": "tensorrt-llm declares fastapi<=0.121.3 for its own HTTP server, which SIE does not run. That holds starlette at 0.50, and the SIE server on this image would answer requests with it, including its unbounded form parsing. The root lock's versions, which the server is tested with, replace both.",
+      "requirement": "fastapi==0.136.1"
+    },
+    "orjson": {
+      "reason": "SGLang declares orjson, which has unpatched critical advisories and no fixed release. The base environment installs meteorjson with its orjson import hook, so `import orjson` in SGLang already loads meteorjson and the orjson distribution is never executed. This keeps it out of the image.",
+      "requirement": "orjson; sys_platform == 'never'"
+    },
+    "pillow": {
+      "reason": "docling 2.99, its companion packages and SGLang 1.0 cap pillow below 13 as a routine upper bound; later docling releases admit 13. pillow 13.0.0 fixes the critical and high image-decoder advisories in 12.3.0. The root uv.lock carries the same override.",
+      "requirement": "pillow==13.0.0"
+    },
+    "starlette": {
+      "reason": "tensorrt-llm declares fastapi<=0.121.3 for its own HTTP server, which SIE does not run. That holds starlette at 0.50, and the SIE server on this image would answer requests with it, including its unbounded form parsing. The root lock's versions, which the server is tested with, replace both.",
+      "requirement": "starlette==1.3.1"
+    }
+  },
   "source_pins": {
     "cuda12-sglang-amd64": {
       "flashinfer-jit-cache": {
@@ -1031,11 +1049,6 @@
         "reason": "TensorRT-LLM1.3.0rc24 declares a constraint incompatible with the root pin; the retained root-wide solver failure records the exact required range/version.",
         "version": "3.1.0"
       },
-      "fastapi": {
-        "artifacts_sha256": "6c7a1a2731c2e421d92e4947c79ea5f75b4600eafcb36eb1fadd586177b1e308",
-        "reason": "TensorRT-LLM1.3.0rc24 declares a constraint incompatible with the root pin; the retained root-wide solver failure records the exact required range/version.",
-        "version": "0.121.3"
-      },
       "fsspec": {
         "artifacts_sha256": "62803e69c62b30aa45c9691c06d226f3124218ae309559a23fe733815ae47343",
         "reason": "TensorRT-LLM1.3.0rc24 requires datasets3.1.0, which requires fsspec[http]>=2023.1.0,<=2024.9.0; root2025.3.0 is incompatible.",
@@ -1075,11 +1088,6 @@
         "artifacts_sha256": "0b9ee7d244ab5c9cb32d4e7f5a750d9e94da2e3febabd3d213dcea5377d148fb",
         "reason": "TensorRT-LLM1.3.0rc24 declares a constraint incompatible with the root pin; the retained root-wide solver failure records the exact required range/version.",
         "version": "79.0.1"
-      },
-      "starlette": {
-        "artifacts_sha256": "eb3e0ee400ba4893d92bf7b4519d0ac6b0fb1aecdc7b66ede7c916e30bd478be",
-        "reason": "TensorRT-LLM1.3.0rc24 requires fastapi>=0.120.1,<=0.121.3, whose starlette>=0.40,<0.51 excludes root1.3.1.",
-        "version": "0.50.0"
       },
       "torch": {
         "artifacts_sha256": "a61a321662e1f671d8e5bb9d7e273d9849b9fe5b6f5d01f00df11be4b5aabdc4",

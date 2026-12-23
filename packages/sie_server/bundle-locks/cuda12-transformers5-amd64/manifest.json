@@ -1,5 +1,6 @@
 {
   "completed_artifact_hashes": [],
+  "dependency_overrides_sha256": "05d6f7615256f7d3fbbaa9109fb07afbcbd20f10909f7786c1bafd00d74c4949",
   "exceptions_sha256": "1127239b58dc40175653e72a35c9761a1f87a5dc803a4ed09681d66d72f4b42a",
   "exclude_newer": "2026-10-18T00:00:00Z",
   "indexes": [
@@ -8,11 +9,11 @@
   ],
   "inputs": {
     "requirements_sha256": "687af01a6fcb60cac60310c97162355e981781188602840f7cb7f01789222b50",
-    "root_versions_sha256": "feb3ac2487e2d97581ccc55456819f687fa77955fb583c2b9300a2228448bef8"
+    "root_versions_sha256": "d44bb4c2b733b9856f69fb9f819985bf52a7e195be6a01dd659a872a6ab873ab"
   },
-  "lock_sha256": "5b2d53892ce0814a0719f063f84a8ccfb9b7ca727d4aa053845b02d7c6f99270",
-  "policy_sha256": "e3b8edd43ded20e16cdb69dfe2fe61c678986a5f7f64684e9551ca5304b8131e",
-  "root_exclude_newer": "2026-12-10T00:00:00Z",
+  "lock_sha256": "0f82424eec8bbcd511ec8c1b5a94e5b486bd04a37a6ad2f163642950ec7afe7b",
+  "policy_sha256": "3e0c8b1f62ab7d15f3f7ce777251e8b904b93b14f9bb679a8588ac4e8e00c6ce",
+  "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
   "target": {
