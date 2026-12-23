@@ -20,19 +20,20 @@ from yaml.constructor import ConstructorError
 
 from sie_config import json_codec
 from sie_config import metrics as sie_metrics
-from sie_config.config_store import ConfigStore
+from sie_config.config_store import ConfigStore, as_replacement, is_replacement
 from sie_config.model_registry import (
     BundleConflictError,
     ModelNotFoundError,
     ModelRegistry,
     ProfileConflictError,
+    completed_append,
     parse_model_spec,
     redirects_generation_lora,
     selectable_loras,
     undeclared_upstreams,
     validate_routing_config,
 )
-from sie_config.model_schema import model_config_schema_errors
+from sie_config.model_schema import can_stand_alone, model_config_schema_errors
 from sie_config.nats_publisher import NatsPublisher, PartialPublishError
 from sie_config.types import AuditEntry
 
@@ -476,6 +477,16 @@ def _stored_yaml(config: dict[str, Any]) -> str:
     """The YAML a write stores and publishes for ``config``, refusing with 422 a config past the caps."""
     _reject_past_stored_caps(config)
     return _dump_stored_config(config)
+
+
+def _replacement_yaml(config: dict[str, Any]) -> str:
+    """The YAML a PUT stores, marked as a replacement if ``config`` can stand alone.
+
+    Any other body, such as an append that was read back and changed, would stay
+    unusable at every restart, so the built-in model may complete it.
+    """
+    config_yaml = _stored_yaml(config)
+    return as_replacement(config_yaml) if can_stand_alone(config) else config_yaml
 
 
 def _reject_past_stored_caps(config: dict[str, Any]) -> None:
@@ -1087,9 +1098,9 @@ async def add_model(request: Request) -> Response:
             #        it must go through an explicit operation, not get
             #        smuggled into a profile-append request.
             # The registry keeps the model's fields and profiles, filesystem
-            # ones included, and adds what the append lacks. Without a store,
-            # the NATS delta and export write the model it holds, so that model
-            # is checked before anything is written, when the append grows it.
+            # ones included, and adds what the append lacks. The NATS delta and
+            # the export write the model it holds, so that model is checked
+            # before anything is written, when the append grows it.
             appended = model_registry.appended_full_config(config, created_profiles)
             if created_profiles and appended is not None:
                 broken_aliases = _aliases_broken_by_replacement(
@@ -1120,6 +1131,16 @@ async def add_model(request: Request) -> Response:
                         existing_config = {}
                     if not isinstance(existing_config, dict):
                         existing_config = {}
+                    if (
+                        appended is not None
+                        and not is_replacement(existing_yaml)
+                        and not can_stand_alone(existing_config)
+                    ):
+                        # The built-in fields win over these at a restart. The body can make
+                        # the document stand alone, so it must not keep an outdated value.
+                        profiles = existing_config.get("profiles") or {}
+                        completed = {**completed_append(existing_config, appended), "profiles": profiles}
+                        existing_config = {key: completed[key] for key in existing_config if key in completed}
                     merged_config: dict[str, Any] = dict(existing_config)
 
                     conflicting_fields: list[str] = []
@@ -1160,6 +1181,9 @@ async def add_model(request: Request) -> Response:
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
                 config_yaml = _stored_yaml(merged_config)
+                # An unreadable document is lost, and with it the replacement.
+                if existing_yaml and existing_config and is_replacement(existing_yaml):
+                    config_yaml = as_replacement(config_yaml)
 
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1187,14 +1211,11 @@ async def add_model(request: Request) -> Response:
             skipped_profiles = applied_skipped
             affected_bundles = applied_affected
 
-            # No-ConfigStore path: after the registry merge we have the
-            # authoritative full model dict in memory. Serialize *that*
-            # (not the raw incremental request body) so the NATS delta
-            # carries the complete merged YAML. A fresh gateway that
-            # receives this delta — or that bootstraps via
-            # `/v1/configs/export` below — gets the full model instead of
-            # just the newly-appended profiles.
-            if not config_store and created_profiles:
+            # The store keeps a partial append as it is, so that later changes to
+            # the built-in file still apply. The delta carries the registry's full
+            # model, which the bundle hash covers: a worker rejects a partial
+            # config, and then takes no work for the whole bundle.
+            if created_profiles:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
                     config_yaml = _dump_stored_config(merged)
@@ -1377,7 +1398,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
     persist -> mutate-registry -> increment-epoch -> publish ordering (under the
     per-app write lock) as ``add_model``. Unchanged content is a genuine no-op:
     it neither bumps the epoch nor publishes, so a re-sync of an already-current
-    catalog produces no churn.
+    catalog produces no churn. It only brings an already stored document in line
+    with the body, where the two differ.
     """
     _check_write_auth(request)
     start_time = time.monotonic()
@@ -1505,7 +1527,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                         },
                     )
                 # The registry takes this config as it is, sie_id included.
-                config_yaml = _stored_yaml(config)
+                config_yaml = _replacement_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
@@ -1516,8 +1538,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
-                # Serialize the registry's authoritative merged form for the NATS
-                # delta (matches add_model's no-store behaviour).
+                # The delta carries the model the registry holds and hashes, as in add_model.
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
                     config_yaml = _dump_stored_config(merged)
@@ -1532,6 +1553,12 @@ async def replace_model(request: Request, model_id: str) -> Response:
                     api_count=api_count,
                     filesystem_count=max(total - api_count, 0),
                 )
+            elif config_store:
+                # Nothing to send, but a document that an append or an older version
+                # stored must from now on give exactly this model after a restart.
+                stored_yaml = await _await_committed(asyncio.to_thread(config_store.read_model, model_id))
+                if stored_yaml and stored_yaml != (config_yaml := _replacement_yaml(config)):
+                    await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
 
             bundle_config_hashes = {}
             for bundle_id in affected_bundles:
@@ -2415,35 +2442,10 @@ async def export_snapshot(request: Request) -> Response:
 
         models = []
         for model_name in model_registry.list_models():
-            full_config = model_registry.get_full_config(model_name)
-            if config_store is None and full_config:
-                model_config = full_config
-                raw_yaml = _dump_stored_config(full_config)
-            else:
-                raw_yaml = (await asyncio.to_thread(config_store.read_model, model_name)) if config_store else None
-
-                if raw_yaml is None:
-                    raw_yaml = await asyncio.to_thread(_load_filesystem_yaml, model_registry.models_dir, model_name)
-
-                if raw_yaml:
-                    try:
-                        model_config = yaml.safe_load(raw_yaml) or {"sie_id": model_name}
-                    except yaml.YAMLError:
-                        model_config = None
-                        raw_yaml = None
-                else:
-                    model_config = None
-
-                # Fall back to the registry's in-memory merged config whenever
-                # we don't have authoritative raw YAML on disk. This covers
-                # API-added models and broken raw YAML without collapsing to
-                # `{"sie_id": ...}` during gateway bootstrap.
-                if not model_config or not model_config.get("profiles"):
-                    if full_config:
-                        model_config = full_config
-                        raw_yaml = _dump_stored_config(full_config)
-                    elif not model_config:
-                        model_config = {"sie_id": model_name}
+            # The registry's model, also for a model in the store or in a file:
+            # it is the one the hashes below cover.
+            model_config = model_registry.get_full_config(model_name) or {"sie_id": model_name}
+            raw_yaml = _dump_stored_config(model_config)
 
             non_finite = json_codec.first_non_finite(model_config)
             if non_finite is not None:

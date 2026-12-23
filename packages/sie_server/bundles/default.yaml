@@ -83,7 +83,7 @@ deps:
   # trades a stale-but-stable closure for a moving one.
   # Pinned to the version the project lock holds, so overlay and lock agree.
   # Changing this re-measures 13 gating floors (naver/v-splade-quality, docling).
-  pillow: '==12.3.0'
+  pillow: '==13.0.0'
   # grounding_dino
   requests: ''
   # gliner, gliner_bi (both bounds: see pyproject.toml)

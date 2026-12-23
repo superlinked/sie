@@ -35,6 +35,12 @@ index-strategy = "unsafe-best-match"
 # docling -> rapidocr requests the GUI OpenCV wheel. The server declares the
 # headless wheel, which exposes the same Python API without X11/GL libraries.
 override-dependencies = [
+    # docling caps pillow below 13 as a routine upper bound (later docling releases
+    # allow 13), while pillow 13.0.0 fixes the open image-decoder advisories. The
+    # same override applies to the image locks: see `dependency_overrides` in
+    # packages/sie_server/bundle-locks/exceptions.json. Drop it when the server
+    # moves to a docling release that admits pillow 13.
+    "pillow>=13,<14",
     "opencv-python; sys_platform == 'never'",
 ]
 
