@@ -1,0 +1,25 @@
+sie_id: Cloudflare/clef-flash
+license: apache-2.0
+hf_id: Cloudflare/clef-flash
+hf_revision: 22b75507981345858dd152fbd9a6f8c0c4068b0a
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: {}
+max_sequence_length: 16384
+profiles:
+  default:
+    max_batch_tokens: 16384
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.decision.clef:ClefDecisionAdapter
+    adapter_options:
+      loadtime:
+        max_forward_tokens: 16384
+      runtime: {}
+description: Clef-Flash typed text decisions over Qwen3.5-9B. One forward reads the state and every question, and the
+  checkpoint's joint head scores all options together. Text only; the checkpoint's image and video inputs are refused.

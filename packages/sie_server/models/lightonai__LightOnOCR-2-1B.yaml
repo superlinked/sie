@@ -37,3 +37,17 @@ profiles:
       runtime:
         max_new_tokens: 4096
         num_beams: 1
+  # The default KV pool is max_sequence_length, 16384 tokens for all pages in flight; a page with
+  # a 1540-pixel long side takes about 3400. Reservation with 32768 in bf16: 2.0 GiB weights +
+  # 3.6 GiB KV (112 KiB per token) + 3 GiB headroom, about 8.5 GiB, more than an 8 GB GPU has.
+  fast:
+    extends: default
+    adapter_options:
+      loadtime:
+        kv_budget_tokens: 32768
+        served_model_name: lightonai/LightOnOCR-2-1B
+        max_concurrent_requests: 64
+        meter_pages: true
+        system_prompt: You are an OCR engine. Return the markdown representation of the document.
+        extra_env:
+          SIE_SGLANG_LIGHTON_OCR_COMPAT: "1"

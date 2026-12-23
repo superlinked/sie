@@ -125,6 +125,16 @@ def test_mistral_embedder_pool_fits_a_24gb_gpu(name, tmp_path, monkeypatch):
     assert budget.launch_args(0)[2:] == ["--max-total-tokens", "32768"]
 
 
+def test_lightonocr_2_fast_profile_only_doubles_the_default_pool():
+    config = load_model_config(MODELS / "lightonai__LightOnOCR-2-1B.yaml")
+    default, fast = config.resolve_profile("default").loadtime, config.resolve_profile("fast").loadtime
+    assert fast == {**default, "kv_budget_tokens": 32768}
+
+    variant = expand_profile_variants([config])[f"{config.sie_id}:fast"]
+    assert load_adapter(config, MODELS, device="cuda:0")._memory_budget.token_capacity == 16384
+    assert load_adapter(variant, MODELS, device="cuda:0")._memory_budget.token_capacity == 32768
+
+
 def test_glm_ocr_launches_with_its_explicit_fraction():
     config = load_model_config(MODELS / "zai-org__GLM-OCR.yaml")
     budget = load_adapter(config, MODELS, device="cuda:0")._memory_budget
