@@ -54,3 +54,6 @@ These model cards give no licence. Loading them logs no warning.
 Set `license` in a model config you add. It is optional, and it does not change
 how the model is served. A value that starts with `cc-by-nc`, or
 `customized-nscl-v1`, logs the warning above.
+
+The field needs SIE 0.14.0 or later.
+[Earlier versions reject a config that has it](../COMPATIBILITY.md#model-configs-with-a-license-field-0140-or-later).

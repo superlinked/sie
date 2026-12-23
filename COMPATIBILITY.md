@@ -147,6 +147,35 @@ To migrate a dense `encode` job:
 
 Inline jobs send the same request as before.
 
+## Model configs with a `license` field: 0.14.0 or later
+
+0.14.0 adds an optional `license` field to model configs. Every config in
+`packages/sie_server/models` has it. 0.13.0 and earlier reject a config with the
+field:
+
+- **Mounted model configs.** The server stops at start. Use the model configs of
+  the same release as the image.
+- **During an upgrade.** A 0.13.0 worker does not accept a model that you add or
+  change if its config has the field. Requests for that model get `503` with the
+  code `PROVISIONING` until every worker of its pool runs 0.14.0. If you changed
+  only a field such as `max_sequence_length`, the worker serves the model with
+  its old config instead. Other models keep serving.
+- **After a rollback to 0.13.0.** 0.13.0 workers do not accept a config that you
+  stored in `sie-config` with the field. Repair these configs before the rollback:
+  - A model that you added: read its config with
+    `GET /v1/configs/models/<model id>`, remove the field, and send the rest with
+    `PUT` to the same path.
+  - A built-in model that you changed or gave a new profile: remove the change
+    with `DELETE` on the same path. If an alias points at the model, move the
+    alias first. To send the change again without the field is not enough: 0.13.0
+    does not restore it correctly when `sie-config` starts, and then other models
+    of the bundle can get `503` too.
+
+  The same steps also work after the rollback.
+
+The field does not change how a model is served. Leave it out of the configs you
+send while you may still go back to 0.13.0.
+
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 
 ---
@@ -423,7 +452,9 @@ has the setting for each, and shows how to read the generated token.
 
 To go back to 0.13.0, give `helm rollback` the revision number. Without one, Helm
 returns to the previous revision, which after the two steps is the first one:
-0.14.0 with a gateway and workers that require no token.
+0.14.0 with a gateway and workers that require no token. If you added or changed
+models on 0.14.0, first check their configs for a
+[`license` field](#model-configs-with-a-license-field-0140-or-later).
 
 A 0.13.0 worker can hang when a request makes it load a model, and holding
 traffic until the worker is ready does not prevent that. 0.14.0 fixes it.
