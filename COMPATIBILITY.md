@@ -426,15 +426,16 @@ returns to the previous revision, which after the two steps is the first one:
 0.14.0 with a gateway and workers that require no token.
 
 A 0.13.0 worker can hang when a request makes it load a model, and holding
-traffic until the worker is ready does not prevent that. 0.14.0 fixes it. On
-0.13.0, preload your models, so that the workers load them before they take
-requests: list them in `workers.common.preloadModels`, and in every pool or
-bundle that has its own `preloadModels`, because that list replaces the common
-one. Do it before you upgrade to 0.14.0, with `helm upgrade --version 0.13.0`,
-because `helm rollback` restores the values of that revision too. The chart
-refuses to preload in a pool with `gpu.count` above 1 and no `gpu.deviceGroup`.
-Set `preloadModels: []` for such a pool and its bundles; its workers can still
-hang. If a worker already hangs, upgrade again.
+traffic until the worker is ready does not prevent that. 0.14.0 fixes it.
+Loading the models at start avoids it: if you may go back to 0.13.0, first set
+`preloadModels` for each worker lane, with `helm upgrade --version 0.13.0`;
+`helm rollback` then restores that setting too. List only models that ship in
+the image for the lane's bundle, because the worker stops at start when the list
+names another one, such as a model added through `sie-config`. The
+[0.13.0 chart README](https://github.com/superlinked/sie/blob/v0.13.0/deploy/helm/sie-cluster/README.md#warm-workers-for-latency-bound-lanes)
+says how to check that every model was loaded, and which pools cannot use the
+setting. A model that a request still has to load can hang the worker. If a
+worker hangs, upgrade again.
 
 ## Migration Guides
 
