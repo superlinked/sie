@@ -137,6 +137,67 @@ Use a GPU with enough memory for the approximately 52 GB BF16 checkpoint plus
 inference activations. This model uses native forward passes, not generation,
 and has no runtime LoRA or image support in this adapter.
 
+### Clef typed decisions
+
+`Cloudflare/clef-flash` answers `noul`, `choice` and `score` questions through
+`extract` with typed `output_schema` questions, `/v1/systemone` and the
+OpenAI-compatible `/v1/decisions` route, in the `transformers5` bundle. It is a
+Qwen3.5-9B backbone with a joint head. This adapter takes text only: images and
+videos, which the checkpoint can read, are refused.
+
+One forward reads the state and every question of an item, and the head scores
+all options together. The questions of an item are therefore not independent:
+adding, removing or rewording one can change the probabilities of the others.
+Question and option ids are part of the prompt. `/v1/decisions` has no ids and
+sends its own (`question_0`, `option_0`), with each choice's value in the
+option's description. On the 2,000 questions of the public
+`LocalLLaMA/typed-decisions` test set that gave the same accuracy as the
+dataset's own ids (0.705 and 0.704), with probabilities slightly further from
+the reference ones (KL divergence 0.217 and 0.209).
+
+An item may hold at most 16,384 tokens with all its questions. A longer one
+returns `INPUT_TOO_LONG`; the published code cuts the state instead.
+
+On CUDA the backbone runs packed rows in bf16. `linear: fp8_triton` under
+`adapter_options.loadtime` runs it in FP8, which is faster but moves single
+probabilities, so set thresholds on scores that FP8 produced. Measured on an RTX
+PRO 6000 with messages of 150 tokens on average:
+
+| Questions | `linear` | Median, one message | Messages per second, busy |
+|---:|---|---:|---:|
+| 8 | `bf16` | 66 ms | 21 |
+| 8 | `fp8_triton` | 44 ms | 32 |
+| 32 | `bf16` | 228 ms | 6 |
+| 32 | `fp8_triton` | 160 ms | 9 |
+
+Every question adds its instruction and options to the prompt, about 100 tokens
+each here, so the time grows with the number of questions. In bf16 the average
+precision of six questions on 1,986 comments stays within 0.001 of the published
+code, and no probability moves by more than 0.03. In FP8 the largest move is
+0.24, and no average precision falls by more than 0.001.
+
+The first FP8 load on a machine also tunes and compiles its kernels, which took
+6.5 minutes. Later loads took 12 seconds. To keep the result when the container
+goes away, point `SIE_KERNEL_CACHE_ROOT` at a volume that only this worker uses.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "Cloudflare/clef-flash",
+    ["The customer was charged twice and wants a refund today."],
+    output_schema={
+        "intent": {
+            "type": "choice",
+            "instructions": "Which team should handle this message?",
+            "criteria": {"billing": "Payments and refunds", "support": "Technical problems"},
+        },
+        "urgent": {"type": "noul", "instructions": "Does the customer ask for a fast answer?"},
+    },
+)
+```
+
 ### Label-token decisions (fixed-question models)
 
 `sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter` serves a causal
