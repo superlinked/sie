@@ -1,4 +1,5 @@
 sie_id: "Qwen/Qwen3-VL-8B-Instruct"
+license: apache-2.0
 hf_id: "Qwen/Qwen3-VL-8B-Instruct"
 hf_revision: 0c351dd01ed87e9c1b53cbc748cba10e6187ff3b
 inputs:

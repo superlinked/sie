@@ -1,4 +1,5 @@
 sie_id: ibm-granite/granite-embedding-97m-multilingual-r2
+license: apache-2.0
 hf_id: ibm-granite/granite-embedding-97m-multilingual-r2
 hf_revision: 835ad14087e140460703cf0fae09f97d469d65c2
 inputs:

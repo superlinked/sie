@@ -1,4 +1,5 @@
 sie_id: PaddlePaddle/PaddleOCR-VL-1.5
+license: apache-2.0
 hf_id: PaddlePaddle/PaddleOCR-VL-1.5
 hf_revision: 6819afc8509ac9afa50e91b34627a7cf8f7900bb
 inputs:

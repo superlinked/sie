@@ -1,4 +1,5 @@
 sie_id: thenlper/gte-large
+license: mit
 hf_id: thenlper/gte-large
 inputs:
   text: true

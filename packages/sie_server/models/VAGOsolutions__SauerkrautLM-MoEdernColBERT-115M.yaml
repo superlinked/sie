@@ -1,4 +1,5 @@
 sie_id: "VAGOsolutions/SauerkrautLM-MoEdernColBERT-115M"
+license: apache-2.0
 hf_id: "VAGOsolutions/SauerkrautLM-MoEdernColBERT-115M"
 hf_revision: 66380d2ade3b5027bba83bdcdba052d0bb86dcdb
 inputs:

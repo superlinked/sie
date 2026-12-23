@@ -1,4 +1,5 @@
 sie_id: Salesforce/SFR-Embedding-Mistral
+license: cc-by-nc-4.0
 hf_id: Salesforce/SFR-Embedding-Mistral
 hf_revision: 33a60fe7b5e00b9414981280c571e8a4f9f42f1b
 inputs:

@@ -195,6 +195,35 @@ def test_head_counts_that_are_not_powers_of_two_match_the_reference_model(tmp_pa
     assert (got - expected).norm() / expected.norm() < (0.05 if linear == "bf16" else 0.2)
 
 
+def test_a_large_graph_starts_and_answers_behind_a_long_shared_prefix(tmp_path):
+    """The 1,373 rows of this graph times 48 value heads pass 65,535, CUDA's limit for all but the first dimension."""
+    model = save_checkpoint(tmp_path / "checkpoint", tiny_config(**QWEN3_5_27B_HEADS))
+    loaded = QwenLabelTokenAdapter(
+        str(tmp_path / "checkpoint"),
+        prompt_template=" ".join(WORDS[3:43]) + " " + TEMPLATE,
+        labels=LABELS,
+        none_label=" NONE",
+        max_seq_length=128,
+        max_forward_tokens=4096,
+        graph_tokens=[256, 4096],
+    )
+    loaded.load("cuda")
+    try:
+        loaded.warmup()
+        rows = prompts(loaded, [78] * 8 + [40, 21, 8, 1])
+        with torch.inference_mode():
+            got = loaded.label_logits(rows).float()
+        prefix, eager = len(loaded._graphs.prefix), loaded.eager_forwards
+        own = [row[prefix:] for row in rows]
+        fits = [tokens for tokens, graph in loaded._graphs.batches.items() if graph.fits(own)]
+    finally:
+        loaded.unload()
+
+    assert prefix >= 32
+    assert (eager, fits) == (0, [4096])
+    torch.testing.assert_close(got, reference(model, None, rows, LABEL_IDS), rtol=0.05, atol=0.05)
+
+
 @needs_fp8
 def test_a_later_process_tunes_nothing_and_scores_the_same(checkpoint, monkeypatch, tmp_path):
     from sie_server.adapters import _fp8_triton, _kernel_cache, _lora_triton

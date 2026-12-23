@@ -1,4 +1,5 @@
 sie_id: "google/madlad400-3b-mt"
+license: apache-2.0
 hf_id: "google/madlad400-3b-mt"
 hf_revision: fa184c675da0b5c9e1c8694fccd4e12e2d422094
 inputs:

@@ -207,6 +207,10 @@ fn types_with_only_required_fields_are_built_field_by_field() {
         pool: "bench".to_string(),
         machine_profile: "l4".to_string(),
     };
+    let _ = server::SealedAdapter {
+        adapter_path: "module:Class".to_string(),
+        labels: vec!["unsafe".to_string()],
+    };
     let _ = server::SealedRoute {
         engine: "sealed".to_string(),
         bundle: "sealed".to_string(),

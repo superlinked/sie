@@ -1,4 +1,5 @@
 sie_id: gliner-community/gliner_large-v2.5
+license: apache-2.0
 hf_id: gliner-community/gliner_large-v2.5
 hf_revision: 3d6d1760be1c591069f85f207fced9214df8b15f
 hf_tokenizer_dependencies:

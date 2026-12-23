@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -182,6 +182,16 @@ def load_release_matrix(path: Path = DEFAULT_MATRIX, *, check_bundles: bool = Tr
     identities = [(target.platform, target.bundle, target.arch) for target in targets]
     if len(identities) != len(set(identities)):
         raise ValueError("release matrix contains duplicate platform/bundle targets")
+    amd64_only = data.get("amd64_only", [])
+    names = {f"{target.platform}-{target.bundle}" for target in targets if target.arch}
+    if not isinstance(amd64_only, list) or not all(isinstance(name, str) and name in names for name in amd64_only):
+        raise ValueError("release matrix amd64_only must list multi-architecture platform-bundle targets")
+    # A target listed there keeps its amd64 image alone, without a suffix.
+    targets = [
+        replace(target, arch=None) if f"{target.platform}-{target.bundle}" in amd64_only else target
+        for target in targets
+        if target.arch in {None, DEFAULT_ARCHITECTURE} or f"{target.platform}-{target.bundle}" not in amd64_only
+    ]
     if check_bundles:
         for target in targets:
             validate_target(target)

@@ -14,6 +14,7 @@
 # Dense output only. The repo's 128-d token vectors and its fused dense + MaxSim
 # scoring are not served.
 sie_id: hyper3labs/hyper3-embed-deu
+license: openmdw-1.1
 hf_id: hyper3labs/hyper3-embed-deu
 hf_revision: 88b959f6b49424e5a3fd9fd5f776f52de5e0a037
 inputs:

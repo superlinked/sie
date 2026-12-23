@@ -86,8 +86,9 @@ def read_equivalence_record(path: str | Path) -> EquivalenceRecord:
 def model_contract_digest(config: ModelConfig) -> str:
     """Bind serving settings, independent of the policy enabled after measurement."""
     # A probe runs before hybrid admission. Changing only the dispatch policy
-    # must not invalidate the very evidence needed to enable that policy.
-    return canonical_digest(config.model_dump(mode="json", exclude={"routing"}))
+    # must not invalidate the very evidence needed to enable that policy. The
+    # licence does not affect what the model serves.
+    return canonical_digest(config.model_dump(mode="json", exclude={"routing", "license"}))
 
 
 def upstream_contract_digest(upstream: Upstream) -> str:

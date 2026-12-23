@@ -1,0 +1,30 @@
+# The decision, the models and how they are trained. Change these, not the code.
+
+decision:
+  # Class names, in the order of the model's outputs. Every row's `label` is one of them.
+  labels: [fair, unfair]
+  # The class a caller asks about. A row's score is this class's probability.
+  positive: unfair
+  # The threshold is the lowest score that reaches this precision on the validation rows.
+  precision: 0.95
+
+# The sie_id of the server config that recipe.py writes, and what serve.py asks for.
+served_model: my-team/unfair-clause
+
+model:
+  hf_id: answerdotai/ModernBERT-large # Apache 2.0
+  revision: 45bb4654a4d5aaff24dd11d4781fa46d39bf8c13
+  # The longest text in tokens. The recipe and the server refuse a longer one. The model reads up to 8192.
+  max_length: 512
+
+train:
+  epochs: 3
+  learning_rate: 3.0e-5
+  weight_decay: 0.01
+  warmup: 0.1 # share of the steps
+  batch_size: 16
+  seed: 13
+
+tfidf:
+  # Regularization strengths to try. The best average precision on the validation rows wins.
+  alpha: [3, 1, 0.3, 0.1, 0.03]

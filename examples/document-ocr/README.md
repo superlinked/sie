@@ -10,12 +10,6 @@ the pipeline run again with that one identifier swapped. The CPU compose
 serves all three stages from the default image. The GPU compose is a separate
 recognition path for LightOnOCR and GLM-OCR.
 
-<!-- Drop screenshots or a GIF here. Suggested:
-     docs/cover.png  (the browser UI mid-run)
-     docs/run.gif    (a sample to typed fields end to end)        -->
-
-![document-ocr](docs/cover.png)
-
 > Built on [SIE](https://github.com/superlinked/sie), the open-source inference
 > engine from Superlinked. Apache 2.0. Run it locally with `docker compose up`,
 > or open the hosted Space linked below.

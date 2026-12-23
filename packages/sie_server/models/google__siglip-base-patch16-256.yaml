@@ -1,4 +1,5 @@
 sie_id: google/siglip-base-patch16-256
+license: apache-2.0
 hf_id: google/siglip-base-patch16-256
 hf_revision: b078df89e446d623010d890864d4207fe6399f61
 inputs:

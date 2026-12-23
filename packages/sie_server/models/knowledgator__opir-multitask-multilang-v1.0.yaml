@@ -1,4 +1,5 @@
 sie_id: knowledgator/opir-multitask-multilang-v1.0
+license: apache-2.0
 hf_id: knowledgator/opir-multitask-multilang-v1.0
 hf_revision: 1c1d66bd22e0ba93a435c710a9d9499be292cd65
 inputs:

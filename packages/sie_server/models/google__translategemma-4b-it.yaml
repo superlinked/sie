@@ -1,4 +1,5 @@
 sie_id: "google/translategemma-4b-it"
+license: gemma
 hf_id: "google/translategemma-4b-it"
 hf_revision: 10042cb0e6e7fdce748996a71dc3dc432a4e0c89
 inputs:

@@ -104,6 +104,7 @@ _PINNED = {
     "cross_encoder.runtime_lora:CrossEncoderLoraAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "cross_encoder:CrossEncoderAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision.base:DecisionBatchAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
+    "decision.clef:ClefDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision.qwen:QwenDecisionAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision.qwen_label_token:QwenLabelTokenAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "decision.qwen_rule_reader:QwenRuleReaderAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),

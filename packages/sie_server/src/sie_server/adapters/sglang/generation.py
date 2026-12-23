@@ -1068,6 +1068,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         extra_env["PYTHONPATH"] = os.pathsep.join(self._compat_pythonpath_entries())
         extra_env["SIE_SGLANG_MM_PROCESS_CONFIG_COMPAT"] = "1"
         extra_env["SIE_SGLANG_CHAT_TOOLS_AS_SENT"] = "1"
+        if self._grammar_backend == "outlines":
+            extra_env["SIE_SGLANG_OUTLINES_MASK_REUSE"] = "1"
         if self._json_number_max_digits is not None:
             extra_env[_JSON_NUMBER_MAX_DIGITS_ENV] = str(self._json_number_max_digits)
         admin_key = self._lora.issue_admin_key(required=self._LORA_ROUTES_NEED_ADMIN_KEY)

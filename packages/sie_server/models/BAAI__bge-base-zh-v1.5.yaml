@@ -1,4 +1,5 @@
 sie_id: BAAI/bge-base-zh-v1.5
+license: mit
 hf_id: BAAI/bge-base-zh-v1.5
 inputs:
   text: true
