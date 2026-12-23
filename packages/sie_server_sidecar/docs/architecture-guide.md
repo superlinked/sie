@@ -860,7 +860,10 @@ emits worker identity, bundle, machine profile, readiness, the current
 bundle config hash, and, when non-empty, the `unsupported_models` committed
 with that hash. It also mirrors the latest `loaded_models` list reported by
 the backend IPC heartbeat so gateway pool/model gauges reflect live residency in
-NATS health mode.
+NATS health mode. It publishes at its interval, and at once when the set of
+loading models changes or the worker becomes ready. The Helm chart points the
+pod's readiness probe at `/readyz`, so Kubernetes stops the next worker of a
+rolling update only after the gateway can send work to this one.
 
 Source: [`runtime_state.rs`](../src/runtime_state.rs),
 [`readiness.rs`](../src/readiness.rs), and

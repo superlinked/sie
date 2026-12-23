@@ -1726,6 +1726,7 @@ fn apply_loading_ping_round<E>(
 /// EnsureModelReady / Process* errors.
 ///
 /// Each successful ready ping refreshes the [`Readiness`] heartbeat timestamp.
+/// The first one after a time without one also publishes the NATS health at once.
 #[allow(clippy::too_many_arguments)] // each arg is a distinct dependency
 fn spawn_heartbeat(
     worker_pool: Arc<AdapterWorkerPool>,
@@ -1744,6 +1745,7 @@ fn spawn_heartbeat(
         // (0 -> 1 "heartbeat broke", N -> 0 "heartbeat recovered")
         // without spamming once per tick while the backend is down.
         let mut consecutive_failures: u64 = 0;
+        let mut was_ready = false;
         let mut last_loading_by_child: Vec<Option<ChildLoadingMemory>> = Vec::new();
         loop {
             let wait = shutdown.wait();
@@ -1802,6 +1804,13 @@ fn spawn_heartbeat(
                             }
                         }
                         readiness.record_ping_success();
+                        if !was_ready {
+                            // Kubernetes may stop the next worker as soon as
+                            // this one is ready, so the gateway must not wait
+                            // for the next interval.
+                            health_publish_now.notify_one();
+                        }
+                        was_ready = true;
                         if consecutive_failures > 0 {
                             info!(
                                 consecutive_failures,
@@ -1812,6 +1821,7 @@ fn spawn_heartbeat(
                         }
                         consecutive_failures = 0;
                     } else {
+                        was_ready = false;
                         let error = ping_results
                             .iter()
                             .find_map(|(_index, result)| result.as_ref().err())
@@ -2288,6 +2298,76 @@ mod tests {
             silence.reset();
             assert_eq!(silence.next_retry_delay(), MIN_LEADER_RETRY_DELAY);
         }
+    }
+
+    #[tokio::test]
+    async fn health_is_published_at_once_when_the_worker_becomes_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::Builder::new()
+            .prefix("sie-ready-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("worker.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let worker_ready = Arc::new(AtomicBool::new(false));
+        let reported = Arc::clone(&worker_ready);
+        let worker = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let reported = Arc::clone(&reported);
+                connections.spawn(async move {
+                    let mut length = [0; 4];
+                    while socket.read_exact(&mut length).await.is_ok() {
+                        let mut bytes = vec![0; u32::from_be_bytes(length) as usize];
+                        socket.read_exact(&mut bytes).await.unwrap();
+                        let request: serde_json::Value = rmp_serde::from_slice(&bytes).unwrap();
+                        let response = rmp_serde::to_vec_named(&serde_json::json!({
+                            "version": crate::ipc_types::IPC_VERSION,
+                            "request_id": request["request_id"], "ok": true,
+                            "body": {"ready": reported.load(Ordering::Acquire)}
+                        }))
+                        .unwrap();
+                        let length = (response.len() as u32).to_be_bytes();
+                        socket.write_all(&length).await.unwrap();
+                        socket.write_all(&response).await.unwrap();
+                    }
+                });
+            }
+        });
+        let runtime_state = Arc::new(RuntimeState::new());
+        let readiness = Arc::new(Readiness::new(60_000, 3));
+        let publish_now = Arc::new(Notify::new());
+        let shutdown = Arc::new(Shutdown::new());
+        let config_apply_state = Arc::new(ConfigApplyState::new(String::new()));
+        let heartbeat = spawn_heartbeat(
+            AdapterWorkerPool::new(&[path], 1, 30, 30, Arc::clone(&runtime_state)),
+            Arc::clone(&runtime_state),
+            Duration::from_millis(10),
+            Arc::clone(&readiness),
+            Arc::clone(&config_apply_state),
+            config_apply_state.loaded_models(),
+            Arc::clone(&publish_now),
+            Arc::clone(&shutdown),
+        );
+        let published =
+            |wait| tokio::time::timeout(Duration::from_millis(wait), publish_now.notified());
+
+        assert!(published(200).await.is_err(), "the worker is not ready yet");
+        for _ in 0..2 {
+            worker_ready.store(true, Ordering::Release);
+            published(5_000).await.expect("the worker became ready");
+            assert!(readiness.snapshot().is_ready());
+            assert_eq!(runtime_state.worker_gpu_slots_ready.get(), 1);
+            assert!(published(200).await.is_err(), "it was ready before");
+            worker_ready.store(false, Ordering::Release);
+            assert!(published(200).await.is_err(), "it is no longer ready");
+        }
+
+        shutdown.fire();
+        heartbeat.await.unwrap();
+        worker.abort();
     }
 
     fn failed_at(models: Vec<String>, age: Duration) -> ChildPingRound {
