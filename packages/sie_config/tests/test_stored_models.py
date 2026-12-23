@@ -256,14 +256,42 @@ def test_a_later_append_drops_the_revision_of_weights_that_a_release_replaced(ro
 
 
 @pytest.mark.parametrize("own", [{}, _OWN["own"]], ids=["inherited adapter", "own adapter"])
-def test_an_append_whose_parent_a_release_removes_leaves_the_built_in_model_in_place(
-    root: Path, own: dict[str, Any]
-) -> None:
+def test_only_the_stored_profiles_whose_parent_a_release_removes_are_left_out(root: Path, own: dict[str, Any]) -> None:
     # A worker rejects a profile without its parent, and then takes no work for the bundle.
-    orphan = {"mine": {**own, "extends": "long-context", "max_batch_tokens": 1024}}
+    orphans = {
+        "child": {"extends": "mine", "max_batch_tokens": 512},
+        "mine": {**own, "extends": "long-context", "max_batch_tokens": 1024},
+    }
+    stored = {"sie_id": _MODEL, "description": "An encoder.", "profiles": {**orphans, **_ADDED}}
+    _write(root / "store/models/acme__encoder.yaml", stored)
+    expected = {**_WHOLE, "description": "An encoder."}
+    with _started() as client:
+        assert _exported(client, root) == expected
+        body = {"sie_id": _MODEL, "profiles": _OWN}
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(body)).status_code == 201
+    with _started() as client:
+        assert _exported(client, root) == {**expected, "profiles": {**_WHOLE["profiles"], **_OWN}}
+
+
+@pytest.mark.parametrize("name", ["mine", "default"])
+def test_a_model_with_only_a_profile_whose_parent_a_release_removes_is_the_built_in_one(root: Path, name: str) -> None:
+    orphan = {name: {"extends": "long-context", "max_batch_tokens": 1024}}
     _write(root / "store/models/acme__encoder.yaml", {"sie_id": _MODEL, "profiles": orphan})
     with _started() as client:
         assert _exported(client, root) == _BUILT_IN
+
+
+def test_a_profile_left_out_for_its_parent_can_be_added_again(root: Path) -> None:
+    orphan = {"mine": {"extends": "long-context", "max_batch_tokens": 1024}}
+    _write(root / "store/models/acme__encoder.yaml", {"sie_id": _MODEL, "profiles": {**orphan, **_ADDED}})
+    mine = {"mine": {"extends": "default", "max_batch_tokens": 1024}}
+    expected = {**_WHOLE, "profiles": {**_WHOLE["profiles"], **mine}}
+    with _started() as client:
+        body = {"sie_id": _MODEL, "profiles": mine}
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(body)).status_code == 201
+        assert _exported(client, root) == expected
+    with _started() as client:
+        assert _exported(client, root) == expected
 
 
 def test_an_unchanged_replacement_keeps_a_field_that_only_the_registry_held(root: Path) -> None:

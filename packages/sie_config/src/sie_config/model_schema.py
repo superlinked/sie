@@ -84,15 +84,17 @@ def can_stand_alone(config: dict[str, Any]) -> bool:
     return (
         all(field in config for field in _schema()["required"])
         and any(config.get(source) for source in WEIGHT_SOURCES)
-        and has_every_parent(config["profiles"] or {})
+        and not profiles_without_parent(config["profiles"] or {})
     )
 
 
-def has_every_parent(profiles: dict[str, Any]) -> bool:
-    """Whether each profile that extends another one finds it in ``profiles``."""
-    return all(
-        profile.get("extends") in (None, *profiles) for profile in profiles.values() if isinstance(profile, dict)
-    )
+def profiles_without_parent(profiles: dict[str, Any]) -> set[str]:
+    """The profiles that extend one that ``profiles`` does not have."""
+    return {
+        name
+        for name, profile in profiles.items()
+        if isinstance(profile, dict) and profile.get("extends") not in (None, *profiles)
+    }
 
 
 def _loc(path: Any) -> list[str | int]:

@@ -16,7 +16,7 @@ from typing import Any, cast
 import meteorjson
 import yaml
 
-from sie_config.model_schema import WEIGHT_SOURCES, can_stand_alone, has_every_parent
+from sie_config.model_schema import WEIGHT_SOURCES, can_stand_alone, profiles_without_parent
 
 logger = logging.getLogger(__name__)
 
@@ -1985,7 +1985,8 @@ class ModelRegistry:
         wins over a built-in one. A stored top-level field wins only in a config
         that can stand alone, because 0.13.0 also stored replacements unmarked.
         If such a config names other weights, nothing of the built-in model is
-        sure to fit them, so nothing is added.
+        sure to fit them, so nothing is added. A stored profile whose parent the
+        built-in model no longer has is left out: a worker would reject the model.
 
         Raises:
             ValueError: If the resulting config is malformed or unroutable.
@@ -2000,15 +2001,20 @@ class ModelRegistry:
                 self.replace_model_config(stored)
                 return
             config = {**built_in, **stored} if stands_alone else completed_append(stored, built_in)
-            config["profiles"] = {**built_in["profiles"], **stored["profiles"]}
-            if not has_every_parent(config["profiles"]):
-                msg = "A stored profile extends one that the built-in model no longer has"
-                raise ValueError(msg)
+            profiles = dict(stored["profiles"])
+            while orphans := profiles.keys() & profiles_without_parent({**built_in["profiles"], **profiles}):
+                logger.error(
+                    "Did not restore profile(s) %s of %s: they extend a profile that no longer exists",
+                    sorted(orphans),
+                    stored["sie_id"],
+                )
+                profiles = {name: profile for name, profile in profiles.items() if name not in orphans}
+            config["profiles"] = {**built_in["profiles"], **profiles}
             try:
                 self.replace_model_config(config)
             except ValueError:
                 # Unlike a replacement, an append does not need a route for every built-in profile.
-                self.add_model_config(stored)
+                self.add_model_config({**stored, "profiles": profiles})
 
     def remove_model_config(self, model_id: str, *, fallback_config: dict | None = None) -> list[str]:
         """Remove one API-backed model from the live registry.
