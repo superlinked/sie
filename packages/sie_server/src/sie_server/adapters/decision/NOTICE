@@ -10,6 +10,9 @@ qev-labels-v2 (Apache-2.0), with the checkpoint's serving patch:
 https://github.com/OmniJev/OneJev/tree/81ce62f1597c91e46767d4d02d6ac2e18534fe94
 https://huggingface.co/baselabs/elephant-1/tree/14537f08b0374edf9867ed0a4d2bd8df59e0400c
 
+Clef record encoding and joint schema head (Apache-2.0):
+https://huggingface.co/Cloudflare/clef-flash/tree/22b75507981345858dd152fbd9a6f8c0c4068b0a
+
 KnowLine serving and read-twice layout (MIT):
 https://huggingface.co/PelaAI/KnowLine-4B-Gen5.5/tree/890ecc3765a16c8e22b884807e19827fa695eb9a
 https://huggingface.co/PelaAI/KnowLine-31B-Gen1/tree/a45b64060e1d6928e7e20bdffd2c482e4ebf7de6

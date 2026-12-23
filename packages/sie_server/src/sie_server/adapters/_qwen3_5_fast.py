@@ -10,8 +10,9 @@ A batch runs as one packed sequence with no padding rows. Per layer:
 * fused RMSNorms with the residual add.
 
 Only the label rows of the LM head are kept: the readout is the final hidden state of each input's last token
-times those rows. Leading tokens that every input shares (the prompt template's) run once, and every row starts from
-their state.
+times those rows. A model without label rows keeps the whole head, and ``Engine.hidden_states`` returns the final
+hidden state of every token for a readout of the caller's own. Leading tokens that every input shares (the prompt
+template's) run once, and every row starts from their state.
 
 ``PackedGraphs`` records one CUDA graph per token bucket. A bucket has fixed buffers: real inputs first, then short
 filler sequences up to the bucket size, then empty slots, so every kernel's grid is fixed and no step reads
@@ -133,9 +134,12 @@ class Linear:
 
 
 class Model:
-    """Language-model weights of a Qwen3.5 checkpoint, projections fused per block, label rows of the LM head."""
+    """Language-model weights of a Qwen3.5 checkpoint, projections fused per block, label rows of the LM head.
 
-    def __init__(self, directory: Path, label_ids: Sequence[int], device: str, linear: str) -> None:
+    With ``label_ids`` None, ``head`` is the whole LM head in bf16.
+    """
+
+    def __init__(self, directory: Path, label_ids: Sequence[int] | None, device: str, linear: str) -> None:
         from safetensors import safe_open
 
         cfg = text_config(directory)
@@ -163,10 +167,12 @@ class Model:
                             raise ValueError(f"The checkpoint holds the backbone tensor {name} twice")
                         weights[name] = to_device(handle.get_tensor(key), device)
                     elif key == "lm_head.weight":
-                        head = handle.get_tensor(key)[list(label_ids)]
+                        weight = handle.get_tensor(key)
+                        head = to_device(weight, device) if label_ids is None else weight[list(label_ids)]
         if head is None:
-            head = weights["embed_tokens.weight"][list(label_ids)]
-        self.head = head.to(device, torch.float32).contiguous()
+            embed = weights["embed_tokens.weight"]
+            head = embed if label_ids is None else embed[list(label_ids)]
+        self.head = head if label_ids is None else head.to(device, torch.float32).contiguous()
         self.embed = weights.pop("embed_tokens.weight")
         self.final_norm = 1.0 + weights.pop("norm.weight").float()
         self.layers: list[dict[str, Any]] = []
@@ -435,7 +441,8 @@ class Engine:
             self.lora_rows = saved
         return capture
 
-    def _forward_fused(self, b: Any, capture: dict[int, Any] | None = None) -> torch.Tensor:
+    def _forward_fused(self, b: Any, capture: dict[int, Any] | None = None, every_token: bool = False) -> torch.Tensor:
+        """Label logits ``[rows, labels]``, or with ``every_token`` the final hidden states ``[tokens, hidden]``."""
         from sie_server.adapters import _qwen3_5_kernels as kk
 
         m, quant = self.m, self.quant
@@ -446,7 +453,7 @@ class Engine:
         lengths = b.lengths
         if not getattr(b, "masked", False) and any(lengths[i] < lengths[i + 1] for i in range(len(lengths) - 1)):
             raise ValueError("Rows must run longest first")
-        final = len(m.layers) - 1 if m.types[-1] != "linear_attention" else None
+        final = len(m.layers) - 1 if m.types[-1] != "linear_attention" and not every_token else None
         tok_rows, slot_rows = self.lora_rows if self.lora_rows is not None else (None, None)
         for index, (layer, kind) in enumerate(zip(m.layers, m.types, strict=True)):
             x, residual = kk.add_norm(hidden, residual, layer["in_norm"], m.eps, quant)
@@ -503,6 +510,8 @@ class Engine:
             mlp_rows = slot_rows if index == final else tok_rows
             hidden = layer["down"](kk.silu_mul(layer["gate_up"](x, mlp_rows), quant), mlp_rows)
         normed = kk.add_norm(hidden, residual, m.final_norm, m.eps, False)[0]
+        if every_token:
+            return normed
         last = (normed if final is not None else normed[b.last]).float()
         if slot_rows is None or getattr(m, "heads", None) is None:
             return last @ m.head.t()
@@ -567,6 +576,11 @@ class Engine:
             kk.gate(out.reshape(q.shape[0], -1), qkv, m.hd, 2 * m.hd, m.nh, m.hd, index, self.quant),
             slot_rows if last_only else tok_rows,
         )
+
+    def hidden_states(self, rows: Sequence[Sequence[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Final hidden states ``[tokens, hidden]`` of packed ``rows``, which run longest first, and their token ids."""
+        batch = Packed(rows, self.m.head.device)
+        return self._forward_fused(batch, every_token=True), batch.ids
 
     def run_exact(self, rows: Sequence[Sequence[int]], adapters: Sequence[int] | None = None) -> torch.Tensor:
         """Eager forward over exactly these rows (no filler); returns ``[len(rows), labels]``. With ``adapters`` (a

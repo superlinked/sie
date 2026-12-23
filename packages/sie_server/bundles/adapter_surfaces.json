@@ -1,6 +1,9 @@
 {
   "_comment": "Generated from each adapter class's AdapterSpec.surfaces by `mise run adapter-surfaces`. Do not edit. sie-config and the gateway read it to decide which models answer /v1/decisions and /v1/systemone. A class absent from `adapters` answers no question surface.",
   "adapters": {
+    "sie_server.adapters.decision.clef:ClefDecisionAdapter": [
+      "decisions"
+    ],
     "sie_server.adapters.decision.qwen:QwenDecisionAdapter": [
       "decisions"
     ],
