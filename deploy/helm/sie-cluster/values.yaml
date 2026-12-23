@@ -878,8 +878,10 @@ workers:
         fullExportIntervalMs: 300000
       # -- K8s probes on the worker-sidecar.
       # The gateway sends work to a worker only after its sidecar is ready. With
-      # these probes, Kubernetes counts the pod as ready only then too, so a
-      # rolling update does not stop the next worker too early.
+      # these probes, Kubernetes counts the pod as ready only then too. A rolling
+      # update then stops the next worker after the sidecar has told the gateway.
+      # The gateway does not confirm it: if that message is lost, the next one
+      # follows after one heartbeat interval.
       probes:
         enabled: true
         startup:

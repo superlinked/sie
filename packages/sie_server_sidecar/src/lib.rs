@@ -1726,7 +1726,8 @@ fn apply_loading_ping_round<E>(
 /// EnsureModelReady / Process* errors.
 ///
 /// Each successful ready ping refreshes the [`Readiness`] heartbeat timestamp.
-/// The first one after a time without one also publishes the NATS health at once.
+/// One that makes the worker ready also publishes the NATS health at once. Until
+/// the startup config export has an outcome, no ping makes the worker ready.
 #[allow(clippy::too_many_arguments)] // each arg is a distinct dependency
 fn spawn_heartbeat(
     worker_pool: Arc<AdapterWorkerPool>,
@@ -1745,7 +1746,6 @@ fn spawn_heartbeat(
         // (0 -> 1 "heartbeat broke", N -> 0 "heartbeat recovered")
         // without spamming once per tick while the backend is down.
         let mut consecutive_failures: u64 = 0;
-        let mut was_ready = false;
         let mut last_loading_by_child: Vec<Option<ChildLoadingMemory>> = Vec::new();
         loop {
             let wait = shutdown.wait();
@@ -1787,7 +1787,9 @@ fn spawn_heartbeat(
                             health_publish_now.notify_one();
                         }
                     }
-                    if let Some(resp) = (ready_children > 0).then(|| successful_ready.first()).flatten() {
+                    let awaits_export = config_apply_state.awaits_startup_export();
+                    let may_serve = ready_children > 0 && !awaits_export;
+                    if let Some(resp) = may_serve.then(|| successful_ready.first()).flatten() {
                         config_apply_state.adopt_backend_hash_if_unset(&resp.bundle_config_hash);
                         let mut merged_loaded_models = Vec::new();
                         for resp in &successful_ready {
@@ -1803,14 +1805,14 @@ fn spawn_heartbeat(
                                 warn!("loaded_models lock poisoned; NATS health will keep the previous model list");
                             }
                         }
+                        let was_ready = readiness.snapshot().is_ready();
                         readiness.record_ping_success();
-                        if !was_ready {
-                            // Kubernetes may stop the next worker as soon as
+                        if !was_ready && readiness.snapshot().is_ready() {
+                            // Kubernetes may stop the next worker soon after
                             // this one is ready, so the gateway must not wait
                             // for the next interval.
                             health_publish_now.notify_one();
                         }
-                        was_ready = true;
                         if consecutive_failures > 0 {
                             info!(
                                 consecutive_failures,
@@ -1821,12 +1823,17 @@ fn spawn_heartbeat(
                         }
                         consecutive_failures = 0;
                     } else {
-                        was_ready = false;
                         let error = ping_results
                             .iter()
                             .find_map(|(_index, result)| result.as_ref().err())
                             .map(|e| ErrChain(e).to_string())
-                            .unwrap_or_else(|| "all adapter children reported not ready".to_string());
+                            .unwrap_or_else(|| {
+                                if awaits_export {
+                                    "waiting for the startup config export".to_string()
+                                } else {
+                                    "all adapter children reported not ready".to_string()
+                                }
+                            });
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         // First failure and "big milestones" warn;
                         // in between, stay quiet (the
@@ -2337,10 +2344,11 @@ mod tests {
             }
         });
         let runtime_state = Arc::new(RuntimeState::new());
-        let readiness = Arc::new(Readiness::new(60_000, 3));
+        let readiness = Arc::new(Readiness::new(100, 3));
         let publish_now = Arc::new(Notify::new());
         let shutdown = Arc::new(Shutdown::new());
         let config_apply_state = Arc::new(ConfigApplyState::new(String::new()));
+        config_apply_state.set_awaits_startup_export(true);
         let heartbeat = spawn_heartbeat(
             AdapterWorkerPool::new(&[path], 1, 30, 30, Arc::clone(&runtime_state)),
             Arc::clone(&runtime_state),
@@ -2355,14 +2363,19 @@ mod tests {
             |wait| tokio::time::timeout(Duration::from_millis(wait), publish_now.notified());
 
         assert!(published(200).await.is_err(), "the worker is not ready yet");
+        worker_ready.store(true, Ordering::Release);
+        assert!(published(200).await.is_err(), "it awaits the export");
+        assert!(!readiness.snapshot().is_ready());
+        config_apply_state.set_awaits_startup_export(false);
         for _ in 0..2 {
-            worker_ready.store(true, Ordering::Release);
             published(5_000).await.expect("the worker became ready");
             assert!(readiness.snapshot().is_ready());
             assert_eq!(runtime_state.worker_gpu_slots_ready.get(), 1);
             assert!(published(200).await.is_err(), "it was ready before");
             worker_ready.store(false, Ordering::Release);
-            assert!(published(200).await.is_err(), "it is no longer ready");
+            assert!(published(1_000).await.is_err(), "it is no longer ready");
+            assert!(!readiness.snapshot().is_ready());
+            worker_ready.store(true, Ordering::Release);
         }
 
         shutdown.fire();

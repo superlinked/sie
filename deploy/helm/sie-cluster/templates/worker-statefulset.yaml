@@ -828,7 +828,8 @@ spec:
             {{- end }}
           {{- if $rs.probes.enabled }}
           # The pod is ready when the adapter container and the sidecar are. The
-          # sidecar is ready later: it first applies the config export.
+          # sidecar is ready later: it first applies the config export, or gives
+          # up after about 30 s without an answer from the config service.
           startupProbe:
             httpGet:
               path: /healthz
