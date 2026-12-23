@@ -61,10 +61,40 @@ def _without_required(node: Any) -> Any:
     return partial
 
 
+# The fields that say where a model's weights are.
+WEIGHT_SOURCES = ("hf_id", "weights_path", "package_backed", "remote_backed")
+
+
+@cache
+def _schema() -> dict[str, Any]:
+    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
 @cache
 def _validator() -> Draft202012Validator:
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    return Draft202012Validator(_without_required(schema))
+    return Draft202012Validator(_without_required(_schema()))
+
+
+def can_stand_alone(config: dict[str, Any]) -> bool:
+    """Whether ``config`` has the parts that an append may leave to the built-in model.
+
+    These are the top-level fields a worker requires, a source of the weights,
+    and the parent of each profile. A worker checks more than that.
+    """
+    return (
+        all(field in config for field in _schema()["required"])
+        and any(config.get(source) for source in WEIGHT_SOURCES)
+        and not profiles_without_parent(config["profiles"] or {})
+    )
+
+
+def profiles_without_parent(profiles: dict[str, Any]) -> set[str]:
+    """The profiles that extend one that ``profiles`` does not have."""
+    return {
+        name
+        for name, profile in profiles.items()
+        if isinstance(profile, dict) and profile.get("extends") not in (None, *profiles)
+    }
 
 
 def _loc(path: Any) -> list[str | int]:
