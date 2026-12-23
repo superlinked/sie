@@ -161,7 +161,9 @@ field:
   only a field such as `max_sequence_length`, the worker serves the model with
   its old config instead. Other models keep serving.
 - **After a rollback to 0.13.0.** 0.13.0 workers do not accept a config that you
-  stored in `sie-config` with the field. Repair these configs before the rollback:
+  stored in `sie-config` with the field. Repair these configs before the
+  rollback. Send the requests to `sie-config`, not to the gateway, which returns
+  only a short summary on the same path:
   - A model that you added: read its config with
     `GET /v1/configs/models/<model id>`, remove the field, and send the rest with
     `PUT` to the same path.
