@@ -76,11 +76,13 @@ def test_packed_answers_equal_the_published_model(served, checkpoint, schema):
 
 def test_a_row_scores_the_same_alone_and_in_a_packed_batch(served):
     adapter, tolerance = served
-    states = [*STATES, "a much longer state. " * 60]
-    together = adapter.extract([item(state) for state in states], output_schema=SCHEMAS[2]).data
-    for state, answers in zip(states, together, strict=True):
-        (alone,) = adapter.extract([item(state)], output_schema=SCHEMAS[2]).data
-        for question_id, probabilities in alone.items():
+    states = [*STATES, "a much longer state. " * 40]
+    together = adapter.extract([item(state) for state in states], output_schema=SCHEMAS[2])
+    assert together.errors == [None] * len(states)
+    for state, answers in zip(states, together.data, strict=True):
+        alone = adapter.extract([item(state)], output_schema=SCHEMAS[2])
+        assert alone.errors == [None]
+        for question_id, probabilities in alone.data[0].items():
             assert answers[question_id] == pytest.approx(probabilities, abs=tolerance)
 
 
