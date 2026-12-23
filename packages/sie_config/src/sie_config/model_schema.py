@@ -62,9 +62,22 @@ def _without_required(node: Any) -> Any:
 
 
 @cache
+def _schema() -> dict[str, Any]:
+    return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+@cache
 def _validator() -> Draft202012Validator:
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    return Draft202012Validator(_without_required(schema))
+    return Draft202012Validator(_without_required(_schema()))
+
+
+def is_whole_model_config(config: dict[str, Any]) -> bool:
+    """Whether ``config`` can stand alone: every top-level field a worker requires, and a ``default`` profile.
+
+    An append may carry a model's top-level fields and still leave out the
+    profiles it does not add, so the fields alone do not make a config whole.
+    """
+    return all(field in config for field in _schema()["required"]) and "default" in (config["profiles"] or {})
 
 
 def _loc(path: Any) -> list[str | int]:

@@ -32,7 +32,7 @@ from sie_config.model_registry import (
     undeclared_upstreams,
     validate_routing_config,
 )
-from sie_config.model_schema import model_config_schema_errors
+from sie_config.model_schema import is_whole_model_config, model_config_schema_errors
 from sie_config.nats_publisher import NatsPublisher, PartialPublishError
 from sie_config.types import AuditEntry
 
@@ -1087,9 +1087,9 @@ async def add_model(request: Request) -> Response:
             #        it must go through an explicit operation, not get
             #        smuggled into a profile-append request.
             # The registry keeps the model's fields and profiles, filesystem
-            # ones included, and adds what the append lacks. Without a store,
-            # the NATS delta and export write the model it holds, so that model
-            # is checked before anything is written, when the append grows it.
+            # ones included, and adds what the append lacks. The NATS delta and
+            # the export write the model it holds, so that model is checked
+            # before anything is written, when the append grows it.
             appended = model_registry.appended_full_config(config, created_profiles)
             if created_profiles and appended is not None:
                 broken_aliases = _aliases_broken_by_replacement(
@@ -1152,6 +1152,12 @@ async def add_model(request: Request) -> Response:
                 else:
                     merged_config = dict(config)
 
+                if appended is not None and is_whole_model_config(merged_config):
+                    # A whole stored model replaces the built-in one at startup,
+                    # so it must also hold what no write named.
+                    all_profiles = {**appended["profiles"], **merged_config["profiles"]}
+                    merged_config = {**appended, **merged_config, "profiles": all_profiles}
+
                 try:
                     validate_routing_config(merged_config)
                 except ValueError as e:
@@ -1187,14 +1193,11 @@ async def add_model(request: Request) -> Response:
             skipped_profiles = applied_skipped
             affected_bundles = applied_affected
 
-            # No-ConfigStore path: after the registry merge we have the
-            # authoritative full model dict in memory. Serialize *that*
-            # (not the raw incremental request body) so the NATS delta
-            # carries the complete merged YAML. A fresh gateway that
-            # receives this delta — or that bootstraps via
-            # `/v1/configs/export` below — gets the full model instead of
-            # just the newly-appended profiles.
-            if not config_store and created_profiles:
+            # The store keeps a partial append as it is, so that later changes to
+            # the built-in file still apply. The delta carries the registry's full
+            # model, which the bundle hash covers: a worker rejects a partial
+            # config, and then takes no work for the whole bundle.
+            if created_profiles:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
                     config_yaml = _dump_stored_config(merged)
@@ -1516,8 +1519,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                         status_code=422,
                         detail={"error": "validation_error", "details": [{"message": str(e)}]},
                     ) from e
-                # Serialize the registry's authoritative merged form for the NATS
-                # delta (matches add_model's no-store behaviour).
+                # The delta carries the model the registry holds and hashes, as in add_model.
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
                     config_yaml = _dump_stored_config(merged)
@@ -2415,35 +2417,10 @@ async def export_snapshot(request: Request) -> Response:
 
         models = []
         for model_name in model_registry.list_models():
-            full_config = model_registry.get_full_config(model_name)
-            if config_store is None and full_config:
-                model_config = full_config
-                raw_yaml = _dump_stored_config(full_config)
-            else:
-                raw_yaml = (await asyncio.to_thread(config_store.read_model, model_name)) if config_store else None
-
-                if raw_yaml is None:
-                    raw_yaml = await asyncio.to_thread(_load_filesystem_yaml, model_registry.models_dir, model_name)
-
-                if raw_yaml:
-                    try:
-                        model_config = yaml.safe_load(raw_yaml) or {"sie_id": model_name}
-                    except yaml.YAMLError:
-                        model_config = None
-                        raw_yaml = None
-                else:
-                    model_config = None
-
-                # Fall back to the registry's in-memory merged config whenever
-                # we don't have authoritative raw YAML on disk. This covers
-                # API-added models and broken raw YAML without collapsing to
-                # `{"sie_id": ...}` during gateway bootstrap.
-                if not model_config or not model_config.get("profiles"):
-                    if full_config:
-                        model_config = full_config
-                        raw_yaml = _dump_stored_config(full_config)
-                    elif not model_config:
-                        model_config = {"sie_id": model_name}
+            # The registry's model, also for a model in the store or in a file:
+            # it is the one the hashes below cover.
+            model_config = model_registry.get_full_config(model_name) or {"sie_id": model_name}
+            raw_yaml = _dump_stored_config(model_config)
 
             non_finite = json_codec.first_non_finite(model_config)
             if non_finite is not None:

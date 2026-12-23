@@ -16,6 +16,8 @@ from typing import Any, cast
 import meteorjson
 import yaml
 
+from sie_config.model_schema import is_whole_model_config
+
 logger = logging.getLogger(__name__)
 
 
@@ -1956,6 +1958,28 @@ class ModelRegistry:
             )
             return affected_bundles
 
+    def restore_model_config(self, stored: dict) -> None:
+        """Take a stored config at startup, on top of the model's built-in one.
+
+        A whole stored model replaces the built-in one. Anything else is taken
+        as an append, which stores only what it added: the built-in file gives
+        the rest, so a later release can still change it. Where a release ships
+        a profile that an append had already added, the stored one stays.
+
+        Raises:
+            ValueError: If the resulting config is malformed or unroutable.
+        """
+        with self._lock:
+            built_in = self._model_full_configs.get(stored.get("sie_id", ""), {})
+            if built_in and is_whole_model_config(stored):
+                self.replace_model_config(stored)
+                return
+            try:
+                self.add_model_config(stored)
+            except ProfileConflictError:
+                profiles = {**built_in["profiles"], **stored["profiles"]}
+                self.replace_model_config({**stored, **built_in, "profiles": profiles})
+
     def remove_model_config(self, model_id: str, *, fallback_config: dict | None = None) -> list[str]:
         """Remove one API-backed model from the live registry.
 
@@ -2031,8 +2055,8 @@ class ModelRegistry:
     def get_full_config(self, model_name: str) -> dict | None:
         """Return a deep-copied snapshot of the full merged model config.
 
-        Preferred over reading raw YAML from the ConfigStore when the
-        store is not enabled: the registry is always the authoritative
+        Preferred over reading raw YAML from the ConfigStore, which may hold
+        only an appended profile: the registry is always the authoritative
         in-memory state for both filesystem-seeded and API-added models.
         Returns ``None`` for unknown models.
         """
