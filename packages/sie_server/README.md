@@ -1684,6 +1684,12 @@ automatically sized embedding profile must hold two full batches
 vision-extraction profile that runs many full pages at once can set an explicit
 fraction instead.
 
+`lightonai/LightOnOCR-2-1B:fast` keeps 32,768 tokens in flight instead of the
+default's 16,384. On an L4 it reads 11% to 15% more pages per second with 4 pages
+in flight and 31% more with 64. It reserves about 8.5 GiB instead of 6.8 GiB,
+more than an 8 GB GPU has. More pages run together, so the text of a page varies
+more between runs.
+
 To dedicate most of a GPU to one model, explicitly set a fraction:
 
 ```yaml
