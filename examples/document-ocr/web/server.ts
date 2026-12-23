@@ -51,7 +51,10 @@ function setupSse(res: http.ServerResponse) {
 
 async function fetchModels(): Promise<{ ok: boolean; names: string[]; cuda: boolean | null }> {
   try {
-    const r = await fetch(`${config.sieUrl}/v1/models`, { signal: AbortSignal.timeout(3000) });
+    const r = await fetch(`${config.sieUrl}/v1/models`, {
+      headers: config.sieApiKey ? { authorization: `Bearer ${config.sieApiKey}` } : {},
+      signal: AbortSignal.timeout(3000),
+    });
     if (!r.ok) return { ok: false, names: [], cuda: null };
     const json = (await r.json()) as { models?: { name?: string }[] };
     const names = (json.models ?? [])

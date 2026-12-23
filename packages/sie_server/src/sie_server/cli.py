@@ -199,6 +199,9 @@ def _echo_generated_token(stored: StoredToken, port: int) -> None:
         f"The server listens on port {port}. When a container publishes it on another host port,",
         "use the host port in SIE_BASE_URL.",
         "",
+        f"A new container generates a new token, unless a volume keeps {stored.path.parent}",
+        f"or {AUTH_TOKEN_ENV} is set.",
+        "",
         f"To serve without a token, set {AUTH_MODE_ENV}=none.",
     ]
     typer.echo("\n".join([rule, *lines, rule]), err=True)

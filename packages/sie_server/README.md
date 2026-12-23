@@ -1171,6 +1171,7 @@ rather than JSON, so OpenAI clients work by changing their base URL:
 
 ```bash
 curl http://localhost:8080/v1/audio/speech \
+  -H "Authorization: Bearer $SIE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "hexgrad/Kokoro-82M", "input": "Plants turn light into sugar.", "voice": "af_heart", "response_format": "wav"}' \
   --output speech.wav
@@ -1582,12 +1583,15 @@ as a profile an operator chooses.
 
 Clients send the token as `Authorization: Bearer <token>` or `x-api-key: <token>`;
 when both carry a token, `Authorization` is used and `x-api-key` is ignored, as on
-the gateway. The SDKs send `SIE_API_KEY`
-as a Bearer token, to the server that `SIE_BASE_URL` names. The server and the
-gateway both refuse a repeated header whose values carry different tokens. They
-differ when the first `Authorization` value is empty or blank: the server skips
-empty values, while the gateway uses `x-api-key`, or refuses the request when a
-later value carries a token.
+the gateway. Both read an `Authorization: Basic` header as a wrong token and
+refuse the request, even next to a right `x-api-key`, so a reverse proxy with
+basic authentication must replace that header with the token, or remove it and
+send `x-api-key`. The SDKs send `SIE_API_KEY` as a Bearer token, to the server
+that `SIE_BASE_URL` names. The server and the gateway both refuse a repeated
+header whose values carry different tokens. They differ when the first
+`Authorization` value is empty or blank: the server skips empty values, while
+the gateway uses `x-api-key`, or refuses the request when a later value carries
+a token.
 
 A refused request gets `401` with `WWW-Authenticate: Bearer` and the code
 `UNAUTHORIZED`, on the server and the gateway alike. On the OpenAI-compatible

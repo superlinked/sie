@@ -20,8 +20,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
+    # The image defines the check. Only its timings are set here, for the preload.
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
       interval: 5s
       timeout: 3s
       retries: 120
