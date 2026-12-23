@@ -109,6 +109,8 @@ deps:
   # Pinned to the compatibility pair of the immutable artifact revision in
   # models/docling.yaml; see packages/sie_server/pyproject.toml (#2872).
   docling: '>=2.99,<2.100'
+  # RapidOCR in Docling's `ocr` profile; it does not declare it itself
+  onnxruntime: '>=1.23,<2'
   # kokoro (Kokoro-82M text-to-speech). The adapter carries the model code and
   # its own out-of-lexicon fallback, so it needs misaki's English G2P only:
   # misaki without extras, plus the English packages misaki.en imports.

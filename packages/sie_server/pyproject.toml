@@ -72,6 +72,8 @@ dependencies = [
     # docling then failed to load on BOTH profiles. Moving this range requires
     # re-curating and re-pinning the artifact revision in the same change.
     "docling>=2.99,<2.100",
+    # RapidOCR, which Docling's `ocr` profile runs, needs onnxruntime but does not declare it.
+    "onnxruntime>=1.23,<2",
     # Pin opencv-python-headless in place of opencv-python (pulled in via
     # docling -> rapidocr). The GUI build dlopens libxcb.so.1 / libGL.so.1
     # which aren't present in the worker images; the headless wheel ships the
