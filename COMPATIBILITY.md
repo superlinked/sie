@@ -421,6 +421,19 @@ combined with gateway token auth. The
 [chart README](deploy/helm/sie-cluster/README.md#upgrading-from-0130-or-earlier)
 has the setting for each, and shows how to read the generated token.
 
+To go back to 0.13.0, give `helm rollback` the revision number. Without one, Helm
+returns to the previous revision, which after the two steps is the first one:
+0.14.0 with a gateway and workers that require no token.
+
+A 0.13.0 worker can hang when a request makes it load a model, and holding
+traffic until the worker is ready does not prevent that. 0.14.0 fixes it. On
+0.13.0, list your models in `workers.common.preloadModels`, so that the workers
+load them before they take requests. Set it before you upgrade to 0.14.0, with
+`helm upgrade --version 0.13.0`, because `helm rollback` restores the values of
+that revision too. The chart refuses it for a pool with `gpu.count` above 1 and
+no `gpu.deviceGroup`, so give such a pool `preloadModels: []`. If a worker
+already hangs, upgrade again.
+
 ## Migration Guides
 
 For every breaking change, we provide a migration guide. Migration guides are included in the CHANGELOG entry for the release and, for significant changes, as a standalone section in the release notes.

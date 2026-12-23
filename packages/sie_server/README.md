@@ -1110,6 +1110,7 @@ rather than JSON, so OpenAI clients work by changing their base URL:
 
 ```bash
 curl http://localhost:8080/v1/audio/speech \
+  -H "Authorization: Bearer $SIE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "hexgrad/Kokoro-82M", "input": "Plants turn light into sugar.", "voice": "af_heart", "response_format": "wav"}' \
   --output speech.wav
