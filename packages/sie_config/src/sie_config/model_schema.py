@@ -61,6 +61,10 @@ def _without_required(node: Any) -> Any:
     return partial
 
 
+# The fields that say where a model's weights are.
+WEIGHT_SOURCES = ("hf_id", "weights_path", "package_backed", "remote_backed")
+
+
 @cache
 def _schema() -> dict[str, Any]:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -71,13 +75,24 @@ def _validator() -> Draft202012Validator:
     return Draft202012Validator(_without_required(_schema()))
 
 
-def is_whole_model_config(config: dict[str, Any]) -> bool:
-    """Whether ``config`` can stand alone: every top-level field a worker requires, and a ``default`` profile.
+def can_stand_alone(config: dict[str, Any]) -> bool:
+    """Whether ``config`` has the parts that an append may leave to the built-in model.
 
-    An append may carry a model's top-level fields and still leave out the
-    profiles it does not add, so the fields alone do not make a config whole.
+    These are the top-level fields a worker requires, a source of the weights,
+    and the parent of each profile. A worker checks more than that.
     """
-    return all(field in config for field in _schema()["required"]) and "default" in (config["profiles"] or {})
+    return (
+        all(field in config for field in _schema()["required"])
+        and any(config.get(source) for source in WEIGHT_SOURCES)
+        and has_every_parent(config["profiles"] or {})
+    )
+
+
+def has_every_parent(profiles: dict[str, Any]) -> bool:
+    """Whether each profile that extends another one finds it in ``profiles``."""
+    return all(
+        profile.get("extends") in (None, *profiles) for profile in profiles.values() if isinstance(profile, dict)
+    )
 
 
 def _loc(path: Any) -> list[str | int]:

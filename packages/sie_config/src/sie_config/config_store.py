@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import NamedTuple
 
 import yaml
 from sie_sdk.storage import StorageBackend, get_storage_backend, is_cloud_path, join_path
@@ -8,6 +9,24 @@ from sie_sdk.storage import StorageBackend, get_storage_backend, is_cloud_path, 
 from sie_config import metrics as sie_metrics
 
 logger = logging.getLogger(__name__)
+
+# First line of a stored model that replaces the built-in one as it is. Without
+# it, the model may hold only what an append sent. Older versions ignore it.
+_REPLACEMENT_MARK = "# Replaces the built-in model.\n"
+
+
+def as_replacement(config_yaml: str) -> str:
+    """The text to store for a model that a restart must not complete from the built-in one."""
+    return _REPLACEMENT_MARK + config_yaml
+
+
+def is_replacement(stored_yaml: str) -> bool:
+    return stored_yaml.startswith(_REPLACEMENT_MARK)
+
+
+class StoredModel(NamedTuple):
+    config: dict
+    replaces_built_in: bool
 
 
 class ConfigStore:
@@ -203,18 +222,18 @@ class ConfigStore:
             return []
         return sorted(fn.removesuffix(".yaml").replace("__", "/") for fn in filenames)
 
-    def load_all_models(self) -> dict[str, dict]:
+    def load_all_models(self) -> dict[str, StoredModel]:
         """Load all model configs from the store.
 
         Returns:
-            Dict mapping model_id to parsed YAML config dict.
+            Dict mapping model_id to the parsed YAML config and its mark.
         """
-        result: dict[str, dict] = {}
+        result: dict[str, StoredModel] = {}
         for model_id in self.list_models():
             content = self.read_model(model_id)
             if content:
                 try:
-                    result[model_id] = yaml.safe_load(content) or {}
+                    result[model_id] = StoredModel(yaml.safe_load(content) or {}, is_replacement(content))
                 except yaml.YAMLError:
                     logger.exception("Failed to parse stored model config: %s", model_id)
         return result

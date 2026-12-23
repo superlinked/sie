@@ -523,7 +523,7 @@ def test_export_writes_null_for_a_stored_config_that_holds_nan(tmp_path: Path) -
     client = _client(tmp_path, {"org__model": _model_yaml("org/model", "0.5")})
     store = ConfigStore(str(tmp_path / "store"))
     store.write_model("org/model", _model_yaml("org/model", ".inf"))
-    client.app.state.model_registry.restore_model_config(store.load_all_models()["org/model"])
+    client.app.state.model_registry.restore_model_config(store.load_all_models()["org/model"].config)
 
     response = client.get("/v1/configs/export")
 

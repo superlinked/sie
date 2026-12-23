@@ -198,9 +198,11 @@ class AppFactory:
                     logger.warning("Cannot restore configs -- ModelRegistry not initialized")
                 else:
                     stored_models = store.load_all_models()
-                    for model_id, model_config in stored_models.items():
+                    for model_id, stored in stored_models.items():
                         try:
-                            model_registry.restore_model_config(model_config)
+                            model_registry.restore_model_config(
+                                stored.config, replaces_built_in=stored.replaces_built_in
+                            )
                             logger.info("Restored model from config store: %s", model_id)
                         except Exception:
                             logger.exception("Failed to restore model: %s", model_id)

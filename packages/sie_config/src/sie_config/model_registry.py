@@ -16,7 +16,7 @@ from typing import Any, cast
 import meteorjson
 import yaml
 
-from sie_config.model_schema import is_whole_model_config
+from sie_config.model_schema import WEIGHT_SOURCES, can_stand_alone, has_every_parent
 
 logger = logging.getLogger(__name__)
 
@@ -739,6 +739,24 @@ class ModelInfo:
 
     name: str
     bundles: list[str] = field(default_factory=list)  # Ordered by priority (best first)
+
+
+def _names_other_weights(config: dict, other: dict) -> bool:
+    """Whether both configs say where their weights are, and agree on none of it."""
+    named = {source: config[source] for source in WEIGHT_SOURCES if config.get(source)}
+    others = {source: other[source] for source in WEIGHT_SOURCES if other.get(source)}
+    return bool(named and others) and not any(others.get(source) == value for source, value in named.items())
+
+
+def completed_append(stored: dict, built_in: dict) -> dict:
+    """``built_in`` with the top-level fields that only ``stored`` has.
+
+    Fields such as a revision belong to their weights, and some sources exclude
+    each other. So when a release changed the weights, the stored ones go.
+    """
+    if _names_other_weights(stored, built_in):
+        stored = {key: value for key, value in stored.items() if key not in WEIGHT_SOURCES and key[:3] != "hf_"}
+    return {**stored, **built_in}
 
 
 class ModelRegistry:
@@ -1958,27 +1976,39 @@ class ModelRegistry:
             )
             return affected_bundles
 
-    def restore_model_config(self, stored: dict) -> None:
+    def restore_model_config(self, stored: dict, *, replaces_built_in: bool = False) -> None:
         """Take a stored config at startup, on top of the model's built-in one.
 
-        A whole stored model replaces the built-in one. Anything else is taken
-        as an append, which stores only what it added: the built-in file gives
-        the rest, so a later release can still change it. Where a release ships
-        a profile that an append had already added, the stored one stays.
+        A config that was stored to replace the built-in one does so. Any other
+        may hold only what an append sent, so the built-in file gives what it
+        leaves out, and a later release can still change that. A stored profile
+        wins over a built-in one. A stored top-level field wins only in a config
+        that can stand alone, because 0.13.0 also stored replacements unmarked.
+        If such a config names other weights, nothing of the built-in model is
+        sure to fit them, so nothing is added.
 
         Raises:
             ValueError: If the resulting config is malformed or unroutable.
         """
         with self._lock:
-            built_in = self._model_full_configs.get(stored.get("sie_id", ""), {})
-            if built_in and is_whole_model_config(stored):
+            built_in = self._model_full_configs.get(stored.get("sie_id", ""))
+            if built_in is None:
+                self.add_model_config(stored)
+                return
+            stands_alone = can_stand_alone(stored)
+            if replaces_built_in or (stands_alone and _names_other_weights(stored, built_in)):
                 self.replace_model_config(stored)
                 return
+            config = {**built_in, **stored} if stands_alone else completed_append(stored, built_in)
+            config["profiles"] = {**built_in["profiles"], **stored["profiles"]}
+            if not has_every_parent(config["profiles"]):
+                msg = "A stored profile extends one that the built-in model no longer has"
+                raise ValueError(msg)
             try:
+                self.replace_model_config(config)
+            except ValueError:
+                # Unlike a replacement, an append does not need a route for every built-in profile.
                 self.add_model_config(stored)
-            except ProfileConflictError:
-                profiles = {**built_in["profiles"], **stored["profiles"]}
-                self.replace_model_config({**stored, **built_in, "profiles": profiles})
 
     def remove_model_config(self, model_id: str, *, fallback_config: dict | None = None) -> list[str]:
         """Remove one API-backed model from the live registry.
