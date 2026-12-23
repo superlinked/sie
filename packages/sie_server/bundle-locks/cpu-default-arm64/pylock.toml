@@ -227,11 +227,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/07/51/22dc9c448577542b3
 wheels = [{ url = "https://files.pythonhosted.org/packages/73/70/3593ccb1299f8440369fd3c542ef2f5c09718eb8c7628614303e65dd38f8/flagembedding-1.4.0-py3-none-any.whl", upload-time = 2026-04-22T16:09:52Z, size = 247714, hashes = { sha256 = "fb1856b312851591341cf4533187350e9ce43f66bbf195c66f25a73266ff7db9" } }]
 
 [[packages]]
-name = "flatbuffers"
-version = "25.12.19"
-wheels = [{ url = "https://files.pythonhosted.org/packages/e8/2d/d2a548598be01649e2d46231d151a6c56d10b964d94043a335ae56ea2d92/flatbuffers-25.12.19-py2.py3-none-any.whl", upload-time = 2025-12-19T23:16:13Z, size = 26661, hashes = { sha256 = "7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4" } }]
-
-[[packages]]
 name = "frozenlist"
 version = "1.8.0"
 sdist = { url = "https://files.pythonhosted.org/packages/2d/f5/c831fac6cc817d26fd54c7eaccd04ef7e0288806943f7cc5bbf69f3ac1f0/frozenlist-1.8.0.tar.gz", upload-time = 2025-10-06T05:38:17Z, size = 45875, hashes = { sha256 = "3ede829ed8d842f6cd48fc7081d7a41001a56f1f38603f9d49bf3020d59a31ad" } }
@@ -266,9 +261,9 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/3c/06/49c0c4eefd76720
 
 [[packages]]
 name = "gliner"
-version = "0.2.26"
-sdist = { url = "https://files.pythonhosted.org/packages/49/18/e199cb97147c4a9260c75e4caf51e17be6ff969b0604a029c9c62810cbe0/gliner-0.2.26.tar.gz", upload-time = 2026-03-19T15:07:22Z, size = 181224, hashes = { sha256 = "6783be92b4b81caa878dcc4269ba37800207c37118d8ff9be028b93bddd6813d" } }
-wheels = [{ url = "https://files.pythonhosted.org/packages/7c/6e/d54d3d2867e29b68a22b144f570c8204209647fccc7879cec5218d6ed5fb/gliner-0.2.26-py3-none-any.whl", upload-time = 2026-03-19T15:07:19Z, size = 170429, hashes = { sha256 = "b9baa47641efb90b9d069add0528ed2464d137991ff097f42b0cab37a91ba991" } }]
+version = "0.2.29"
+sdist = { url = "https://files.pythonhosted.org/packages/93/02/ab43b9ad919d3cc1bcbb35485b2cdf7508ede0cddcebf72e765711795c30/gliner-0.2.29.tar.gz", upload-time = 2026-09-08T12:50:50Z, size = 299687, hashes = { sha256 = "39fa8f33c027627e1d6724bff972ab197bf37cea27e401cd3d40f2f95909b0a4" } }
+wheels = [{ url = "https://files.pythonhosted.org/packages/78/76/74ec5493e2167350c53a51c0f1db8e6a096c1b99f7110e2d9fc7daaf5cdc/gliner-0.2.29-py3-none-any.whl", upload-time = 2026-09-08T12:50:48Z, size = 261988, hashes = { sha256 = "0c8cfb9f5c2daf7aff329ebb5ab1609052d7ad0aca0ef26049b9476b018b3fde" } }]
 
 [[packages]]
 name = "gliner2"
@@ -501,11 +496,6 @@ name = "omegaconf"
 version = "2.3.0"
 sdist = { url = "https://files.pythonhosted.org/packages/09/48/6388f1bb9da707110532cb70ec4d2822858ddfb44f1cdf1233c20a80ea4b/omegaconf-2.3.0.tar.gz", upload-time = 2022-12-08T20:59:22Z, size = 3298120, hashes = { sha256 = "d5d4b6d29955cc50ad50c46dc269bcd92c6e00f5f90d23ab5fee7bfca4ba4cc7" } }
 wheels = [{ url = "https://files.pythonhosted.org/packages/e3/94/1843518e420fa3ed6919835845df698c7e27e183cb997394e4a670973a65/omegaconf-2.3.0-py3-none-any.whl", upload-time = 2022-12-08T20:59:19Z, size = 79500, hashes = { sha256 = "7b4df175cdb08ba400f45cae3bdcae7ba8365db4d165fc65fd04b050ab63b46b" } }]
-
-[[packages]]
-name = "onnxruntime"
-version = "1.25.0"
-wheels = [{ url = "https://files.pythonhosted.org/packages/5a/c6/19c5bfbc60396791e975652f982bcff9ff4b27947c8e2bf0064ac5d5727b/onnxruntime-1.25.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", upload-time = 2026-04-22T17:19:31Z, size = 15841110, hashes = { sha256 = "9c99238d20bfa80ac68c7b03c2c936d389189ae40997f78a30d151570d7e18bf" } }]
 
 [[packages]]
 name = "open-clip-torch"

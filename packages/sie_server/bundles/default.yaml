@@ -86,8 +86,8 @@ deps:
   pillow: '==12.3.0'
   # grounding_dino
   requests: ''
-  # gliner, gliner_bi (0.2.26: first release that loads the relex checkpoints)
-  gliner: '>=0.2.26,<1'
+  # gliner, gliner_bi (both bounds: see pyproject.toml)
+  gliner: '>=0.2.29,<0.2.30'
   # Reviewed span runtimes; the root lock selects 2.0.0. Distinct mentions
   # retain offsets, optional structured nulls are omitted, and invalid required
   # output is a per-item error. Decide keeps its transformers5 bundle.

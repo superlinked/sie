@@ -73,9 +73,9 @@ def test_default_bundle_ranges_pin_to_uv_lock_versions() -> None:
     original = _bundle_requirements("default")
     merged = merge_locked_requirements(original, locked)
 
-    assert "gliner>=0.2.26,<1" in original
+    assert "gliner>=0.2.29,<0.2.30" in original
     assert f"gliner=={locked['gliner']}" in merged
-    assert "gliner>=0.2.26,<1" not in merged
+    assert "gliner>=0.2.29,<0.2.30" not in merged
     assert f"torch=={locked['torch']}" in merged
     assert f"requests=={locked['requests']}" in merged
 

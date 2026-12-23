@@ -72,6 +72,11 @@ class PreprocessingGLiNER(FakeGLiNER):
     batch_predict_with_embeds = gliner_model.BaseBiEncoderGLiNER.batch_predict_with_embeds
     _filter_valid_texts = gliner_model.BaseEncoderGLiNER._filter_valid_texts
     _map_entities_to_original = gliner_model.BaseEncoderGLiNER._map_entities_to_original
+    prepare_batch = gliner_model.BaseEncoderGLiNER.prepare_batch
+    create_collator = gliner_model.BaseEncoderGLiNER.create_collator
+    collate_batch = gliner_model.BaseEncoderGLiNER.collate_batch
+    map_entities_to_text = gliner_model.BaseEncoderGLiNER.map_entities_to_text
+    is_runtime_model = False
     _inference_packing_config = None
 
     def __init__(self, *, bi_encoder: bool) -> None:
