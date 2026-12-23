@@ -907,11 +907,16 @@ export's `bundle_adapters` list for this bundle.
 
 A starting worker is not ready before its first export has an outcome. If
 `sie-config` does not answer, the reconciler asks again every second for about
-30 s. After that the worker becomes ready with the models of its image, and the
-reconciler asks again at `SIE_WORKER_CONFIG_POLL_INTERVAL_MS`. The same happens at
-once when the export holds a config the sidecar cannot pass on, for example one
-over the size limit. The gateway sends such a worker no work while its config hash
-differs from the one of `sie-config`.
+30 s. After that the worker becomes ready with the models of its image. The same
+happens at once when the export holds a config the sidecar cannot pass on, for
+example one over the size limit. The gateway sends such a worker no work while its
+config hash differs from the one of `sie-config`.
+
+The reconciler then polls the epoch at `SIE_WORKER_CONFIG_POLL_INTERVAL_MS`. It
+fetches the export again when the epoch differs from its own or the config
+fingerprint has changed. At epoch `0` it also does so when no export has succeeded
+within `SIE_WORKER_CONFIG_FULL_EXPORT_INTERVAL_MS`. If that interval is `0`, a
+failed first export at epoch `0` is not repeated until the configs change.
 
 The reconciler authenticates with `SIE_CONFIG_SERVICE_TOKEN`
 (`--config-service-token`), `sie-config`'s read-scoped `SIE_CONFIG_READ_TOKEN`,

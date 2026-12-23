@@ -1804,9 +1804,7 @@ fn spawn_heartbeat(
                                 warn!("loaded_models lock poisoned; NATS health will keep the previous model list");
                             }
                         }
-                        let was_ready = readiness.snapshot().is_ready();
-                        readiness.record_ping_success();
-                        if !was_ready && readiness.snapshot().is_ready() {
+                        if readiness.record_ping_success() && readiness.snapshot().is_ready() {
                             // Kubernetes may stop the next worker soon after
                             // this one is ready, so the gateway must not wait
                             // for the next interval.
