@@ -485,7 +485,8 @@ pub fn spawn(
 }
 
 /// Apply the first export. An unreachable config service is asked again for up to
-/// `wait`. The worker is not ready before this returns.
+/// `wait`. The worker is not ready before this returns. `wait` does not end a
+/// replace that is retried: until it succeeds, the pool holds no child ready.
 async fn startup_export(runtime: &ReconcileRuntime<'_>, wait: Duration) -> Option<Instant> {
     let started = Instant::now();
     let mut exported_at = None;

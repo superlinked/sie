@@ -928,17 +928,6 @@ pub async fn run_local(config: WorkerConfig) -> anyhow::Result<()> {
         RequestCancelState::new(work_cancel_tombstone_ttl()),
     ));
 
-    let heartbeat_handle = spawn_heartbeat(
-        Arc::clone(&worker_pool),
-        Arc::clone(&runtime_state),
-        Duration::from_millis(config.ping_interval_ms),
-        Arc::clone(&readiness),
-        Arc::clone(&config_apply_state),
-        Arc::clone(&loaded_models),
-        health_publish_now,
-        shutdown.clone(),
-    );
-
     let config_reconciler_handle = crate::config_reconciler::spawn(
         config.config_service_url.as_ref().map(|base_url| {
             crate::config_reconciler::ReconcilerConfig {
@@ -957,6 +946,16 @@ pub async fn run_local(config: WorkerConfig) -> anyhow::Result<()> {
         Arc::clone(&worker_pool),
         Arc::clone(&config_apply_state),
         runtime_state.telemetry.clone(),
+        shutdown.clone(),
+    );
+    let heartbeat_handle = spawn_heartbeat(
+        Arc::clone(&worker_pool),
+        Arc::clone(&runtime_state),
+        Duration::from_millis(config.ping_interval_ms),
+        Arc::clone(&readiness),
+        Arc::clone(&config_apply_state),
+        Arc::clone(&loaded_models),
+        health_publish_now,
         shutdown.clone(),
     );
     let config_restorer_handle =
