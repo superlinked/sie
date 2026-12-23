@@ -427,12 +427,14 @@ returns to the previous revision, which after the two steps is the first one:
 
 A 0.13.0 worker can hang when a request makes it load a model, and holding
 traffic until the worker is ready does not prevent that. 0.14.0 fixes it. On
-0.13.0, list your models in `workers.common.preloadModels`, so that the workers
-load them before they take requests. Set it before you upgrade to 0.14.0, with
-`helm upgrade --version 0.13.0`, because `helm rollback` restores the values of
-that revision too. The chart refuses it for a pool with `gpu.count` above 1 and
-no `gpu.deviceGroup`, so give such a pool `preloadModels: []`. If a worker
-already hangs, upgrade again.
+0.13.0, preload your models, so that the workers load them before they take
+requests: list them in `workers.common.preloadModels`, and in every pool or
+bundle that has its own `preloadModels`, because that list replaces the common
+one. Do it before you upgrade to 0.14.0, with `helm upgrade --version 0.13.0`,
+because `helm rollback` restores the values of that revision too. The chart
+refuses to preload in a pool with `gpu.count` above 1 and no `gpu.deviceGroup`.
+Set `preloadModels: []` for such a pool and its bundles; its workers can still
+hang. If a worker already hangs, upgrade again.
 
 ## Migration Guides
 
