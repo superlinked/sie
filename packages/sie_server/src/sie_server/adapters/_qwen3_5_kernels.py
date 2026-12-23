@@ -56,16 +56,19 @@ def _gdn_kernel(
     SEL: tl.constexpr = False,
 ):
     """Gated delta rule recurrence for one sequence, value head and value block; with ``MASKED`` only sequences
-    longer than ``lo`` (prefix included) run. With ``SEL`` the prefix of sequence ``n`` is block ``pre_sel[n]``.
+    that have tokens of their own and are longer than ``lo`` (prefix included) run. With ``SEL`` the prefix of sequence
+    ``n`` is block ``pre_sel[n]``.
     """
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # One grid dimension: CUDA's second and third stop at 65,535, which sequences times heads can pass.
+    i = tl.program_id(0)
+    i_v, i_nh = i % (V // BV), i // (V // BV)
     i_n, i_hv = i_nh // HV, i_nh % HV
     if SEL:
         pre += tl.load(pre_sel + i_n).to(tl.int64) * PRE * stride_t
     bos = tl.load(cu + i_n).to(tl.int64)
     eos = tl.load(cu + i_n + 1).to(tl.int64)
     if MASKED:
-        if eos - bos + PRE > lo:
+        if (eos > bos) & (eos - bos + PRE > lo):
             _gdn_recurrence(
                 proj,
                 pre,
@@ -453,7 +456,7 @@ def gdn_grouped(
     count = len(lengths)
     long_rows = sum(1 for n in lengths if n + pre > (groups[-1][0] if groups else 0))
     if long_rows:
-        _gdn_kernel[(v // block_v, long_rows * hv)](
+        _gdn_kernel[(v // block_v * long_rows * hv,)](
             proj,
             prefix,
             proj.stride(0),
@@ -550,7 +553,7 @@ def gdn_masked(
     def most(window: int) -> int:
         return max(1, min(slots, tokens // max(1, window + 1 - pre)))
 
-    _gdn_kernel[(v // block_v, most(groups[-1][0]) * hv)](
+    _gdn_kernel[(v // block_v * most(groups[-1][0]) * hv,)](
         proj,
         prefix,
         proj.stride(0),
