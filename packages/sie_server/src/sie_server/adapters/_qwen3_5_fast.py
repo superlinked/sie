@@ -610,9 +610,10 @@ class Engine:
 class Bucket:
     """Static buffers for up to ``tokens`` own tokens in up to ``slots`` rows, for one CUDA graph.
 
-    Rows are packed exactly, longest first; tokens a batch leaves unused go to filler rows short enough for the
-    smallest delta-rule group and unused slots stay empty, so every buffer has a fixed size and every kernel a fixed
-    grid. The delta rule's group boundaries go to the device with the batch (``gdn_masked``).
+    Rows are packed exactly, longest first; tokens a batch leaves unused go to filler rows and unused slots stay empty,
+    so every buffer has a fixed size and every kernel a fixed grid. Filler rows fit the smallest delta-rule group. Behind
+    a shared prefix that fills that group they are as long as the prefix, because each of them runs the whole prefix. The
+    delta rule's group boundaries go to the device with the batch (``gdn_masked``).
     """
 
     masked = True
@@ -620,7 +621,7 @@ class Bucket:
     def __init__(
         self, tokens: int, slots: int, max_len: int, device: torch.device, prefix: int, base_block: int = 0
     ) -> None:
-        self.filler = max(1, GROUPS[0] - prefix)
+        self.filler = GROUPS[0] - prefix if prefix < GROUPS[0] else min(prefix, max_len)
         slots = max(slots, 1 + -(-(tokens - 1) // self.filler))
         self.tokens, self.slots, self.max_len, self.prefix = tokens, slots, max_len, prefix
         self.base_block = base_block
