@@ -15,6 +15,11 @@ SGLang also starts a grammar build for each request that arrives before the
 first build of the same schema is done, and the builds compete for the CPU. The
 hook starts one build and gives every request its own copy of the grammar.
 
+SGLang stops waiting for a build after about 50 seconds and then refuses the
+schema until the engine restarts, although the build goes on. The hook keeps a
+grammar that is ready within ``MAX_BUILD_S``, so that a later request can use
+it, and refuses the schema only when the build takes longer than that.
+
 Only an SGLang child that runs the Outlines backend opts into this hook. It
 waits for the engine's normal import of that backend.
 """
@@ -23,6 +28,7 @@ from __future__ import annotations
 
 import builtins
 import sys
+import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
@@ -31,6 +37,12 @@ from types import ModuleType
 from typing import Any
 
 MAX_MASK_BYTES = 128 * 1024 * 1024
+# The time limit also bounds the host memory of one kept grammar, which grows with the build time.
+MAX_BUILD_S = 300.0
+# How long a schema stays refused after a build that took longer.
+REFUSAL_S = 600.0
+BUILD_TIMED_OUT = "Grammar preprocessing timed out"
+BUILD_TOO_LONG = "the grammar build takes too long"
 
 _OUTLINES_MODULE = "sglang.srt.constrained.outlines_backend"
 _CLASS_MARKER = "_sie_outlines_mask_reuse"
@@ -56,22 +68,48 @@ def _own_grammar(build: Future[Any], require_reasoning: bool) -> Future[Any]:
     return own
 
 
-def _share_grammar_builds(backend_class: Any) -> None:
+def _share_grammar_builds(backend_class: Any, invalid_grammar: Any) -> None:
     original_get = backend_class.get_cached_or_future_value
+    original_set = backend_class.set_cache
 
     @wraps(original_get)
     def get_cached_or_future_value(self: Any, key: tuple[str, str], require_reasoning: bool) -> tuple[Any, bool]:
-        builds: dict[tuple[str, str], Future[Any]] = self.__dict__.setdefault("_sie_grammar_builds", {})
-        build = None if self.cache.get(key) else builds.get(key)
-        if build is None:
-            value, cache_hit = original_get(self, key, require_reasoning)
-            if cache_hit:
-                return value, True
-            build = builds[key] = value
-            build.add_done_callback(lambda _: builds.pop(key, None))
+        builds: dict[tuple[str, str], tuple[Future[Any], float]] = self.__dict__.setdefault("_sie_grammar_builds", {})
+        refused_until: dict[tuple[str, str], float] = self.__dict__.setdefault("_sie_refused_grammars", {})
+        now = time.monotonic()
+        running = None if self.cache.get(key) else builds.get(key)
+        if running is not None:
+            build, started = running
+            if now - started > MAX_BUILD_S:
+                return invalid_grammar(BUILD_TOO_LONG), True
+            return _own_grammar(build, require_reasoning), False
+        if not self.cache.get(key) and now < refused_until.get(key, now):
+            return invalid_grammar(BUILD_TOO_LONG), True
+        build, cache_hit = original_get(self, key, require_reasoning)
+        if cache_hit:
+            return build, True
+
+        def keep(done: Future[Any]) -> None:
+            if done.exception() is None:
+                finished = time.monotonic()
+                if finished - now > MAX_BUILD_S:
+                    refused_until[key] = finished + REFUSAL_S
+                else:
+                    self.cache.setdefault(key, done.result().copy())
+            builds.pop(key, None)
+
+        builds[key] = build, now
+        build.add_done_callback(keep)
         return _own_grammar(build, require_reasoning), False
 
+    @wraps(original_set)
+    def set_cache(self: Any, key: tuple[str, str], value: Any) -> None:
+        if isinstance(value, invalid_grammar) and value.error_message == BUILD_TIMED_OUT:
+            return
+        original_set(self, key, value)
+
     backend_class.get_cached_or_future_value = get_cached_or_future_value
+    backend_class.set_cache = set_cache
 
 
 def _patch_outlines_module(module: ModuleType) -> None:
@@ -102,7 +140,7 @@ def _patch_outlines_module(module: ModuleType) -> None:
             held_bytes -= dropped.numel() * dropped.element_size()
 
     grammar_class.fill_vocab_mask = fill_vocab_mask
-    _share_grammar_builds(module.BaseGrammarBackend)
+    _share_grammar_builds(module.BaseGrammarBackend, module.InvalidGrammarObject)
     setattr(grammar_class, _CLASS_MARKER, True)
 
 

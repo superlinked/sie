@@ -59,8 +59,10 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters.sglang import _server
+from sie_server.adapters.sglang._compat.sie_outlines_masks import BUILD_TIMED_OUT
 from sie_server.adapters.sglang._compat.sie_thinking_budget import PARAM as THINKING_BUDGET_PARAM
 from sie_server.adapters.sglang._compat.sie_thinking_budget import PROCESSOR_REFERENCE as THINKING_BUDGET_PROCESSOR
+from sie_server.adapters.sglang._grammar_build import grammar_build_error
 from sie_server.adapters.sglang._lora import SGLangLoraManager, SGLangLoraMixin, leased_generation
 from sie_server.adapters.sglang._memory import SGLangMemoryBudget
 from sie_server.adapters.sglang._window import window_refusal_message
@@ -314,6 +316,7 @@ def _encode_video_data(videos: list[VideoInput] | None) -> list[str] | None:
 
 _JSON_SCHEMA_TYPE_DIAGNOSTIC = f"Failed to compile json grammar: {OUTLINES_JSON_SCHEMA_TYPE_DIAGNOSTIC}"
 _MAX_ERROR_BODY_BYTES = 4096
+_BUILD_TIMED_OUT_BODY = f'{{"error":{{"message":"{BUILD_TIMED_OUT}'.encode()
 # Exact message the SGLang compat hook raises for an undecodable image or video.
 _MEDIA_LOAD_ERROR = re.compile(r"Error while loading (IMAGE|VIDEO) data \([A-Za-z_][A-Za-z0-9_]*\)")
 _MEDIA_LOAD_PARAMS = {"IMAGE": "images", "VIDEO": "videos"}
@@ -326,6 +329,12 @@ def _raise_for_media_load_error(message: object) -> None:
         raise GenerationInvalidRequestError(
             _MEDIA_LOAD_PARAMS[modality], f"The generation backend could not decode the {modality.lower()} input"
         )
+
+
+def _raise_for_grammar_build(message: object, *, grammar: GrammarSpec | None, grammar_backend: str | None) -> None:
+    error = grammar_build_error(message, grammar=grammar, grammar_backend=grammar_backend)
+    if error is not None:
+        raise error
 
 
 def _raise_for_window_refusal(message: object) -> None:
@@ -352,7 +361,9 @@ async def _raise_for_sglang_http_error(
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 if len(body) + len(chunk) > _MAX_ERROR_BODY_BYTES:
-                    return b""
+                    # This message ends with the whole schema, so a long one is cut.
+                    known = bytes(body + chunk).startswith(_BUILD_TIMED_OUT_BODY)
+                    return _BUILD_TIMED_OUT_BODY + b'"}}' if known else b""
                 body.extend(chunk)
             return bytes(body)
 
@@ -371,6 +382,7 @@ async def _raise_for_sglang_http_error(
                 and grammar.kind == "json_schema"
             ):
                 raise GenerationInvalidRequestError("grammar", OUTLINES_JSON_SCHEMA_TYPE_MESSAGE)
+            _raise_for_grammar_build(message, grammar=grammar, grammar_backend=grammar_backend)
             _raise_for_media_load_error(message)
             _raise_for_window_refusal(message)
             if (
@@ -399,6 +411,7 @@ def _raise_for_sglang_event_error(
     if "error" in event:
         error = event["error"]
         message = error.get("message") if isinstance(error, dict) else None
+        _raise_for_grammar_build(message, grammar=grammar, grammar_backend=grammar_backend)
         _raise_for_media_load_error(message)
         _raise_for_window_refusal(message)
         raise GenerationError("SGLang /generate returned an in-band error")
@@ -410,6 +423,7 @@ def _raise_for_sglang_event_error(
     if kind == "abort":
         if isinstance(finish, dict) and type(finish.get("status_code")) is int and finish["status_code"] == 400:
             _raise_for_window_refusal(finish.get("message"))
+            _raise_for_grammar_build(finish.get("message"), grammar=grammar, grammar_backend=grammar_backend)
             if grammar is not None:
                 if (
                     grammar_backend == "outlines"
@@ -818,6 +832,11 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
     def reasoning_parser(self) -> str | None:
         """Return the child parser used to separate private reasoning output."""
         return self._reasoning_parser
+
+    @property
+    def grammar_backend(self) -> str | None:
+        """Return the grammar backend the child runs, or None for its default."""
+        return self._grammar_backend
 
     @property
     def thinking_budget(self) -> int | None:

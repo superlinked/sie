@@ -71,9 +71,23 @@ def _engine_module() -> ModuleType:
                 return copied, True
             return self.executor.submit(self._init_value_dispatch, key, require_reasoning), False
 
+        def set_cache(self, key: tuple[str, str], value: Any) -> None:
+            self.cache[key] = value
+
+    class InvalidGrammarObject:
+        def __init__(self, error_message: str) -> None:
+            self.error_message = error_message
+
+        def copy(self) -> InvalidGrammarObject:
+            return self
+
+        def maybe_init_reasoning(self, reasoning: bool) -> None:
+            pass
+
     module = ModuleType("outlines_backend")
     module.OutlinesGrammar = OutlinesGrammar  # type: ignore[attr-defined]
     module.BaseGrammarBackend = BaseGrammarBackend  # type: ignore[attr-defined]
+    module.InvalidGrammarObject = InvalidGrammarObject  # type: ignore[attr-defined]
     return module
 
 
@@ -141,7 +155,9 @@ def test_the_least_recently_used_mask_is_dropped_at_the_limit(
 def _backend(compat: ModuleType) -> Any:
     module = _engine_module()
     compat._patch_outlines_module(module)
-    return module.BaseGrammarBackend()
+    backend = module.BaseGrammarBackend()
+    backend.invalid = module.InvalidGrammarObject
+    return backend
 
 
 def test_requests_that_wait_for_one_schema_share_its_build(compat: ModuleType) -> None:
@@ -196,6 +212,77 @@ def test_a_failed_build_reaches_every_request_and_can_be_tried_again(compat: Mod
     assert backend.builds == 2
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+def _time_out(backend: Any, compat: ModuleType, key: tuple[str, str]) -> None:
+    """Give up on a request as SGLang's grammar manager does."""
+    waiting, hit = backend.get_cached_or_future_value(key, False)
+    assert not hit
+    waiting.cancel()
+    backend.set_cache(key, backend.invalid(compat.BUILD_TIMED_OUT))
+
+
+def test_a_build_that_outlives_the_engines_wait_serves_a_later_request(compat: ModuleType) -> None:
+    backend = _backend(compat)
+    key = ("json", "{}")
+    _time_out(backend, compat, key)
+    joined, hit = backend.get_cached_or_future_value(key, False)
+    assert not hit
+    backend.release.set()
+    guide = joined.result(5).guide
+    backend.executor.shutdown(wait=True)
+
+    grammar, hit = backend.get_cached_or_future_value(key, True)
+    assert hit
+    assert grammar.guide is guide
+    assert grammar.reasoning
+    assert backend.builds == 1
+
+
+def test_a_build_over_the_limit_is_refused_and_tried_again_later(
+    compat: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(compat, "time", clock)
+    backend = _backend(compat)
+    key = ("json", "{}")
+    _time_out(backend, compat, key)
+
+    clock.now = compat.MAX_BUILD_S + 1
+    while_it_runs, hit = backend.get_cached_or_future_value(key, False)
+    assert hit
+    assert while_it_runs.error_message == compat.BUILD_TOO_LONG
+
+    backend.release.set()
+    backend.executor.shutdown(wait=True)
+    after_it, hit = backend.get_cached_or_future_value(key, False)
+    assert hit
+    assert after_it.error_message == compat.BUILD_TOO_LONG
+    assert backend.builds == 1
+
+    clock.now += compat.REFUSAL_S
+    backend.executor = ThreadPoolExecutor()
+    again, hit = backend.get_cached_or_future_value(key, False)
+    assert not hit
+    assert again.result(5).guide is not None
+    assert backend.builds == 2
+
+
+def test_an_invalid_schema_stays_refused(compat: ModuleType) -> None:
+    backend = _backend(compat)
+    backend.set_cache(("json", "{}"), backend.invalid("not a schema"))
+    refused, hit = backend.get_cached_or_future_value(("json", "{}"), False)
+    assert hit
+    assert refused.error_message == "not a schema"
+    assert backend.builds == 0
+
+
 def test_an_engine_without_the_grammar_class_is_refused(compat: ModuleType) -> None:
     with pytest.raises(RuntimeError, match="does not expose OutlinesGrammar"):
         compat._patch_outlines_module(ModuleType("outlines_backend"))
@@ -210,6 +297,8 @@ def test_child_sitecustomize_installs_the_hook(tmp_path: Path, enabled: bool) ->
     (package / "outlines_backend.py").write_text(
         "class OutlinesGrammar:\n    def fill_vocab_mask(self, vocab_mask, idx):\n        pass\n"
         "class BaseGrammarBackend:\n    def get_cached_or_future_value(self, key, require_reasoning):\n        pass\n"
+        "    def set_cache(self, key, value):\n        pass\n"
+        "class InvalidGrammarObject:\n    pass\n"
     )
     env = {key: value for key, value in os.environ.items() if not key.startswith("SIE_SGLANG_")}
     env["PYTHONPATH"] = os.pathsep.join((str(_COMPAT_DIR), str(tmp_path)))

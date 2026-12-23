@@ -1318,6 +1318,67 @@ def test_cuda_chat_window_refusal_reaches_the_translated_routes(
     assert {key: response.json()[key] for key in error} == error
 
 
+_LONG_TEXT_SCHEMA = {"type": "object", "properties": {"summary": {"type": "string", "maxLength": 900}}}
+_LONG_TEXT_FORMATS = [
+    {"response_format": {"type": "json_schema", "json_schema": {"name": "note", "schema": _LONG_TEXT_SCHEMA}}},
+    {
+        "tools": [{"type": "function", "function": {"name": "note", "parameters": _LONG_TEXT_SCHEMA}}],
+        "tool_choice": "required",
+    },
+]
+
+
+@pytest.mark.parametrize("constraint", _LONG_TEXT_FORMATS, ids=["response_format", "forced tool"])
+@pytest.mark.parametrize("form", ["body", "stream body", "stream event"])
+@pytest.mark.parametrize(
+    ("message", "status", "code"),
+    [
+        (
+            f"Grammar preprocessing timed out: req.grammar_key=('json', '{_LONG_TEXT_SCHEMA}')",
+            503,
+            "RESOURCE_EXHAUSTED",
+        ),
+        ("Failed to compile json grammar: the grammar build takes too long", 400, "invalid_request"),
+    ],
+    ids=["still building", "too long"],
+)
+def test_cuda_chat_says_that_the_schema_is_slow_to_compile(
+    monkeypatch: pytest.MonkeyPatch, constraint: dict[str, Any], form: str, message: str, status: int, code: str
+) -> None:
+    refusal = {"object": "error", "message": message, "type": "BadRequestError", "param": None, "code": 400}
+
+    def child(_request: httpx.Request) -> httpx.Response:
+        if form == "stream event":
+            events = f"data: {json.dumps({'error': refusal})}\n\ndata: [DONE]\n\n"
+            return httpx.Response(200, text=events, headers={"content-type": "text/event-stream"})
+        return httpx.Response(400, json=refusal)
+
+    client, _ = _cuda_chat_client(monkeypatch, child)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "Qwen/Qwen3.5-4B",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": form != "body",
+            **constraint,
+        },
+    )
+
+    if form == "stream event":
+        assert response.status_code == 200
+        lines = [line for line in response.text.splitlines() if line.startswith("data: ")]
+        assert lines[-1] == "data: [DONE]"
+        error = json.loads(lines[0].removeprefix("data: "))["error"]
+        assert len(lines) == 2
+    else:
+        assert response.status_code == status, response.text
+        assert response.headers.get("retry-after") == ("5" if status == 503 else None)
+        error = response.json()["error"]
+    assert error["code"] == code
+    assert "'summary'" in error["message"]
+    assert "grammar_key" not in response.text
+
+
 @pytest.mark.parametrize(
     ("upstream_status", "body"),
     [

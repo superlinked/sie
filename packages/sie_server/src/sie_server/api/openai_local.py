@@ -70,6 +70,7 @@ from sie_server.adapters.errors import (
 from sie_server.adapters.fake.adapter import FakeAdapter
 from sie_server.adapters.mlx.generation import MLXGenerationAdapter, normalize_mlx_seed
 from sie_server.adapters.remote._http import RemoteUpstreamError, generation_error
+from sie_server.adapters.sglang._grammar_build import grammar_build_error
 from sie_server.adapters.sglang._window import chat_window_refusal_message
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.api.generate import (
@@ -363,11 +364,18 @@ def _upstream_error_response(
     return JSONResponse(status_code=response_status, content={"error": error})
 
 
-def _raise_for_child_window_refusal(upstream_status: int, body: bytes, *, requested_model: str) -> None:
-    """Raise the route's too-long refusal when the child's 400 is a window refusal.
+def _raise_for_child_refusal(
+    upstream_status: int,
+    body: bytes,
+    *,
+    requested_model: str,
+    grammar: GrammarSpec | None,
+    grammar_backend: str | None,
+) -> None:
+    """Raise the route's own refusal when the child's 400 is a window refusal or a slow grammar build.
 
     Raises:
-        HTTPException: The child's 400 carries one of its window refusals.
+        HTTPException: The child's 400 carries one of these refusals.
     """
     if upstream_status != status.HTTP_400_BAD_REQUEST:
         return
@@ -379,6 +387,9 @@ def _raise_for_child_window_refusal(upstream_status: int, body: bytes, *, reques
     refusal = chat_window_refusal_message(message, model=requested_model)
     if refusal is not None:
         raise _generation_http_exception(GenerationInputTooLongError(refusal))
+    build_error = grammar_build_error(message, grammar=grammar, grammar_backend=grammar_backend)
+    if build_error is not None:
+        raise _generation_http_exception(build_error)
 
 
 def _translated_upstream_status(upstream_status: int) -> int:
@@ -425,6 +436,34 @@ def _strict_response_format_grammar(response_format: Any) -> GrammarSpec | None:
     if not isinstance(schema, dict):
         return None
     return GrammarSpec(kind="json_schema", value=schema, strict=True)
+
+
+def _chat_grammar(body: dict[str, Any]) -> GrammarSpec | None:
+    """Return the JSON Schema the child compiles for this chat request, if any."""
+    response_format = body.get("response_format")
+    if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
+        json_schema = response_format.get("json_schema")
+        schema = json_schema.get("schema") if isinstance(json_schema, dict) else None
+        return GrammarSpec(kind="json_schema", value=schema) if isinstance(schema, dict) else None
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not tools_require_grammar(tools, body.get("tool_choice")):
+        return None
+    functions = [tool.get("function") for tool in tools if isinstance(tool, dict)]
+    parameters = [function.get("parameters") for function in functions if isinstance(function, dict)]
+    return GrammarSpec(kind="json_schema", value={"anyOf": parameters})
+
+
+def _grammar_build_event(payload: Any, *, grammar: GrammarSpec | None, grammar_backend: str | None) -> bytes | None:
+    """Return the stream's error event when the child's event reports a slow grammar build."""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    build_error = grammar_build_error(message, grammar=grammar, grammar_backend=grammar_backend)
+    if build_error is None:
+        return None
+    refused = isinstance(build_error, GenerationInvalidRequestError)
+    return _upstream_error_event(
+        str(build_error), code=build_error.code, error_type="invalid_request_error" if refused else "server_error"
+    )
 
 
 async def _strict_output_violation(grammar: GrammarSpec, outputs: list[str]) -> str | None:
@@ -1309,6 +1348,8 @@ async def _sanitize_sse_stream(
     strict_grammar: GrammarSpec | None = None,
     include_reasoning: bool = False,
     deadline: float | None = None,
+    grammar: GrammarSpec | None = None,
+    grammar_backend: str | None = None,
 ) -> AsyncIterator[bytes]:
     states: dict[int, ThinkingBlockStripper] = {}
     held_contents: dict[int, list[str]] = {}
@@ -1366,6 +1407,11 @@ async def _sanitize_sse_stream(
                     yield line + b"\n"
                     continue
                 parsed = json.loads(data)
+                build_event = _grammar_build_event(parsed, grammar=grammar, grammar_backend=grammar_backend)
+                if build_event is not None:
+                    terminal_outcome_selected = True
+                    yield build_event
+                    return
                 sanitized = _sanitize_chat_payload(
                     parsed,
                     requested_model=requested_model,
@@ -1969,6 +2015,8 @@ async def _chat_completions(
         slot: asyncio.Semaphore | None = None
         reasoning_parser: str | None = None
         tool_call_limit: int | None = None
+        grammar = _chat_grammar(body)
+        grammar_backend: str | None = None
         if isinstance(adapter, MLXGenerationAdapter) and not str(device).startswith("cuda"):
             if adapter.mlx_repo is None:
                 raise _unsupported_chat(model, device)
@@ -1992,6 +2040,7 @@ async def _chat_completions(
         elif isinstance(adapter, SGLangGenerationAdapter) and str(device).startswith("cuda"):
             server_url = adapter.server_url
             reasoning_parser = adapter.reasoning_parser
+            grammar_backend = adapter.grammar_backend
             proxied = _prepare_sglang_body(
                 body,
                 config=config,
@@ -2061,7 +2110,13 @@ async def _chat_completions(
                     # Never log child validation details because they can
                     # include user input.
                     pass
-                _raise_for_child_window_refusal(upstream.status_code, error_body, requested_model=model)
+                _raise_for_child_refusal(
+                    upstream.status_code,
+                    error_body,
+                    requested_model=model,
+                    grammar=grammar,
+                    grammar_backend=grammar_backend,
+                )
                 logger.error("generation child chat error status=%d", upstream.status_code)
                 return _upstream_error_response(
                     response_status=_translated_upstream_status(upstream.status_code),
@@ -2089,6 +2144,8 @@ async def _chat_completions(
                     strict_grammar=strict_grammar,
                     include_reasoning=include_reasoning,
                     deadline=deadline,
+                    grammar=grammar,
+                    grammar_backend=grammar_backend,
                 ),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", **route.headers()},
@@ -2119,7 +2176,9 @@ async def _chat_completions(
                 slot.release()
 
         if upstream_status != status.HTTP_200_OK:
-            _raise_for_child_window_refusal(upstream_status, raw, requested_model=model)
+            _raise_for_child_refusal(
+                upstream_status, raw, requested_model=model, grammar=grammar, grammar_backend=grammar_backend
+            )
             logger.error("generation child chat error status=%d", upstream_status)
             return _upstream_error_response(
                 response_status=_translated_upstream_status(upstream_status),
