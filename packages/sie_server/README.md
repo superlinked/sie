@@ -1727,6 +1727,26 @@ When OOM recovery is exhausted on a request, the server returns
 `HTTP 503 RESOURCE_EXHAUSTED` with `Retry-After`. The Python SDK
 auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 
+### Model weights on disk
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DISK_CACHE_ENABLED` | `false`; the images set `true` | Before a model load, delete the least recently used models from the Hugging Face cache until its disk is below the threshold. In 0.14.0 and earlier the default was `true` everywhere. |
+| `SIE_DISK_PRESSURE_THRESHOLD_PERCENT` | `85` | Disk use, 50 to 99 percent, above which that eviction starts. It counts everything on the disk, not only models. |
+
+The Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`)
+is shared by every program that downloads from the Hub, and the server cannot
+tell which program downloaded a model. Eviction can therefore delete any model
+in it, except the one being loaded and pinned models. Turn it on only for a cache
+that nothing else uses. With it off, the server deletes no model weights, and a
+download that does not fit on the disk fails.
+
+The images keep their cache in the container or in a volume of its own, so they
+evict. If you mount the Hugging Face cache of the host into a container, add
+`-e SIE_DISK_CACHE_ENABLED=false`. If you build your own image or run the server
+on a machine where it owns the cache, set `SIE_DISK_CACHE_ENABLED=true` to keep
+the eviction.
+
 ### Batching & request handling
 
 | Env var | Default | Effect |

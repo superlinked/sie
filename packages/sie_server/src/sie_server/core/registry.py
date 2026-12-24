@@ -362,11 +362,11 @@ class ModelRegistry:
 
         # Disk cache management
         self._disk_cache_manager: ModelDiskCacheManager | None = None
-        if engine_config is None or engine_config.disk_cache_enabled:
+        if engine_config is not None and engine_config.disk_cache_enabled:
             from sie_sdk.cache import get_cache_config
 
             cache_config = get_cache_config()
-            threshold = engine_config.disk_pressure_threshold_percent / 100.0 if engine_config else 0.85
+            threshold = engine_config.disk_pressure_threshold_percent / 100.0
             self._disk_cache_manager = ModelDiskCacheManager(
                 DiskCacheConfig(
                     cache_dir=cache_config.local_cache,

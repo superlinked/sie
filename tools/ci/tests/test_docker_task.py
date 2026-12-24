@@ -451,6 +451,16 @@ def test_bundle_image_installs_are_constrained_to_the_lock(dockerfile: str) -> N
     assert "-r /tmp/bundle-requirements.txt" not in text
 
 
+@pytest.mark.parametrize("dockerfile", ["Dockerfile.cpu", "Dockerfile.cuda12", "Dockerfile.cuda13"])
+def test_images_evict_from_the_cache_they_own(dockerfile: str) -> None:
+    text = (docker_task.ROOT / "packages" / "sie_server" / dockerfile).read_text()
+    logical = _dockerfile_logical_lines(text)
+    runtime = logical[max(i for i, line in enumerate(logical) if line.startswith("FROM ")) :]
+    environment = " ".join(line for line in runtime if line.startswith("ENV ")).split()
+    assert "HF_HOME=/app/.cache/huggingface" in environment
+    assert "SIE_DISK_CACHE_ENABLED=true" in environment
+
+
 def test_image_builds_leave_out_python_bytecode():
     assert "**/__pycache__" in (docker_task.ROOT / ".dockerignore").read_text().splitlines()
 
