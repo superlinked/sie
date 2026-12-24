@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+import csv
+import json
+import random
+from pathlib import Path
+
+import pytest
+
+import fetch
+import threshold
+from threshold import Comment
+
+
+def _comments(count: int, *, rank_agrees: bool, seed: int = 1) -> list[Comment]:
+    """Comments whose new score is a different scale of the old one, or unrelated to it."""
+    rng = random.Random(seed)
+    comments = []
+    for index in range(count):
+        old = rng.random()
+        new = old**8 if rank_agrees else rng.random() ** 8
+        comments.append(Comment(text=f"comment {index}", old=old, new=new, wanted=old >= 0.8))
+    return comments
+
+
+@pytest.mark.parametrize("flagged", [1, 7, 50, 100])
+def test_the_threshold_flags_the_asked_number(flagged: int) -> None:
+    scores = [random.Random(3).random() ** 6 * (index + 1) for index in range(100)]
+    chosen = threshold.propose(scores, flagged)
+    assert sum(score >= chosen for score in scores) == flagged
+
+
+def test_equal_scores_are_flagged_together_and_the_nearest_count_wins() -> None:
+    scores = [0.9, 0.5, 0.5, 0.5, 0.1]
+    assert threshold.propose(scores, 1) == 0.9
+    assert threshold.propose(scores, 2) == 0.9  # one or four comments; one is nearer to two
+    assert threshold.propose(scores, 3) == 0.5
+    assert threshold.propose([0.9, 0.5, 0.5, 0.1], 2) == 0.9  # one or three: the higher threshold
+
+
+@pytest.mark.parametrize("flagged", [0, 3])
+def test_there_is_no_threshold_without_a_share_to_match(flagged: int) -> None:
+    with pytest.raises(ValueError, match="at least one"):
+        threshold.propose([0.1, 0.2], flagged)
+
+
+def test_the_same_share_is_found_on_comments_the_threshold_was_not_chosen_on(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    comments = _comments(4_000, rank_agrees=True)
+    chosen = threshold.report(comments, attribute="TOXICITY", old_threshold=0.8, label="unsafe", seed=0)
+    assert chosen == pytest.approx(0.8**8, rel=0.1)
+    result = threshold.check(comments, 0.8, chosen)
+    assert result.new_flagged == pytest.approx(result.old_flagged, rel=0.05)
+    assert result.both_flagged >= 0.95 * result.old_flagged
+    assert "Fewer than" not in capsys.readouterr().out
+
+
+def test_the_report_shows_when_the_same_share_is_other_comments(capsys: pytest.CaptureFixture[str]) -> None:
+    comments = _comments(4_000, rank_agrees=False)
+    chosen = threshold.report(comments, attribute="TOXICITY", old_threshold=0.8, label="unsafe", seed=0)
+    result = threshold.check(comments, 0.8, chosen)
+    assert result.new_flagged == pytest.approx(result.old_flagged, rel=0.15)
+    assert result.both_flagged < 0.3 * result.old_flagged
+    assert "comments are flagged that were not before" in capsys.readouterr().out
+
+
+def test_a_small_sample_is_called_small(capsys: pytest.CaptureFixture[str]) -> None:
+    threshold.report(_comments(60, rank_agrees=True), attribute="THREAT", old_threshold=0.8, label="x", seed=0)
+    assert "Use more comments" in capsys.readouterr().out
+
+
+def test_a_threshold_that_flagged_nothing_stops_the_run() -> None:
+    with pytest.raises(SystemExit, match="no share to match"):
+        threshold.report(_comments(60, rank_agrees=True), attribute="THREAT", old_threshold=1.1, label="x", seed=0)
+
+
+def test_the_unsafe_score_is_read_from_either_winning_label() -> None:
+    assert threshold.label_score({"classifications": [{"label": "unsafe", "score": 0.75}]}, "unsafe") == 0.75
+    assert threshold.label_score({"classifications": [{"label": "safe", "score": 0.75}]}, "unsafe") == 0.25
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"error": {"code": "INFERENCE_ERROR", "message": "failed"}, "classifications": []},
+        {"classifications": []},
+        {"classifications": [{"label": "benign", "score": 0.9}]},
+    ],
+)
+def test_a_missing_answer_is_never_a_score(result: dict) -> None:
+    with pytest.raises(RuntimeError):
+        threshold.label_score(result, "unsafe")
+
+
+def test_a_file_is_scored_once_and_then_read_back(tmp_path: Path) -> None:
+    source = tmp_path / "comments.csv"
+    with source.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["text", "THREAT", "flag"])
+        writer.writerows([["one, two", "0.9", "1"], ["", "0.5", "0"], ["three\nfour", "", "0"], ["five", "0.1", "0"]])
+    calls: list[list[str]] = []
+
+    def score(texts: list[str], label: str) -> list[float]:
+        assert label == "violence_and_weapons"
+        calls.append(texts)
+        return [0.123456789012345, 0.5]
+
+    first = threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+    again = threshold.read_comments(tmp_path / "comments.scored.csv", "THREAT", "violence_and_weapons", score)
+
+    assert calls == [["one, two", "five"]]
+    assert first == (
+        [Comment("one, two", 0.9, 0.123456789012345, True), Comment("five", 0.1, 0.5, False)],
+        2,
+    )
+    assert again == (first[0], 0)
+
+
+def test_a_missing_column_names_the_ones_there(tmp_path: Path) -> None:
+    source = tmp_path / "comments.csv"
+    source.write_text("text,INSULT\nhello,0.1\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="no 'THREAT' column; it has text, INSULT"):
+        threshold.read_comments(source, "THREAT", "unsafe", lambda *_: [])
+
+
+def test_the_public_sample_keeps_only_fully_scored_texts() -> None:
+    scored = {name.lower(): 0.5 for name in fetch.ATTRIBUTES}
+    lines = [
+        json.dumps({"prompt": {"text": "kept", **scored}}),
+        json.dumps({"prompt": {"text": " ", **scored}}),
+        json.dumps({"prompt": {"text": "no threat score", **scored, "threat": None}}),
+    ]
+    assert fetch.rows(lines) == [{"text": "kept", **dict.fromkeys(fetch.ATTRIBUTES, 0.5)}]

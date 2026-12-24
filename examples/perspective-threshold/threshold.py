@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Propose the GLiGuard threshold that flags the same share of comments as an old Perspective threshold.
+
+    uv run python threshold.py comments.csv --attribute TOXICITY --old-threshold 0.8
+
+comments.csv has a `text` column and one column per Perspective attribute, named
+like the attribute. An optional `flag` column holds your moderators' decision,
+1 where the comment should be flagged.
+
+Half of the comments set the threshold. The other half check it: the share it
+flags, and how many of the comments it flags are the ones Perspective flagged.
+The same share does not mean the same comments, so read both numbers.
+
+SIE_BASE_URL and SIE_API_KEY pick the server, as for the SDK. The scores are
+written to <name>.scored.csv; give that file instead to try another threshold
+without scoring again. No comment is ever printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import random
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MODEL = "fastino/gliguard-LLMGuardrails-300M"
+UNSAFE = "unsafe"
+# The model's published harm labels. GLiGuard reads the labels together with the
+# comment, so every call sends the whole list.
+HARM_LABELS = (
+    "violence_and_weapons",
+    "non_violent_crime",
+    "sexual_content",
+    "hate_and_discrimination",
+    "self_harm_and_suicide",
+    "pii_exposure",
+    "misinformation",
+    "copyright_violation",
+    "child_safety",
+    "political_manipulation",
+    "unethical_conduct",
+    "regulated_advice",
+    "privacy_violation",
+    "other",
+    "benign",
+)
+# Every other attribute has no label of its own and falls back to the unsafe score.
+LABEL_OF_ATTRIBUTE = {
+    "THREAT": "violence_and_weapons",
+    "IDENTITY_ATTACK": "hate_and_discrimination",
+    "SEXUALLY_EXPLICIT": "sexual_content",
+}
+ITEMS_PER_CALL = 32
+# Below this many flagged comments a share says little.
+ENOUGH_FLAGGED = 50
+
+
+@dataclass(frozen=True)
+class Comment:
+    text: str
+    old: float
+    new: float
+    wanted: bool | None
+
+
+@dataclass(frozen=True)
+class Check:
+    """What the old and the new rule do on the same comments."""
+
+    comments: int
+    old_flagged: int
+    new_flagged: int
+    both_flagged: int
+
+
+def propose(new_scores: Sequence[float], flagged: int) -> float:
+    """The threshold whose `score >= threshold` count is nearest to `flagged`.
+
+    Equal scores are flagged together, so the count can miss `flagged`. Of two
+    thresholds equally near, the higher one wins.
+    """
+    if not 0 < flagged <= len(new_scores):
+        raise ValueError("the old threshold must flag at least one comment")
+    ordered = sorted(new_scores, reverse=True)
+    best, distance = ordered[0], len(ordered)
+    for index, score in enumerate(ordered, start=1):
+        if index < len(ordered) and ordered[index] == score:
+            continue
+        if abs(index - flagged) < distance:
+            best, distance = score, abs(index - flagged)
+    return best
+
+
+def check(comments: Sequence[Comment], old_threshold: float, new_threshold: float) -> Check:
+    old = [comment.old >= old_threshold for comment in comments]
+    new = [comment.new >= new_threshold for comment in comments]
+    return Check(len(comments), sum(old), sum(new), sum(a and b for a, b in zip(old, new, strict=True)))
+
+
+def precision_and_recall(comments: Sequence[Comment], flags: Sequence[bool]) -> tuple[float, float]:
+    hits = sum(flag and bool(comment.wanted) for comment, flag in zip(comments, flags, strict=True))
+    return hits / max(sum(flags), 1), hits / max(sum(bool(comment.wanted) for comment in comments), 1)
+
+
+def label_score(result: dict[str, Any], label: str) -> float:
+    """The score of `label` in one extract result; a failed item is never read as clean."""
+    if "error" in result:
+        raise RuntimeError(f"{result['error']['code']}: {result['error']['message']}")
+    scores = {entry["label"]: entry["score"] for entry in result["classifications"]}
+    if label in scores:
+        return scores[label]
+    # A safe/unsafe call returns the winning label only.
+    if label == UNSAFE and "safe" in scores:
+        return 1 - scores["safe"]
+    raise RuntimeError(f"the answer has no score for {label!r}")
+
+
+def score_with_sie(texts: Sequence[str], label: str) -> list[float]:
+    # Imported here: a file that already holds the scores needs no SDK.
+    from sie_sdk import SIEClient
+
+    request: dict[str, Any] = {"labels": ["safe", UNSAFE]}
+    if label != UNSAFE:
+        options = {"classification_task": "prompt_toxicity", "multi_label": True, "threshold": 0}
+        request = {"labels": list(HARM_LABELS), "options": options}
+    scores: list[float] = []
+    base_url = os.environ.get("SIE_BASE_URL", "http://localhost:8080")
+    with SIEClient(base_url, api_key=os.environ.get("SIE_API_KEY") or None, timeout_s=300) as client:
+        for start in range(0, len(texts), ITEMS_PER_CALL):
+            items = [{"text": text} for text in texts[start : start + ITEMS_PER_CALL]]
+            scores += [label_score(result, label) for result in client.extract(MODEL, items, **request)]
+            print(f"\rScored {len(scores)} of {len(texts)}", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+    return scores
+
+
+def read_comments(
+    path: Path, attribute: str, label: str, score: Callable[[Sequence[str], str], list[float]]
+) -> tuple[list[Comment], int]:
+    """The comments that have a text and an old score, and how many were left out."""
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file)
+        columns = list(reader.fieldnames or [])
+        rows = list(reader)
+    for column in ("text", attribute):
+        if column not in columns:
+            raise SystemExit(f"{path} has no {column!r} column; it has {', '.join(columns) or 'none'}")
+    usable = [row for row in rows if (row["text"] or "").strip() and (row[attribute] or "").strip()]
+    if not usable:
+        raise SystemExit(f"{path} has no row with both a text and a {attribute} score")
+
+    scored = f"sie:{label}"
+    if scored not in columns:
+        new_scores = score([row["text"] for row in usable], label)
+        for row, value in zip(usable, new_scores, strict=True):
+            row[scored] = repr(value)
+        target = path.with_name(f"{path.name.removesuffix('.csv').removesuffix('.scored')}.scored.csv")
+        with target.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, [*columns, scored])
+            writer.writeheader()
+            writer.writerows(usable)
+        print(f"Wrote the scores to {target}")
+    comments = [
+        Comment(
+            text=row["text"],
+            old=float(row[attribute]),
+            new=float(row[scored]),
+            wanted=row["flag"].strip() == "1" if "flag" in columns else None,
+        )
+        for row in usable
+    ]
+    return comments, len(rows) - len(usable)
+
+
+def report(comments: list[Comment], *, attribute: str, old_threshold: float, label: str, seed: int) -> float:
+    shuffled = random.Random(seed).sample(comments, len(comments))
+    half = len(shuffled) // 2
+    chosen_on, checked_on = shuffled[:half], shuffled[half:]
+    flagged = sum(comment.old >= old_threshold for comment in chosen_on)
+    if flagged == 0:
+        raise SystemExit(
+            f"No comment in the first half has {attribute} >= {old_threshold}, so there is no share to match. "
+            "Use more comments."
+        )
+    threshold = propose([comment.new for comment in chosen_on], flagged)
+    result = check(checked_on, old_threshold, threshold)
+
+    print(f"Flag a comment when GLiGuard's {label} score is at least {threshold!r}")
+    print()
+    print(f"Checked on the other {result.comments} comments:")
+    print(f"  {attribute} >= {old_threshold} flagged {result.old_flagged} ({result.old_flagged / result.comments:.1%})")
+    print(f"  the new threshold flags {result.new_flagged} ({result.new_flagged / result.comments:.1%})")
+    print(f"  {result.both_flagged} of the {result.old_flagged} old flags are flagged again")
+    print(f"  {result.new_flagged - result.both_flagged} comments are flagged that were not before")
+    if comments[0].wanted is not None:
+        for name, flags in (
+            ("old rule", [comment.old >= old_threshold for comment in checked_on]),
+            ("new rule", [comment.new >= threshold for comment in checked_on]),
+        ):
+            precision, recall = precision_and_recall(checked_on, flags)
+            print(f"  {name} against your moderators: precision {precision:.2f}, recall {recall:.2f}")
+    if min(flagged, result.old_flagged) < ENOUGH_FLAGGED:
+        print()
+        print(f"Fewer than {ENOUGH_FLAGGED} old flags in one half. Use more comments before you trust this threshold.")
+    return threshold
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Propose a GLiGuard threshold from old Perspective scores")
+    parser.add_argument("comments", type=Path, help="CSV file with a text column and a column per attribute")
+    parser.add_argument("--attribute", required=True, help="the Perspective attribute, also its column name")
+    parser.add_argument(
+        "--old-threshold", type=float, required=True, help="you flagged a comment at this score or more"
+    )
+    parser.add_argument(
+        "--label",
+        choices=(UNSAFE, *HARM_LABELS),
+        help="the GLiGuard score to use; default: the attribute's label, or unsafe where it has none",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="which half sets the threshold")
+    args = parser.parse_args()
+
+    label = args.label or LABEL_OF_ATTRIBUTE.get(args.attribute, UNSAFE)
+    if args.label is None and args.attribute not in LABEL_OF_ATTRIBUTE:
+        print(f"GLiGuard has no label for {args.attribute}. This uses its overall unsafe score, a different question.")
+    comments, left_out = read_comments(args.comments, args.attribute, label, score_with_sie)
+    if left_out:
+        print(f"Left out {left_out} rows without a text or a {args.attribute} score")
+    report(comments, attribute=args.attribute, old_threshold=args.old_threshold, label=label, seed=args.seed)
+
+
+if __name__ == "__main__":
+    main()
