@@ -17,7 +17,7 @@ import torch
 _COMPAT_DIR = Path(__file__).resolve().parents[2] / "src/sie_server/adapters/sglang/_compat"
 _VOCAB = 100
 _STOP = 2
-_QUOTE, _COMMA, _SEVEN, _LETTER = (ord(character) for character in '",7A')
+_QUOTE, _COMMA, _SEVEN, _LETTER, _BACKSLASH = (ord(character) for character in '",7A\\')
 _PAIR = 99  # The token "42".
 _DIGITS = set(range(ord("0"), ord("9") + 1)) | {_PAIR}
 _LIMIT = 4
@@ -27,8 +27,10 @@ class _Tokenizer:
     def get_vocab(self) -> dict[str, int]:
         return {chr(token): token for token in range(32, 91)} | {"42": _PAIR, "7" * 9: _VOCAB}
 
-    def convert_tokens_to_ids(self, text: str) -> int:
-        return self.get_vocab()[text]
+
+class _LLTokenizer(SimpleNamespace):
+    def decode_bytes(self, tokens: list[int]) -> bytes:
+        return b"".join(b"42" if token == _PAIR else bytes([token]) for token in tokens)
 
 
 def _fill(allowed: set[int], row: torch.Tensor) -> None:
@@ -42,14 +44,10 @@ def _allowed(row: torch.Tensor) -> set[int]:
 
 
 class _LLMatcher:
-    """Allows the same tokens at every step, as the schema's ``test`` keyword names them."""
+    """Allows the tokens of ``allowed`` at every step."""
 
     def __init__(self, grammar: str) -> None:
-        self.allowed = {
-            "number": _DIGITS | {_COMMA},
-            "text": _DIGITS | {_QUOTE, _LETTER},
-            "only digits": _DIGITS,
-        }[json.loads(grammar).get("test", "number")]
+        self.allowed = _DIGITS | {_COMMA}
         self.read: list[int] = []
 
     @staticmethod
@@ -97,11 +95,11 @@ def _llguidance_backend(stop_tokens: bool) -> ModuleType:
 
     class GuidanceBackend:
         def __init__(self, tokenizer: Any, n_vocab: int | None = None) -> None:
-            self.llguidance_tokenizer = (tokenizer, n_vocab, None)
+            self.llguidance_tokenizer = _LLTokenizer(tokenizer=tokenizer, n_vocab=n_vocab, stops=None)
 
     class GuidanceBackendWithStopTokens:
         def __init__(self, tokenizer: Any, n_vocab: int | None = None, eos_token_ids: Any = None) -> None:
-            self.llguidance_tokenizer = (tokenizer, n_vocab, eos_token_ids)
+            self.llguidance_tokenizer = _LLTokenizer(tokenizer=tokenizer, n_vocab=n_vocab, stops=eos_token_ids)
 
     module = ModuleType("llguidance_backend")
     module.LLMatcher = _LLMatcher  # type: ignore[attr-defined]
@@ -213,8 +211,8 @@ def test_llguidance_enforces_json_schemas(
         "properties": {"title": {"maxLength": 5}},
         "additionalProperties": False,
     }
-    tokenizer, vocab_size, stops = grammar.llguidance_tokenizer
-    assert (type(tokenizer), vocab_size, stops) == (_Tokenizer, _VOCAB, expected)
+    built = grammar.llguidance_tokenizer
+    assert (type(built.tokenizer), built.n_vocab, built.stops) == (_Tokenizer, _VOCAB, expected)
     assert backend.stop_tokens == [_STOP]
     assert grammar.apply_vocab_mask(None, None) == "xgrammar's kernel"
     assert _mask(_read(grammar, *[_SEVEN] * 50)) == _DIGITS | {_COMMA}
@@ -230,22 +228,31 @@ def test_what_llguidance_cannot_read_reaches_xgrammar_unchanged(
 
 
 @pytest.mark.parametrize(
-    ("kind", "tokens", "bounded"),
+    ("tokens", "bounded"),
     [
-        ("number", [_SEVEN] * 3, False),
-        ("number", [_SEVEN] * 4, True),
-        ("number", [_PAIR, _PAIR], True),
-        ("number", [_SEVEN] * 3 + [_COMMA, _SEVEN], False),
-        ("text", [_SEVEN] * 9, False),
-        ("only digits", [_SEVEN] * 9, False),
+        ([_SEVEN] * 3, False),
+        ([_SEVEN] * 4, True),
+        ([_PAIR, _PAIR], True),
+        ([_SEVEN] * 3 + [_COMMA, _SEVEN], False),
+        ([_QUOTE] + [_SEVEN] * 9, False),
+        ([_QUOTE, _BACKSLASH, _QUOTE] + [_SEVEN] * 9, False),
+        ([_QUOTE, _BACKSLASH, _BACKSLASH, _QUOTE, _COMMA] + [_SEVEN] * 4, True),
     ],
 )
-def test_a_long_digit_run_closes_the_number(
-    hook: Any, monkeypatch: pytest.MonkeyPatch, kind: str, tokens: list[int], bounded: bool
+def test_a_long_digit_run_closes_a_number_and_not_a_text(
+    hook: Any, monkeypatch: pytest.MonkeyPatch, tokens: list[int], bounded: bool
 ) -> None:
-    grammar = _backend(hook, monkeypatch, digits=_LIMIT).dispatch_json(json.dumps({"test": kind}))
-    free = set(grammar.ll_matcher.allowed)
-    assert _mask(_read(grammar, *tokens)) == (free - _DIGITS if bounded else free)
+    grammar = _backend(hook, monkeypatch, digits=_LIMIT).dispatch_json("{}")
+    # No quotation mark: the text may still be shorter than its ``minLength``.
+    grammar.ll_matcher.allowed = _DIGITS | {_COMMA, _LETTER}
+    grammar._sie_tokens.extend(tokens)
+    assert _mask(grammar) == {_COMMA, _LETTER} | (set() if bounded else _DIGITS)
+
+
+def test_a_number_that_cannot_end_keeps_its_digits(hook: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    grammar = _backend(hook, monkeypatch, digits=_LIMIT).dispatch_json("{}")
+    grammar.ll_matcher.allowed = _DIGITS
+    assert _mask(_read(grammar, *[_SEVEN] * 9)) == _DIGITS
 
 
 def test_a_batch_bounds_the_digits_of_its_json_rows(hook: Any, monkeypatch: pytest.MonkeyPatch) -> None:

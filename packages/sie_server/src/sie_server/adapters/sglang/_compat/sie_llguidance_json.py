@@ -27,7 +27,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
 from types import ModuleType
 from typing import Any
@@ -77,13 +77,19 @@ def close_objects(schema: Any) -> Any:
     return schema
 
 
+def _inside_text(answer: bytes) -> bool:
+    """Whether ``answer``, the start of a JSON document, ends inside a string."""
+    return re.sub(rb"\\.", b"", answer, flags=re.DOTALL).count(b'"') % 2 == 1
+
+
 class _DigitBound:
     """Close a JSON number once one of its digit runs has ``limit`` digits."""
 
-    def __init__(self, tokenizer: Any, vocab_size: int, limit: int) -> None:
+    def __init__(self, tokenizer: Any, vocab_size: int, limit: int, decode: Callable[[list[int]], bytes]) -> None:
         import torch
 
         self._limit = limit
+        self._decode = decode
         # Token -> the digits it ends with, and whether it is nothing else.
         self._digits: dict[int, tuple[int, bool]] = {}
         starts = torch.zeros(vocab_size, dtype=torch.bool)
@@ -95,17 +101,15 @@ class _DigitBound:
         words = torch.nn.functional.pad(starts, (0, -vocab_size % 32)).view(-1, 32).long()
         packed = (words << torch.arange(32)).sum(dim=1)
         self._others = ~torch.where(packed >= 1 << 31, packed - (1 << 32), packed).int()
-        self._quote = tokenizer.convert_tokens_to_ids('"')
 
-    def apply(self, tokens: Sequence[int], row: Any) -> None:
+    def apply(self, tokens: list[int], row: Any) -> None:
         run = 0
         for token in reversed(tokens):
             count, only_digits = self._digits.get(token, (0, False))
             run += count
             if not only_digits or run >= self._limit:
                 break
-        # A number cannot be followed by a quotation mark, so this leaves the digits of a text alone.
-        if run < self._limit or (int(row[self._quote // 32]) >> (self._quote % 32)) & 1:
+        if run < self._limit or _inside_text(self._decode(tokens)):
             return
         others = row & self._others
         if others.any():
@@ -183,7 +187,8 @@ def _patch_xgrammar_module(module: Any) -> None:
         backend = llguidance.GuidanceBackend(tokenizer, n_vocab=vocab_size, **stop_tokens)
         self._sie_tokenizer = backend.llguidance_tokenizer
         limit = os.environ.get(_MAX_DIGITS_ENV)
-        self._sie_digits = _DigitBound(tokenizer, vocab_size, int(limit)) if limit else None
+        decode = self._sie_tokenizer.decode_bytes
+        self._sie_digits = _DigitBound(tokenizer, vocab_size, int(limit), decode) if limit else None
 
     @wraps(original_dispatch)
     def dispatch_json(self: Any, key_string: str) -> Any:
