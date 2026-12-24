@@ -20,7 +20,7 @@ use crate::server::AppState;
 use crate::state::model_registry::ModelRegistry;
 use crate::state::pool_manager::PoolManager;
 use crate::state::worker_registry::WorkerRegistry;
-use crate::{discovery, observability, openapi, queue, routing, server, state, types};
+use crate::{discovery, handlers, observability, openapi, queue, routing, server, state, types};
 
 // Start-up log lines carry the crate root as their target, which log filters
 // and queries can name. The default target would be this module's path.
@@ -501,7 +501,7 @@ async fn run_server(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     // local registry in sync by periodically checking sie-config's latest
     // epoch and triggering a re-export on drift (closes the NATS Core
     // pub/sub delta-loss gap).
-    state::config_bootstrap::spawn_bootstrap_retry(
+    let bootstrap = state::config_bootstrap::spawn_bootstrap_retry(
         config.config_service_url.as_deref(),
         config.config_service_token.as_deref(),
         config.config_modal_proxy_token.as_ref(),
@@ -741,6 +741,17 @@ async fn run_server(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         // OSS self-host: no org-scoping; every model is global.
         model_access_policy: None,
     });
+
+    // The model configs an alias names are known once the bootstrap ends, which
+    // without a config service is at once.
+    {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if bootstrap.await.is_ok() {
+                handlers::alias_check::report_refused_environment_aliases(&state);
+            }
+        });
+    }
 
     // KEDA consumes the collector's Prometheus translation. The shared helper
     // owns the five-second/skip policy and spawns nothing without an exporter.
