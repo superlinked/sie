@@ -41,6 +41,14 @@ async fn gateway(models: &[String]) -> TestGateway {
 /// The message that refuses an image for `acme/text`, the same on every route
 /// but for the content path that `/v1/messages` puts before it.
 async fn refusal(gateway: &TestGateway) -> String {
+    refusal_for(gateway, Caller("acme")).await
+}
+
+/// What `Policy` knows about the caller, as an edge records it on the request.
+#[derive(Clone)]
+struct Caller(&'static str);
+
+async fn refusal_for(gateway: &TestGateway, caller: Caller) -> String {
     let url = format!("data:image/png;base64,{PNG}");
     let turn = |content: Value| json!([{"role": "user", "content": content}]);
     let routes = [
@@ -92,6 +100,7 @@ async fn refusal(gateway: &TestGateway) -> String {
             .header("content-type", "application/json")
             .header("anthropic-version", "2023-06-01")
             .extension(AdmissionOutcomeSlot::default())
+            .extension(caller.clone())
             .body(Body::from(body.to_string()))
             .unwrap();
         let config = Arc::clone(&gateway.state.config);
@@ -151,13 +160,16 @@ async fn the_refusal_names_only_models_that_chat_and_have_a_bundle_and_a_pool() 
     }
 }
 
-/// Hides `acme/hidden` and a model of another caller, refuses to serve
+/// Hides `acme/hidden`, shows a model of `other` to `other` only, refuses to serve
 /// `acme/refused`, and governs generation with no route for `acme/no-route`.
 struct Policy;
 
 impl ModelAccessPolicy for Policy {
-    fn visible(&self, model: &str, _: &Extensions) -> bool {
-        model != "acme/hidden" && !model.starts_with("other/")
+    fn visible(&self, model: &str, ext: &Extensions) -> bool {
+        let owner = ext
+            .get::<Caller>()
+            .is_some_and(|caller| caller.0 == "other");
+        model != "acme/hidden" && (owner || !model.starts_with("other/"))
     }
 
     fn serving_refusal(&self, model: &str, ext: &Extensions) -> Option<Response> {
@@ -205,4 +217,16 @@ async fn the_refusal_names_no_model_the_caller_cannot_use() {
         gateway.install_policy(Arc::new(Policy));
         assert_eq!(refusal(&gateway).await, format!("{PLAIN}{hint}"));
     }
+}
+
+#[tokio::test]
+async fn the_refusal_names_a_private_model_to_its_owner_only() {
+    let mut gateway = gateway(&[text_model(), vision_model("other/vision")]).await;
+    gateway.install_policy(Arc::new(Policy));
+    assert_eq!(refusal_for(&gateway, Caller("acme")).await, PLAIN);
+    let named = ". A model that does: 'other/vision'.";
+    assert_eq!(
+        refusal_for(&gateway, Caller("other")).await,
+        format!("{PLAIN}{named}")
+    );
 }

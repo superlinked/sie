@@ -1,6 +1,7 @@
-//! Hints for the `MODEL_NOT_FOUND` response: "was retired" or "Did you mean".
+//! Models that a refusal suggests instead: the `MODEL_NOT_FOUND` hints "was
+//! retired" and "Did you mean", and the chat models that read images.
 //!
-//! The hint is a function of exactly three inputs: the string the caller sent,
+//! The `MODEL_NOT_FOUND` hint is a function of exactly three inputs: the string the caller sent,
 //! the operator's retired-model map, and the model ids that caller may list.
 //! Nothing resolved from the request (an alias target, a canonical id, a
 //! governed route) takes part, and the lookup never asks whether the requested
