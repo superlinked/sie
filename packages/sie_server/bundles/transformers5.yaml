@@ -16,6 +16,8 @@ adapters:
 - sie_server.adapters.topk_embed.adapter
 # Parakeet-TDT speech-to-text (ParakeetForTDT).
 - sie_server.adapters.parakeet.adapter
+# Cohere Transcribe 2 speech-to-text (CohereAsrV2ForConditionalGeneration, transformers>=5.27).
+- sie_server.adapters.cohere_asr.adapter
 # Perplexity's native calibrated decision readout (Qwen3.8/Qwen3.5 architecture).
 - sie_server.adapters.pplx_decider.adapter
 - sie_server.adapters.pplx_decider.runtime_lora
