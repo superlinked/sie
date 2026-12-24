@@ -8,7 +8,8 @@ can integrate at that boundary later.
 import os
 from dataclasses import dataclass
 
-from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
+from sie_sdk import SIEAsyncClient
+from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL, request_matches_base_url_origin
 
 _DEFAULT_BASE_URL = "http://localhost:8080"
 _DEFAULT_MODEL = "docling"
@@ -303,3 +304,25 @@ class MCPConfig:
             public_base_url=(os.getenv("SIE_MCP_PUBLIC_URL") or "").rstrip("/") or None,
             oauth_redirect_uris=_parse_redirect_uris(os.getenv("SIE_MCP_OAUTH_REDIRECT_URIS", "")),
         )
+
+    @classmethod
+    def for_stdio(cls) -> "MCPConfig":
+        """Resolve the settings of an edge that a coding agent starts as its child process.
+
+        With neither a key nor a gateway URL, ``from_env`` falls back to a local cluster.
+        If none runs, the SDK retries each tool call for up to 15 minutes before the agent
+        sees an error, so here the missing key is an error at startup.
+        """
+        config = cls.from_env()
+        try:
+            SIEAsyncClient(config.sie_base_url, api_key=config.sie_api_key)
+        except ValueError as exc:
+            # The SDK's message names its parameters and can end with ", got" and a part of the URL.
+            reason = str(exc).partition(", got ")[0]
+            msg = reason.replace("base_url", "SIE_BASE_URL").replace("api_key", "SIE_API_KEY")
+            raise ValueError(msg) from None
+        named_url = (os.getenv("SIE_BASE_URL") or "").strip() or SIE_SERVERLESS_BASE_URL
+        if config.sie_api_key is None and request_matches_base_url_origin(SIE_SERVERLESS_BASE_URL, named_url):
+            msg = "SIE_API_KEY is not set. Set it to use SIE Serverless, or set SIE_BASE_URL to your own SIE gateway."
+            raise ValueError(msg)
+        return config

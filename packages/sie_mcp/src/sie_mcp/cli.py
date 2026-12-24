@@ -1,6 +1,7 @@
 """CLI entry point for the SIE MCP edge service."""
 
 import logging
+import signal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -9,10 +10,15 @@ from typing import Annotated
 import typer
 import uvicorn
 
+from sie_mcp.config import MCPConfig
 from sie_mcp.plugin_pack import build_plugin_pack
 from sie_mcp.skill_zip import build_skill_zip, skill_name
+from sie_mcp.stdio import run_stdio
 
-app = typer.Typer(name="sie-mcp", help="SIE MCP edge service.", no_args_is_help=True)
+# Tracebacks go to the agent's log, so they stay short and leave out local variables.
+app = typer.Typer(
+    name="sie-mcp", help="SIE MCP edge service.", no_args_is_help=True, pretty_exceptions_show_locals=False
+)
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_SKILL_MD = _PACKAGE_ROOT / "plugin" / "SKILL.md"
@@ -50,6 +56,27 @@ def serve(
         reload=reload,
         log_level=log_level.lower(),
     )
+
+
+@app.command()
+def stdio(
+    log_level: Annotated[
+        str,
+        typer.Option("--log-level", "-l", envvar="SIE_LOG_LEVEL", help="Log level."),
+    ] = "info",
+) -> None:
+    """Serve one coding agent over stdin and stdout, as the child process it starts."""
+    # stdout belongs to the protocol. Everything else in this process writes to stderr.
+    _setup_logging(log_level)
+    try:
+        config = MCPConfig.for_stdio()
+    except ValueError as exc:
+        typer.echo(f"sie-mcp: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    # The MCP SDK reads stdin in a thread that Python waits for at exit, so its own
+    # handling of Ctrl-C would leave the process running until stdin closes.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    run_stdio(config)
 
 
 @app.command("skill-zip")

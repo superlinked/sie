@@ -5866,6 +5866,7 @@ name = "sie-mcp"
 version = "0.13.0"
 source = { editable = "packages/sie_mcp" }
 dependencies = [
+    { name = "anyio" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "pillow" },
@@ -5884,6 +5885,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.5" },
     { name = "jsonschema", specifier = ">=4" },
     { name = "mcp", specifier = ">=1.9,<2" },
     { name = "pillow", specifier = ">=12.2.0" },
