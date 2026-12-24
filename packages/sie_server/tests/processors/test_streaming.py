@@ -320,10 +320,15 @@ def _usage(completion_tokens: int) -> dict[str, Any]:
 
 
 async def _publish(
-    monkeypatch: pytest.MonkeyPatch, script: list[GenerationChunk], *, flush_every_chunk: bool = True, **generate: Any
+    monkeypatch: pytest.MonkeyPatch,
+    script: list[GenerationChunk],
+    *,
+    flush_every_chunk: bool = True,
+    flush_interval_s: float = 60.0,
+    **generate: Any,
 ) -> list[dict[str, Any]]:
     monkeypatch.setattr(streaming_mod, "_FLUSH_MAX_TOKENS", 1 if flush_every_chunk else 10_000)
-    monkeypatch.setattr(streaming_mod, "_FLUSH_INTERVAL_S", 60.0)
+    monkeypatch.setattr(streaming_mod, "_FLUSH_INTERVAL_S", flush_interval_s)
     nc = AsyncMock()
     proc = StreamingProcessor(nc=nc, registry=_make_registry(_FakeGenAdapter(script)), worker_id="w1")
     await proc.process(
@@ -358,6 +363,7 @@ async def test_a_coalesced_chunk_counts_what_it_carries(monkeypatch: pytest.Monk
         _counted("One", 1),
         _counted(" two", 3),
         _counted(" three", 6),
+        _counted("", 7),
         _counted("", 8, tool_call_delta=ToolCallDelta(index=0, id="call_1", function_name="f")),
         _counted("", 9, done=True),
     ]
@@ -369,6 +375,17 @@ async def test_a_coalesced_chunk_counts_what_it_carries(monkeypatch: pytest.Monk
         (" two three", 6),
         ("", 8),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_without_output_carries_no_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    call = ToolCallDelta(index=0, id="call_1", function_name="f")
+    script = [_counted("One", 1), _counted("", 40, tool_call_delta=call), _counted("", 41), _counted("", 42, done=True)]
+
+    deltas = (await _publish(monkeypatch, script, flush_interval_s=0.0))[:-1]
+
+    counts = [chunk.get("usage_so_far", {}).get("completion_tokens") for chunk in deltas]
+    assert counts == [1, 40, None]
 
 
 @pytest.mark.asyncio

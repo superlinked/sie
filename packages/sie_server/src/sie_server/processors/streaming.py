@@ -26,9 +26,9 @@ The chunk envelope uses a discriminated streaming wire shape:
       is_first?, done, finish_reason?, usage?, usage_so_far?, ttft_ms?,
       error? }
 
-``usage_so_far`` is on a chunk before the terminal when the engine reports
-running counts: the prompt, and the completion of all candidates up to and
-including that chunk.
+``usage_so_far`` is on a chunk with output before the terminal once a count is
+known: the prompt, and the completion of all candidates counted by then. It
+never includes tokens of a later chunk's text.
 """
 
 from __future__ import annotations
@@ -2780,7 +2780,7 @@ class StreamingProcessor:
             a gap in the wire sequence (the gateway rejects gaps as a
             stream error).
             """
-            nonlocal seq, pending_count, last_flush_ts, first_text_published
+            nonlocal seq, pending_count, pending_usage, last_flush_ts, first_text_published
             if pending_reasoning:
                 reasoning_payload = _encode_chunk(
                     kind="chunk",
@@ -2802,6 +2802,7 @@ class StreamingProcessor:
                 last_flush_ts = time.monotonic()
                 if not pending_text:
                     pending_count = 0
+                    pending_usage = None
                     return True
             if not pending_text and not progress:
                 return True
@@ -2826,6 +2827,7 @@ class StreamingProcessor:
             pending_text.clear()
             pending_logprobs.clear()
             pending_count = 0
+            pending_usage = None
             last_flush_ts = time.monotonic()
             return True
 
@@ -3051,7 +3053,8 @@ class StreamingProcessor:
                         pending_count += max(1, len(chunk.text_delta))
                     if chunk.logprobs:
                         pending_logprobs.extend(chunk.logprobs)
-                    pending_usage = running_usage.so_far()
+                    if chunk.text_delta or chunk.reasoning_delta:
+                        pending_usage = running_usage.so_far()
                     # H6: if the pending-text flush failed, we MUST NOT
                     # build a normal ``stop`` terminal on top of the
                     # dropped content — that would surface a successful
@@ -3165,7 +3168,8 @@ class StreamingProcessor:
                     pending_count += max(1, len(chunk.text_delta))
                 if chunk.logprobs:
                     pending_logprobs.extend(chunk.logprobs)
-                pending_usage = running_usage.so_far()
+                if chunk.text_delta or chunk.reasoning_delta:
+                    pending_usage = running_usage.so_far()
 
                 now = time.monotonic()
                 if pending_count >= _FLUSH_MAX_TOKENS or seq == 0 or (now - last_flush_ts) >= _FLUSH_INTERVAL_S:
@@ -4444,6 +4448,7 @@ class StreamingProcessor:
             prompt_tokens=prompt_tokens,
             completion_limit=max(0, min(max_new_tokens, context_length - prompt_tokens)) * choices,
             count_tokens=_text_token_counter(tok),
+            count_so_far=_text_token_counter(tok),
             upstream_image_tokens=bool(images),
         )
 
