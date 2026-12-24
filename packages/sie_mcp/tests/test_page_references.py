@@ -62,6 +62,9 @@ class _FakeCluster:
         self.windows += len(items)
         return [{"entities": self._find(item["text"])} for item in items]
 
+    async def chat_completions(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"choices": [{"message": {"content": "A contract."}}]}
+
     def _read(self, image: Any) -> dict[str, Any]:
         number = round(image.width / ocr_routing._RENDER_SCALE) - _BASE_PAGE_WIDTH
         text = self.pages[number - 1]
@@ -79,24 +82,31 @@ class _FakeCluster:
         return sorted(entities, key=lambda entity: entity["start"])
 
 
-async def _tool_entities(
-    monkeypatch: pytest.MonkeyPatch, cluster: _FakeCluster, n_pages: int = 1
-) -> list[dict[str, Any]]:
-    """What the ``extract_entities`` tool returns for a PDF of ``n_pages``."""
+async def _tool_answer(
+    monkeypatch: pytest.MonkeyPatch, cluster: _FakeCluster, tool: str, n_pages: int = 1, **arguments: Any
+) -> dict[str, Any]:
+    """What an MCP tool returns for a PDF of ``n_pages``."""
     monkeypatch.setenv("SIE_BASE_URL", "http://localhost:8080")
     monkeypatch.setattr(server_module, "SIEAsyncClient", lambda *args, **kwargs: cluster)
     server = server_module.build_server(MCPConfig.from_env())
     async with create_connected_server_and_client_session(server) as session:
         result = await session.call_tool(
-            "extract_entities",
+            tool,
             {
-                "labels": ["field"],
                 "document_base64": base64.b64encode(_pdf(n_pages)).decode(),
                 "filename": "contract.pdf",
+                **arguments,
             },
         )
     assert not result.isError, result.content
-    return json.loads(result.content[0].text)["entities"]
+    return json.loads(result.content[0].text)
+
+
+async def _tool_entities(
+    monkeypatch: pytest.MonkeyPatch, cluster: _FakeCluster, n_pages: int = 1
+) -> list[dict[str, Any]]:
+    answer = await _tool_answer(monkeypatch, cluster, "extract_entities", n_pages, labels=["field"])
+    return answer["entities"]
 
 
 async def _fields_of_scan(monkeypatch: pytest.MonkeyPatch, pages: Sequence[str]) -> tuple[list[tuple[str, int]], int]:
@@ -263,7 +273,10 @@ async def test_docling_item_field_has_its_true_page(
 
 
 def _digital(*blocks: tuple[str, Any, int]) -> dict[str, Any]:
-    """What the Docling model returns for a document of ``(kind, content, page)`` blocks."""
+    """What the Docling model returns for a document of ``(kind, content, page)`` blocks.
+
+    A caption or footnote belongs to the table, image or code before it. A linked block has a hyperlink.
+    """
     pytest.importorskip("docling_core")
     from docling_core.types.doc import (
         BoundingBox,
@@ -274,11 +287,15 @@ def _digital(*blocks: tuple[str, Any, int]) -> dict[str, Any]:
         TableCell,
         TableData,
     )
+    from pydantic import AnyUrl
 
     doc = DoclingDocument(name="contract")
     box = BoundingBox(l=0, t=0, r=1, b=1)
-    for kind, content, page in blocks:
+    owner: Any = None
+    for block, content, page in blocks:
         prov = ProvenanceItem(page_no=page, bbox=box, charspan=(0, len(content)))
+        kind = block.removeprefix("linked ")
+        url = AnyUrl("https://example.com/a_b") if kind != block else None
         if kind == "paragraph":
             item = doc.add_text(label=DocItemLabel.TEXT, text=content["text"])
             item.prov = [ProvenanceItem(**{**entry, "bbox": box}) for entry in content["prov"]]
@@ -299,13 +316,19 @@ def _digital(*blocks: tuple[str, Any, int]) -> dict[str, Any]:
                 for row, texts in enumerate(content)
                 for column, text in enumerate(texts)
             ]
-            doc.add_table(data=TableData(num_rows=len(content), num_cols=len(content[0]), table_cells=cells), prov=prov)
+            data = TableData(num_rows=len(content), num_cols=len(content[0]), table_cells=cells)
+            owner = doc.add_table(data=data, prov=prov)
         elif kind == "image":
-            doc.add_picture(prov=prov)
+            owner = doc.add_picture(prov=prov)
+        elif kind == "code":
+            owner = doc.add_code(text=content, prov=prov)
+        elif kind in ("caption", "footnote"):
+            item = doc.add_text(label=DocItemLabel(kind), text=content, prov=prov, hyperlink=url, parent=owner)
+            (owner.captions if kind == "caption" else owner.footnotes).append(item.get_ref())
         elif kind == "page header":
             doc.add_text(label=DocItemLabel.PAGE_HEADER, text=content, prov=prov, content_layer=ContentLayer.FURNITURE)
         else:
-            doc.add_text(label=DocItemLabel.TEXT, text=content, prov=prov)
+            doc.add_text(label=DocItemLabel.TEXT, text=content, prov=prov, hyperlink=url)
     return {"markdown": doc.export_to_markdown(traverse_pictures=True), "document": doc.export_to_dict()}
 
 
@@ -398,6 +421,59 @@ def _digital(*blocks: tuple[str, Any, int]) -> dict[str, Any]:
             [("text", _FILLER * 600 + "Acme Corporation", 1), ("text", "Globex Inc", 2)],
             [("Acme Corporation", 1), ("Globex Inc", 2)],
             id="very long first page",
+        ),
+        pytest.param(
+            [
+                ("table", [["Party", "Fee"], ["X", "1"]], 1),
+                ("footnote", "Source: Acme Corporation", 1),
+                ("text", "Terms.", 2),
+                ("image", "", 3),
+                ("linked caption", "Source: Acme Corporation", 3),
+            ],
+            [("Acme Corporation", 3)],
+            id="footnote of a table that repeats as a linked caption",
+        ),
+        pytest.param(
+            [
+                ("table", [["Acme Corporation", "Globex Inc"]], 1),
+                ("caption", "Fees of Acme Corporation", 1),
+                ("caption", "in EUR 5,000", 1),
+                ("image", "", 2),
+                ("caption", "Globex Inc", 2),
+                ("code", "fee = 5", 3),
+                ("caption", "EUR 5,000", 3),
+            ],
+            [
+                ("Acme Corporation", 1),
+                ("EUR 5,000", 1),
+                ("Acme Corporation", 1),
+                ("Globex Inc", 1),
+                ("Globex Inc", 2),
+                ("EUR 5,000", 3),
+            ],
+            id="captions of a table, an image and code",
+        ),
+        pytest.param(
+            [
+                ("text", "Acme Corporation", 1),
+                ("linked text", "Acme Corporation", 2),
+                ("linked text", "see R&D_fee: EUR 5,000", 3),
+            ],
+            [("Acme Corporation", 1), ("Acme Corporation", 2), ("EUR 5,000", 3)],
+            id="links",
+        ),
+        pytest.param(
+            [
+                ("code", "the_fee = 'EUR 5,000' if a < b", 1),
+                ("code", "a_b = 1\n\npay('Acme Corporation', a_b & 1)", 2),
+            ],
+            [("EUR 5,000", 1), ("Acme Corporation", 2)],
+            id="code, which is not escaped",
+        ),
+        pytest.param(
+            [("table", [["Acme\nCorporation", "EUR\n5,000"]], 1), ("table", [["Globex\nInc", "x"]], 2)],
+            [("Acme Corporation", 1), ("EUR 5,000", 1), ("Globex Inc", 2)],
+            id="line breaks in table cells",
         ),
     ],
 )

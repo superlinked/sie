@@ -60,6 +60,14 @@ def test_repeated_line_gets_no_page_when_one_copy_is_written_differently() -> No
     ]
 
 
+def test_line_out_of_the_document_order_gets_no_page() -> None:
+    # The document has "Acme" once and the markdown too, but between other items.
+    markdown = "intro\n\nterms\n\nAcme\n\nend"
+    document = _document(("intro", 1), ("Acme", 1), ("terms", 2), ("end", 4))
+
+    assert _pages(markdown, document, "intro", "terms", "Acme", "end") == [1, None, None, 4]
+
+
 def test_start_of_a_line_counts_as_its_page() -> None:
     markdown = "first\n\n3. Fees"
 
@@ -95,6 +103,33 @@ def test_page_starts_are_not_certain_near_a_break_when_the_text_was_shortened() 
 
     assert page_starts(text, _prov((1, 0, 16), (2, 17, 20))) == [(0, 1), (10, None), (17, 2)]
     assert text.index("now") == 12
+
+
+def test_page_starts_of_a_shortened_text_do_not_trust_a_space_at_the_counted_offset() -> None:
+    # As above, but the text has a space where Docling counted the one between the pages.
+    text = "price \u2013 due now, and here"
+
+    assert text[16] == " "
+    assert page_starts(text, _prov((1, 0, 16), (2, 17, 30))) == [(0, 1), (10, None), (17, 2)]
+
+
+def test_page_starts_are_not_certain_near_a_dropped_soft_hyphen() -> None:
+    # "termi\u00ad" and "nation of a" were joined without a space, "contract" with one.
+    text = "termination of a contract"
+
+    assert page_starts(text, _prov((1, 0, 6), (2, 7, 18), (3, 17, 25))) == [(0, 1), (5, None), (7, 2), (17, 3)]
+
+
+def test_page_starts_of_a_text_longer_than_its_offsets_know_only_the_first_page() -> None:
+    assert page_starts("the fee is due now", _prov((1, 0, 3), (2, 4, 10))) == [(0, 1), (1, None)]
+
+
+@pytest.mark.parametrize("charspan", [None, 4, [], [4], [4, 7, 9], [4, None], ["4", "7"], {"start": 4}])
+def test_page_starts_with_malformed_offsets_know_only_the_first_page(charspan: Any) -> None:
+    malformed = {"page_no": 2, "charspan": charspan}
+
+    assert page_starts("the fee", [*_prov((1, 0, 3)), malformed]) == [(0, 1), (1, None)]
+    assert page_starts("the fee", [malformed, *_prov((1, 4, 7))]) == [(0, 2), (1, None)]
 
 
 def test_page_starts_with_overlapping_offsets_know_only_the_first_page() -> None:

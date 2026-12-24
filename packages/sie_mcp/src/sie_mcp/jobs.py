@@ -7,8 +7,10 @@ quality (see :mod:`sie_mcp.ocr_routing`). Runs entirely client-side in the MCP
 edge; the gateway and workers stay stateless per request.
 """
 
+import asyncio
 import base64
 import binascii
+import logging
 from typing import Any, TypedDict
 
 from sie_mcp import ocr_routing
@@ -17,6 +19,8 @@ from sie_mcp.docling_pages import markdown_page_spans
 from sie_mcp.documents import format_from_filename
 from sie_mcp.ocr_routing import DocsToMarkdownError, EngineName, ExtractClient
 from sie_mcp.savings import build_metadata
+
+logger = logging.getLogger(__name__)
 
 
 class DocsToMarkdownResult(TypedDict):
@@ -76,12 +80,21 @@ async def docs_to_markdown(
         engine=result.engine,
     )
     if result.ocr_pages:
-        # Offsets only: the page text is already in ``markdown``, and the tools that
-        # echo this metadata (redact_pii among them) must not hand the text back.
+        # Offsets only: the page text is already in ``markdown``.
         metadata["page_spans"] = [
             {"page": page.number, "start": page.start, "end": page.start + len(page.markdown)}
             for page in result.ocr_pages
         ]
-    elif page_spans := markdown_page_spans(result.markdown, result.document):
+    elif page_spans := await _docling_page_spans(result.markdown, result.document):
         metadata["page_spans"] = page_spans
     return DocsToMarkdownResult(markdown=result.markdown, metadata=metadata)
+
+
+async def _docling_page_spans(markdown: str, document: Any) -> list[dict[str, int | None]]:
+    """The page spans of Docling's markdown. A failure gives none, because the markdown is good without them."""
+    try:
+        return await asyncio.to_thread(markdown_page_spans, markdown, document)
+    except Exception as exc:  # noqa: BLE001
+        # Only the type: the message can hold document text.
+        logger.warning("Docling document has an unexpected form, so it gets no page_spans: %s", type(exc).__name__)
+        return []

@@ -2,15 +2,17 @@
 
 Docling returns markdown without page numbers and, beside it, the document whose items
 carry them. ``markdown_page_spans`` finds the items in the markdown again, line by line.
-A wrong page is worse than none, so a line gets a page only if it is the text of an item
-and occurs in the markdown as often as in the document. A line that Docling writes in
-another way than expected here is therefore left without a page.
+A wrong page is worse than none, so a line gets a page only if it is the text of an item,
+occurs in the markdown as often as in the document, and is in the order of the document
+together with the other lines found. A line that Docling writes in another way than
+expected here is left without a page.
 """
 
 import html
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
+from itertools import accumulate
 from typing import Any
 
 # ``(offset, page)`` pairs in offset order: each page holds up to the next offset, and
@@ -43,9 +45,15 @@ def page_starts(text: str, prov: Any) -> PageStarts:
     pages = [entry["page_no"] for entry in entries]
     if len(set(pages)) <= 1:
         return [(0, pages[0] if pages else None)]
-    spans = [entry.get("charspan") or (0, 0) for entry in entries]
-    starts = [start for start, _ in spans]
-    shortened = spans[-1][1] - len(text)
+    starts: list[int] = []
+    end = 0
+    for entry in entries:
+        match entry.get("charspan"):
+            case [int() as start, int() as end]:
+                starts.append(start)
+            case _:
+                return [(0, pages[0]), (1, None)]
+    shortened = end - len(text)
     if shortened < 0 or starts != sorted(set(starts)):
         return [(0, pages[0]), (1, None)]
     result: PageStarts = [(0, pages[0])]
@@ -62,11 +70,13 @@ def markdown_page_spans(markdown: str, document: Any) -> list[dict[str, int | No
     ``page`` is ``None`` for a part whose page is not certain. The list is empty for a
     document without pages, such as DOCX or HTML.
     """
-    in_document: dict[str, list[PageStarts]] = defaultdict(list)
+    document_lines: list[PageStarts] = []
+    positions: dict[str, list[int]] = defaultdict(list)
     for item in _body_items(document):
         for line, starts in _item_lines(item):
             key, text_start = _line_key(line)
-            in_document[key].append(_clip(starts, text_start, len(line)))
+            positions[key].append(len(document_lines))
+            document_lines.append(_clip(starts, text_start, len(line)))
 
     lines: list[tuple[str, int, int, int]] = []
     offset = 0
@@ -76,12 +86,16 @@ def markdown_page_spans(markdown: str, document: Any) -> list[dict[str, int | No
             lines.append((key, offset, offset + text_start, offset + len(line)))
         offset += len(line) + 1
 
-    # Equal lines are in the same order on both sides, so the first is the first.
+    # Of equal lines, the first is the first in the document, and so on.
     counts = Counter(key for key, *_ in lines)
-    certain = {key: iter(found) for key, found in in_document.items() if len(found) == counts[key]}
+    equal = {key: iter(found) for key, found in positions.items() if len(found) == counts[key]}
+    found = [next(equal[key]) if key in equal else None for key, *_ in lines]
+    # A line is in order if its position is the highest up to it and the lowest from it on.
+    highest = accumulate((-1 if position is None else position for position in found), max)
+    lowest = accumulate((len(document_lines) if position is None else position for position in reversed(found)), min)
     spans: list[dict[str, int | None]] = []
-    for key, line_start, text_start, end in lines:
-        for relative, page in next(certain[key]) if key in certain else [(0, None)]:
+    for (_, line_start, text_start, end), before, after in zip(lines, highest, reversed(list(lowest)), strict=True):
+        for relative, page in document_lines[before] if before == after else [(0, None)]:
             start = text_start + relative if relative else line_start
             if spans and spans[-1]["page"] == page:
                 spans[-1]["end"] = end
@@ -96,21 +110,33 @@ def _body_items(document: Any) -> Iterator[dict[str, Any]]:
     """The items of the document's body in the order in which Docling exports them."""
     if not isinstance(document, dict) or not isinstance(document.get("body"), dict):
         return
-    seen: set[str] = set()
+
+    def referenced(node: dict[str, Any], name: str) -> dict[str, dict[str, Any]]:
+        items = {}
+        for child in node.get(name) or []:
+            ref = child.get("$ref", "")
+            collection, _, index = ref.removeprefix("#/").partition("/")
+            if index.isdecimal() and int(index) < len(document.get(collection) or []):
+                items[ref] = document[collection][int(index)]
+        return items
+
+    # Docling writes the captions of a table, picture or code beside it, in one line, and leaves its footnotes out.
+    nodes = [node for collection in document.values() if isinstance(collection, list) for node in collection]
+    seen = {ref for node in nodes for name in ("captions", "footnotes") for ref in referenced(node, name)}
     pending = [document["body"]]
     while pending:
         node = pending.pop()
         # Page headers and footers are in another layer, which Docling leaves out.
         if node.get("content_layer", "body") == "body":
-            yield node
-        children = []
-        for child in node.get("children") or []:
-            ref = child.get("$ref", "")
-            collection, _, index = ref.removeprefix("#/").partition("/")
-            if ref not in seen and index.isdecimal() and int(index) < len(document.get(collection) or []):
-                seen.add(ref)
-                children.append(document[collection][int(index)])
-        pending.extend(reversed(children))
+            captions = referenced(node, "captions").values()
+            caption = {
+                "text": " ".join(caption.get("text") or "" for caption in captions),
+                "prov": [entry for caption in captions for entry in caption.get("prov") or []],
+            }
+            yield from (node, caption) if node.get("label") == "code" else (caption, node)
+        children = {ref: child for ref, child in referenced(node, "children").items() if ref not in seen}
+        seen.update(children)
+        pending.extend(reversed(children.values()))
 
 
 def _item_lines(item: dict[str, Any]) -> Iterator[tuple[str, PageStarts]]:
