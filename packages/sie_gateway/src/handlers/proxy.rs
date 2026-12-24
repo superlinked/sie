@@ -5347,6 +5347,7 @@ async fn queue_mode_proxy(
     }
 
     let status: u16 = 200;
+    telemetry::record_item_errors(endpoint, model, &results);
 
     let resp_body = if whole_batch || compat_partial {
         whole_batch_body(display_model, &results, &successful)

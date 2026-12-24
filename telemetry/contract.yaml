@@ -447,6 +447,23 @@ cardinality_budgets:
       - sie.gateway.remote.serving.duration
       - sie.gateway.remote.numerical_admissions
 
+  gateway_item_error:
+    scope: per_process_per_instrument
+    admitted_exact_models_process_lifetime: 256
+    overflow_model: other
+    model_label_maximum_length: 256
+    fixed_domains:
+      models: 257
+      operation: operation
+      error_code: item_error_code
+    instrument_limits:
+      item_errors:
+        metrics: [sie.gateway.item.errors]
+        formula: models * operation * error_code
+        limit: 7196
+    applies_to:
+      - sie.gateway.item.errors
+
   gateway_lane_admission_domain:
     source: SIE_GATEWAY_CONFIGURED_PHYSICAL_LANES
     tuple: [pool, machine_profile, bundle]
@@ -843,6 +860,7 @@ enums:
   remote_fallback_outcome: [committed, refused]
   remote_numerical_admission_outcome: [admitted, refused]
   remote_numerical_admission_reason: [none, no_admission, local_unobserved, uncovered_identity, unmeasured_request]
+  item_error_code: [INFERENCE_ERROR, INPUT_TOO_LONG, INVALID_INPUT, other]
   gateway_dispatch_path: [i6pn, modal, other]
   dispatcher_path: [modal_remote, modal_stream, modal_spawn, generation_ws, other]
   dispatch_outcome: [success, error, timeout, cancelled, not_found, other]
@@ -1129,6 +1147,10 @@ attribute_sets:
     model: model
     outcome: remote_numerical_admission_outcome
     reason: remote_numerical_admission_reason
+  gateway_item_error:
+    operation: operation
+    model: model
+    error.code: item_error_code
   gateway_config_operation:
     operation: gateway_config_operation
     outcome: gateway_config_outcome
@@ -1631,6 +1653,14 @@ metrics:
     unit: "{request}"
     attributes: gateway_remote_numerical_admission
     prometheus_name: sie_gateway_remote_numerical_admissions_total
+    export: [prometheus, otlp]
+  - name: sie.gateway.item.errors
+    owner: gateway
+    facade_event: gateway.item_errors_observed
+    type: counter
+    unit: "{item}"
+    attributes: gateway_item_error
+    prometheus_name: sie_gateway_item_errors_total
     export: [prometheus, otlp]
   - name: sie.gateway.config.applied_epoch
     owner: gateway

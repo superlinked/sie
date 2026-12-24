@@ -12,7 +12,7 @@ conditionally owned queue/adaptive-scheduler surfaces. Only authoritative lane
 lifecycle signals remain excluded until a deployed producer owns them;
 undeclared new instruments are not permitted.
 
-The current inventory is 122 application families: 120 may reach the remote
+The current inventory is 123 application families: 121 may reach the remote
 OTLP branch and two remain Prometheus-only controls. Ten additional,
 exact collector-self families form a separate operational allowlist without
 turning collector self-telemetry into a version-dependent wildcard.
@@ -714,6 +714,16 @@ histograms, timestamps, temporality or producer domain policies. Local Prometheu
 processing remains unchanged. The pinned collector regression sends raw duplicate
 keys through both rendered receiver branches, including reversed service claims,
 nested values and missing optional fields on successive points.
+
+### Item errors
+
+A worker can return an extract item with an error in its result, for example
+when the model output does not match `output_schema`. The dispatch succeeded and
+the answer is still a `200`, so request and dispatch outcomes do not show it.
+`sie.gateway.item.errors` counts these items once per completed dispatch by
+operation, model and error code. The code is `INFERENCE_ERROR`,
+`INPUT_TOO_LONG`, `INVALID_INPUT` or `other`. The first 256 models keep their
+name and later ones count as `other`. The error message is never a label.
 
 ### Remote fallback observations
 
