@@ -29,7 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import requests
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from requests.adapters import HTTPAdapter
+from sie_sdk.cache import get_cache_config
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
@@ -714,6 +717,41 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         self._stamp_input_token_counts(output, non_empty_texts, non_empty_indices, len(items))
         return output
 
+    def _load_served_tokenizer(self) -> Any:
+        """Load the served model's tokenizer, from the downloaded files when they are there.
+
+        For a Hub id, transformers looks up ``refs/main``, which a download by
+        commit SHA never writes, and asks the Hub for each optional file the
+        repository does not have. A Hub that does not answer then costs the
+        token counts although every file is on disk.
+
+        Raises:
+            ValueError: If the tokenizer has no vocabulary. transformers 5 builds
+                one from a snapshot whose download stopped before the vocabulary,
+                and it counts no tokens in any text.
+        """
+        source = Path(self._model_name_or_path)
+        if self._revision is not None and not source.is_dir():
+            with contextlib.suppress(LocalEntryNotFoundError):
+                source = Path(
+                    snapshot_download(
+                        self._model_name_or_path,
+                        revision=self._revision,
+                        cache_dir=get_cache_config().local_cache,
+                        local_files_only=True,
+                    )
+                )
+        is_complete = all((source / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
+        tokenizer = load_tokenizer(
+            source if is_complete else self._model_name_or_path,
+            trust_remote_code=self._trust_remote_code,
+            revision=self._revision,
+        )
+        if not tokenizer("a", add_special_tokens=False)["input_ids"]:
+            msg = f"the tokenizer of {self._model_name_or_path} has no vocabulary"
+            raise ValueError(msg)
+        return tokenizer
+
     def _get_metering_tokenizer(self) -> Any | None:
         """Lazily load a weights-free HF tokenizer for exact §7.3 metering.
 
@@ -729,9 +767,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             return self._metering_tokenizer_obj
         self._metering_tokenizer_loaded = True
         try:
-            self._metering_tokenizer_obj = load_tokenizer(
-                self._model_name_or_path, trust_remote_code=self._trust_remote_code
-            )
+            self._metering_tokenizer_obj = self._load_served_tokenizer()
         except Exception:  # noqa: BLE001 — metering must never take the model down
             logger.warning(
                 "metering: could not load tokenizer for %s; units.input_tokens will be absent",
@@ -939,7 +975,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         rather than failing the whole model load.
         """
         try:
-            tokenizer = load_tokenizer(self._model_name_or_path, trust_remote_code=self._trust_remote_code)
+            tokenizer = self._load_served_tokenizer()
         except Exception:  # noqa: BLE001 - tokenizer load must never take the model down
             logger.warning(
                 "append_eos: could not load tokenizer for %s to resolve EOS; last-token pooling may be degraded",
