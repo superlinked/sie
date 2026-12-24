@@ -258,6 +258,56 @@ def test_llguidance_judges_only_the_structure_and_the_text_limits(compat: Module
     }
 
 
+_BRANCHED = {
+    "anyOf": [
+        {"properties": {"n": {"maximum": 0, "pattern": "a"}, "s": {"maxLength": 2}}, "required": ["n", "s"]},
+        {"properties": {"n": {"minimum": 1}, "s": {"maxLength": 5}}},
+    ]
+}
+
+
+def test_llguidance_tells_branches_apart(compat: ModuleType, backend: Any) -> None:
+    grammar = backend.dispatch_json(json.dumps(_BRANCHED))
+    expected = json.loads(json.dumps(_BRANCHED))
+    del expected["anyOf"][0]["properties"]["n"]["pattern"]
+    assert json.loads(grammar._sie_limits.grammar) == expected
+
+
+def test_a_branch_constraint_llguidance_cannot_read_is_left_out(compat: ModuleType, backend: Any) -> None:
+    schema = {"oneOf": [{"maxLength": 2, "required": ["unreadable"]}, {"type": "null"}]}
+    grammar = backend.dispatch_json(json.dumps(schema))
+    assert json.loads(grammar._sie_limits.grammar) == {"oneOf": [{"maxLength": 2}, {"type": "null"}]}
+
+
+def _named(kind: str, **annotations: str) -> dict[str, Any]:
+    return {"type": "object", "properties": {"title": {"type": kind}}, **annotations}
+
+
+def test_objects_that_differ_in_an_annotation_name_get_different_keys(compat: ModuleType, backend: Any) -> None:
+    schema = {"properties": {"a": _named("string"), "b": _named("integer"), "c": _named("string", title="C")}}
+    before = json.dumps(schema)
+    backend.dispatch_json(before)
+    a, b, c = json.loads(backend.compiled[0])["properties"].values()
+    assert a[compat._KEY_MARKER] != b[compat._KEY_MARKER]
+    assert a[compat._KEY_MARKER] == c[compat._KEY_MARKER]
+    assert {key: value for key, value in a.items() if key != compat._KEY_MARKER} == _named("string")
+    assert json.dumps(schema) == before
+
+
+@pytest.mark.parametrize(
+    ("schema", "marked"),
+    [
+        ({"title": "T", "description": "D", "properties": {"a": {"title": "A"}}}, False),
+        ({"properties": {"a": {"enum": ["title"]}}}, False),
+        ({"const": {"title": 1}}, True),
+        ({"enum": [[{"default": 1}]]}, True),
+        ({"$defs": {"description": {"type": "string"}}}, True),
+    ],
+)
+def test_only_names_and_values_are_marked(compat: ModuleType, schema: Any, marked: bool) -> None:
+    assert (compat._KEY_MARKER in compat.with_distinct_cache_keys(schema)) is marked
+
+
 def test_limited_text_keeps_escapes_and_its_limit(backend: Any) -> None:
     grammar = backend.dispatch_json(_LIMITED).copy()
     grammar.accept_token(_QUOTE)

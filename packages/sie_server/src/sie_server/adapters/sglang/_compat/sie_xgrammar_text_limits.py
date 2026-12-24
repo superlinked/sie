@@ -1,19 +1,29 @@
-"""Keep quotation marks and line breaks in length-limited text under XGrammar.
+"""Work around two faults in how XGrammar reads a JSON schema.
 
-XGrammar compiles a JSON string that has ``minLength`` or ``maxLength`` to a
-rule without escapes: the model cannot write a quotation mark, a line break or
-a backslash, and it can write raw control characters, which JSON forbids
-(mlc-ai/xgrammar#800, every release up to 0.2.9). A string without a length
-limit gets the right rule.
+**Length-limited text.** XGrammar compiles a JSON string that has ``minLength``
+or ``maxLength`` to a rule without escapes: the model cannot write a quotation
+mark, a line break or a backslash, and it can write raw control characters,
+which JSON forbids (mlc-ai/xgrammar#800, every release up to 0.2.9). A string
+without a length limit gets the right rule.
 
 This hook gives XGrammar the schema without those limits and lets llguidance,
 which every SGLang bundle contains, check the limits beside it. A token is
 allowed only when both allow it. llguidance gets the schema without its other
 constraints, because the two libraries read some of them differently: XGrammar
-alone decides about those, as it does without this hook. A schema without text
-limits, or one llguidance cannot compile, goes to XGrammar alone and unchanged.
+alone decides about those, as it does without this hook. With ``anyOf`` or
+``oneOf`` the two could follow different branches, so there llguidance also gets
+the constraints both read alike. Branches that differ only in another constraint,
+such as ``pattern``, can still mix. A schema without text limits, or one
+llguidance cannot compile, goes to XGrammar alone.
 
-Structural tags, which carry the grammars of some tool calls, are not covered.
+**Property names.** XGrammar caches the rule of a subschema under a key that
+leaves out annotations such as ``title``, and it leaves out properties of that
+name too. Two objects that differ only in the type of such a property then share
+the first one's rule. This hook adds a keyword that XGrammar ignores and that
+tells them apart.
+
+Structural tags do not pass through this hook. ``tool_call_grammar`` builds them
+without text limits and without such pairs of objects.
 
 Only an SGLang child that runs the XGrammar backend opts into this hook. It
 waits for the engine's normal import of that backend.
@@ -22,6 +32,7 @@ waits for the engine's normal import of that backend.
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import logging
 import sys
@@ -68,6 +79,16 @@ _OTHER_CONSTRAINTS = frozenset(
         "uniqueItems",
     }
 )
+_BRANCHES = frozenset({"anyOf", "oneOf"})
+# Constraints that both libraries read alike.
+_SHARED_CONSTRAINTS = frozenset(
+    {"exclusiveMaximum", "exclusiveMinimum", "maxItems", "maximum", "minItems", "minimum", "required"}
+)
+# Keys that XGrammar leaves out of its cache key wherever they stand.
+_UNKEYED = frozenset(
+    {"$comment", "$schema", "default", "deprecated", "description", "examples", "readOnly", "title", "writeOnly"}
+)
+_KEY_MARKER = "x-sie-names"
 # The values of these keywords are data, not schemas.
 _LITERALS = frozenset({"const", "default", "enum", "examples", "required"})
 # The keys of these keywords' values are names, not keywords.
@@ -102,9 +123,50 @@ def without_text_limits(schema: Any) -> Any:
     return _without(schema, lambda key, value: key in _LIMITS and type(value) is int and value >= 0)
 
 
-def without_other_constraints(schema: Any) -> Any:
-    """Return the structure of ``schema`` with its text limits, and without its other constraints."""
-    return _without(schema, lambda key, _: key in _OTHER_CONSTRAINTS)
+def without_other_constraints(schema: Any, keep: frozenset[str] = frozenset()) -> Any:
+    """Return the structure of ``schema`` with its text limits, and without its other constraints but ``keep``."""
+    return _without(schema, lambda key, _: key in _OTHER_CONSTRAINTS and key not in keep)
+
+
+def _has_branches(schema: Any) -> bool:
+    if isinstance(schema, list):
+        return any(_has_branches(item) for item in schema)
+    return isinstance(schema, dict) and (
+        not _BRANCHES.isdisjoint(schema) or any(_has_branches(child) for child in schema.values())
+    )
+
+
+def _holds_unkeyed_name(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_holds_unkeyed_name(item) for item in value)
+    return isinstance(value, dict) and (
+        not _UNKEYED.isdisjoint(value) or any(_holds_unkeyed_name(child) for child in value.values())
+    )
+
+
+def with_distinct_cache_keys(schema: Any) -> Any:
+    """Return ``schema`` with a marker on every subschema whose names or values XGrammar's cache key misses."""
+    if isinstance(schema, list):
+        return [with_distinct_cache_keys(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    marked: dict[str, Any] = {}
+    missed: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in _LITERALS:
+            marked[key] = value
+            if key in {"const", "enum"} and _holds_unkeyed_name(value):
+                missed[key] = value
+        elif key in _NAMED and isinstance(value, dict):
+            marked[key] = {name: with_distinct_cache_keys(child) for name, child in value.items()}
+            names = {name: child for name, child in value.items() if name in _UNKEYED}
+            if names:
+                missed[key] = names
+        else:
+            marked[key] = with_distinct_cache_keys(value)
+    if missed:
+        marked[_KEY_MARKER] = hashlib.sha256(json.dumps(missed, sort_keys=True).encode()).hexdigest()[:16]
+    return marked
 
 
 def _limited_grammar_class(grammar_class: Any) -> Any:
@@ -197,14 +259,20 @@ def _patch_xgrammar_module(module: ModuleType) -> None:
     original_init = backend_class.__init__
     original_dispatch = backend_class.dispatch_json
 
-    def compile_limits(self: Any, schema: Any) -> Any:
-        grammar = LLMatcher.grammar_from_json_schema(
-            json.dumps(without_other_constraints(schema)), defaults=_LLGUIDANCE_OPTIONS
-        )
+    def compile_reduced(self: Any, schema: Any) -> Any:
+        grammar = LLMatcher.grammar_from_json_schema(json.dumps(schema), defaults=_LLGUIDANCE_OPTIONS)
         matcher = LLMatcher(self._sie_tokenizer, grammar)
         if matcher.is_error():
             raise ValueError(matcher.get_error())
         return matcher
+
+    def compile_limits(self: Any, schema: Any) -> Any:
+        if _has_branches(schema):
+            try:
+                return compile_reduced(self, without_other_constraints(schema, keep=_SHARED_CONSTRAINTS))
+            except Exception as error:  # noqa: BLE001 - the smaller schema below still holds the text limits
+                logger.debug("llguidance cannot read the constraints of a branch: %s", type(error).__name__)
+        return compile_reduced(self, without_other_constraints(schema))
 
     @wraps(original_init)
     def init(self: Any, tokenizer: Any, vocab_size: int, *args: Any, **kwargs: Any) -> None:
@@ -219,8 +287,11 @@ def _patch_xgrammar_module(module: ModuleType) -> None:
             schema = json.loads(key_string)
         except ValueError:
             return original_dispatch(self, key_string)
-        unlimited = without_text_limits(schema)
-        if unlimited == schema:
+        marked = with_distinct_cache_keys(schema)
+        if marked != schema:
+            key_string = json.dumps(marked)
+        unlimited = without_text_limits(marked)
+        if unlimited == marked:
             return original_dispatch(self, key_string)
         try:
             limits = compile_limits(self, schema)
