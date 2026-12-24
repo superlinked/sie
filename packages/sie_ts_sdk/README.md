@@ -139,7 +139,7 @@ URL string. A string is never read as a file path, unlike in the Python SDK;
 read the file and pass its bytes.
 
 `encode()` also takes a `video` for models that accept one: the bytes of an
-MP4/MOV, WebM/Matroska or AVI file, or `{ data, format }`.
+MP4/MOV, WebM/Matroska or AVI file as a `Uint8Array`, or `{ data, format }`.
 
 ## Decisions
 

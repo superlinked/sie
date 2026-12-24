@@ -53,6 +53,12 @@ def test_encode_keeps_the_callers_format(tmp_path: Path) -> None:
     assert _sent_item({"video": {"data": _MP4}})["video"] == {"data": _MP4, "format": None}
 
 
+@pytest.mark.parametrize("as_type", [bytearray, memoryview])
+def test_encode_takes_every_bytes_type(as_type: type) -> None:
+    assert _sent_item({"video": as_type(_MP4)})["video"] == {"data": _MP4, "format": None}
+    assert _sent_item({"video": {"data": as_type(_MP4), "format": "mp4"}})["video"] == {"data": _MP4, "format": "mp4"}
+
+
 @pytest.mark.asyncio
 async def test_async_encode_reads_a_video_path(tmp_path: Path) -> None:
     path = tmp_path / "clip.webm"
@@ -69,7 +75,7 @@ async def test_async_encode_reads_a_video_path(tmp_path: Path) -> None:
     await client.close()
 
 
-def test_a_missing_file_and_a_wrong_type_are_refused_before_a_request(tmp_path: Path) -> None:
+def test_a_missing_file_and_a_wrong_type_are_refused(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match=r"clip\.mp4"):
         to_video_bytes(tmp_path / "clip.mp4")
     with pytest.raises(TypeError, match="Unsupported video type"):

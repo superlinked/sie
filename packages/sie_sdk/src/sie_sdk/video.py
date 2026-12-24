@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-VideoLike = bytes | str | Path
+VideoLike = bytes | bytearray | memoryview | str | Path
 
 # Suffix → wire-format hint. The server reads the container from the bytes.
 _SUFFIX_TO_FORMAT: dict[str, str] = {
@@ -26,10 +26,10 @@ def to_video_bytes(video: VideoLike) -> tuple[bytes, str | None]:
 
     Raises:
         FileNotFoundError: If a path-based input does not exist.
-        TypeError: If the input is not bytes / str / Path.
+        TypeError: If the input is not bytes-like / str / Path.
     """
-    if isinstance(video, bytes):
-        return video, None
+    if isinstance(video, (bytes, bytearray, memoryview)):
+        return bytes(video), None
 
     if isinstance(video, (str, Path)):
         path = Path(video)
