@@ -962,6 +962,7 @@ class TestExtractRuntimeOptions:
         fake_gliclass.GLiClassModel = MagicMock()
         fake_gliclass.GLiClassModel.from_pretrained.return_value = fake_model
         fake_gliclass.GLiClassModelConfig = MagicMock()
+        fake_gliclass.GLiClassModelConfig.get_config_dict.return_value = ({}, {})
         captured: dict[str, object] = {}
 
         def fake_pipeline_ctor(**kwargs: object) -> MagicMock:
@@ -979,6 +980,7 @@ class TestExtractRuntimeOptions:
         # up. ``monkeypatch`` restores the originals on teardown even if the
         # test is interrupted.
         monkeypatch.setitem(sys.modules, "gliclass", fake_gliclass)
+        monkeypatch.setattr(gliclass_module, "get_tokenizer_config", lambda name, **kwargs: {})
         monkeypatch.setattr(gliclass_module, "AutoTokenizer", fake_auto_tokenizer)
         monkeypatch.setattr(gliclass_module, "PreTrainedTokenizerFast", MagicMock())
 

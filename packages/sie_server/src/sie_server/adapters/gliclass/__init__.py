@@ -72,6 +72,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import torch
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers.models.auto.tokenization_auto import get_tokenizer_config
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
@@ -605,6 +606,17 @@ class GLiClassAdapter(BaseAdapter):
         if self._revision is not None:
             shared_kwargs["revision"] = self._revision
         install_transformers_security_fixes()
+        # The bundled gliclass library drops the calibration head's weights and
+        # returns the raw scores, which differ from the ones the model reports.
+        # Read before the config is built, which fails for an encoder that this
+        # transformers version does not know.
+        config_dict, _ = GLiClassModelConfig.get_config_dict(self._model_name_or_path, **shared_kwargs)
+        if config_dict.get("use_calibrator"):
+            raise ValueError(
+                f"{self._model_name_or_path} has a calibration head (use_calibrator: true in its config.json), "
+                "which this version of SIE does not apply, so its scores would be uncalibrated. "
+                "To serve the raw scores, load a copy of the checkpoint with use_calibrator: false"
+            )
         config = GLiClassModelConfig.from_pretrained(self._model_name_or_path, **shared_kwargs)
         if _restore_modernbert_rope_fields(config.encoder_config):
             model = GLiClassModel.from_pretrained(self._model_name_or_path, config=config, **shared_kwargs)
@@ -651,15 +663,21 @@ class GLiClassAdapter(BaseAdapter):
         self._flash = self._flash_encoder(pipe)
 
     def _load_tokenizer(self, shared_kwargs: dict[str, Any]) -> PreTrainedTokenizerBase:
+        # transformers 5 saves ``extra_special_tokens`` as a list, which
+        # transformers 4 cannot read; it is passed as the equivalent mapping.
+        overrides: dict[str, Any] = {}
+        extra = get_tokenizer_config(self._model_name_or_path, **shared_kwargs).get("extra_special_tokens")
+        if isinstance(extra, list):
+            overrides["extra_special_tokens"] = {f"extra_{i}": token for i, token in enumerate(extra)}
         try:
-            return AutoTokenizer.from_pretrained(self._model_name_or_path, **shared_kwargs)
+            return AutoTokenizer.from_pretrained(self._model_name_or_path, **shared_kwargs, **overrides)
         except ValueError as exc:
             # Checkpoints saved with transformers 5 record the generic fast
             # tokenizer as "TokenizersBackend", a class transformers 4 lacks.
             # Their tokenizer.json loads unchanged as a PreTrainedTokenizerFast.
             if "TokenizersBackend" not in str(exc):
                 raise
-            return PreTrainedTokenizerFast.from_pretrained(self._model_name_or_path, **shared_kwargs)
+            return PreTrainedTokenizerFast.from_pretrained(self._model_name_or_path, **shared_kwargs, **overrides)
 
     def _require_pipe(self) -> Any:
         if self._pipe is None:
