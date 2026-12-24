@@ -1071,7 +1071,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         if self._grammar_backend == "outlines":
             extra_env["SIE_SGLANG_OUTLINES_MASK_REUSE"] = "1"
         if self._grammar_backend == "xgrammar":
-            extra_env["SIE_SGLANG_XGRAMMAR_TEXT_LIMITS"] = "1"
+            extra_env["SIE_SGLANG_LLGUIDANCE_JSON"] = "1"
         if self._json_number_max_digits is not None:
             extra_env[_JSON_NUMBER_MAX_DIGITS_ENV] = str(self._json_number_max_digits)
         admin_key = self._lora.issue_admin_key(required=self._LORA_ROUTES_NEED_ADMIN_KEY)
