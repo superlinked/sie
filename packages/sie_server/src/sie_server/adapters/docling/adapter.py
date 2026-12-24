@@ -46,6 +46,20 @@ def _processed_page_count(result: Any) -> int:
     return 0
 
 
+# Docling's error for every page that it did not finish in ``document_timeout``.
+_TIMEOUT_ERROR = "document timeout exceeded"
+
+
+def _missing_pages(result: Any) -> list[int]:
+    """Return the numbers of the pages that Docling did not finish.
+
+    Only for a partial conversion of a PDF or an image. Other formats, such as
+    PPTX, can have a page count although Docling lists no pages for them.
+    """
+    finished = {page.page_no for page in result.pages}
+    return [number for number in range(1, result.input.page_count + 1) if number not in finished]
+
+
 # docling-parse emits a font glyph name it cannot map to Unicode as literal
 # ``/name`` text, joined to its neighbours without a separator. A non-standard
 # ``<word>sign`` name (``/dollarsign``) names the Unicode ``<WORD> SIGN``
@@ -156,7 +170,12 @@ class DoclingAdapter(BaseAdapter):
             "text": "...",          # plain text rendering
             "markdown": "...",      # Markdown rendering (preserves tables, headings)
             "document": {...},      # full DoclingDocument JSON for downstream chunkers
+            "missing_pages": [3],   # pages that could not be read; only when there are any
         }
+
+    A PDF or image that is not finished within ``document_timeout_s`` fails with
+    ``INPUT_TOO_LONG`` rather than being returned in part. Docling has no time
+    limit for the other formats.
 
     OCR is disabled by default for speed and predictability. Pass
     ``options={"ocr": True}`` per request to enable it.
@@ -338,7 +357,7 @@ class DoclingAdapter(BaseAdapter):
 
         Returns per item a ``(result, page_count, error)`` tuple. ``page_count``
         is the number of document pages Docling processed, including for partial
-        conversions and export failures.
+        conversions and export failures, and 0 for a document that ran out of time.
         """
         return [self._extract_one(item, ocr_enabled=ocr_enabled) for item in items]
 
@@ -432,11 +451,24 @@ class DoclingAdapter(BaseAdapter):
                     message=_ERR_CONVERSION_FAILED,
                 ),
             )
+        missing_pages: list[int] = []
+        if result.status == ConversionStatus.PARTIAL_SUCCESS:
+            missing_pages = _missing_pages(result)
+            if any(_TIMEOUT_ERROR in error.error_message for error in result.errors):
+                total = result.input.page_count
+                message = (
+                    f"Only {total - len(missing_pages)} of {total} pages were read in the "
+                    f"{self._document_timeout_s:g} seconds that a document may take."
+                )
+                if total > 1:
+                    message += " Send it in smaller parts."
+                # An item refused with INPUT_TOO_LONG has no billable units.
+                return {}, 0, ExtractItemError(code=ErrorCode.INPUT_TOO_LONG.value, message=message)
         doc = result.document
         try:
             if result.input.format == InputFormat.PDF:
                 _restore_glyph_names(doc)
-            payload = {
+            payload: dict[str, Any] = {
                 "text": doc.export_to_text(traverse_pictures=True),
                 "markdown": doc.export_to_markdown(traverse_pictures=True),
                 "document": doc.export_to_dict(),
@@ -451,6 +483,8 @@ class DoclingAdapter(BaseAdapter):
                     message=_ERR_EXPORT_FAILED,
                 ),
             )
+        if missing_pages:
+            payload["missing_pages"] = missing_pages
         return payload, pages, None
 
     def _make_converter(self, *, ocr_enabled: bool) -> Any:
