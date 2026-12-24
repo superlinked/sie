@@ -22,7 +22,6 @@ in the request is ignored. No comment and no key is ever printed.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import sys
 from bisect import bisect_right
@@ -36,7 +35,7 @@ from urllib.parse import unquote
 from sie_sdk import SIEClient
 from sie_sdk.client.errors import RateLimitError, RequestError, SIEError
 
-from threshold import HARM_LABELS, LABEL_OF_ATTRIBUTE, MODEL, UNSAFE, label_score
+from threshold import HARM_LABELS, LABEL_OF_ATTRIBUTE, MODEL, UNSAFE, label_score, read_rows, score_in
 
 # GLiGuard has no label for the last four, so they share its overall score.
 SERVED_ATTRIBUTES = (*LABEL_OF_ATTRIBUTE, "TOXICITY", "SEVERE_TOXICITY", "INSULT", "PROFANITY")
@@ -114,12 +113,15 @@ def label_of(attribute: str) -> str:
 
 def read_scales(path: Path) -> dict[str, Scale]:
     """One scale for each served attribute that `path` holds with its GLiGuard score."""
-    with path.open(newline="", encoding="utf-8-sig") as file:
-        rows = list(csv.DictReader(file))
+    _, rows = read_rows(path)
     scales = {}
     for attribute in SERVED_ATTRIBUTES:
         column = f"sie:{label_of(attribute)}"
-        pairs = [(float(row[column]), float(row[attribute])) for row in rows if row.get(column) and row.get(attribute)]
+        pairs = [
+            (score_in(row, column, path, line), score_in(row, attribute, path, line))
+            for line, row in rows
+            if row.get(column) and row.get(attribute)
+        ]
         if pairs:
             scales[attribute] = Scale.fit(pairs)
     if not scales:
@@ -257,7 +259,7 @@ def handler(
             self.end_headers()
             self.wfile.write(payload)
 
-        def log_message(self, *_: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             """The request line holds the caller's Perspective key."""
 
     return Handler

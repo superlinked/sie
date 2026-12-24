@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import random
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -106,7 +107,7 @@ def precision_and_recall(comments: Sequence[Comment], flags: Sequence[bool]) -> 
     return hits / max(sum(flags), 1), hits / max(sum(bool(comment.wanted) for comment in comments), 1)
 
 
-def label_score(result: dict[str, Any], label: str) -> float:
+def label_score(result: Mapping[str, Any], label: str) -> float:
     """The score of `label` in one extract result; a failed item is never read as clean."""
     if "error" in result:
         raise RuntimeError(f"{result['error']['code']}: {result['error']['message']}")
@@ -137,40 +138,63 @@ def score_with_sie(texts: Sequence[str], label: str) -> list[float]:
     return scores
 
 
+def read_rows(path: Path) -> tuple[list[str], list[tuple[int, dict[str, str]]]]:
+    """The column names, and each row with the line of the file it ends on."""
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file, restval="")
+        rows = [(reader.line_num, row) for row in reader]
+        columns = list(reader.fieldnames or [])
+    for line, row in rows:
+        if None in row:
+            raise SystemExit(f"{path}, line {line}: more cells than columns. Put a text with a comma in quotes")
+    return columns, rows
+
+
+def score_in(row: dict[str, str], column: str, path: Path, line: int) -> float:
+    try:
+        value = float(row[column])
+    except ValueError:
+        value = math.nan
+    if not 0 <= value <= 1:
+        raise SystemExit(f"{path}, line {line}: the {column} score is not a number from 0 to 1")
+    return value
+
+
 def read_comments(
     path: Path, attribute: str, label: str, score: Callable[[Sequence[str], str], list[float]]
 ) -> tuple[list[Comment], int]:
     """The comments that have a text and an old score, and how many were left out."""
-    with path.open(newline="", encoding="utf-8-sig") as file:
-        reader = csv.DictReader(file)
-        columns = list(reader.fieldnames or [])
-        rows = list(reader)
+    columns, rows = read_rows(path)
     for column in ("text", attribute):
         if column not in columns:
             raise SystemExit(f"{path} has no {column!r} column; it has {', '.join(columns) or 'none'}")
-    usable = [row for row in rows if (row["text"] or "").strip() and (row[attribute] or "").strip()]
+    usable = [(line, row) for line, row in rows if row["text"].strip() and row[attribute].strip()]
     if not usable:
         raise SystemExit(f"{path} has no row with both a text and a {attribute} score")
+    # Before the scoring, which takes long and costs money.
+    old_scores = [score_in(row, attribute, path, line) for line, row in usable]
 
     scored = f"sie:{label}"
-    if scored not in columns:
-        new_scores = score([row["text"] for row in usable], label)
-        for row, value in zip(usable, new_scores, strict=True):
+    if scored in columns:
+        new_scores = [score_in(row, scored, path, line) for line, row in usable]
+    else:
+        new_scores = score([row["text"] for _, row in usable], label)
+        for (_, row), value in zip(usable, new_scores, strict=True):
             row[scored] = repr(value)
         target = path.with_name(f"{path.name.removesuffix('.csv').removesuffix('.scored')}.scored.csv")
         with target.open("w", newline="", encoding="utf-8") as file:
             writer = csv.DictWriter(file, [*columns, scored])
             writer.writeheader()
-            writer.writerows(usable)
+            writer.writerows(row for _, row in usable)
         print(f"Wrote the scores to {target}")
     comments = [
         Comment(
             text=row["text"],
-            old=float(row[attribute]),
-            new=float(row[scored]),
+            old=old,
+            new=new,
             wanted=row["flag"].strip() == "1" if "flag" in columns else None,
         )
-        for row in usable
+        for (_, row), old, new in zip(usable, old_scores, new_scores, strict=True)
     ]
     return comments, len(rows) - len(usable)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import random
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -101,9 +102,9 @@ def test_a_file_is_scored_once_and_then_read_back(tmp_path: Path) -> None:
         writer.writerows([["one, two", "0.9", "1"], ["", "0.5", "0"], ["three\nfour", "", "0"], ["five", "0.1", "0"]])
     calls: list[list[str]] = []
 
-    def score(texts: list[str], label: str) -> list[float]:
+    def score(texts: Sequence[str], label: str) -> list[float]:
         assert label == "violence_and_weapons"
-        calls.append(texts)
+        calls.append(list(texts))
         return [0.123456789012345, 0.5]
 
     first = threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
@@ -122,6 +123,34 @@ def test_a_missing_column_names_the_ones_there(tmp_path: Path) -> None:
     source.write_text("text,INSULT\nhello,0.1\n", encoding="utf-8")
     with pytest.raises(SystemExit, match="no 'THREAT' column; it has text, INSULT"):
         threshold.read_comments(source, "THREAT", "unsafe", lambda *_: [])
+
+
+@pytest.mark.parametrize(
+    ("lines", "message"),
+    [
+        ('"two\nlines",0.1,0\nhello, you,0.9,1', "line 4: more cells than columns"),
+        ("hello,high,1", "line 2: the THREAT score is not a number from 0 to 1"),
+        ("hello,nan,1", "line 2: the THREAT score is not a number from 0 to 1"),
+        ("hello,90,1", "line 2: the THREAT score is not a number from 0 to 1"),
+    ],
+)
+def test_a_broken_row_is_named_before_anything_is_scored(tmp_path: Path, lines: str, message: str) -> None:
+    source = tmp_path / "comments.csv"
+    source.write_text(f"text,THREAT,flag\n{lines}\n", encoding="utf-8")
+
+    def score(*_: object) -> list[float]:
+        raise AssertionError("scored")
+
+    with pytest.raises(SystemExit, match=message):
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+
+
+def test_a_row_may_leave_out_its_last_cells(tmp_path: Path) -> None:
+    source = tmp_path / "comments.csv"
+    source.write_text("text,THREAT,flag\nhello,0.9\nbye,0.2,1\nlost\n", encoding="utf-8")
+    comments, left_out = threshold.read_comments(source, "THREAT", "violence_and_weapons", lambda *_: [0.5, 0.6])
+    assert [(comment.old, comment.new, comment.wanted) for comment in comments] == [(0.9, 0.5, False), (0.2, 0.6, True)]
+    assert left_out == 1
 
 
 def test_the_public_sample_keeps_only_fully_scored_texts() -> None:
