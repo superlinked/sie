@@ -34,6 +34,7 @@ from sie_server.adapters._generation_base import (
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
     GenerationUnsupportedFieldError,
+    ToolCallDelta,
 )
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.base import ModelCapabilities, ModelDims
@@ -301,6 +302,100 @@ async def test_streaming_publishes_per_chunk_with_terminal(monkeypatch: pytest.M
     assert wait_kwargs["model"] == "test/model"
     assert wait_kwargs["grammar"] == "none"
     assert wait_kwargs["duration_s"] >= 0
+
+
+def _counted(text: str, completion_tokens: int, **fields: Any) -> GenerationChunk:
+    return GenerationChunk(
+        text_delta=text, prompt_tokens=5, completion_tokens=completion_tokens, cached_tokens=4, **fields
+    )
+
+
+def _usage(completion_tokens: int) -> dict[str, Any]:
+    return {
+        "prompt_tokens": 5,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 5 + completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+
+
+async def _publish(
+    monkeypatch: pytest.MonkeyPatch, script: list[GenerationChunk], *, flush_every_chunk: bool = True, **generate: Any
+) -> list[dict[str, Any]]:
+    monkeypatch.setattr(streaming_mod, "_FLUSH_MAX_TOKENS", 1 if flush_every_chunk else 10_000)
+    monkeypatch.setattr(streaming_mod, "_FLUSH_INTERVAL_S", 60.0)
+    nc = AsyncMock()
+    proc = StreamingProcessor(nc=nc, registry=_make_registry(_FakeGenAdapter(script)), worker_id="w1")
+    await proc.process(
+        _make_msg(_make_work_item(generate={"prompt": "Hello", "max_new_tokens": 64, **generate})), "test/model"
+    )
+    return _decode_chunks(nc)
+
+
+@pytest.mark.asyncio
+async def test_each_chunk_carries_the_usage_so_far(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("One", 1),
+        _counted(" two", 3),
+        _counted(" three", 6),
+        _counted("", 7, done=True, finish_reason="stop"),
+    ]
+
+    *deltas, terminal = await _publish(monkeypatch, script)
+
+    assert [(chunk["text_delta"], chunk["usage_so_far"]) for chunk in deltas] == [
+        ("One", _usage(1)),
+        (" two", _usage(3)),
+        (" three", _usage(6)),
+    ]
+    assert terminal["usage"] == _usage(7)
+    assert "usage_so_far" not in terminal
+
+
+@pytest.mark.asyncio
+async def test_a_coalesced_chunk_counts_what_it_carries(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("One", 1),
+        _counted(" two", 3),
+        _counted(" three", 6),
+        _counted("", 8, tool_call_delta=ToolCallDelta(index=0, id="call_1", function_name="f")),
+        _counted("", 9, done=True),
+    ]
+
+    deltas = (await _publish(monkeypatch, script, flush_every_chunk=False))[:-1]
+
+    assert [(chunk["text_delta"], chunk["usage_so_far"]["completion_tokens"]) for chunk in deltas] == [
+        ("One", 1),
+        (" two three", 6),
+        ("", 8),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_usage_so_far_adds_up_the_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("a", 1),
+        _counted("x", 2, choice_index=1),
+        _counted("b", 4, finish_reason="stop"),
+        _counted("y", 5, choice_index=1, finish_reason="stop"),
+        _counted("", 9, done=True),
+    ]
+
+    *deltas, terminal = await _publish(monkeypatch, script, n=2, stream=True)
+
+    assert [chunk["usage_so_far"]["completion_tokens"] for chunk in deltas] == [1, 3, 6, 9]
+    assert terminal["usage"]["completion_tokens"] == 9
+
+
+@pytest.mark.asyncio
+async def test_usage_so_far_is_absent_without_a_running_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [GenerationChunk(text_delta="One"), GenerationChunk(text_delta=" two"), _counted("", 2, done=True)]
+
+    *deltas, terminal = await _publish(monkeypatch, script)
+
+    assert [chunk["text_delta"] for chunk in deltas] == ["One", " two"]
+    assert not any("usage_so_far" in chunk for chunk in deltas)
+    assert terminal["usage"] == _usage(2)
 
 
 @pytest.mark.asyncio

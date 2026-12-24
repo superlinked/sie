@@ -1075,8 +1075,8 @@ def test_generate_streaming_n_gt_one_fans_out_choice_index(mock_async_client: Ma
     that aggregates usage.
     """
     sse_lines = [
-        'data: {"index": 0, "text": "A", "meta_info": {"prompt_tokens": 3}}',
-        'data: {"index": 1, "text": "X", "meta_info": {"prompt_tokens": 3}}',
+        'data: {"index": 0, "text": "A", "meta_info": {"prompt_tokens": 3, "completion_tokens": 1, "cached_tokens": 2}}',
+        'data: {"index": 1, "text": "X", "meta_info": {"prompt_tokens": 3, "completion_tokens": 1}}',
         'data: {"index": 0, "text": "Alpha", "meta_info": {"prompt_tokens": 3, "completion_tokens": 2, "finish_reason": {"type": "stop"}}}',
         'data: {"index": 1, "text": "Xray", "meta_info": {"prompt_tokens": 3, "completion_tokens": 2, "finish_reason": {"type": "length"}}}',
         "data: [DONE]",
@@ -1100,6 +1100,9 @@ def test_generate_streaming_n_gt_one_fans_out_choice_index(mock_async_client: Ma
     assert "".join(c.text_delta for c in c1) == "Xray"
     assert any(c.finish_reason == "stop" for c in c0)
     assert any(c.finish_reason == "length" for c in c1)
+    assert {(c.prompt_tokens, c.cached_tokens) for c in deltas} == {(3, 2)}
+    assert [c.completion_tokens for c in c0] == [1, 2]
+    assert [c.completion_tokens for c in c1] == [1, 2]
     term = chunks[-1]
     assert term.done is True
     assert term.prompt_tokens == 3
@@ -2237,6 +2240,17 @@ def test_chunk_translator_disabled_returns_no_logprobs() -> None:
     assert chunk.logprobs is None
 
 
+def test_chunk_translator_keeps_the_counts_so_far_on_a_delta() -> None:
+    event = {"text": "hi there", "meta_info": {"prompt_tokens": 12, "completion_tokens": 3, "cached_tokens": 8}}
+
+    chunk = _chunk_from_sglang_event(event, previous_cumulative_text="hi", first_yield_done=True)
+
+    assert chunk is not None
+    assert chunk.done is False
+    assert chunk.finish_reason is None
+    assert (chunk.prompt_tokens, chunk.completion_tokens, chunk.cached_tokens) == (12, 3, 8)
+
+
 def test_chunk_translator_skips_non_monotonic_cumulative_text() -> None:
     """Non-monotonic cumulative text (current is NOT a prefix-extension of
     the previous) must NOT re-emit the whole buffer — that duplicates
@@ -3174,7 +3188,6 @@ def test_streaming_candidates_require_exact_distinct_terminals(mock_async_client
     with pytest.raises(GenerationError):
         asyncio.run(consume())
     assert not any(chunk.done for chunk in chunks)
-    assert all(chunk.prompt_tokens is None and chunk.completion_tokens is None for chunk in chunks)
 
 
 @pytest.mark.parametrize(("count", "n", "best_of"), [(0, 2, None), (1, 2, None), (3, 2, None), (2, 1, 3)])

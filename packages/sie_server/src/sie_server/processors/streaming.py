@@ -23,7 +23,12 @@ The streaming rollout (this revision) drives the adapter as an async iterator:
 The chunk envelope uses a discriminated streaming wire shape:
 
     { kind: "chunk", request_id, attempt_id, seq, text_delta,
-      is_first?, done, finish_reason?, usage?, ttft_ms?, error? }
+      is_first?, done, finish_reason?, usage?, usage_so_far?, ttft_ms?,
+      error? }
+
+``usage_so_far`` is on a chunk before the terminal when the engine reports
+running counts: the prompt, and the completion of all candidates up to and
+including that chunk.
 """
 
 from __future__ import annotations
@@ -2679,6 +2684,7 @@ class StreamingProcessor:
         )
         if hybrid_count is not None:
             chunks_iter = count_hybrid_usage(chunks_iter, hybrid_count, keep_reasoning=keep_reasoning)
+        chunks_iter = running_usage = _RunningUsage(chunks_iter)
         if suppress_thinking:
             chunks_iter = suppress_thinking_blocks(
                 chunks_iter,
@@ -2737,6 +2743,7 @@ class StreamingProcessor:
         # ``pending_text`` and flushed in the same coalesced chunk. The
         # adapter aligns each entry with the tokens in ``text_delta``.
         pending_logprobs: list[dict[str, Any]] = []
+        pending_usage: dict[str, Any] | None = None
         pending_count = 0
         last_flush_ts = time.monotonic()
         first_text_at: float | None = None
@@ -2784,6 +2791,7 @@ class StreamingProcessor:
                     done=False,
                     choice_index=pending_reasoning_choice,
                     reasoning_delta="".join(pending_reasoning),
+                    usage_so_far=pending_usage,
                 )
                 try:
                     await _wait_for(chunk_queue.put((reasoning_payload, False)), timeout=_CHUNK_PUT_TIMEOUT_S)
@@ -2807,6 +2815,7 @@ class StreamingProcessor:
                 done=False,
                 is_first=bool(text) and not first_text_published,
                 logprobs=pending_logprobs or None,
+                usage_so_far=pending_usage,
             )
             try:
                 await _wait_for(chunk_queue.put((payload, False)), timeout=_CHUNK_PUT_TIMEOUT_S)
@@ -3008,6 +3017,7 @@ class StreamingProcessor:
                         logprobs=list(chunk.logprobs) if chunk.logprobs else None,
                         tool_call_delta=chunk.tool_call_delta,
                         reasoning_delta=chunk.reasoning_delta,
+                        usage_so_far=running_usage.so_far(),
                     )
                     # H6: seq advances ONLY after the put succeeds. Per-choice
                     # deltas are required content chunks: a dropped delta
@@ -3041,6 +3051,7 @@ class StreamingProcessor:
                         pending_count += max(1, len(chunk.text_delta))
                     if chunk.logprobs:
                         pending_logprobs.extend(chunk.logprobs)
+                    pending_usage = running_usage.so_far()
                     # H6: if the pending-text flush failed, we MUST NOT
                     # build a normal ``stop`` terminal on top of the
                     # dropped content — that would surface a successful
@@ -3128,6 +3139,7 @@ class StreamingProcessor:
                         done=False,
                         is_first=(seq == 0),
                         tool_call_delta=chunk.tool_call_delta,
+                        usage_so_far=running_usage.so_far(),
                     )
                     try:
                         await _wait_for(
@@ -3153,6 +3165,7 @@ class StreamingProcessor:
                     pending_count += max(1, len(chunk.text_delta))
                 if chunk.logprobs:
                     pending_logprobs.extend(chunk.logprobs)
+                pending_usage = running_usage.so_far()
 
                 now = time.monotonic()
                 if pending_count >= _FLUSH_MAX_TOKENS or seq == 0 or (now - last_flush_ts) >= _FLUSH_INTERVAL_S:
@@ -5036,6 +5049,55 @@ def _text_token_counter(tok: TokenizerLike) -> Callable[[str], Awaitable[int]]:
     return count_tokens
 
 
+def _token_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int | None) -> dict[str, Any]:
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    if cached_tokens is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": min(int(cached_tokens), prompt_tokens)}
+    return usage
+
+
+class _RunningUsage:
+    """Pass generation chunks on and keep the engine's counts up to the last one.
+
+    It sits before the text filters: a filter may hold text back or drop it, and
+    the tokens of that text are generated all the same.
+    """
+
+    def __init__(self, chunks: AsyncIterator[GenerationChunk]) -> None:
+        self._chunks = chunks
+        self._iterator = aiter(chunks)
+        self._prompt_tokens: int | None = None
+        self._cached_tokens: int | None = None
+        self._completion_tokens: dict[int, int] = {}
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> GenerationChunk:
+        chunk = await anext(self._iterator)
+        if chunk.prompt_tokens is not None:
+            self._prompt_tokens, self._cached_tokens = chunk.prompt_tokens, chunk.cached_tokens
+        if chunk.completion_tokens is not None:
+            if chunk.done:
+                self._completion_tokens.clear()
+            self._completion_tokens[chunk.choice_index] = chunk.completion_tokens
+        return chunk
+
+    async def aclose(self) -> None:
+        aclose = getattr(self._chunks, "aclose", None)
+        if aclose is not None:
+            await aclose()
+
+    def so_far(self) -> dict[str, Any] | None:
+        if self._prompt_tokens is None or not self._completion_tokens:
+            return None
+        return _token_usage(self._prompt_tokens, sum(self._completion_tokens.values()), self._cached_tokens)
+
+
 def _encode_chunk(
     *,
     kind: str,
@@ -5063,6 +5125,7 @@ def _encode_chunk(
     candidates: list[dict[str, Any]] | None = None,
     choice_index: int = 0,
     reasoning_delta: str = "",
+    usage_so_far: dict[str, Any] | None = None,
 ) -> bytes:
     """Encode one chunk envelope as msgpack bytes.
 
@@ -5087,15 +5150,7 @@ def _encode_chunk(
     if finish_reason is not None:
         payload["finish_reason"] = finish_reason
     if prompt_tokens is not None or completion_tokens is not None:
-        usage: dict[str, Any] = {
-            "prompt_tokens": int(prompt_tokens or 0),
-            "completion_tokens": int(completion_tokens or 0),
-            "total_tokens": int((prompt_tokens or 0) + (completion_tokens or 0)),
-        }
-        if cached_tokens is not None:
-            usage["prompt_tokens_details"] = {
-                "cached_tokens": min(int(cached_tokens), int(prompt_tokens or 0)),
-            }
+        usage = _token_usage(int(prompt_tokens or 0), int(completion_tokens or 0), cached_tokens)
         if reasoning_tokens is not None:
             usage["completion_tokens_details"] = {
                 "reasoning_tokens": min(int(reasoning_tokens), int(completion_tokens or 0)),
@@ -5111,6 +5166,8 @@ def _encode_chunk(
         if images is not None:
             usage["images"] = images
         payload["usage"] = usage
+    if usage_so_far is not None:
+        payload["usage_so_far"] = usage_so_far
     if ttft_ms is not None:
         payload["ttft_ms"] = ttft_ms
     if error_code is not None or error_message is not None:
