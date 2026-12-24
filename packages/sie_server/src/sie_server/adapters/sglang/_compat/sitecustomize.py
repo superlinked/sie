@@ -33,8 +33,8 @@ tools as sent (see ``sie_chat_tools``).
 ``SIE_SGLANG_OUTLINES_MASK_REUSE`` makes the Outlines backend keep the token
 mask of each grammar state (see ``sie_outlines_masks``).
 
-``SIE_SGLANG_XGRAMMAR_TEXT_LIMITS`` keeps escapes in the length-limited text of
-XGrammar's JSON-schema grammars (see ``sie_xgrammar_text_limits``).
+``SIE_SGLANG_LLGUIDANCE_JSON`` makes llguidance enforce JSON schemas on the
+XGrammar backend (see ``sie_llguidance_json``).
 """
 
 from __future__ import annotations
@@ -178,8 +178,8 @@ if os.environ.get("SIE_SGLANG_CHAT_TOOLS_AS_SENT") == "1":
 if os.environ.get("SIE_SGLANG_OUTLINES_MASK_REUSE") == "1":
     importlib.import_module("sie_outlines_masks").install_outlines_mask_reuse()
 
-if os.environ.get("SIE_SGLANG_XGRAMMAR_TEXT_LIMITS") == "1":
-    importlib.import_module("sie_xgrammar_text_limits").install_xgrammar_text_limits()
+if os.environ.get("SIE_SGLANG_LLGUIDANCE_JSON") == "1":
+    importlib.import_module("sie_llguidance_json").install_llguidance_json()
 
 
 # --- JSON number digit bound ---------------------------------------------
