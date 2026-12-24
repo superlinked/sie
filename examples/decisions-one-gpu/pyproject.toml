@@ -1,0 +1,22 @@
+[project]
+name = "superlinked-sie-decisions-one-gpu-example"
+version = "0.1.0"
+description = "Decisions on one GPU: one model that reads a rule, a second look with two models, then your own policy"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "huggingface-hub>=0.36,<2",
+  "pyarrow>=20",
+  "pyyaml>=6",
+  "sie-sdk",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+# The SDK of this checkout: cascade.fit_second_look is newer than sie-sdk 0.14.0.
+sie-sdk = { path = "../../packages/sie_sdk", editable = true }
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"

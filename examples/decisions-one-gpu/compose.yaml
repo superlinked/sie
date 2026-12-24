@@ -1,0 +1,30 @@
+# Two SIE servers that share one NVIDIA GPU. Each image holds the packages that its model needs.
+x-server: &server
+  environment:
+    SIE_AUTH_TOKEN: ${SIE_API_KEY:?create a key first, see README.md}
+  deploy:
+    resources:
+      reservations:
+        devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+
+services:
+  # Reads a rule in words and a message.
+  reader:
+    <<: *server
+    image: ghcr.io/superlinked/sie-server:v0.14.0-cuda12-transformers5
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["reader-weights:/app/.cache/huggingface"]
+
+  # Scores a message for the classes it was trained on.
+  classifier:
+    <<: *server
+    image: ghcr.io/superlinked/sie-server:v0.14.0-cuda12-default
+    ports: ["127.0.0.1:8081:8080"]
+    volumes:
+      - classifier-weights:/app/.cache/huggingface
+      - ./toxic-bert.yaml:/app/models/unitary__toxic-bert.yaml:ro
+
+# One each: on a disk that is almost full, a server deletes the weights it used least recently.
+volumes:
+  reader-weights:
+  classifier-weights:

@@ -269,6 +269,9 @@ the second stage a client with short time limits: by default a call waits up to
 and retries, and `timeout` how long one attempt waits for a reply to begin. That
 client can also point to another server.
 
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
+
 ## Generation
 
 Text-only `generate` and `streamGenerate` prompts are raw continuation input:
