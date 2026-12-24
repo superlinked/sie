@@ -58,6 +58,10 @@ executable.
   `X-SIE-Remote` accepts and refuses, how a named profile is served, the
   `X-SIE-Fallback-Error` each failed attempt's status and error code yields,
   and the local refusal that answers a failed remote attempt.
+- `cascade.json` — the second look of the two-stage decision helper, which both
+  SDKs carry: how `fit_second_look` sets the limits of a question, which calls
+  the second model gets, and what each input's result is when both models
+  answer, when one cannot, and while the second is down.
 - `retry_classification.json` — how the SDKs classify a non-2xx response to a
   buffered call: `retry` or `terminal` for the idempotent operations (encode,
   score, extract), for generation and for a job or batch submit, keyed by
@@ -133,6 +137,8 @@ fixture set. Current consumers:
   `packages/sie_sdk/tests/client/test_sdk_requests.py` issues every
   `sdk_requests.json` case through the sync and the async client against a
   local HTTP server and compares the request that arrived.
+  `packages/sie_sdk/tests/test_cascade.py` runs every case of `cascade.json`
+  through the sync and the async helper with a fake client.
   `packages/sie_sdk/tests/test_work_item_fixture.py` asserts that the keys of
   the `WorkItem` TypedDict are those of `full` in `work_item.json`, and that
   `minimal` carries every required key.
@@ -142,6 +148,8 @@ fixture set. Current consumers:
 - TypeScript SDK — `packages/sie_ts_sdk/tests/sdkRequests.test.ts` (issues every
   `sdk_requests.json` case through the client with a stubbed `fetch` and
   compares the request it sent; a case the SDK has no call for fails),
+  `packages/sie_ts_sdk/tests/cascade.test.ts` (runs every case of
+  `cascade.json` through the helper with a fake client),
   `packages/sie_ts_sdk/tests/wireContract.test.ts` (asserts the
   runtime `MODEL_STATES` and `MODEL_INFO_WIRE_FIELDS` arrays — the single
   sources the `ModelState` type and `WireModelInfo` interface are checked

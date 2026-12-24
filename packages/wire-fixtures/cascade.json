@@ -1,0 +1,385 @@
+{
+  "description": "The second look of the two-stage decision helper that both SDKs carry: sie_sdk.cascade and cascadeDecisions. Field names are the Python SDK's, and the TypeScript SDK spells them in camelCase. In a cascade case an input is its own name: first and second are what each model says of it, one probability or answer type per question for the first and one for all questions for the second. An answer in results is shortened to its probability or type.",
+  "fit": [
+    {
+      "name": "the first two of ten are read and one of them is flagged",
+      "first": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.6, 0.9],
+      "second": [0.02, 0.01, 0.3, 0.02, 0.01, 0.02, 0.01, 0.02, 0.95, 0.4],
+      "read_share": 0.2,
+      "flag_share": 0.1,
+      "band": [0.6, 1.0],
+      "combine": {
+        "first_spread": 1.95486379,
+        "second_spread": 2.38683011,
+        "limit": 0.95410237,
+        "first_limit": 0.6,
+        "second_limit": 0.4
+      }
+    },
+    {
+      "name": "inputs with equal scores do not exceed a share",
+      "first": [0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.5, 0.7, 0.8, 0.9],
+      "second": [0.1, 0.1, 0.1, 0.1, 0.1, 0.2, 0.2, 0.6, 0.6, 0.6],
+      "read_share": 0.4,
+      "flag_share": 0.1,
+      "band": [0.7, 1.0],
+      "combine": {
+        "first_spread": 1.65255248,
+        "second_spread": 1.12893044,
+        "limit": 1.19803932,
+        "first_limit": 0.8,
+        "second_limit": 0.6
+      }
+    },
+    {
+      "name": "a probability of exactly 0 or 1 has finite log-odds",
+      "first": [0.0, 0.5, 0.5, 1.0],
+      "second": [0.0, 0.5, 0.5, 1.0],
+      "read_share": 0.75,
+      "flag_share": 0.25,
+      "band": [0.5, 1.0],
+      "combine": {
+        "first_spread": 19.53809022,
+        "second_spread": 19.53809022,
+        "limit": 0.0,
+        "first_limit": 0.5,
+        "second_limit": 0.5
+      }
+    }
+  ],
+  "fit_refused": [
+    {"first": [0.1, 0.9], "second": [0.1, 0.9], "read_share": 0.5, "flag_share": 0.5, "match": "the shares must be"},
+    {"first": [0.1, 0.9], "second": [0.1, 0.9], "read_share": 1.0, "flag_share": 0.5, "match": "the shares must be"},
+    {"first": [0.1, 0.9], "second": [0.1, 0.9], "read_share": 0.5, "flag_share": 0.0, "match": "the shares must be"},
+    {
+      "first": [0.1, 0.9],
+      "second": [0.1],
+      "read_share": 0.8,
+      "flag_share": 0.5,
+      "match": "first has 2 probabilities and second has 1"
+    },
+    {"first": [0.1, 1.1], "second": [0.1, 0.9], "read_share": 0.8, "flag_share": 0.5, "match": "a number from 0 to 1"},
+    {"first": [], "second": [], "read_share": 0.8, "flag_share": 0.5, "match": "less than one input"},
+    {"first": [0.1, 0.9], "second": [0.1, 0.9], "read_share": 0.8, "flag_share": 0.4, "match": "less than one input"},
+    {
+      "first": [0.1, 0.9],
+      "second": [0.3, 0.3],
+      "read_share": 0.8,
+      "flag_share": 0.5,
+      "match": "every input the same probability"
+    },
+    {
+      "first": [0.1, 0.9, 0.9, 0.9],
+      "second": [0.1, 0.2, 0.3, 0.4],
+      "read_share": 0.5,
+      "flag_share": 0.25,
+      "match": "too many with equal first scores"
+    },
+    {
+      "first": [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+      "second": [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+      "read_share": 0.15,
+      "flag_share": 0.1,
+      "match": "too few inputs"
+    }
+  ],
+  "cascade": [
+    {
+      "name": "the sum of both scores decides, and an input below the band is not read",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "inputs": {
+        "below": {"first": [0.3]},
+        "raised": {"first": [0.5], "second": 0.9},
+        "lowered": {"first": [0.9], "second": 0.2}
+      },
+      "calls": [["raised", ["threat"]], ["lowered", ["threat"]]],
+      "results": {
+        "below": {"threat": {"stage": "first", "answer": 0.3, "flagged": false}},
+        "raised": {"threat": {"stage": "second", "answer": 0.9, "first_probability": 0.5, "score": 2.19722458, "flagged": true}},
+        "lowered": {
+          "threat": {"stage": "second", "answer": 0.2, "first_probability": 0.9, "score": -0.28768207, "flagged": false}
+        }
+      }
+    },
+    {
+      "name": "an input above the band is flagged by the first model alone",
+      "questions": {
+        "threat": {
+          "band": [0.4, 0.8],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "inputs": {"sure": {"first": [0.9]}},
+      "calls": [],
+      "results": {"sure": {"threat": {"stage": "first", "answer": 0.9, "flagged": true}}}
+    },
+    {
+      "name": "a second model to which the question does not apply leaves the verdict to the first",
+      "questions": {
+        "spam": {"band": [0.4, 0.6], "instructions": "Is it advertising?"},
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "inputs": {"text": {"first": [0.5, 0.9], "second": "not_applicable"}},
+      "calls": [["text", ["spam"]], ["text", ["threat"]]],
+      "results": {
+        "text": {
+          "spam": {"stage": "second", "answer": "not_applicable", "first_probability": 0.5},
+          "threat": {"stage": "second", "answer": "not_applicable", "first_probability": 0.9, "flagged": true}
+        }
+      }
+    },
+    {
+      "name": "a question with combine is asked alone, the others of an input together",
+      "questions": {
+        "spam": {"band": [0.4, 0.6], "instructions": "Is it advertising?"},
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        },
+        "abuse": {"band": [0.4, 0.6], "instructions": "Is it an insult?"}
+      },
+      "inputs": {"text": {"first": [0.5, 0.5, 0.5], "second": 0.9}},
+      "calls": [["text", ["spam", "abuse"]], ["text", ["threat"]]],
+      "results": {
+        "text": {
+          "spam": {"stage": "second", "answer": 0.9, "first_probability": 0.5},
+          "threat": {"stage": "second", "answer": 0.9, "first_probability": 0.5, "score": 2.19722458, "flagged": true},
+          "abuse": {"stage": "second", "answer": 0.9, "first_probability": 0.5}
+        }
+      }
+    },
+    {
+      "name": "the first model's own limit decides while the second model is down, and the other inputs are answered",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "on_second_error": "first",
+      "inputs": {
+        "high": {"first": [0.9], "second": {"error": "SIEConnectionError", "message": "down"}},
+        "low": {"first": [0.5], "second": {"error": "SIEConnectionError", "message": "down"}},
+        "read": {"first": [0.5], "second": 0.9}
+      },
+      "calls": [["high", ["threat"]], ["low", ["threat"]], ["read", ["threat"]]],
+      "results": {
+        "high": {
+          "threat": {
+            "stage": "first",
+            "answer": 0.9,
+            "first_probability": 0.9,
+            "second_error": {"code": "SIEConnectionError", "message": "down"},
+            "flagged": true
+          }
+        },
+        "low": {
+          "threat": {
+            "stage": "first",
+            "answer": 0.5,
+            "first_probability": 0.5,
+            "second_error": {"code": "SIEConnectionError", "message": "down"},
+            "flagged": false
+          }
+        },
+        "read": {"threat": {"stage": "second", "answer": 0.9, "first_probability": 0.5, "score": 2.19722458, "flagged": true}}
+      }
+    },
+    {
+      "name": "the first answer also stands without combine",
+      "questions": {"spam": {"band": [0.4, 0.6], "instructions": "Is it advertising?"}},
+      "on_second_error": "first",
+      "inputs": {"text": {"first": [0.5], "second": {"error": "ServerError", "code": "INTERNAL_ERROR", "message": "broken"}}},
+      "calls": [["text", ["spam"]]],
+      "results": {
+        "text": {
+          "spam": {
+            "stage": "first",
+            "answer": 0.5,
+            "first_probability": 0.5,
+            "second_error": {"code": "INTERNAL_ERROR", "message": "broken"}
+          }
+        }
+      }
+    },
+    {
+      "name": "the first answer also stands when the input is too long for the second model",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "on_second_error": "first",
+      "inputs": {"text": {"first": [0.9], "second": {"error": "InputTooLongError", "message": "too long"}}},
+      "calls": [["text", ["threat"]]],
+      "results": {
+        "text": {
+          "threat": {
+            "stage": "first",
+            "answer": 0.9,
+            "first_probability": 0.9,
+            "second_error": {"code": "INPUT_TOO_LONG", "message": "too long"},
+            "flagged": true
+          }
+        }
+      }
+    },
+    {
+      "name": "by default an input too long for the second model has no answer, and the first model's own limit decides",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "inputs": {"text": {"first": [0.9], "second": {"error": "InputTooLongError", "message": "too long"}}},
+      "calls": [["text", ["threat"]]],
+      "results": {
+        "text": {
+          "threat": {
+            "stage": "none",
+            "error": {"code": "INPUT_TOO_LONG", "message": "too long"},
+            "first_probability": 0.9,
+            "flagged": true
+          }
+        }
+      }
+    },
+    {
+      "name": "the second model's own limit decides when the first cannot read or declines the input",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "inputs": {
+        "long": {"first": "INPUT_TOO_LONG", "second": 0.9},
+        "longer": {"first": "INPUT_TOO_LONG", "second": 0.7},
+        "declined": {"first": ["refusal"], "second": 0.9}
+      },
+      "calls": [["long", ["threat"]], ["longer", ["threat"]], ["declined", ["threat"]]],
+      "results": {
+        "long": {"threat": {"stage": "second", "answer": 0.9, "flagged": true}},
+        "longer": {"threat": {"stage": "second", "answer": 0.7, "flagged": false}},
+        "declined": {"threat": {"stage": "second", "answer": 0.9, "flagged": true}}
+      }
+    },
+    {
+      "name": "no verdict when neither model gives a probability",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "on_second_error": "first",
+      "inputs": {
+        "long": {"first": "INPUT_TOO_LONG", "second": {"error": "SIEConnectionError", "message": "down"}},
+        "declined": {"first": ["refusal"], "second": {"error": "SIEConnectionError", "message": "down"}},
+        "other": {"first": ["not_applicable"]}
+      },
+      "calls": [["long", ["threat"]], ["declined", ["threat"]]],
+      "results": {
+        "long": {
+          "threat": {
+            "stage": "none",
+            "error": {"code": "INPUT_TOO_LONG", "message": "cannot read it"},
+            "second_error": {"code": "SIEConnectionError", "message": "down"}
+          }
+        },
+        "declined": {
+          "threat": {"stage": "first", "answer": "refusal", "second_error": {"code": "SIEConnectionError", "message": "down"}}
+        },
+        "other": {"threat": {"stage": "first", "answer": "not_applicable"}}
+      }
+    },
+    {
+      "name": "the first model's own limit decides when the second declines",
+      "questions": {
+        "threat": {
+          "band": [0.4, 1.0],
+          "instructions": "Is it a threat?",
+          "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+        }
+      },
+      "inputs": {"text": {"first": [0.9], "second": "refusal"}},
+      "calls": [["text", ["threat"]]],
+      "results": {"text": {"threat": {"stage": "second", "answer": "refusal", "first_probability": 0.9, "flagged": true}}}
+    }
+  ],
+  "questions_refused": [
+    {
+      "question": {
+        "instructions": "x",
+        "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+      },
+      "match": "needs a band"
+    },
+    {
+      "question": {
+        "band": [0.4, 1.0],
+        "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+      },
+      "match": "needs instructions"
+    },
+    {
+      "question": {
+        "band": [0.4, 1.0],
+        "instructions": "Is it a threat?",
+        "combine": {"first_spread": 2.0, "second_spread": 1.0, "first_limit": 0.7, "second_limit": 0.8}
+      },
+      "match": "needs a finite number"
+    },
+    {
+      "question": {
+        "band": [0.4, 1.0],
+        "instructions": "Is it a threat?",
+        "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": "0.5", "first_limit": 0.7, "second_limit": 0.8}
+      },
+      "match": "needs a finite number"
+    },
+    {
+      "question": {
+        "band": [0.4, 1.0],
+        "instructions": "Is it a threat?",
+        "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": null, "first_limit": 0.7, "second_limit": 0.8}
+      },
+      "match": "needs a finite number"
+    },
+    {
+      "question": {
+        "band": [0.4, 1.0],
+        "instructions": "Is it a threat?",
+        "combine": {"first_spread": 2.0, "second_spread": 0.0, "limit": 0.5, "first_limit": 0.7, "second_limit": 0.8}
+      },
+      "match": "must be above 0"
+    },
+    {
+      "question": {
+        "band": [0.4, 1.0],
+        "instructions": "Is it a threat?",
+        "combine": {"first_spread": 2.0, "second_spread": 1.0, "limit": 0.5, "first_limit": 0.3, "second_limit": 0.8}
+      },
+      "match": "must be inside its band"
+    }
+  ]
+}
