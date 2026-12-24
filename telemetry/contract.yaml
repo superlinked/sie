@@ -856,6 +856,10 @@ enums:
   # `skipped` is the no-reservation branch, which issues no control-plane call
   # and therefore contributes no duration observation.
   settlement_confirm_outcome: [success, error, skipped]
+  # The upper-case codes and `decode_error` name what is wrong with the units of
+  # one item. The others name a stream or a settlement that ended without a
+  # billable count.
+  billing_fault_code: [UNITS_MISSING, NO_UNIT_CONTRACT, UNEXPECTED_DIMENSION, UNSUPPORTED_ZERO, NO_BILLING_DIMENSION, CONTENT_OUTSIDE_INPUT, UNITS_OUT_OF_DOMAIN, ITEM_INDEX_OUT_OF_RANGE, ITEM_INDEX_REPEATED, PREFLIGHT_MISMATCH, decode_error, lost_terminal_count, poisoned_evidence, settlement_failed, abandoned_terminal, other]
   remote_fallback_reason: [provisioning, model_loading, saturated, unhealthy]
   remote_fallback_outcome: [committed, refused]
   remote_numerical_admission_outcome: [admitted, refused]
@@ -1186,6 +1190,9 @@ attribute_sets:
     outcome: key_snapshot_poll_outcome
   gateway_settlement_confirm:
     outcome: settlement_confirm_outcome
+  gateway_billing_fault:
+    operation: operation
+    error.code: billing_fault_code
   gateway_generation_completion:
     operation: operation
   gateway_generation_tokens:
@@ -1923,6 +1930,14 @@ metrics:
     attributes: gateway_settlement_confirm
     buckets: gateway_settlement_confirm_seconds
     prometheus_name: sie_gateway_settlement_confirm_duration_seconds
+    export: [prometheus, otlp]
+  - name: sie.gateway.billing.faults
+    owner: gateway
+    facade_event: gateway.billing_fault_observed
+    type: counter
+    unit: "{fault}"
+    attributes: gateway_billing_fault
+    prometheus_name: sie_gateway_billing_faults_total
     export: [prometheus, otlp]
   - name: sie.dispatcher.invocations
     owner: dispatcher

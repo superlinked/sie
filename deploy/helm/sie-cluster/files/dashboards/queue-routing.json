@@ -1909,6 +1909,45 @@
       ],
       "title": "Items Returned With an Error",
       "type": "timeseries"
+    },
+    {
+      "description": "Requests, streams and job chunks that ended in a billing fault, by operation and fault code. Only a composition that bills usage reports them.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 149,
+        "w": 24,
+        "h": 8
+      },
+      "id": 123,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (operation, error_code) (rate(sie_gateway_billing_faults_total{namespace=\"$namespace\", service=\"$collector\", endpoint=\"prometheus\", producer_service=\"sie-gateway\"}[$__rate_interval]))",
+          "legendFormat": "{{operation}} {{error_code}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Billing Faults",
+      "type": "timeseries"
     }
   ],
   "refresh": "10s",

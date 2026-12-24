@@ -95,6 +95,7 @@ def payload(receiver):
                 ("sie.gateway.remote.fallbacks", "sum"),
                 ("sie.gateway.remote.serving.duration", "gauge"),
                 ("sie.gateway.item.errors", "sum"),
+                ("sie.gateway.billing.faults", "sum"),
             ]
         )
         for name, kind in specs:
@@ -137,6 +138,10 @@ def payload(receiver):
                 if name == "sie.gateway.item.errors":
                     add(point.attributes, "model", "acme/model")
                     add(point.attributes, "error.code", "INFERENCE_ERROR")
+                    add(point.attributes, "error.code", SENTINEL)
+                if name == "sie.gateway.billing.faults":
+                    add(point.attributes, "model", SENTINEL)
+                    add(point.attributes, "error.code", "UNITS_MISSING")
                     add(point.attributes, "error.code", SENTINEL)
     return wire.SerializeToString()
 
@@ -527,6 +532,10 @@ def test_remote_metric_maps_have_one_scalar_per_retained_key(tmp_path, receiver)
                                 }
                                 if case == 0:
                                     expected["operation"] = {"stringValue": "encode"}
+                            if metric["name"] == "sie.gateway.billing.faults":
+                                expected = {"error.code": {"stringValue": "UNITS_MISSING"}}
+                                if case == 0:
+                                    expected["operation"] = {"stringValue": "encode"}
                             assert len(point["attributes"]) == len(expected)
                             assert {a["key"]: a["value"] for a in point["attributes"]} == expected
                             assert int(point["startTimeUnixNano"]) == 1_000
@@ -539,7 +548,7 @@ def test_remote_metric_maps_have_one_scalar_per_retained_key(tmp_path, receiver)
                                 assert point["sum"] == 0.5 + case
                                 assert point["bucketCounts"] == ["1", "1"]
                                 assert point["explicitBounds"] == [1]
-        assert len(seen) == (15 if receiver == "gateway" else 6)
+        assert len(seen) == (18 if receiver == "gateway" else 6)
     finally:
         try:
             run("docker", "stop", "--time", "10", container)

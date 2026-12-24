@@ -12,8 +12,8 @@ conditionally owned queue/adaptive-scheduler surfaces. Only authoritative lane
 lifecycle signals remain excluded until a deployed producer owns them;
 undeclared new instruments are not permitted.
 
-The current inventory is 123 application families: 121 may reach the remote
-OTLP branch and two remain Prometheus-only controls. Ten additional,
+The current inventory is 149 application families: 146 may reach the remote
+OTLP branch and three remain Prometheus-only controls. Ten additional,
 exact collector-self families form a separate operational allowlist without
 turning collector self-telemetry into a version-dependent wildcard.
 
@@ -724,6 +724,14 @@ the answer is still a `200`, so request and dispatch outcomes do not show it.
 operation, model and error code. The code is `INFERENCE_ERROR`,
 `INPUT_TOO_LONG`, `INVALID_INPUT` or `other`. The first 256 models keep their
 name and later ones count as `other`. The error message is never a label.
+
+### Billing faults
+
+A composition that bills usage can end a request, a stream or a job chunk in a
+billing fault, for example because the worker reported no units.
+`sie.gateway.billing.faults` counts these faults by operation and fault code.
+The codes are a closed list in the contract and an unknown code counts as
+`other`. The model, the account and the error message are never labels.
 
 ### Remote fallback observations
 

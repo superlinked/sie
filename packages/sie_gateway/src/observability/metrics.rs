@@ -85,6 +85,7 @@ pub const GENERATION_TOKENS_METRIC_NAME: &str = "sie.gateway.generation.tokens";
 pub const KEY_SNAPSHOT_POLLS_METRIC_NAME: &str = "sie.gateway.key_snapshot.polls";
 pub const SETTLEMENT_CONFIRMS_METRIC_NAME: &str = "sie.gateway.settlement.confirms";
 pub const SETTLEMENT_CONFIRM_DURATION_METRIC_NAME: &str = "sie.gateway.settlement.confirm.duration";
+pub const BILLING_FAULTS_METRIC_NAME: &str = "sie.gateway.billing.faults";
 
 pub const REQUEST_LATENCY_BUCKETS: [f64; 21] = [
     0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.025, 0.03, 0.04, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75,
@@ -892,6 +893,7 @@ struct GatewayTelemetry {
     key_snapshot_polls: Counter<u64>,
     settlement_confirms: Counter<u64>,
     settlement_confirm_duration: Histogram<f64>,
+    billing_faults: Counter<u64>,
     capacity_snapshot_lock: Mutex<()>,
     previous_pending_lanes: Mutex<HashSet<LaneKey>>,
     previous_lease_lanes: Mutex<HashSet<LaneKey>>,
@@ -1241,6 +1243,13 @@ impl GatewayTelemetry {
                 )
                 .with_unit("s")
                 .with_boundaries(SETTLEMENT_CONFIRM_DURATION_BUCKETS.to_vec())
+                .build(),
+            billing_faults: meter
+                .u64_counter(BILLING_FAULTS_METRIC_NAME)
+                .with_description(
+                    "Requests, streams and job chunks that ended in a billing fault.",
+                )
+                .with_unit("{fault}")
                 .build(),
             capacity_snapshot_lock: Mutex::new(()),
             previous_pending_lanes: Mutex::new(HashSet::new()),
@@ -2160,6 +2169,49 @@ fn record_settlement_confirm_to(
 /// process to read the confirm's share of buffered response latency.
 pub fn record_settlement_confirm(outcome: SettlementConfirmOutcome, duration: Duration) {
     let _ = record_settlement_confirm_to(telemetry(), outcome, duration);
+}
+
+/// Count one request, stream or job chunk that ended in a billing fault.
+///
+/// A composition that meters worker results calls this with the code of the
+/// fault. The code is a closed label: a code that the telemetry contract does
+/// not name counts as `other`, so no error text becomes a label.
+pub fn record_billing_fault(operation: &str, code: &str) {
+    record_billing_fault_to(telemetry(), operation, code);
+}
+
+fn record_billing_fault_to(telemetry: Option<&GatewayTelemetry>, operation: &str, code: &str) {
+    let Some(telemetry) = telemetry else {
+        return;
+    };
+    telemetry.billing_faults.add(
+        1,
+        &[
+            KeyValue::new("operation", bounded_operation(operation)),
+            KeyValue::new("error.code", billing_fault_code(code)),
+        ],
+    );
+}
+
+fn billing_fault_code(code: &str) -> &'static str {
+    match code {
+        "UNITS_MISSING" => "UNITS_MISSING",
+        "NO_UNIT_CONTRACT" => "NO_UNIT_CONTRACT",
+        "UNEXPECTED_DIMENSION" => "UNEXPECTED_DIMENSION",
+        "UNSUPPORTED_ZERO" => "UNSUPPORTED_ZERO",
+        "NO_BILLING_DIMENSION" => "NO_BILLING_DIMENSION",
+        "CONTENT_OUTSIDE_INPUT" => "CONTENT_OUTSIDE_INPUT",
+        "UNITS_OUT_OF_DOMAIN" => "UNITS_OUT_OF_DOMAIN",
+        "ITEM_INDEX_OUT_OF_RANGE" => "ITEM_INDEX_OUT_OF_RANGE",
+        "ITEM_INDEX_REPEATED" => "ITEM_INDEX_REPEATED",
+        "PREFLIGHT_MISMATCH" => "PREFLIGHT_MISMATCH",
+        "decode_error" => "decode_error",
+        "lost_terminal_count" => "lost_terminal_count",
+        "poisoned_evidence" => "poisoned_evidence",
+        "settlement_failed" => "settlement_failed",
+        "abandoned_terminal" => "abandoned_terminal",
+        _ => "other",
+    }
 }
 
 fn record_queue_publish_to(
@@ -3206,6 +3258,66 @@ mod tests {
                 ("not_modified".to_string(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn billing_faults_keep_operation_and_code_inside_their_closed_domains() {
+        let contract: serde_json::Value = serde_saphyr::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../telemetry/contract.yaml"
+        )))
+        .expect("telemetry contract parses");
+        let codes: Vec<&str> = contract["enums"]["billing_fault_code"]
+            .as_array()
+            .expect("billing_fault_code is a contract enum")
+            .iter()
+            .map(|code| code.as_str().expect("enum values are strings"))
+            .collect();
+        let (telemetry, exporter, provider) = metric_points();
+        record_billing_fault_to(None, "encode", "UNITS_MISSING");
+        for code in codes.iter().copied().chain(["text of an error"]) {
+            record_billing_fault_to(Some(&telemetry), "encode", code);
+        }
+        record_billing_fault_to(Some(&telemetry), "acme/model", "UNITS_MISSING");
+
+        provider.force_flush().expect("force_flush");
+        let resources = exporter.get_finished_metrics().expect("finished metrics");
+        let faults = resources
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == BILLING_FAULTS_METRIC_NAME)
+            .expect("billing fault counter");
+        assert_eq!(faults.unit(), "{fault}");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = faults.data() else {
+            panic!("billing faults must export as a u64 sum")
+        };
+        let observed: BTreeMap<(String, String), u64> = sum
+            .data_points()
+            .map(|point| {
+                let label = |key: &str| {
+                    point
+                        .attributes()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .unwrap_or_else(|| panic!("missing label {key}"))
+                        .value
+                        .as_str()
+                        .into_owned()
+                };
+                assert_eq!(point.attributes().count(), 2);
+                ((label("operation"), label("error.code")), point.value())
+            })
+            .collect();
+        let mut expected: BTreeMap<(String, String), u64> = codes
+            .iter()
+            .map(|code| {
+                let count = if *code == "other" { 2 } else { 1 };
+                (("encode".to_string(), (*code).to_string()), count)
+            })
+            .collect();
+        expected.insert(("other".to_string(), "UNITS_MISSING".to_string()), 1);
+        assert_eq!(observed, expected);
+        provider.shutdown().unwrap();
     }
 
     /// The confirm that never happened is counted but not timed: `skipped`
