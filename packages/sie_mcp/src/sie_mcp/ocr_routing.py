@@ -24,6 +24,8 @@ import pypdfium2 as pdfium
 from PIL import Image
 from sie_sdk import RequestError, SIEError
 
+from sie_mcp.docling_pages import page_starts
+
 logger = logging.getLogger(__name__)
 
 EngineName = Literal["auto", "docling", "vl-ocr"]
@@ -260,13 +262,14 @@ class DoclingTextItem:
 
     ``page`` is ``None`` for an item without provenance, as in formats that have no
     pages (DOCX, HTML). ``page_spans`` are the ``{page, start, end}`` offsets in ``text``
-    of the part on each page, as ``offload.assign_pages`` takes them.
+    of the part on each page, as ``offload.assign_pages`` takes them; the ``page`` of a
+    part is ``None`` where it is not certain.
     """
 
     text: str
     label: str
     page: int | None
-    page_spans: tuple[dict[str, int], ...] = ()
+    page_spans: tuple[dict[str, int | None], ...] = ()
 
 
 def docling_text_items(document: Any) -> list[DoclingTextItem]:
@@ -283,22 +286,19 @@ def docling_text_items(document: Any) -> list[DoclingTextItem]:
     for item in texts:
         if not isinstance(item, dict) or not isinstance(item.get("text"), str):
             continue
-        prov = item.get("prov")
-        entries = [
-            entry
-            for entry in (prov if isinstance(prov, list) else [])
-            if isinstance(entry, dict) and type(entry.get("page_no")) is int
-        ]
+        text = item["text"]
+        starts = page_starts(text, item.get("prov"))
+        ends = [start for start, _ in starts[1:]] + [len(text)]
         items.append(
             DoclingTextItem(
-                text=item["text"],
+                text=text,
                 label=str(item.get("label", "")),
-                page=entries[0]["page_no"] if entries else None,
+                page=starts[0][1],
                 page_spans=tuple(
-                    {"page": entry["page_no"], "start": span[0], "end": span[1]}
-                    for entry in entries
-                    if isinstance(span := entry.get("charspan"), list)
-                ),
+                    {"page": page, "start": start, "end": end} for (start, page), end in zip(starts, ends, strict=True)
+                )
+                if starts[0][1] is not None
+                else (),
             )
         )
     return items

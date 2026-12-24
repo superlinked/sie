@@ -13,6 +13,7 @@ from typing import Any, TypedDict
 
 from sie_mcp import ocr_routing
 from sie_mcp.config import DEFAULT_MAX_DOCUMENT_BYTES, DEFAULT_VLOCR_MODEL
+from sie_mcp.docling_pages import markdown_page_spans
 from sie_mcp.documents import format_from_filename
 from sie_mcp.ocr_routing import DocsToMarkdownError, EngineName, ExtractClient
 from sie_mcp.savings import build_metadata
@@ -81,4 +82,6 @@ async def docs_to_markdown(
             {"page": page.number, "start": page.start, "end": page.start + len(page.markdown)}
             for page in result.ocr_pages
         ]
+    elif page_spans := markdown_page_spans(result.markdown, result.document):
+        metadata["page_spans"] = page_spans
     return DocsToMarkdownResult(markdown=result.markdown, metadata=metadata)

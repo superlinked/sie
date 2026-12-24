@@ -1,9 +1,10 @@
 """The page of each extracted field, on multi-page documents.
 
-The scanned documents go through the ``extract_entities`` MCP tool as a client calls
-it: a generated PDF is rendered, read page by page, joined and searched in windows.
-Only the models are fakes. The OCR fake recognizes a page by the size of its image,
-so it does not depend on the order in which the pages are sent.
+The documents go through the ``extract_entities`` MCP tool as a client calls it. A scan
+is a generated PDF that is rendered, read page by page, joined and searched in windows.
+A document with a text layer is a Docling document that Docling itself exports. Only the
+models are fakes. The OCR fake recognizes a page by the size of its image, so it does not
+depend on the order in which the pages are sent.
 """
 
 import base64
@@ -40,19 +41,23 @@ def _pdf(n_pages: int) -> bytes:
 
 
 class _FakeCluster:
-    """Docling finds no text layer, VL-OCR reads ``pages``, GLiNER finds ``_FIELDS``."""
+    """Docling returns ``docling``, VL-OCR reads ``pages``, GLiNER finds ``_FIELDS``."""
 
-    def __init__(self, pages: Sequence[str] = ()) -> None:
+    def __init__(self, pages: Sequence[str] = (), docling: dict[str, Any] | None = None) -> None:
         self.pages = pages
+        self.docling = docling or {"markdown": "", "document": {}}
         self.windows = 0
+        self.conversions = 0
 
     async def close(self) -> None:
         pass
 
     async def extract(self, model: str, items: Any, **kwargs: Any) -> Any:
         if isinstance(items, dict):
-            return {"entities": [], "data": {"markdown": "", "document": {}}}
+            self.conversions += 1
+            return {"entities": [], "data": self.docling}
         if "images" in items[0]:
+            self.conversions += 1
             return [self._read(item["images"][0]) for item in items]
         self.windows += len(items)
         return [{"entities": self._find(item["text"])} for item in items]
@@ -74,9 +79,10 @@ class _FakeCluster:
         return sorted(entities, key=lambda entity: entity["start"])
 
 
-async def _fields_of_scan(monkeypatch: pytest.MonkeyPatch, pages: Sequence[str]) -> tuple[list[tuple[str, int]], int]:
-    """Each field the ``extract_entities`` tool returns with its page, and how many windows were searched."""
-    cluster = _FakeCluster(pages)
+async def _tool_entities(
+    monkeypatch: pytest.MonkeyPatch, cluster: _FakeCluster, n_pages: int = 1
+) -> list[dict[str, Any]]:
+    """What the ``extract_entities`` tool returns for a PDF of ``n_pages``."""
     monkeypatch.setenv("SIE_BASE_URL", "http://localhost:8080")
     monkeypatch.setattr(server_module, "SIEAsyncClient", lambda *args, **kwargs: cluster)
     server = server_module.build_server(MCPConfig.from_env())
@@ -85,12 +91,18 @@ async def _fields_of_scan(monkeypatch: pytest.MonkeyPatch, pages: Sequence[str])
             "extract_entities",
             {
                 "labels": ["field"],
-                "document_base64": base64.b64encode(_pdf(len(pages))).decode(),
+                "document_base64": base64.b64encode(_pdf(n_pages)).decode(),
                 "filename": "contract.pdf",
             },
         )
     assert not result.isError, result.content
-    entities = json.loads(result.content[0].text)["entities"]
+    return json.loads(result.content[0].text)["entities"]
+
+
+async def _fields_of_scan(monkeypatch: pytest.MonkeyPatch, pages: Sequence[str]) -> tuple[list[tuple[str, int]], int]:
+    """Each field of a scanned document with its page, and how many windows were searched."""
+    cluster = _FakeCluster(pages)
+    entities = await _tool_entities(monkeypatch, cluster, len(pages))
     return [(entity["text"], entity["page"]) for entity in entities], cluster.windows
 
 
@@ -248,3 +260,156 @@ async def test_docling_item_field_has_its_true_page(
         fields += [(entity["text"], entity["page"]) for entity in result["entities"]]
 
     assert fields == expected
+
+
+def _digital(*blocks: tuple[str, Any, int]) -> dict[str, Any]:
+    """What the Docling model returns for a document of ``(kind, content, page)`` blocks."""
+    pytest.importorskip("docling_core")
+    from docling_core.types.doc import (
+        BoundingBox,
+        ContentLayer,
+        DocItemLabel,
+        DoclingDocument,
+        ProvenanceItem,
+        TableCell,
+        TableData,
+    )
+
+    doc = DoclingDocument(name="contract")
+    box = BoundingBox(l=0, t=0, r=1, b=1)
+    for kind, content, page in blocks:
+        prov = ProvenanceItem(page_no=page, bbox=box, charspan=(0, len(content)))
+        if kind == "paragraph":
+            item = doc.add_text(label=DocItemLabel.TEXT, text=content["text"])
+            item.prov = [ProvenanceItem(**{**entry, "bbox": box}) for entry in content["prov"]]
+        elif kind == "heading":
+            doc.add_heading(text=content, prov=prov)
+        elif kind == "list":
+            marker, text = content
+            doc.add_list_item(text=text, marker=marker, prov=prov, parent=doc.add_list_group())
+        elif kind == "table":
+            cells = [
+                TableCell(
+                    text=text,
+                    start_row_offset_idx=row,
+                    end_row_offset_idx=row + 1,
+                    start_col_offset_idx=column,
+                    end_col_offset_idx=column + 1,
+                )
+                for row, texts in enumerate(content)
+                for column, text in enumerate(texts)
+            ]
+            doc.add_table(data=TableData(num_rows=len(content), num_cols=len(content[0]), table_cells=cells), prov=prov)
+        elif kind == "image":
+            doc.add_picture(prov=prov)
+        elif kind == "page header":
+            doc.add_text(label=DocItemLabel.PAGE_HEADER, text=content, prov=prov, content_layer=ContentLayer.FURNITURE)
+        else:
+            doc.add_text(label=DocItemLabel.TEXT, text=content, prov=prov)
+    return {"markdown": doc.export_to_markdown(traverse_pictures=True), "document": doc.export_to_dict()}
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        pytest.param(
+            [
+                ("heading", "1. Parties", 1),
+                ("text", "Supplier: Acme Corporation.", 1),
+                ("text", "Payment terms.", 2),
+                ("text", "Signed for Acme Corporation.", 3),
+            ],
+            [("Acme Corporation", 1), ("Acme Corporation", 3)],
+            id="same value on two pages",
+        ),
+        pytest.param(
+            [("text", "Acme Corporation", 1), ("text", "Globex Inc", 2), ("text", "Acme Corporation", 4)],
+            [("Acme Corporation", 1), ("Globex Inc", 2), ("Acme Corporation", 4)],
+            id="same line on two pages",
+        ),
+        pytest.param(
+            [
+                (
+                    "paragraph",
+                    _docling_text(
+                        ("This agreement is with Acme", 1), ("Corporation. The other party is Globex Inc.", 2)
+                    ),
+                    1,
+                ),
+                ("text", "The fee is EUR 5,000.", 2),
+            ],
+            [("Acme Corporation", 1), ("Globex Inc", 2), ("EUR 5,000", 2)],
+            id="paragraph over a page break",
+        ),
+        pytest.param(
+            [
+                ("table", [["Party", "Fee"], ["Acme Corporation", "EUR 5,000"]], 1),
+                ("table", [["Party", "Fee"], ["Globex Inc", "EUR 5,000"], ["Acme Corporation", "a|b"]], 2),
+                ("table", [["Party", "Fee"], ["Acme Corporation", "EUR 5,000"]], 3),
+            ],
+            [
+                ("Acme Corporation", 1),
+                ("EUR 5,000", 1),
+                ("Globex Inc", 2),
+                ("EUR 5,000", 2),
+                ("Acme Corporation", 2),
+                ("Acme Corporation", 3),
+                ("EUR 5,000", 3),
+            ],
+            id="tables",
+        ),
+        pytest.param(
+            [
+                ("list", ("(a)", "Acme Corporation"), 1),
+                ("list", ("2.", "Globex Inc"), 2),
+                ("list", ("-", "EUR 5,000"), 3),
+            ],
+            [("Acme Corporation", 1), ("Globex Inc", 2), ("EUR 5,000", 3)],
+            id="list items",
+        ),
+        pytest.param(
+            [("text", "Acme Corporation", 1), ("image", "", 3), ("text", "Globex Inc", 4)],
+            [("Acme Corporation", 1), ("Globex Inc", 4)],
+            id="empty page and page with only an image",
+        ),
+        pytest.param(
+            [
+                ("page header", "Acme Corporation", 1),
+                ("text", "Terms.", 1),
+                ("page header", "Acme Corporation", 2),
+                ("text", "Acme Corporation", 2),
+            ],
+            [("Acme Corporation", 2)],
+            id="page header that repeats the value",
+        ),
+        pytest.param(
+            [
+                (
+                    "paragraph",
+                    _docling_text(("😀𝒜漢ő <a_b> & " * 20 + "Acme Corporation is", 1), ("e\u0301_😀 & Globex Inc", 2)),
+                    1,
+                ),
+                ("text", "R&D_fee: EUR 5,000", 3),
+            ],
+            [("Acme Corporation", 1), ("Globex Inc", 2), ("EUR 5,000", 3)],
+            id="escaped characters and characters of several bytes",
+        ),
+        pytest.param(
+            [("text", _FILLER * 600 + "Acme Corporation", 1), ("text", "Globex Inc", 2)],
+            [("Acme Corporation", 1), ("Globex Inc", 2)],
+            id="very long first page",
+        ),
+    ],
+)
+async def test_text_layer_document_field_has_its_true_page(
+    monkeypatch: pytest.MonkeyPatch, blocks: list[tuple[str, Any, int]], expected: list[tuple[str, int]]
+) -> None:
+    docling = _digital(*blocks)
+    cluster = _FakeCluster(docling=docling)
+
+    entities = await _tool_entities(monkeypatch, cluster)
+
+    assert [(entity["text"], entity.get("page")) for entity in entities] == expected
+    # The offsets still refer to the markdown, and the document is converted once.
+    assert all(docling["markdown"][entity["start"] : entity["end"]] == entity["text"] for entity in entities)
+    assert cluster.conversions == 1

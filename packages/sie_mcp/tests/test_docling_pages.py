@@ -1,0 +1,101 @@
+"""The mapping from a Docling document's markdown to pages never guesses a page."""
+
+from typing import Any
+
+import pytest
+from sie_mcp import offload
+from sie_mcp.docling_pages import markdown_page_spans, page_starts
+
+
+def _document(*texts: tuple[str, int | None]) -> dict[str, Any]:
+    """The ``export_to_dict()`` document of one-page paragraphs."""
+    return {
+        "body": {"children": [{"$ref": f"#/texts/{index}"} for index in range(len(texts))]},
+        "texts": [
+            {
+                "label": "text",
+                "text": text,
+                "prov": [] if page is None else [{"page_no": page, "charspan": [0, len(text)]}],
+            }
+            for text, page in texts
+        ],
+    }
+
+
+def _pages(markdown: str, document: Any, *values: str) -> list[int | None]:
+    entities = [{"start": markdown.index(value)} for value in values]
+    offload.assign_pages(entities, markdown_page_spans(markdown, document))
+    return [entity.get("page") for entity in entities]
+
+
+def test_adjacent_lines_of_one_page_share_a_span() -> None:
+    markdown = "## Title\n\n<!-- image -->\n\nfirst\n\nsecond"
+    document = _document(("Title", 1), ("first", 1), ("second", 2))
+    document["body"]["children"].insert(1, {"$ref": "#/pictures/0"})
+    document["pictures"] = [{"label": "picture", "prov": [{"page_no": 1, "charspan": [0, 0]}]}]
+
+    assert markdown_page_spans(markdown, document) == [
+        {"page": 1, "start": 0, "end": 31},
+        {"page": 2, "start": 33, "end": 39},
+    ]
+
+
+def test_line_that_no_item_has_gets_no_page() -> None:
+    markdown = "first\n\n**changed**\n\nthird"
+
+    assert _pages(markdown, _document(("first", 1), ("changed", 2), ("third", 3)), "first", "changed", "third") == [
+        1,
+        None,
+        3,
+    ]
+
+
+def test_repeated_line_gets_no_page_when_one_copy_is_written_differently() -> None:
+    markdown = "**Acme**\n\nterms\n\nAcme"
+
+    assert markdown_page_spans(markdown, _document(("Acme", 1), ("terms", 2), ("Acme", 3))) == [
+        {"page": None, "start": 0, "end": 8},
+        {"page": 2, "start": 10, "end": 15},
+        {"page": None, "start": 17, "end": 21},
+    ]
+
+
+def test_start_of_a_line_counts_as_its_page() -> None:
+    markdown = "first\n\n3. Fees"
+
+    assert _pages(markdown, _document(("first", 1), ("3. Fees", 2)), "3. Fees") == [2]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        None,
+        {},
+        {"texts": []},
+        {"body": {}},
+        {"body": {"children": [{"$ref": "#/texts/7"}, {"$ref": "#/body"}, {}]}, "texts": []},
+        _document(("first", None)),
+    ],
+)
+def test_document_without_pages_gives_no_spans(document: Any) -> None:
+    assert markdown_page_spans("first", document) == []
+
+
+def _prov(*parts: tuple[int, int, int]) -> list[dict[str, Any]]:
+    return [{"page_no": page, "charspan": [start, end]} for page, start, end in parts]
+
+
+def test_page_starts_of_a_paragraph_over_a_page_break() -> None:
+    assert page_starts("the fee is", _prov((1, 0, 3), (2, 4, 10))) == [(0, 1), (4, 2)]
+
+
+def test_page_starts_are_not_certain_near_a_break_when_the_text_was_shortened() -> None:
+    # Docling counted "price /u2013 due" and "now"; the server then wrote "/u2013" as one character.
+    text = "price \u2013 due now"
+
+    assert page_starts(text, _prov((1, 0, 16), (2, 17, 20))) == [(0, 1), (10, None), (17, 2)]
+    assert text.index("now") == 12
+
+
+def test_page_starts_with_overlapping_offsets_know_only_the_first_page() -> None:
+    assert page_starts("the fee", _prov((4, 0, 7), (3, 0, 7))) == [(0, 4), (1, None)]
