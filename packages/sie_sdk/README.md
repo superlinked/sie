@@ -421,6 +421,15 @@ Direct Python servers can emit the worker-named headers for their own stage
 timings without publish/wait headers. Those values are preserved too; header
 presence alone does not identify the serving path.
 
+## Video
+
+For a model that accepts video, `encode()` takes a file path or the encoded bytes
+of an MP4/MOV, WebM/Matroska or AVI file:
+
+```python
+result = client.encode("Qwen/Qwen3-VL-Embedding-2B", Item(video="clip.mp4"))
+```
+
 ## Truncated encode inputs
 
 An `encode()` result carries `truncated: True` when its text was longer than the

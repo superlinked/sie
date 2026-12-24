@@ -138,6 +138,9 @@ Images are bytes (`Uint8Array`, `ArrayBuffer`, `Blob`) or a base64 or `data:`
 URL string. A string is never read as a file path, unlike in the Python SDK;
 read the file and pass its bytes.
 
+`encode()` also takes a `video` for models that accept one: the bytes of an
+MP4/MOV, WebM/Matroska or AVI file, or `{ data, format }`.
+
 ## Decisions
 
 `client.decisions` calls `POST /v1/decisions`. A free-question model reads each

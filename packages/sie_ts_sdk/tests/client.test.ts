@@ -567,6 +567,30 @@ describe("SIEClient.encode() - encode options", () => {
     await client.close();
   });
 
+  it("should send a video as bytes with an optional format", async () => {
+    const videoBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const imageBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    mockFetch.mockResolvedValueOnce(createMsgpackResponse({ model: "m", items: [{}, {}, {}] }));
+
+    await client.encode("video-embedder", [
+      { id: "a", text: "a cat", images: [imageBytes], video: videoBytes },
+      { video: { data: videoBytes, format: "mp4" } },
+      { text: "no video" },
+    ]);
+
+    const body = mockFetch.mock.calls[0]?.[1]?.body as Uint8Array;
+    expect(unpackMessage<{ items?: unknown[] }>(body).items).toEqual([
+      {
+        id: "a",
+        text: "a cat",
+        images: [{ data: imageBytes, format: "jpeg" }],
+        video: { data: videoBytes },
+      },
+      { video: { data: videoBytes, format: "mp4" } },
+      { text: "no video" },
+    ]);
+  });
+
   it("should pass outputTypes in params", async () => {
     mockFetch.mockResolvedValueOnce(
       createMsgpackResponse({

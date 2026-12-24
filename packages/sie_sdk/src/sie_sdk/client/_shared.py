@@ -30,6 +30,7 @@ from msgpack.exceptions import UnpackException
 from sie_sdk._msgpack import unpackb as unpack_msgpack
 from sie_sdk.client._lora import LORA_UNSET, UnsetLora, merge_lora_extra_body
 from sie_sdk.images import convert_item_images
+from sie_sdk.video import convert_item_video
 
 _logger = logging.getLogger(__name__)
 
@@ -1161,6 +1162,13 @@ RETRY_JITTER_FRACTION = 0.25
 # Module-level RNG, seedable in tests for determinism. Not used for
 # anything security-sensitive — only to de-correlate retry timing.
 _retry_rng = random.Random()  # noqa: S311 — non-cryptographic jitter only
+
+
+def convert_encode_item_for_wire(item: Any) -> Any:
+    """Convert an encode item's images and video to wire format. An item without either is returned as it is."""
+    if "images" not in item and "video" not in item:
+        return item
+    return convert_item_video(convert_item_images({**item}))
 
 
 def convert_score_images_for_wire(query: Any, items: Sequence[Any]) -> tuple[Any, list[Any]]:
