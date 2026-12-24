@@ -122,7 +122,7 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "perplexity-ai/pplx-decider-v1.1-27b",
-    ["The customer was charged twice and wants a refund."],
+    [{"text": "The customer was charged twice and wants a refund."}],
     output_schema={
         "intent": {
             "type": "choice",
@@ -186,7 +186,7 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "Cloudflare/clef-flash",
-    ["The customer was charged twice and wants a refund today."],
+    [{"text": "The customer was charged twice and wants a refund today."}],
     output_schema={
         "intent": {
             "type": "choice",
