@@ -29,8 +29,7 @@ tasks:
     # requests to `Qwen/Qwen3.5-4B:no-spec` so free-text keeps NEXTN.
     grammar_profile: no-spec
     capabilities:
-      # ``ebnf`` is not advertised: Outlines, which the speculative profiles
-      # run, does not compile it.
+      # XGrammar also compiles ``ebnf``, which is not advertised yet.
       grammar: ["json_schema", "regex"]
       streaming: true
       tools: true
@@ -39,10 +38,11 @@ tasks:
       # reliably on the current eval image, so it has no measured HumanEval/MBPP
       # baseline. The ``model="code"`` alias points to the measured
       # Qwen3-4B-Instruct-2507; promote this once 3.5-4B is measured.
-    # Grammar backend: ``no-spec`` runs ``xgrammar``, which builds schemas with
-    # length-limited texts in seconds where Outlines needs minutes. The
-    # speculative profiles keep ``outlines``: with NEXTN on, some forced tool
-    # calls under XGrammar lose a requested quotation mark.
+    # Grammar backend: ``no-spec``, which serves every constrained request, runs
+    # ``xgrammar``. It builds schemas with length-limited texts in seconds where
+    # Outlines needs minutes. The speculative profiles keep ``outlines``: in a
+    # test without the rewrite above, 8 of 24 forced tool calls under XGrammar
+    # with NEXTN lost the quotation marks that the prompt asked for.
     # Qwen3.5 emits ``<think>...</think>`` reasoning by default
     # ("Qwen3.5 will think by default before response", per model card).
     # We disable it for the benchmark / OpenAI-compat path so the
