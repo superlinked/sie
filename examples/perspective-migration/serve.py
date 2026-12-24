@@ -107,6 +107,20 @@ class Scale:
         return self.old[max(bisect_right(self.new, score) - 1, 0)]
 
 
+def score_threshold(attribute: str, settings: Any) -> float:
+    """The least score to return for `attribute`, 0 for all. Refuses settings that Perspective would not read."""
+    settings = {} if settings is None else settings
+    if not isinstance(settings, dict):
+        raise Refused(400, "INVALID_ARGUMENT", f"The settings of {attribute} must be an object.")
+    if settings.get("scoreType", "PROBABILITY") not in ("PROBABILITY", "SCORE_TYPE_UNSPECIFIED"):
+        raise Refused(400, "INVALID_ARGUMENT", "Only the scoreType PROBABILITY is served.")
+    try:
+        # Google's JSON format allows a number as text.
+        return float(settings.get("scoreThreshold") or 0)
+    except (TypeError, ValueError):
+        raise Refused(400, "INVALID_ARGUMENT", f"The scoreThreshold of {attribute} must be a number.") from None
+
+
 def label_of(attribute: str) -> str:
     return LABEL_OF_ATTRIBUTE.get(attribute, UNSAFE)
 
@@ -146,9 +160,8 @@ def analyze(
     if not isinstance(languages, list):
         raise Refused(400, "INVALID_ARGUMENT", "languages must be a list of language codes.")
     refused_languages = [str(code) for code in languages if str(code).lower().split("-")[0] != "en"]
-    for attribute, settings in requested.items():
-        if (settings or {}).get("scoreType", "PROBABILITY") not in ("PROBABILITY", "SCORE_TYPE_UNSPECIFIED"):
-            raise Refused(400, "INVALID_ARGUMENT", "Only the scoreType PROBABILITY is served.")
+    thresholds = {attribute: score_threshold(attribute, settings) for attribute, settings in requested.items()}
+    for attribute in requested:
         if attribute not in SERVED_ATTRIBUTES:
             raise Refused(400, "INVALID_ARGUMENT", f"SIE has no score for the attribute {attribute}.")
         if scales is not None and attribute not in scales:
@@ -166,11 +179,11 @@ def analyze(
     answer: dict[str, Any] = {"attributeScores": {}, "languages": languages}
     # Perspective counts offsets in UTF-16 units.
     end = len(text.encode("utf-16-le", "surrogatepass")) // 2
-    for attribute, settings in requested.items():
+    for attribute, threshold in thresholds.items():
         value = scores[label_of(attribute)]
         if scales is not None:
             value = scales[attribute](value)
-        if value < ((settings or {}).get("scoreThreshold") or 0):
+        if value < threshold:
             continue
         entry = {"value": value, "type": "PROBABILITY"}
         answer["attributeScores"][attribute] = {

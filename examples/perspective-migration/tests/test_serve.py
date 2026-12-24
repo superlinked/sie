@@ -168,9 +168,10 @@ def test_a_file_without_scores_stops_the_start(tmp_path: Path) -> None:
         serve.read_scales(source)
 
 
-def test_a_score_below_the_requested_threshold_is_left_out(post: Callable) -> None:
+@pytest.mark.parametrize("least", [0.9, "0.9"])
+def test_a_score_below_the_requested_threshold_is_left_out(post: Callable, least: Any) -> None:
     request = ask(FRIENDLY, "TOXICITY", "THREAT")
-    request["requestedAttributes"]["TOXICITY"] = {"scoreThreshold": 0.9}
+    request["requestedAttributes"]["TOXICITY"] = {"scoreThreshold": least}
     assert set(post(request)[1]["attributeScores"]) == {"THREAT"}
 
 
@@ -185,6 +186,16 @@ def test_a_score_below_the_requested_threshold_is_left_out(post: Callable) -> No
         (ask(FRIENDLY), "at least one attribute"),
         ([], "Comment must be non-empty"),
         (b"{", "not valid JSON"),
+        ({**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": "x"}}, "settings of TOXICITY must be an object"),
+        ({**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": ["x"]}}, "settings of TOXICITY must be an object"),
+        (
+            {**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": {"scoreThreshold": "high"}}},
+            "scoreThreshold of TOXICITY must be a number",
+        ),
+        (
+            {**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": {"scoreThreshold": [1]}}},
+            "scoreThreshold of TOXICITY must be a number",
+        ),
         (
             {"comment": {"text": FRIENDLY}, "requestedAttributes": {"TOXICITY": {"scoreType": "PERCENTILE"}}},
             "Only the scoreType PROBABILITY",
