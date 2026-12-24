@@ -172,3 +172,79 @@ async def test_page_break_at_every_place_in_the_window_overlap(monkeypatch: pyte
 
         assert windows > 1
         assert fields == [("Acme\n\nCorporation", 1), ("Globex Inc", 2), ("Globex Inc", 4), ("EUR 5,000", 4)], words
+
+
+def _docling_text(*parts: tuple[str, int]) -> dict[str, Any]:
+    """A text item as Docling writes it: a paragraph in ``(text, page)`` parts, joined across page breaks."""
+    text = ""
+    prov: list[dict[str, Any]] = []
+    for part, page in parts:
+        start = len(text) + 1 if prov else 0
+        prov.append({"page_no": page, "bbox": {}, "charspan": [start, start + len(part)]})
+        if text.endswith("\u00ad"):
+            text = text[:-1] + part
+        else:
+            text = f"{text} {part}" if text else part
+    return {"label": "text", "prov": prov, "orig": text, "text": text}
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [
+        pytest.param(
+            [
+                _docling_text(("Supplier: Acme Corporation.", 1)),
+                _docling_text(("Payment terms.", 2)),
+                _docling_text(("Signed for Acme Corporation.", 3)),
+            ],
+            [("Acme Corporation", 1), ("Acme Corporation", 3)],
+            id="same value on two pages",
+        ),
+        pytest.param(
+            [_docling_text(("Acme Corporation pays the fee,", 1), ("Acme Corporation keeps the goods", 2))],
+            [("Acme Corporation", 1), ("Acme Corporation", 2)],
+            id="same value on both sides of a page break",
+        ),
+        pytest.param(
+            [_docling_text(("This agreement is with Acme", 1), ("Corporation. The other party is Globex Inc.", 2))],
+            [("Acme Corporation", 1), ("Globex Inc", 2)],
+            id="value split by a page break",
+        ),
+        pytest.param(
+            [_docling_text(("in the case of termi\u00ad", 1), ("nation the fee is EUR 5,000", 2))],
+            [("EUR 5,000", 2)],
+            id="word hyphenated at a page break",
+        ),
+        pytest.param(
+            [_docling_text(("the parties are,", 1), ("Acme Corporation and,", 2), ("Globex Inc", 4))],
+            [("Acme Corporation", 2), ("Globex Inc", 4)],
+            id="paragraph over three pages with a page without text between",
+        ),
+        pytest.param(
+            [_docling_text(("Parties\n\nAcme Corporation", 1)), _docling_text(("Fee\n\nEUR 5,000", 2))],
+            [("Acme Corporation", 1), ("EUR 5,000", 2)],
+            id="blank lines in the items",
+        ),
+        pytest.param(
+            [_docling_text(("😀𝒜漢ő" * 20 + " Acme Corporation is", 1), ("e\u0301😀 Globex Inc", 2), ("EUR 5,000", 3))],
+            [("Acme Corporation", 1), ("Globex Inc", 2), ("EUR 5,000", 3)],
+            id="characters of several bytes and of two UTF-16 units",
+        ),
+        pytest.param(
+            [_docling_text((_FILLER * 600 + "and Acme Corporation is", 1), ("a party, as is Globex Inc", 2))],
+            [("Acme Corporation", 1), ("Globex Inc", 2)],
+            id="very long first page",
+        ),
+    ],
+)
+async def test_docling_item_field_has_its_true_page(
+    texts: list[dict[str, Any]], expected: list[tuple[str, int]]
+) -> None:
+    fields = []
+    for item in ocr_routing.docling_text_items({"texts": texts}):
+        result = await offload.extract_entities(
+            _FakeCluster(), content=item.text, labels=["field"], page_spans=item.page_spans
+        )
+        fields += [(entity["text"], entity["page"]) for entity in result["entities"]]
+
+    assert fields == expected

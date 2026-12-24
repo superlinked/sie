@@ -259,19 +259,22 @@ class DoclingTextItem:
     """One text item of a Docling document and the page it starts on.
 
     ``page`` is ``None`` for an item without provenance, as in formats that have no
-    pages (DOCX, HTML).
+    pages (DOCX, HTML). ``page_spans`` are the ``{page, start, end}`` offsets in ``text``
+    of the part on each page, as ``offload.assign_pages`` takes them.
     """
 
     text: str
     label: str
     page: int | None
+    page_spans: tuple[dict[str, int], ...] = ()
 
 
 def docling_text_items(document: Any) -> list[DoclingTextItem]:
     """Read each text item, in document order, from a Docling ``export_to_dict()`` document.
 
     This is the ``document`` the Docling path returns in ``RouteResult``. An item that
-    continues across a page break has one provenance entry per page and gets the first.
+    continues across a page break has one provenance entry per page: its ``page`` is the
+    first, and its ``page_spans`` tell which page an offset in its text is on.
     """
     texts = document.get("texts") if isinstance(document, dict) else None
     if not isinstance(texts, list):
@@ -281,13 +284,22 @@ def docling_text_items(document: Any) -> list[DoclingTextItem]:
         if not isinstance(item, dict) or not isinstance(item.get("text"), str):
             continue
         prov = item.get("prov")
-        pages = [
-            entry["page_no"]
+        entries = [
+            entry
             for entry in (prov if isinstance(prov, list) else [])
             if isinstance(entry, dict) and type(entry.get("page_no")) is int
         ]
         items.append(
-            DoclingTextItem(text=item["text"], label=str(item.get("label", "")), page=pages[0] if pages else None)
+            DoclingTextItem(
+                text=item["text"],
+                label=str(item.get("label", "")),
+                page=entries[0]["page_no"] if entries else None,
+                page_spans=tuple(
+                    {"page": entry["page_no"], "start": span[0], "end": span[1]}
+                    for entry in entries
+                    if isinstance(span := entry.get("charspan"), list)
+                ),
+            )
         )
     return items
 

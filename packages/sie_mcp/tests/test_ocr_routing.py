@@ -112,13 +112,17 @@ def test_docling_text_items_returns_each_text_with_its_page() -> None:
         "pages": {"1": {"page_no": 1}, "2": {"page_no": 2}, "3": {"page_no": 3}, "4": {"page_no": 4}},
     }
 
-    assert ocr_routing.docling_text_items(document) == [
-        ocr_routing.DoclingTextItem(text="Master Services Agreement", label="section_header", page=1),
-        ocr_routing.DoclingTextItem(text="Term: 24 months", label="text", page=2),
-        ocr_routing.DoclingTextItem(text="continues across the break", label="text", page=3),
-        ocr_routing.DoclingTextItem(text="provenance out of page order", label="text", page=4),
-        ocr_routing.DoclingTextItem(text="from a DOCX", label="text", page=None),
+    items = ocr_routing.docling_text_items(document)
+
+    assert [(item.text, item.label, item.page) for item in items] == [
+        ("Master Services Agreement", "section_header", 1),
+        ("Term: 24 months", "text", 2),
+        ("continues across the break", "text", 3),
+        ("provenance out of page order", "text", 4),
+        ("from a DOCX", "text", None),
     ]
+    assert items[0].page_spans == ({"page": 1, "start": 0, "end": 25},)
+    assert items[-1].page_spans == ()
 
 
 @pytest.mark.parametrize("document", [None, {}, {"texts": None}, "not a dict"])
@@ -132,9 +136,8 @@ async def test_docling_text_items_reads_the_document_the_docling_path_returns() 
 
     result = await _route(client, engine="docling")
 
-    assert ocr_routing.docling_text_items(result.document) == [
-        ocr_routing.DoclingTextItem(text="Signed on page two", label="text", page=2)
-    ]
+    (item,) = ocr_routing.docling_text_items(result.document)
+    assert (item.text, item.label, item.page) == ("Signed on page two", "text", 2)
 
 
 # --- renderability detection + rendering ------------------------------------
