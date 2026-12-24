@@ -60,7 +60,7 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ComputePrecision
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.preprocessor.image import ImagePreprocessor, OpenCLIPImagePreprocessor
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 
 if TYPE_CHECKING:
     from sie_server.types.inputs import Item
@@ -513,7 +513,7 @@ class SiglipAdapter(BaseAdapter):
             images = item.images
             has_images = images is not None and len(images) > 0
             if not has_text and not has_images:
-                raise ValueError(_ERR_NO_INPUT)
+                raise InvalidInputError(_ERR_NO_INPUT)
             if has_images:
                 image_indices.append(i)
             else:

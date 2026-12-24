@@ -40,7 +40,7 @@ from sie_server.adapters._types import ComputePrecision
 from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 
 if TYPE_CHECKING:
     from sie_server.types.inputs import Item
@@ -449,7 +449,7 @@ class NemoColEmbedAdapter(BaseAdapter):
         texts = []
         for item in items:
             if item.text is None:
-                raise ValueError(_ERR_NO_INPUT)
+                raise InvalidInputError(_ERR_NO_INPUT)
             texts.append(item.text)
 
         # Use model's forward_queries method
@@ -485,7 +485,7 @@ class NemoColEmbedAdapter(BaseAdapter):
         pil_images = []
         for i, item in enumerate(items):
             if not item.images or len(item.images) == 0:
-                raise ValueError(_ERR_NO_INPUT)
+                raise InvalidInputError(_ERR_NO_INPUT)
 
             # Load first image from each item; decode_image raises
             # InvalidMediaError (-> 400 INVALID_INPUT) on non-bytes or

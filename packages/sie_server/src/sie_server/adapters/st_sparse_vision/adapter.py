@@ -27,7 +27,7 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters._utils import validate_output_types
 from sie_server.core.inference_output import EncodeOutput, SparseVector
 from sie_server.core.loader import is_immutable_revision
-from sie_server.types.inputs import Item, decode_image
+from sie_server.types.inputs import InvalidInputError, Item, decode_image
 
 ERR_REQUIRES_TEXT_OR_IMAGE = "SparseEncoderVisionAdapter requires text or image input per item"
 
@@ -239,4 +239,4 @@ class SparseEncoderVisionAdapter(BaseAdapter):
             return decode_image(item.images[0], item_index=item_index, image_index=0)
         if item.text is not None:
             return item.text
-        raise ValueError(ERR_REQUIRES_TEXT_OR_IMAGE)
+        raise InvalidInputError(ERR_REQUIRES_TEXT_OR_IMAGE)

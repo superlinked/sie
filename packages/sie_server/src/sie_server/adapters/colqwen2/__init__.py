@@ -38,7 +38,7 @@ from sie_server.adapters._types import ComputePrecision
 from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -319,7 +319,7 @@ class ColQwen2Adapter(BaseAdapter):
                 elif item.text is not None:
                     results[idx], fdes[idx] = self._encode_text(item.text, is_query=False, muvera=muvera)
                 else:
-                    raise ValueError(_ERR_NO_INPUT)
+                    raise InvalidInputError(_ERR_NO_INPUT)
 
             if all_images:
                 image_mvs, image_fdes = self._encode_images_batched(all_images, muvera=muvera)
@@ -349,7 +349,7 @@ class ColQwen2Adapter(BaseAdapter):
         has_images = item.images is not None and len(item.images) > 0
 
         if not has_text and not has_images:
-            raise ValueError(_ERR_NO_INPUT)
+            raise InvalidInputError(_ERR_NO_INPUT)
 
         if is_query and has_text:
             return self._encode_text(item.text)[0]

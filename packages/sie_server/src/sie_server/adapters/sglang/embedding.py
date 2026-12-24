@@ -40,6 +40,7 @@ from sie_server.adapters.sglang._memory import SGLangMemoryBudget
 from sie_server.adapters.sglang._window import SGLangInputTooLongError, window_refusal_message
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.tokenizer import load_tokenizer
+from sie_server.types.inputs import InvalidInputError
 
 if TYPE_CHECKING:
     from sie_server.types.inputs import Item
@@ -982,7 +983,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         texts = []
         for item in items:
             if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="SGLangEmbeddingAdapter"))
+                raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="SGLangEmbeddingAdapter"))
 
             text = item.text
 
