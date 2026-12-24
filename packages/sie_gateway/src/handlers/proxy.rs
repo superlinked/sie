@@ -2790,7 +2790,7 @@ fn remote_route_admitted(
 
 /// The request's extensions for asking about a profile it may not use. A
 /// refusal recorded there must not become the request's own outcome.
-fn without_admission_outcome(ext: &axum::http::Extensions) -> axum::http::Extensions {
+pub(super) fn without_admission_outcome(ext: &axum::http::Extensions) -> axum::http::Extensions {
     let mut probe = ext.clone();
     probe.remove::<crate::observability::metrics::AdmissionOutcomeSlot>();
     probe
@@ -2801,6 +2801,24 @@ fn generation_route_policy(state: &AppState) -> Option<&dyn GenerationRoutePolic
         .model_access_policy
         .as_deref()
         .and_then(ModelAccessPolicy::generation_route_policy)
+}
+
+/// Whether generation for `model` has a bundle, a pool and, where the
+/// deployment governs generation, a compiled route. It says nothing about
+/// ready workers: a cold lane starts on demand.
+pub(super) async fn generation_has_route(state: &AppState, model: &str) -> bool {
+    let registry = &state.model_registry;
+    let pool = match generation_route_policy(state) {
+        Some(routes) => routes
+            .resolve(model, GenerationRequestIntent::Default)
+            .map(|route| route.pool),
+        None => registry.get_model_pool_name(model),
+    };
+    let Some(pool) = pool else { return false };
+    registry.resolve_bundle(model, None).is_ok()
+        && queue_pool_for_request(Some(&state.pool_manager), &pool)
+            .await
+            .is_some()
 }
 
 /// The deployment's governed remote route for a generation request, the same
@@ -3603,6 +3621,7 @@ async fn proxy_request_inner(
                 params,
                 alias_lora.is_none(),
             )
+            .await
         } else {
             validate_native_extract_pre_admission(&state, &dispatch_model, items)
         };
@@ -4613,7 +4632,7 @@ fn validate_native_extract_pre_admission(
     None
 }
 
-fn validate_native_generate_pre_admission(
+async fn validate_native_generate_pre_admission(
     state: &AppState,
     ext: &axum::http::Extensions,
     display_model: &str,
@@ -4735,16 +4754,12 @@ fn validate_native_generate_pre_admission(
     }
 
     if generate_params_have_images(generate) {
-        let info = state.model_registry.get_model_info(model);
-        let image_supported = info
-            .as_ref()
+        let image_supported = state
+            .model_registry
+            .get_model_info(model)
             .is_some_and(|info| info.info_extras.supports_vision_generation());
         if !native_generate_image_input_allowed(Some(generate), image_supported) {
-            // A model the registry holds does not read images: name ones that do.
-            let readers = match info {
-                Some(_) => image_chat_models(state, ext),
-                None => Vec::new(),
-            };
+            let readers = image_chat_models(state, ext).await;
             return Some(
                 (
                     StatusCode::BAD_REQUEST,
@@ -10037,7 +10052,7 @@ async fn proxy_chat_inner(
             // models (CLIP/SigLIP), which must not accept a chat image request.
             let image_supported = info.info_extras.supports_vision_generation();
             if !image_supported {
-                let readers = image_chat_models(&state, &parts.extensions);
+                let readers = image_chat_models(&state, &parts.extensions).await;
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(

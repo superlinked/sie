@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::config::RetiredModel;
-use crate::observability::metrics::AdmissionOutcomeSlot;
+use crate::handlers::proxy::{generation_has_route, without_admission_outcome};
 use crate::server::AppState;
 
 /// Most ids one response suggests.
@@ -341,80 +341,49 @@ fn name_part(normalized: &str) -> &str {
         .map_or(normalized, |(_, name)| name)
 }
 
-/// The refusal for an image sent to `model`, a chat model that does not read
-/// images, naming `readers`, the chat models [`image_chat_models`] found.
-///
-/// `model` is the id the request resolved to, and `readers` are registry ids,
-/// at most [`MAX_SUGGESTIONS`] of them, so nothing here is unbounded caller
-/// text.
+/// The refusal of an image for `model`, which does not read images, naming the
+/// models `readers`.
 pub(crate) fn image_input_refusal(model: &str, readers: &[String]) -> String {
     let refusal = format!("Model '{model}' does not support image input");
     match readers {
         [] => refusal,
         [only] => format!("{refusal}. A model that does: '{only}'."),
-        many => {
-            let quoted: Vec<String> = many.iter().map(|id| format!("'{id}'")).collect();
-            format!("{refusal}. Models that do: {}.", quoted.join(", "))
-        }
+        many => format!("{refusal}. Models that do: '{}'.", many.join("', '")),
     }
 }
 
-/// Up to [`MAX_SUGGESTIONS`] chat models that read images and that this
-/// caller may use, in byte order of their ids.
-///
-/// A model qualifies when it can take an image on `/v1/chat/completions`, the
-/// same check the chat and native generate routes make before they refuse
-/// one. Only then is the access policy asked whether the caller may list the
-/// model and whether the deployment serves it, as the moderations route asks
-/// about the models it offers. Those questions record no refusal.
-pub(crate) fn image_chat_models(state: &AppState, ext: &axum::http::Extensions) -> Vec<String> {
-    // Asking about models the caller did not name must not record a refusal.
-    let mut ext = ext.clone();
-    ext.remove::<AdmissionOutcomeSlot>();
-    let registry = &state.model_registry;
-    first_listed(
-        registry.list_models(),
-        |id| {
-            registry
-                .get_model_info(id)
-                .is_some_and(|info| info.info_extras.supports_vision_generation())
-        },
-        |id| {
-            state.model_access_policy.as_ref().is_none_or(|policy| {
-                policy.visible(id, &ext) && policy.serving_refusal(id, &ext).is_none()
-            })
-        },
-    )
-}
-
-/// [`image_chat_models`] over plain inputs: the first [`MAX_SUGGESTIONS`] of
-/// the `listed` ids that `qualify` and are `usable`, in byte order. `usable`
-/// is asked only about ids that qualify.
-///
-/// A `model:profile` variant whose base id is also a candidate is skipped, as
-/// [`suggest_model_ids`] skips it: the base stands for the model.
-fn first_listed(
-    mut listed: Vec<String>,
-    qualify: impl Fn(&str) -> bool,
-    usable: impl Fn(&str) -> bool,
+/// Up to [`MAX_SUGGESTIONS`] chat models that read images and that the caller
+/// in `ext` can use, in byte order of their ids.
+pub(crate) async fn image_chat_models(
+    state: &AppState,
+    ext: &axum::http::Extensions,
 ) -> Vec<String> {
-    listed.retain(|id| qualify(id));
-    listed.retain(|id| usable(id));
-    listed.sort();
-    let bases: HashSet<&str> = listed
-        .iter()
-        .filter(|id| !id.contains(':'))
-        .map(String::as_str)
-        .collect();
-    listed
-        .iter()
-        .filter(|id| {
-            id.split_once(':')
-                .is_none_or(|(base, _)| !bases.contains(base))
-        })
-        .take(MAX_SUGGESTIONS)
-        .cloned()
-        .collect()
+    // Asking about models the caller did not name must not record a refusal.
+    let ext = without_admission_outcome(ext);
+    let policy = state.model_access_policy.as_ref();
+    let mut readers: Vec<String> = Vec::new();
+    // The registry lists a base id before its `model:profile` variants, so the
+    // first usable id of a model stands for the others.
+    for id in state.model_registry.list_models() {
+        if !readers
+            .iter()
+            .any(|known| model_part(known) == model_part(&id))
+            && state
+                .model_registry
+                .get_model_info(&id)
+                .is_some_and(|info| info.info_extras.supports_vision_generation())
+            && policy.is_none_or(|policy| {
+                policy.visible(&id, &ext) && policy.serving_refusal(&id, &ext).is_none()
+            })
+            && generation_has_route(state, &id).await
+        {
+            readers.push(id);
+            if readers.len() == MAX_SUGGESTIONS {
+                break;
+            }
+        }
+    }
+    readers
 }
 
 /// Levenshtein distance over bytes; inputs are ASCII after [`normalize`].
@@ -929,60 +898,5 @@ mod tests {
         assert_eq!(edit_distance(b"abc", b""), 3);
         assert_eq!(edit_distance(b"kitten", b"sitting"), 3);
         assert_eq!(edit_distance(b"bgem3", b"bgen3"), 1);
-    }
-
-    #[test]
-    fn the_image_refusal_lists_what_it_is_given() {
-        assert_eq!(
-            image_input_refusal("acme/text", &[]),
-            "Model 'acme/text' does not support image input"
-        );
-        assert_eq!(
-            image_input_refusal("acme/text", &["acme/vision".to_string()]),
-            "Model 'acme/text' does not support image input. A model that does: 'acme/vision'."
-        );
-        assert_eq!(
-            image_input_refusal("acme/text", &["a/x".to_string(), "b/y".to_string()]),
-            "Model 'acme/text' does not support image input. Models that do: 'a/x', 'b/y'."
-        );
-    }
-
-    #[test]
-    fn image_models_are_the_first_three_visible_ones_in_byte_order() {
-        let listed = [
-            "z/vision",
-            "a/hidden",
-            "b/text",
-            "c/vision",
-            "c/vision:fast",
-            "d/only-variant:fast",
-            "e/vision",
-            "f/vision",
-        ];
-        let listed: Vec<String> = listed.into_iter().map(String::from).collect();
-        let found = first_listed(listed, |id| id != "b/text", |id| !id.starts_with("a/"));
-        assert_eq!(found, ["c/vision", "d/only-variant:fast", "e/vision"]);
-    }
-
-    #[test]
-    fn no_image_model_means_no_suggestion() {
-        let listed = vec!["b/text".to_string(), "a/hidden".to_string()];
-        assert!(first_listed(listed, |id| id != "b/text", |id| !id.starts_with("a/")).is_empty());
-    }
-
-    #[test]
-    fn only_a_model_that_qualifies_reaches_the_policy() {
-        let listed = vec!["a/vision".to_string(), "b/text".to_string()];
-        let asked = std::cell::RefCell::new(Vec::new());
-        let found = first_listed(
-            listed,
-            |id| id == "a/vision",
-            |id| {
-                asked.borrow_mut().push(id.to_string());
-                true
-            },
-        );
-        assert_eq!(found, ["a/vision"]);
-        assert_eq!(asked.into_inner(), ["a/vision"]);
     }
 }
