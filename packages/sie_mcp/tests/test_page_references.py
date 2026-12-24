@@ -489,3 +489,23 @@ async def test_text_layer_document_field_has_its_true_page(
     # The offsets still refer to the markdown, and the document is converted once.
     assert all(docling["markdown"][entity["start"] : entity["end"]] == entity["text"] for entity in entities)
     assert cluster.conversions == 1
+
+
+@pytest.mark.parametrize("scan", [True, False])
+@pytest.mark.parametrize(
+    ("tool", "arguments"), [("summarize_document", {}), ("extract_entities", {"labels": ["field"]}), ("redact_pii", {})]
+)
+async def test_answer_without_the_markdown_has_no_offsets_into_it(
+    monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any], scan: bool
+) -> None:
+    if scan:
+        cluster = _FakeCluster(["Acme Corporation", "Globex Inc"])
+    else:
+        cluster = _FakeCluster(docling=_digital(("text", "Acme Corporation", 1), ("text", "Globex Inc", 2)))
+
+    converted = await _tool_answer(monkeypatch, cluster, "docs_to_markdown", 2)
+    answer = await _tool_answer(monkeypatch, cluster, tool, 2, **arguments)
+
+    page_spans = converted["metadata"].pop("page_spans")
+    assert [span["page"] for span in page_spans] == [1, 2]
+    assert answer["metadata"]["document_metadata"] == converted["metadata"]
