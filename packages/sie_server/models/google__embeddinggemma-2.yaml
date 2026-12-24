@@ -4,7 +4,7 @@
 #
 # The class first shipped in transformers 5.19.0 (2026-10-06). 5.18.x does
 # not contain it. This profile is on the transformers5 bundle only, whose
-# floor is >=5.19,<6 and whose saved locks pin 5.19.0. The root pin stays
+# floor is >=5.27.1,<6 and whose saved locks pin 5.27.1. The root pin stays
 # transformers 4.57.6. Do not serve this model from the default bundle.
 #
 # Sentence Transformers >=6.1.0 is the upstream wrapper. The bundle pins

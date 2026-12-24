@@ -5576,7 +5576,7 @@ dev = [
 [package.metadata.requires-dev]
 dev = [
     { name = "docker", specifier = ">=7.1.0" },
-    { name = "huggingface-hub", specifier = ">=0.26,<2" },
+    { name = "huggingface-hub", specifier = ">=0.26,<3" },
     { name = "nvidia-ml-py", specifier = ">=13.5,<14" },
     { name = "pre-commit", specifier = "~=4.0" },
     { name = "pytest", specifier = ">=9.0.3" },
@@ -5995,7 +5995,7 @@ requires-dist = [
     { name = "google-cloud-storage", marker = "extra == 'storage'", specifier = ">=2.18,<3" },
     { name = "haystack-ai", marker = "extra == 'haystack'", specifier = ">=2.7,<3" },
     { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "huggingface-hub", extras = ["hf-transfer"], marker = "extra == 'storage'", specifier = ">=0.26,<2" },
+    { name = "huggingface-hub", extras = ["hf-transfer"], marker = "extra == 'storage'", specifier = ">=0.26,<3" },
     { name = "langchain-core", marker = "extra == 'langchain'", specifier = ">=0.3,<2" },
     { name = "llama-index-core", marker = "extra == 'llamaindex'", specifier = ">=0.12,<1" },
     { name = "msgpack", specifier = ">=1.2.1,<2" },
@@ -6104,7 +6104,7 @@ requires-dist = [
     { name = "glirel", specifier = ">=1.0,<2" },
     { name = "httpcore", specifier = ">=1.0.7,<2" },
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "huggingface-hub", specifier = ">=0.26,<2" },
+    { name = "huggingface-hub", specifier = ">=0.26,<3" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
     { name = "loguru", specifier = ">=0.7,<1" },
     { name = "meteorjson", extras = ["orjson"], specifier = ">=3.13,<4" },

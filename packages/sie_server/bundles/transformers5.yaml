@@ -42,10 +42,10 @@ deps:
   # for the visual-SPLADE family (custom modeling code built on 5.13+),
   # then 5.17 for Perplexity's pinned native Qwen decision checkpoint, then
   # 5.19: Parakeet-TDT refuses to load below 5.18 (padded rows turn into NaN
-  # under eager attention), EmbeddingGemma2Model first shipped in 5.19.0, and
-  # 5.19.0 is the version the v0.10.x images already ship. The saved locks
-  # pin this floor exactly.
-  transformers: '>=5.19,<6'
+  # under eager attention) and EmbeddingGemma2Model first shipped in 5.19.0,
+  # then 5.27 for Cohere Transcribe 2 (CohereAsrV2ForConditionalGeneration).
+  # The saved locks pin this floor exactly.
+  transformers: '>=5.27.1,<6'
   # Includes multimodal SparseEncoder (image documents), with the local-code
   # trust boundary validated against this exact release.
   sentence-transformers: '==5.7.0'
@@ -55,8 +55,8 @@ deps:
   # torchvision range can resolve 0.28.x, which imports against newer torch
   # ABIs but fails at runtime with missing operators on this lane.
   torchvision: '==0.24.1'
-  # No huggingface-hub override: transformers 5.x's own metadata
-  # pins it to >=1.3,<2.0. An override here was previously
+  # No huggingface-hub override: transformers 5.27's own metadata
+  # pins it to >=2.4,<3.0. An override here was previously
   # unsatisfiable against that pin and broke `uv run` resolution.
   # Let transformers drive the version.
   pillow: ''

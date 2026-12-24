@@ -32,7 +32,7 @@ dependencies = [
     # bundles/default.yaml `deps` and both previously reached the image only as
     # somebody else's transitive requirement, which a lock that resolves the
     # whole workspace cannot distinguish from a first-class one (#2873).
-    "huggingface-hub>=0.26,<2",
+    "huggingface-hub>=0.26,<3",
     "requests>=2.32,<3",
     "FlagEmbedding>=1.3,<2",
     # LoRA runtime (adapters/peft_lora_mixin: PeftModel wrap + hot-swap).

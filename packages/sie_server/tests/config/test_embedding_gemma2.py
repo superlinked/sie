@@ -61,7 +61,7 @@ def test_embeddinggemma2_is_served_only_from_the_transformers5_bundle() -> None:
     assert MODULE in bundle["adapters"]
     # Every transformers release the bundle admits ships EmbeddingGemma2Model.
     spec = SpecifierSet(bundle["deps"]["transformers"])
-    assert Version("5.19.0") in spec
+    assert Version("5.27.1") in spec
     assert Version("5.18.1") not in spec
     assert Version("4.57.6") not in spec
     assert MODEL_ID in match_bundle_models(BUNDLES / "transformers5.yaml", MODELS)
