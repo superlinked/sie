@@ -52,7 +52,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path(__file__).with_name("sample.csv"))
     args = parser.parse_args()
 
-    request = urllib.request.Request(URL, headers={"User-Agent": "sie-examples/perspective-threshold"})
+    request = urllib.request.Request(URL, headers={"User-Agent": "sie-examples/perspective-migration"})
     with urllib.request.urlopen(request, timeout=300) as response:
         found = rows(response)
     sample = random.Random(args.seed).sample(found, min(args.rows, len(found)))

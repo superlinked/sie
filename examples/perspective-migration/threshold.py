@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import random
 import sys
 from collections.abc import Callable, Sequence
@@ -129,8 +128,7 @@ def score_with_sie(texts: Sequence[str], label: str) -> list[float]:
         options = {"classification_task": "prompt_toxicity", "multi_label": True, "threshold": 0}
         request = {"labels": list(HARM_LABELS), "options": options}
     scores: list[float] = []
-    base_url = os.environ.get("SIE_BASE_URL", "http://localhost:8080")
-    with SIEClient(base_url, api_key=os.environ.get("SIE_API_KEY") or None, timeout_s=300) as client:
+    with SIEClient(timeout_s=300) as client:
         for start in range(0, len(texts), ITEMS_PER_CALL):
             items = [{"text": text} for text in texts[start : start + ITEMS_PER_CALL]]
             scores += [label_score(result, label) for result in client.extract(MODEL, items, **request)]

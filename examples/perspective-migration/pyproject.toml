@@ -1,10 +1,10 @@
 [project]
-name = "superlinked-sie-perspective-threshold-example"
+name = "superlinked-sie-perspective-migration-example"
 version = "0.1.0"
-description = "Find the SIE GLiGuard threshold that flags the same share of comments as your old Perspective API threshold"
+description = "Keep a Perspective API client running on SIE: a local endpoint in its format, and the GLiGuard threshold that flags the same share of comments"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  "sie-sdk>=0.9.0,<1",
+  "sie-sdk>=0.13.0,<1",
 ]
 
 [tool.uv]
