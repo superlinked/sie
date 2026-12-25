@@ -251,7 +251,7 @@ For ColBERT-style late interaction retrieval, use the SDK with a vector DB that 
 from sie_sdk import SIEClient
 from sie_sdk.types import Item
 from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance, MultiVectorConfig, MultiVectorComparator
+from qdrant_client.models import Distance, MultiVectorComparator, MultiVectorConfig, PointStruct, VectorParams
 
 sie = SIEClient("http://localhost:8080")
 qdrant = QdrantClient("http://localhost:6333")
@@ -275,7 +275,7 @@ doc_results = sie.encode(
     output_types=["multivector"],
 )
 qdrant.upsert("docs", points=[
-    {"id": i, "vector": {"colbert": r["multivector"].tolist()}}
+    PointStruct(id=i, vector={"colbert": r["multivector"].tolist()})
     for i, r in enumerate(doc_results)
 ])
 
@@ -286,7 +286,7 @@ query_result = sie.encode(
     output_types=["multivector"],
     options={"is_query": True},
 )
-results = qdrant.query_points("docs", query_vector=("colbert", query_result["multivector"].tolist()), limit=10)
+results = qdrant.query_points("docs", query=query_result["multivector"].tolist(), using="colbert", limit=10)
 ```
 
 **Note:** For ColBERT **reranking** (not retrieval), use the framework rerankers with a ColBERT model name - the `score()` API handles encoding + MaxSim internally:
@@ -309,15 +309,15 @@ from PIL import Image
 client = SIEClient("http://localhost:8080")
 
 # Text-to-image search
-text_emb = client.encode("openai/clip-vit-large-patch14", "a cat on a windowsill")
+text_emb = client.encode("openai/clip-vit-large-patch14", Item(text="a cat on a windowsill"))
 
 # Image embedding
 image = Image.open("photo.jpg")
-image_emb = client.encode("openai/clip-vit-large-patch14", Item(image=image))
+image_emb = client.encode("openai/clip-vit-large-patch14", Item(images=[image]))
 
 # Visual document retrieval with ColPali
 page_image = Image.open("document_page.png")
-page_emb = client.encode("vidore/colpali-v1.3-hf", Item(image=page_image), output_types=["multivector"])
+page_emb = client.encode("vidore/colpali-v1.3-hf", Item(images=[page_image]), output_types=["multivector"])
 ```
 
 **Supported vector databases for multi-vector:**
