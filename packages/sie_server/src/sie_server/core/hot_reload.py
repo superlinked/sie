@@ -15,13 +15,13 @@ import asyncio
 import importlib
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sie_server.core.deps import model_name_to_folder
-from sie_server.core.loader import load_model_config, load_model_configs
+from sie_server.core.loader import load_model_config
 from sie_server.core.watcher import ChangeType, FileWatcher, ModelChange, WatcherConfig
 
 if TYPE_CHECKING:
@@ -126,6 +126,10 @@ class HotReloader:
         self._reload_task: asyncio.Task[None] | None = None
         self._running = False
 
+        # Config files present at start. One whose model is not served was left
+        # out by the bundle or model filter, and an edit must not add it.
+        self._files_at_start: set[str] = set()
+
         # Track models being reloaded (for request draining)
         self._reloading: set[str] = set()
         self._reload_lock = asyncio.Lock()
@@ -168,6 +172,8 @@ class HotReloader:
             return
 
         logger.info("Starting hot reloader on %s", self._models_dir)
+
+        self._files_at_start = {path.name for path in self._models_dir.glob("*.yaml")}
 
         # Register callback and start watcher
         self._watcher.on_change(self._on_file_change)
@@ -272,6 +278,9 @@ class HotReloader:
             Result of the reload operation.
         """
         model_name = change.model_name
+        if change.change_type == ChangeType.DELETED and change.path.exists():
+            # A save that replaces the file can end in a delete event.
+            change = replace(change, change_type=ChangeType.MODIFIED)
 
         async with self._reload_lock:
             try:
@@ -295,6 +304,20 @@ class HotReloader:
                     change_type=change.change_type,
                     error=str(e),
                 )
+
+    def _is_served(self, model_id: str) -> bool:
+        return any(name == model_id or name.startswith(f"{model_id}:") for name in self._registry.model_names)
+
+    def _served_model_id(self, file_name: str) -> str | None:
+        """Return the served model whose file or folder is ``file_name``.
+
+        The file system holds ``org/model`` as ``org__model``.
+        """
+        for name in self._registry.model_names:
+            base_id = name.partition(":")[0]
+            if file_name in (model_name_to_folder(base_id), model_name_to_folder(name)):
+                return base_id if file_name == model_name_to_folder(base_id) else name
+        return None
 
     async def _handle_model_added(self, change: ModelChange) -> ReloadResult:
         """Handle a new model being added.
@@ -334,8 +357,9 @@ class HotReloader:
                 error=f"Failed to load config: {e}",
             )
 
-        # Register with registry (config_path for flat YAML)
-        await self._registry.add_config_async(config, config_path)
+        model_name = config.sie_id
+        self._files_at_start.discard(config_path.name)
+        await self._registry.add_config_async(config, self._models_dir)
 
         logger.info("Added new model: %s", model_name)
         return ReloadResult(
@@ -364,11 +388,8 @@ class HotReloader:
             Result of the operation.
         """
         model_name = change.model_name
-        # Flat YAML config: models/{model_name}.yaml
-        config_path = change.path
-        if not config_path.exists():
-            # Also try the flat naming convention
-            config_path = self._models_dir / f"{model_name_to_folder(model_name)}.yaml"
+        # adapter.py lives in a folder named like the model's config file.
+        config_path = change.path if change.path.suffix == ".yaml" else self._models_dir / f"{model_name}.yaml"
 
         if not config_path.exists():
             return ReloadResult(
@@ -376,6 +397,25 @@ class HotReloader:
                 status=ReloadStatus.SKIPPED,
                 change_type=change.change_type,
                 error="config file not found",
+            )
+
+        try:
+            config = load_model_config(config_path)
+        except (OSError, ValueError, KeyError) as e:
+            return ReloadResult(
+                model_name=model_name,
+                status=ReloadStatus.FAILED,
+                change_type=change.change_type,
+                error=f"Failed to load config: {e}",
+            )
+
+        model_name = config.sie_id
+        if config_path.name in self._files_at_start and not self._is_served(model_name):
+            return ReloadResult(
+                model_name=model_name,
+                status=ReloadStatus.SKIPPED,
+                change_type=change.change_type,
+                error="this server does not serve the model; restart it with the model selected",
             )
 
         was_loaded = self._registry.is_loaded(model_name)
@@ -397,23 +437,10 @@ class HotReloader:
             finally:
                 self._reloading.discard(model_name)
 
-        # Reload all configs to handle base_model dependencies
-        try:
-            new_configs = load_model_configs(self._models_dir)
-        except (OSError, ValueError, KeyError) as e:
-            return ReloadResult(
-                model_name=model_name,
-                status=ReloadStatus.FAILED,
-                change_type=change.change_type,
-                error=f"Failed to reload configs: {e}",
-            )
-
-        # Update registry with new config
-        if model_name in new_configs:
-            await self._registry.add_config_async(new_configs[model_name], config_path)
+        await self._registry.add_config_async(config, self._models_dir)
 
         # Reload model if it was loaded before
-        if was_loaded and model_name in new_configs:
+        if was_loaded and self._registry.has_model(model_name):
             try:
                 await self._registry.load_async(model_name, self._device)
                 await self._registry.start_worker(model_name)
@@ -443,7 +470,8 @@ class HotReloader:
         Returns:
             Result of the operation.
         """
-        model_name = change.model_name
+        self._files_at_start.discard(change.path.name)
+        model_name = self._served_model_id(change.model_name) or change.model_name
 
         # The registry owns config mutation and drains any loaded base/profile
         # variants under its load lock before refreshing loader + telemetry
@@ -556,7 +584,7 @@ class HotReloader:
                 result.error,
             )
         else:
-            logger.debug(
+            logger.info(
                 "Reload %s: %s %s - %s",
                 result.status.value,
                 result.change_type.value,
