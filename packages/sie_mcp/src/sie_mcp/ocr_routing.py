@@ -174,10 +174,7 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
     try:
         n_pages = len(pdf)
         if n_pages > _MAX_VLOCR_PAGES:
-            msg = (
-                f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. "
-                "Split the document or use engine='docling'."
-            )
+            msg = f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. Split the document."
             raise DocsToMarkdownError(msg)
         images: list[Image.Image] = []
         total_pixels = 0
@@ -196,7 +193,7 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
             if total_pixels > _MAX_TOTAL_PIXELS:
                 msg = (
                     f"rendered pixels exceed the {_MAX_TOTAL_PIXELS:,}px VL-OCR budget "
-                    f"by page {len(images) + 1}. Split the document or use engine='docling'."
+                    f"by page {len(images) + 1}. Split the document."
                 )
                 raise DocsToMarkdownError(msg)
             images.append(image)

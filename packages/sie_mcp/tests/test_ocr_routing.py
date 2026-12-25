@@ -458,6 +458,19 @@ async def test_auto_falls_back_when_the_docling_item_failed() -> None:
     assert result.markdown == "A\n\nB"
 
 
+@pytest.mark.parametrize("limit", ["_MAX_VLOCR_PAGES", "_MAX_TOTAL_PIXELS"])
+async def test_auto_does_not_send_the_caller_back_to_the_docling_engine_that_failed(
+    limit: str, make_pdf: Callable[[int], bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ocr_routing, limit, 1)
+    error = {"code": "INPUT_TOO_LONG", "message": "Only 1 of 2 pages were read"}
+    client = _RoutingFakeClient(docling_error=error)
+
+    with pytest.raises(DocsToMarkdownError, match=r"Only 1 of 2 pages were read.*Split the document\.$") as excinfo:
+        await _route(client, data=make_pdf(2), engine="auto", render=ocr_routing.render_to_images)
+    assert "engine='docling'" not in str(excinfo.value)
+
+
 # --- route_to_markdown: ocr flag is engine-scoped ---------------------------
 
 
