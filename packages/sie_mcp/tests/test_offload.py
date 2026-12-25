@@ -104,6 +104,80 @@ async def test_summarize_document_reduces_many_chunks_hierarchically() -> None:
     assert all(prompt.count("## Section") <= offload.SUMMARY_REDUCE_BATCH_SIZE for prompt in reduce_prompts)
 
 
+def test_chunk_text_cuts_a_long_section_at_a_line_or_a_space() -> None:
+    table = "\n".join(f"| {row} | customer {row} | {100_000 + row * 37} EUR |" for row in range(200))
+    chunks = offload.chunk_text(table, 1_000)
+    assert "".join(chunks) == table
+    assert max(map(len, chunks)) <= 1_000
+    assert all(chunk.startswith("| ") and chunk.rstrip("\n").endswith(" EUR |") for chunk in chunks)
+
+    sentence = "word " * 500
+    chunks = offload.chunk_text(sentence, 1_002)
+    assert "".join(chunks) == sentence
+    assert max(map(len, chunks)) <= 1_002
+    assert all(set(chunk.split()) == {"word"} for chunk in chunks)
+
+    assert offload.chunk_text("x" * 25, 10) == ["x" * 10, "x" * 10, "x" * 5]
+
+
+async def _summarize_with(finish_reasons: dict[str, str], content: str) -> dict[str, Any]:
+    """Summarize ``content`` with the given ``finish_reason`` for each prompt that holds one of the keys."""
+
+    class _FinishClient(_FakeOffloadClient):
+        async def chat_completions(self, model: str, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+            response = await super().chat_completions(model, messages, **kwargs)
+            prompt = messages[0]["content"]
+            response["choices"][0]["finish_reason"] = next(
+                (reason for text, reason in finish_reasons.items() if text in prompt), "stop"
+            )
+            return response
+
+    return await offload.summarize_document(_FinishClient(), content=content, model="gen")
+
+
+@pytest.mark.parametrize("reason", ["error", "cancelled"])
+async def test_summarize_document_refuses_an_unfinished_summary(reason: str) -> None:
+    with pytest.raises(offload.OffloadError, match=f"'{reason}'"):
+        await _summarize_with({"DOCUMENT:": reason}, "Alice met Bob.")
+
+    sections = "\n\n".join(["alpha " * 1_500, "bravo " * 1_500])
+    with pytest.raises(offload.OffloadError, match=f"'{reason}'"):
+        await _summarize_with({"SECTION SUMMARIES:": reason}, sections)
+
+
+async def test_summarize_document_marks_a_summary_that_was_cut() -> None:
+    sections = "\n\n".join(["alpha " * 1_500, "bravo " * 1_500])
+    for reason, truncated in (("length", True), ("stop", False)):
+        one = await _summarize_with({"DOCUMENT:": reason}, "Alice met Bob.")
+        many = await _summarize_with({"SECTION SUMMARIES:": reason}, sections)
+        for result in (one, many):
+            assert result["summary"]
+            assert result["metadata"]["truncated"] is truncated
+            assert result["metadata"]["truncated_sections"] == 0
+
+
+async def test_summarize_document_counts_merged_notes_that_were_cut() -> None:
+    sections = "\n\n".join(["alpha " * 1_900] * (offload.SUMMARY_REDUCE_BATCH_SIZE + 2))
+    result = await _summarize_with({"SECTION SUMMARIES:": "length"}, sections)
+    assert result["metadata"]["reduce_calls"] == 3
+    assert result["metadata"]["truncated"] is True
+    assert result["metadata"]["truncated_sections"] == 2
+
+
+async def test_summarize_document_counts_the_sections_whose_notes_were_cut() -> None:
+    sections = "\n\n".join(["alpha " * 1_500, "bravo " * 1_500, "charlie " * 1_200])
+
+    result = await _summarize_with({"alpha": "length", "charlie": "length"}, sections)
+    assert result["metadata"]["chunks"] == 3
+    assert result["metadata"]["truncated_sections"] == 2
+
+    result = await _summarize_with({}, sections)
+    assert result["metadata"]["truncated_sections"] == 0
+
+    with pytest.raises(offload.OffloadError, match="'error'"):
+        await _summarize_with({"bravo": "error"}, sections)
+
+
 async def test_summarize_document_sends_each_prompt_as_a_capped_chat_completion() -> None:
     client = _FakeOffloadClient()
 

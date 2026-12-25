@@ -344,6 +344,27 @@ async def test_raises_when_generation_returns_no_content() -> None:
         await qa.answer_questions(_NoContent(), documents=_DOCS, questions=["alpha?"], **_PARAMS)
 
 
+async def _answer_with(finish_reason: str) -> qa.Answer:
+    class _Client(_FakeQAClient):
+        async def chat_completions(self, model: str, messages: list[Any], **kwargs: Any) -> Any:
+            return {"choices": [{"message": {"content": "The alpha"}, "finish_reason": finish_reason}]}
+
+    result = await qa.answer_questions(_Client(), documents=_DOCS, questions=["alpha?"], **_PARAMS)
+    return result["answers"][0]
+
+
+@pytest.mark.parametrize(("reason", "truncated"), [("length", True), ("stop", False)])
+async def test_an_answer_says_whether_it_was_cut_off(reason: str, truncated: bool) -> None:
+    answer = await _answer_with(reason)
+    assert answer["answer"] == "The alpha"
+    assert answer["truncated"] is truncated
+
+
+async def test_a_failed_answer_is_an_error_that_names_the_reason() -> None:
+    with pytest.raises(AnswerQuestionsError, match="'error'"):
+        await _answer_with("error")
+
+
 async def test_names_the_setting_when_the_generate_model_is_not_served() -> None:
     # The OpenAI-shaped chat endpoint reports a missing model as lower-case
     # "model_not_found"; the hint must still name the setting.

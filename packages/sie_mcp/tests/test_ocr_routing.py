@@ -181,6 +181,132 @@ def test_render_image_yields_single_image(png_bytes: bytes) -> None:
     assert images[0].mode == "RGB"
 
 
+def _image_bytes(image: Image.Image, fmt: str, **kwargs: Any) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def _tiff(widths: list[int]) -> bytes:
+    first, *rest = [Image.new("RGB", (width, 10), "white") for width in widths]
+    return _image_bytes(first, "TIFF", save_all=True, append_images=rest)
+
+
+def test_render_tiff_yields_every_page_in_order() -> None:
+    images = ocr_routing.render_to_images(_tiff([10, 20, 30]))
+
+    assert [image.size for image in images] == [(10, 10), (20, 10), (30, 10)]
+    assert all(image.mode == "RGB" for image in images)
+
+
+async def test_every_tiff_page_is_read_and_counted() -> None:
+    client = _RoutingFakeClient(vl_pages=[_page("one"), _page("two"), _page("three")])
+
+    result = await ocr_routing.route_to_markdown(
+        client,
+        data=_tiff([10, 20, 30]),
+        fmt="tiff",
+        ocr=False,
+        engine="vl-ocr",
+        docling_model="docling",
+        vlocr_model="ocr",
+        gpu=None,
+    )
+
+    assert [item["images"][0].width for item in client.calls[0]["items"]] == [10, 20, 30]
+    assert result.markdown == "one\n\ntwo\n\nthree"
+    assert result.pages == 3
+
+
+@pytest.mark.parametrize("cut", [20, 200, 700])
+def test_render_refuses_a_tiff_with_a_damaged_later_page(cut: int) -> None:
+    data = _tiff([10, 20, 30])
+    with pytest.raises(DocsToMarkdownError, match="could not read a TIFF page"):
+        ocr_routing.render_to_images(data[:-cut])
+
+
+def test_render_tiff_skips_smaller_copies_and_masks_of_a_page() -> None:
+    page, preview, mask = (Image.new("L", (width, 10), 255) for width in (20, 5, 7))
+    # Tag 254 (NewSubfileType): 1 is a reduced copy of another image, 4 a transparency mask.
+    preview.encoderinfo = {"tiffinfo": {254: 1}}
+    mask.encoderinfo = {"tiffinfo": {254: 4}}
+    last = Image.new("L", (30, 10), 255)
+    last.encoderinfo = {"tiffinfo": {254: 2}}
+
+    images = ocr_routing.render_to_images(
+        _image_bytes(page, "TIFF", save_all=True, append_images=[preview, mask, last])
+    )
+
+    assert [image.width for image in images] == [20, 30]
+
+
+def test_render_caps_tiff_pages_and_total_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ocr_routing, "_MAX_VLOCR_PAGES", 2)
+    with pytest.raises(DocsToMarkdownError, match="TIFF has more than 2 pages"):
+        ocr_routing.render_to_images(_tiff([10, 10, 10]))
+
+    monkeypatch.setattr(ocr_routing, "_MAX_TOTAL_PIXELS", 150)
+    with pytest.raises(DocsToMarkdownError, match="VL-OCR budget by page 2"):
+        ocr_routing.render_to_images(_tiff([10, 10]))
+
+
+def test_render_reads_one_image_of_an_animation() -> None:
+    frames = [Image.new("RGB", (10, 10), color) for color in ("white", "red")]
+    data = _image_bytes(frames[0], "GIF", save_all=True, append_images=frames[1:])
+    assert len(ocr_routing.render_to_images(data)) == 1
+
+
+def test_render_puts_a_transparent_tiff_page_on_white() -> None:
+    page = Image.new("RGBA", (20, 10), (0, 0, 0, 0))
+    page.paste((0, 0, 0, 255), (0, 0, 10, 10))
+
+    (rendered,) = ocr_routing.render_to_images(_image_bytes(page, "TIFF"))
+
+    assert rendered.getpixel((2, 5)) == (0, 0, 0)
+    assert rendered.getpixel((17, 5)) == (255, 255, 255)
+
+
+def test_render_turns_a_tiff_page_upright() -> None:
+    # Orientation 6: turn by 90 degrees to view.
+    data = _image_bytes(Image.new("RGB", (40, 80), "white"), "TIFF", tiffinfo={0x0112: 6})
+
+    (rendered,) = ocr_routing.render_to_images(data)
+
+    assert rendered.size == (80, 40)
+
+
+def _filled_form_pdf() -> bytes:
+    """One 200 x 100 pt page whose text field paints its whole box black."""
+    stream = b"0 0 0 rg 0 0 100 20 re f"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Annots [4 0 R] >>",
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Jane) /F 4 /P 3 0 R /Rect [50 40 150 60] "
+        b"/AP << /N 5 0 R >> >>",
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Length %d >>\nstream\n%s\nendstream"
+        % (len(stream), stream),
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
+
+
+def test_render_pdf_draws_filled_form_fields() -> None:
+    (image,) = ocr_routing.render_to_images(_filled_form_pdf(), scale=1.0)
+
+    assert image.size == (200, 100)
+    assert image.getpixel((100, 50)) == (0, 0, 0)
+    assert image.getpixel((20, 50)) == (255, 255, 255)
+
+
 def test_render_rejects_non_renderable_format() -> None:
     with pytest.raises(DocsToMarkdownError):
         ocr_routing.render_to_images(b"PK\x03\x04 not a pdf")

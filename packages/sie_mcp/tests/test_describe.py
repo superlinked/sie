@@ -1,3 +1,4 @@
+import base64
 from typing import Any
 
 import numpy as np
@@ -189,6 +190,24 @@ async def test_caption_missing_returns_empty_string() -> None:
     result = await _describe(client, labels=[])
 
     assert result["caption"] == ""
+
+
+async def test_a_failed_caption_is_an_error_not_an_empty_caption() -> None:
+    class _FailedItem(_FakeClient):
+        async def extract(self, model: str, items: Any, **kwargs: Any) -> Any:
+            return {"entities": [], "error": {"code": "INFERENCE_ERROR", "message": "caption generation failed"}}
+
+    with pytest.raises(DescribeImageError, match="caption generation failed"):
+        await _describe(_FailedItem(caption_entities=[]))
+
+
+async def test_line_breaks_in_the_base64_are_ignored() -> None:
+    client = _client()
+    image = b"image bytes " * 20
+
+    await _describe(client, image_base64=base64.encodebytes(image).decode(), max_image_bytes=len(image))
+
+    assert client.extract_calls[0]["items"] == {"images": [image]}
 
 
 async def test_rejects_invalid_base64() -> None:
