@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -11,11 +12,13 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 import yaml
 
+from tools.ci.rust_tests import wait_for_ports
 from tools.mise_tasks import helm
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -1679,18 +1682,29 @@ def test_reused_nats_password_must_be_32_letters_and_digits(tmp_path: Path, pass
         assert error in result.stderr
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+@pytest.fixture
+def route_ports() -> Iterator[list[int]]:
+    """Three ports that the nodes must know of each other before they start.
+
+    They are below the range that the system assigns to other connections. The port before them stays bound,
+    so that no other test run takes the same ones.
+    """
+    with socket.socket() as claim:
+        for first in range(19_000, 20_000, 4):
+            with contextlib.suppress(OSError):
+                claim.bind(("127.0.0.1", first))
+                break
+        else:
+            pytest.fail("no free ports for the NATS routes")
+        yield [first + 1, first + 2, first + 3]
 
 
-def _route_count(monitor_port: int) -> int:
-    with urllib.request.urlopen(f"http://127.0.0.1:{monitor_port}/routez", timeout=2) as response:
+def _route_count(monitor_url: str) -> int:
+    with urllib.request.urlopen(f"{monitor_url}/routez", timeout=2) as response:
         return len({route["remote_id"] for route in json.load(response).get("routes") or []})
 
 
-def test_rendered_nats_cluster_forms_only_with_route_credentials(tmp_path: Path) -> None:
+def test_rendered_nats_cluster_forms_only_with_route_credentials(tmp_path: Path, route_ports: list[int]) -> None:
     binary = shutil.which("nats-server")
     if binary is None:
         pytest.skip("nats-server is not on PATH")
@@ -1699,37 +1713,35 @@ def test_rendered_nats_cluster_forms_only_with_route_credentials(tmp_path: Path)
     assert rendered.count('"store_dir": "/data"') == 1
     assert rendered.count('"port": 6222') == 1
     route_password = "RoutePassword0123456789abcdefghijk"
-    cluster_ports = [_free_port() for _ in range(3)]
-    monitor_ports = [_free_port() for _ in range(3)]
-    routes = ",".join(f"nats://sie-route:{route_password}@127.0.0.1:{port}" for port in cluster_ports)
+    routes = ",".join(f"nats://sie-route:{route_password}@127.0.0.1:{port}" for port in route_ports)
     servers = []
 
-    def start(index: int, *args: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+    def start(index: int, *args: str, env: dict[str, str]) -> str:
+        """Start a node and return its monitoring URL."""
         work = tmp_path / f"node-{index}"
         work.mkdir()
         if env:
             config = work / "nats.conf"
             node_config = rendered.replace('"store_dir": "/data"', f'"store_dir": {json.dumps(str(work / "js"))}')
-            node_config = node_config.replace('"port": 6222', f'"port": {cluster_ports[index]}')
+            node_config = node_config.replace('"port": 6222', f'"port": {route_ports[index]}')
             config.write_text(node_config, encoding="utf-8")
             args = ("-c", str(config), *args)
         else:
             args = ("-sd", str(work / "js"), *args)
+        ports = ("-p", "-1", "-m", "-1", "--ports_file_dir", str(work))
         server = subprocess.Popen(  # noqa: S603
-            [binary, *args, "-a", "127.0.0.1", "-p", str(_free_port()), "-P", str(work / "pid")],
+            [binary, *args, "-a", "127.0.0.1", *ports, "-P", str(work / "pid")],
             env={**os.environ, **env},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         servers.append(server)
-        return server
+        return wait_for_ports(work, server)["monitoring"][0]
 
     try:
-        for index in range(3):
+        monitors = [
             start(
                 index,
-                "-m",
-                str(monitor_ports[index]),
                 env={
                     "SERVER_NAME": f"node-{index}",
                     "SIE_NATS_AUTH_CONFIG_PASSWORD": "c" * 32,
@@ -1739,10 +1751,12 @@ def test_rendered_nats_cluster_forms_only_with_route_credentials(tmp_path: Path)
                     "SIE_NATS_ROUTES": f"[{routes}]",
                 },
             )
+            for index in range(3)
+        ]
         deadline = time.monotonic() + 20
         while True:
             try:
-                if all(_route_count(port) == 2 for port in monitor_ports):
+                if all(_route_count(monitor) == 2 for monitor in monitors):
                     break
             except OSError:
                 pass
@@ -1754,13 +1768,13 @@ def test_rendered_nats_cluster_forms_only_with_route_credentials(tmp_path: Path)
             "--cluster_name",
             "sie-nats",
             "-cluster",
-            f"nats://127.0.0.1:{_free_port()}",
+            "nats://127.0.0.1:-1",
             "-routes",
-            f"nats://127.0.0.1:{cluster_ports[0]}",
+            f"nats://127.0.0.1:{route_ports[0]}",
             env={},
         )
         time.sleep(3)
-        assert _route_count(monitor_ports[0]) == 2, "a route without credentials joined the cluster"
+        assert _route_count(monitors[0]) == 2, "a route without credentials joined the cluster"
     finally:
         for server in servers:
             server.terminate()

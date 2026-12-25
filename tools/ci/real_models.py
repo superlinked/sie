@@ -30,7 +30,7 @@ from typing import Any
 import yaml
 from sie_sdk import SIEClient
 
-from tools.ci.live_sdk import free_port, wait_for_api
+from tools.ci.live_sdk import wait_for_api, wait_for_url
 from tools.mise_tasks import model_test_selection
 
 MODELS_DIR = Path("packages/sie_server/models")
@@ -194,7 +194,7 @@ def suite_environment(base: Mapping[str, str], server_url: str | None = None) ->
     return env
 
 
-def server_command(models: Sequence[str], port: int) -> list[str]:
+def server_command(models: Sequence[str]) -> list[str]:
     return [
         sys.executable,
         "-m",
@@ -203,7 +203,7 @@ def server_command(models: Sequence[str], port: int) -> list[str]:
         "--host",
         "127.0.0.1",
         "-p",
-        str(port),
+        "0",
         "-d",
         "cpu",
         "-m",
@@ -229,8 +229,6 @@ def warm_up(url: str, models: Sequence[str], configs: Mapping[str, Mapping[str, 
 @contextmanager
 def serve(models: Sequence[str]) -> Iterator[str]:
     LOGS.mkdir(parents=True, exist_ok=True)
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
     with (
         tempfile.TemporaryDirectory(prefix="sie-real-", dir="/tmp") as runtime,
         (LOGS / "real-models-server.log").open("w") as log,
@@ -238,13 +236,14 @@ def serve(models: Sequence[str]) -> Iterator[str]:
         env = suite_environment(os.environ)
         env["SIE_IPC_SOCKET_PATH"] = f"{runtime}/worker.sock"
         process = subprocess.Popen(
-            server_command(models, port),
+            server_command(models),
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         try:
+            url = wait_for_url(LOGS / "real-models-server.log", process, timeout=SERVER_READY_TIMEOUT_S)
             wait_for_api(url, process, timeout=SERVER_READY_TIMEOUT_S)
             warm_up(url, models, model_configs())
             yield url
