@@ -1,0 +1,5 @@
+# Your comments and their scores stay on your machine.
+*.csv
+.venv/
+__pycache__/
+*.pyc
