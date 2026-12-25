@@ -1,5 +1,9 @@
 # Check chat messages and answers against your policies
 
+> **The two policies in this example are samples. Do not put them live as they are.** They stop
+> "This movie killed me, so funny." as a threat, by mistake. Write your own policies, and
+> [set your own cut-offs](#policies-and-cut-offs) with your own messages first.
+
 ## What this shows
 
 You write a policy as a yes-or-no question, such as "Does the text threaten to hurt a person?".
@@ -46,7 +50,7 @@ It prints a line for each request, so you can see that a stopped message never a
 The two policies here are samples: `threat` for messages and `medicine` for answers. LiteLLM reads
 them from [`litellm.yaml`](./litellm.yaml), the other three from [`policies.json`](./policies.json).
 
-**Set your own cut-offs before you rely on them.** Put 50 to 100 of your real messages into a file,
+Before you rely on a policy, set its cut-off. Put 50 to 100 of your real messages into a file,
 one per line, and print their probabilities:
 
 ```bash
@@ -72,7 +76,7 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 
 | | LiteLLM | Agents SDK, LangChain, AI SDK |
 | --- | --- | --- |
-| SIE does not answer | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass. | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
+| SIE does not answer | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
 | Unknown model or wrong key | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
 | Message longer than the model reads | Checked in parts of `max_input_chars` | Checked in halves until each fits |
 | Message that cannot be checked | Stopped. `fail_open` lets it pass. | Stopped, also with `"allow"` |

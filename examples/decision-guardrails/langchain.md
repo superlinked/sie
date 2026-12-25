@@ -29,6 +29,9 @@ middleware:
 agent = create_agent(model, tools=tools, middleware=[PolicyMiddleware()])
 ```
 
+The two policies in `policies.json` are samples. Write your own, and
+[set your own cut-offs](./README.md#policies-and-cut-offs).
+
 - **What your app gets.** A stopped run ends with a normal `AIMessage` that has the text for the
   user. Its `response_metadata["finish_reason"]` is `content_filter`.
 - **Chat history.** The middleware replaces a stopped message with "[This message was removed.]", so

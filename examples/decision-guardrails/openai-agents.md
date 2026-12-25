@@ -33,6 +33,9 @@ agent = Agent(
 )
 ```
 
+The two policies in `policies.json` are samples. Write your own, and
+[set your own cut-offs](./README.md#policies-and-cut-offs).
+
 Then run it through `ask()`, or catch the two exceptions yourself as `ask()` does. The text for the
 user is in `stop.guardrail_result.output.output_info.message`.
 

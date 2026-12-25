@@ -33,6 +33,9 @@ Copy `guard-model.mjs`, `policy-check.mjs` and `policies.json` (change its path 
 const model = guardModel(openai("your-model"));
 ```
 
+The two policies in `policies.json` are samples. Write your own, and
+[set your own cut-offs](./README.md#policies-and-cut-offs).
+
 Use `model` with `generateText`, `streamText`, agents and `useChat` routes as before. Keep it on
 your server: the browser must not call SIE itself.
 

@@ -48,7 +48,8 @@ stops the answer with the same error.
 ## Add it to your own proxy
 
 Copy two parts of [`litellm.yaml`](./litellm.yaml) into your configuration: the model `policy-check`,
-with the address of your SIE server, and `guardrails`. Write your own policies under `checks`.
+with the address of your SIE server, and `guardrails`. Write your own policies under `checks`: the
+two in the file are samples, and need [your own cut-offs](./README.md#policies-and-cut-offs).
 
 - **Show your own words for a 400.** Look for `guardrail_name` in the error. Then drop the message
   from the chat history that you send next: LiteLLM checks the whole history, so the chat would stop
@@ -58,10 +59,16 @@ with the address of your SIE server, and `guardrails`. Write your own policies u
 - **Keep `max_input_chars` below what the model reads.** GLiNER2.5-Decide reads 512 tokens,
   questions included, and SIE refuses a longer text instead of cutting it. 400 characters leave room
   for text with many tokens per word. LiteLLM checks a longer text in overlapping parts, one call each.
-- **`unreachable_fallback: fail_open` covers more than an outage.** It also lets a text pass that
-  SIE refuses, for example a part that is still too long, and it hides a wrong model name.
 - **LiteLLM also checks earlier answers, tool calls and tool results in the request.** Set
   `skip_tool_message_in_guardrail: true` to leave tool results out.
+
+## When SIE does not answer
+
+With `unreachable_fallback: fail_closed`, LiteLLM answers with HTTP 502 and does not call the chat
+model. `fail_open` lets the message pass instead. **It lets more pass than an outage:** also a text
+that SIE refuses, for example a part that is still too long, and with a wrong model name every message
+passes unchecked. If you choose it, send a message that must be stopped after each change of the
+configuration.
 
 All settings: [Decision Model Guardrails](https://docs.litellm.ai/docs/proxy/guardrails/decision_model)
 in the LiteLLM documentation.
