@@ -157,6 +157,8 @@ def build_server(config: MCPConfig) -> FastMCP:
         Send the document's raw bytes base64-encoded; you get markdown back. Read the
         source as bytes — do NOT view or attach the document in the conversation — then
         operate on the returned markdown so the page-image tokens are never billed.
+        When pages could not be read, ``missing_pages`` in the metadata lists their
+        numbers: tell the user, because the markdown is without them.
 
         Args:
             document_base64: The document's raw bytes, base64-encoded.
