@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dspy
 import numpy as np
 from sie_dspy import SIEEmbedder, SIESparseEmbedder
 
@@ -37,6 +38,25 @@ class TestSIEEmbedder:
         assert len(result.shape) == 2  # 2D array for corpus
         assert result.shape[0] == len(ml_corpus)
         assert result.shape[1] == 384
+
+    def test_the_readme_query_embedder_embeds_queries_as_queries(self) -> None:
+        """DSPy's retriever passes its queries as a list, which SIEEmbedder embeds as documents."""
+        sent: list[tuple[object, object]] = []
+
+        class Client:
+            def encode(self, _model: str, items: object, *, output_types: object, options: object = None) -> object:
+                sent.append((items, options))
+                results = [{"dense": np.ones(3, dtype=np.float32)}] * (len(items) if isinstance(items, list) else 1)
+                return results if isinstance(items, list) else results[0]
+
+        embedder = SIEEmbedder(model="test-model")
+        embedder._client = Client()
+        retriever = dspy.retrievers.Embeddings(corpus=["one", "two"], embedder=embedder, k=1)
+        retriever.embedder = lambda queries: np.stack([embedder(query) for query in queries])
+
+        assert retriever("which one?").passages
+
+        assert sent == [([{"text": "one"}, {"text": "two"}], None), ({"text": "which one?"}, {"is_query": True})]
 
     def test_embeddings_are_normalized(self, mock_sie_client: object) -> None:
         """Test that embeddings are unit vectors (normalized)."""

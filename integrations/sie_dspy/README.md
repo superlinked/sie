@@ -46,6 +46,17 @@ results = retriever("What is deep learning?")
 print(results.passages)
 ```
 
+`SIEEmbedder` embeds a string as a query and a list as documents. The retriever
+passes its queries as a list, so they are embedded as documents. That is right for
+BGE-M3. For a model that embeds queries in another way, such as an E5 model, set a
+query embedder after the corpus is embedded:
+
+```python
+import numpy as np
+
+retriever.embedder = lambda queries: np.stack([embedder(query) for query in queries])
+```
+
 ### Reranking Retrieved Passages
 
 ```python
