@@ -75,6 +75,12 @@ def test_qev_indented_json_is_bounded_before_tokenization():
         qev.entry(state)
 
 
+def test_a_text_over_the_character_limit_is_refused_with_its_length_and_the_limit():
+    assert describe("x" * 64, 64) == "x" * 64
+    with pytest.raises(InputTooLongError, match=r"has 65 characters; the model takes at most 64\."):
+        describe("x" * 65, 64)
+
+
 def test_knowline_rejects_indentation_expansion_without_tokenizing_it():
     state = "x\n" * 1000
     for _ in range(60):

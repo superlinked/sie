@@ -1086,7 +1086,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             elif len(ids) > self._max_seq_length:
                 call.errors[index] = ExtractItemError(
                     code=ErrorCode.INPUT_TOO_LONG.value,
-                    message="Decision rows exceed the token budget; no input was truncated",
+                    message=f"The text and its prompt need {len(ids)} tokens; the model reads at most"
+                    f" {self._max_seq_length}. No input was truncated",
                 )
             else:
                 call.rows.append(ids)

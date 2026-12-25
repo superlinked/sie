@@ -981,6 +981,20 @@ def test_an_input_over_the_character_budget_fails_alone(cuda_free, checkpoint, t
     assert adapter.extract_item_costs(items)[0] == qwen_label_token.MAX_ITEM_TOKENS * 4
 
 
+def test_an_input_over_the_token_limit_is_refused_with_its_length_and_the_limit(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=64, reuse_prefix=False)
+    items = [Item(text="hello " * 61), Item(text="hello " * 60)]
+
+    output = adapter.extract(items, output_schema=SCHEMA)
+
+    assert output.errors[0].code == ErrorCode.INPUT_TOO_LONG.value
+    assert output.errors[0].message == (
+        "The text and its prompt need 65 tokens; the model reads at most 64. No input was truncated"
+    )
+    assert output.errors[1] is None
+    assert [len(row) for call, _ in engine.calls for row in call] == [64]
+
+
 def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, checkpoint, tmp_path, monkeypatch):
     adapter, _, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=16, reuse_prefix=False)
     adapter._ids.clear()
