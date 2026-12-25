@@ -170,6 +170,22 @@ describe("SIESparseEmbeddingFunction", () => {
     expect(result).toEqual([]);
   });
 
+  it("returns the indices in ascending order, as ChromaDB requires", async () => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const sparse = {
+      indices: new Int32Array([35378, 8999, 12]),
+      values: new Float32Array([4, 2, 1]),
+    };
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({ encode: vi.fn().mockResolvedValue([{ sparse }]) }),
+    );
+    const ef = new SIESparseEmbeddingFunction({ model: "test-model" });
+
+    await expect(ef.generate(["Hello"])).resolves.toEqual([
+      { indices: [12, 8999, 35378], values: [1, 2, 4] },
+    ]);
+  });
+
   it("generates sparse embeddings for texts", async () => {
     const { SIEClient } = await import("@superlinked/sie-sdk");
     const mockEncode = vi.fn().mockResolvedValue([
