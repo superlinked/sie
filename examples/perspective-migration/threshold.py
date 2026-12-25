@@ -21,12 +21,16 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import os
 import random
+import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 MODEL = "fastino/gliguard-LLMGuardrails-300M"
 UNSAFE = "unsafe"
@@ -145,6 +149,9 @@ def read_rows(path: Path) -> tuple[list[str], list[tuple[int, dict[str, str]]]]:
         reader = csv.DictReader(file, restval="")
         rows = [(reader.line_num, row) for row in reader]
         columns = list(reader.fieldnames or [])
+    repeated = sorted({column for column in columns if columns.count(column) > 1})
+    if repeated:
+        raise SystemExit(f"{path} has more than one column named {', '.join(map(repr, repeated))}")
     for line, row in rows:
         if None in row:
             raise SystemExit(f"{path}, line {line}: more cells than columns. Put a text with a comma in quotes")
@@ -161,10 +168,43 @@ def score_in(row: dict[str, str], column: str, path: Path, line: int) -> float:
     return value
 
 
+def version_of(path: Path) -> tuple[int, int, int] | None:
+    """Changes when somebody writes or replaces the file. None if there is no file."""
+    try:
+        found = path.stat()
+    except FileNotFoundError:
+        return None
+    return found.st_ino, found.st_mtime_ns, found.st_size
+
+
+@contextmanager
+def replacement(target: Path, seen: tuple[int, int, int] | None, mode: int) -> Iterator[TextIO]:
+    """A new file that takes the place of `target` once it is complete.
+
+    `target` can be the only copy of the old scores. If it is no longer the
+    version `seen`, somebody else wrote it, and both files are kept.
+    """
+    place = target.resolve()
+    handle, name = tempfile.mkstemp(dir=place.parent, prefix=f"{place.stem}.", suffix=".csv")
+    new = Path(name)
+    try:
+        with open(handle, "w", newline="", encoding="utf-8") as file:
+            yield file
+        new.chmod(mode)
+    except BaseException:
+        new.unlink()
+        raise
+    if version_of(place) != seen:
+        raise SystemExit(f"{target} changed during the scoring and was left alone. The new scores are in {new}")
+    new.replace(place)
+
+
 def read_comments(
     path: Path, attribute: str, label: str, score: Callable[[Sequence[str], str], list[float]]
 ) -> tuple[list[Comment], int]:
     """The comments that have a text and an old score, and how many were left out."""
+    target = path.with_name(f"{path.name.removesuffix('.csv').removesuffix('.scored')}.scored.csv")
+    seen = version_of(target)
     columns, rows = read_rows(path)
     for column in ("text", attribute):
         if column not in columns:
@@ -174,25 +214,25 @@ def read_comments(
         raise SystemExit(f"{path} has no row with both a text and a {attribute} score")
     scored = f"sie:{label}"
     unscored = [row for _, row in usable if not row.get(scored, "").strip()]
-    target = path.with_name(f"{path.name.removesuffix('.csv').removesuffix('.scored')}.scored.csv")
     # Before the scoring, which takes long and costs money.
     old_scores = [score_in(row, attribute, path, line) for line, row in usable]
     for line, row in usable:
         if row.get(scored, "").strip():
             score_in(row, scored, path, line)
-    if unscored and target != path and target.exists():
+    if unscored and seen and target != path:
         raise SystemExit(f"{target} exists and may hold other scores. Give that file instead, or move it away")
+    if unscored and seen and not os.access(target, os.W_OK):
+        raise SystemExit(f"{target} is read-only, so the new scores cannot be saved in it")
 
     if unscored:
-        for row, value in zip(unscored, score([row["text"] for row in unscored], label), strict=True):
-            row[scored] = repr(value)
-        # The file can be the only copy of the old scores, so it is replaced whole and keeps every row.
-        part = target.with_name(f"part.{target.name}")
-        with part.open("w", newline="", encoding="utf-8") as file:
+        # The comments stay as private as they were.
+        mode = stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR
+        with replacement(target, seen, mode) as file:
+            for row, value in zip(unscored, score([row["text"] for row in unscored], label), strict=True):
+                row[scored] = repr(value)
             writer = csv.DictWriter(file, columns if scored in columns else [*columns, scored])
             writer.writeheader()
             writer.writerows(row for _, row in rows)
-        part.replace(target)
         print(f"Wrote the scores to {target}")
     new_scores = [float(row[scored]) for _, row in usable]
     comments = [

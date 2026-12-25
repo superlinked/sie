@@ -177,6 +177,81 @@ def test_another_scored_file_is_not_overwritten(tmp_path: Path) -> None:
     assert (tmp_path / "comments.scored.csv").read_bytes() == before
 
 
+def _files(folder: Path) -> dict[str, str]:
+    return {path.name: path.read_text(encoding="utf-8") for path in folder.iterdir()}
+
+
+def test_scoring_adds_one_file_and_touches_no_other(tmp_path: Path) -> None:
+    names = ["comments.csv", "part.comments.scored.csv", "comments.scored.csv.part", "comments.scored.tmp.csv"]
+    for name in names:
+        (tmp_path / name).write_text("text,THREAT\nhello,0.1\n", encoding="utf-8")
+    before = _files(tmp_path)
+    threshold.read_comments(tmp_path / "comments.csv", "THREAT", "violence_and_weapons", lambda *_: [0.5])
+    after = _files(tmp_path)
+    assert after.pop("comments.scored.csv") == "text,THREAT,sie:violence_and_weapons\nhello,0.1,0.5\n"
+    assert after == before
+
+
+def test_a_run_that_fails_leaves_no_file_behind(tmp_path: Path) -> None:
+    source = tmp_path / "comments.scored.csv"
+    source.write_text("text,THREAT\nhello,0.1\n", encoding="utf-8")
+    before = _files(tmp_path)
+
+    def score(*_: object) -> list[float]:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+    assert _files(tmp_path) == before
+
+
+@pytest.mark.parametrize("name", ["comments.csv", "comments.scored.csv"])
+def test_a_scored_file_that_changes_during_the_scoring_is_kept(tmp_path: Path, name: str) -> None:
+    source = tmp_path / name
+    source.write_text("text,THREAT\nhello,0.1\n", encoding="utf-8")
+    target = tmp_path / "comments.scored.csv"
+
+    def score(*_: object) -> list[float]:
+        target.write_text("the scores of another run", encoding="utf-8")
+        return [0.5]
+
+    with pytest.raises(SystemExit, match="changed during the scoring") as stopped:
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+    assert target.read_text(encoding="utf-8") == "the scores of another run"
+    kept = Path(str(stopped.value).rpartition(" ")[2])
+    assert threshold.read_rows(kept)[1][0][1]["sie:violence_and_weapons"] == "0.5"
+
+
+def test_the_scored_file_is_as_private_as_the_comments_and_a_link_stays_a_link(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir()
+    source = tmp_path / "comments.csv"
+    source.write_text("text,THREAT,TOXICITY\nhello,0.1,0.2\n", encoding="utf-8")
+    source.chmod(0o400)
+    link = tmp_path / "comments.scored.csv"
+    link.symlink_to(store / "scores.csv")
+    threshold.read_comments(source, "THREAT", "violence_and_weapons", lambda *_: [0.5])
+    threshold.read_comments(link, "TOXICITY", "unsafe", lambda *_: [0.6])
+    assert link.is_symlink()
+    assert (store / "scores.csv").stat().st_mode & 0o777 == 0o600
+    assert threshold.read_rows(store / "scores.csv")[0][3:] == ["sie:violence_and_weapons", "sie:unsafe"]
+
+
+def test_a_file_that_cannot_be_kept_whole_is_refused_before_anything_is_scored(tmp_path: Path) -> None:
+    def score(*_: object) -> list[float]:
+        raise AssertionError("scored")
+
+    source = tmp_path / "comments.scored.csv"
+    source.write_text("text,THREAT,note,note\nhello,0.1,a,b\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="more than one column named 'note'"):
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+
+    source.write_text("text,THREAT\nhello,0.1\n", encoding="utf-8")
+    source.chmod(0o400)
+    with pytest.raises(SystemExit, match="is read-only"):
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+
+
 def test_a_broken_saved_score_is_named_before_anything_is_scored(tmp_path: Path) -> None:
     source = tmp_path / "comments.scored.csv"
     source.write_text("text,THREAT,sie:violence_and_weapons\nhello,0.1,\nbye,0.2,high\n", encoding="utf-8")
