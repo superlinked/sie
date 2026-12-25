@@ -172,6 +172,11 @@ jobs:
           mise exec --no-deps uv -- uv run --no-config --no-project --isolated --python 3.10
           --with './packages/sie_sdk[storage]' --with pytest==9.0.3 --with pytest-asyncio==1.4.0
           pytest -p no:cacheprovider packages/sie_sdk/tests
+      - name: Weaviate integration tests on Python 3.10
+        run: >-
+          mise exec --no-deps uv -- uv run --no-config --no-project --isolated --python 3.10
+          --with ./packages/sie_sdk --with ./integrations/sie_weaviate --with pytest==9.0.3 --with pytest-asyncio==1.4.0
+          python -m pytest -c pyproject.toml -p no:cacheprovider integrations/sie_weaviate/tests
 
   python-server-tests:
     name: CI / Python server tests (${{ matrix.shard }})
