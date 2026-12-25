@@ -388,6 +388,9 @@ and integrations that construct a client without credentials use a gateway
 with token auth. An explicit argument always wins; `api_key=""` sends no
 credential and does not select SIE Serverless.
 
+`SIEClient` reads the proxy variables `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
+and `NO_PROXY`; `SIEAsyncClient` does not.
+
 ## Encode timing evidence
 
 Both Python clients preserve optional response-body timing in `result["timing"]`.
@@ -563,9 +566,10 @@ connection (`max_connections`) only within the connect timeout, and is not
 sent if none frees. Its answer then has one read timeout, counted from the
 later of the end of the budget and the end of those waits. In the sync
 client its body also has one read timeout after its headers arrive. An
-earlier attempt's answer has until the later of the end of the budget and
-one read timeout, counted from when the request is sent in the async client
-and from when the headers arrive in the sync client. In the async client an
+earlier attempt's answer has until the end of the budget or, if the call
+sets a longer `read_timeout_s`, for that time after the request is sent. In
+the sync client its body has until the later of the end of the budget and
+one read timeout after its headers arrive. In the async client an
 earlier attempt also waits for a concurrency slot without a limit. These
 limits cover the whole response, so a server that sends it a little at a
 time cannot keep it open indefinitely. The sync client checks them as each
@@ -637,10 +641,11 @@ generations.
 
 ### Partial batches
 
-When a batch response carries fewer items than were sent, `encode` and
-`extract` raise `IncompleteBatchError`. Its `results` attribute holds the
-items that did come back (match them by `id`), and `missing_ids` names
-the dropped items when every submitted item carried an `id`.
+When a batch response carries fewer items than were sent, `encode`, `score`
+and `extract` raise `IncompleteBatchError`. Its `results` attribute holds the
+items that did come back (match them by `id`, scores by `item_id`), and
+`missing_ids` names the dropped items when every submitted item carried an
+`id`.
 
 Two generation-specific errors are terminal and never retried:
 

@@ -1380,6 +1380,33 @@ async def test_async_generate_stop_messages(stub: _StubServer, budget_clock: _Bu
             await _call_async(client, "generate", provision_timeout_s=_LADDER_BUDGET_S)
 
 
+# The last wait leaves next to nothing of the budget, and the refusals arrive
+# later than an attempt capped at that rest would allow.
+_REFUSED_TO_THE_END: dict[str, tuple[_Reply, type[SIEError]]] = {
+    "rate_limit": (replace(_coded(429, "RATE_LIMIT", "5"), delay_s=0.1), RateLimitError),
+    "rate_limit_without_retry_after": (replace(_coded(429, "RATE_LIMIT"), delay_s=0.1), RateLimitError),
+    "queue_full": (replace(_coded(503, "QUEUE_FULL", "5"), delay_s=0.1), ServerError),
+    "queue_full_without_retry_after": (replace(_coded(503, "QUEUE_FULL"), delay_s=0.1), ServerError),
+}
+
+
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+@pytest.mark.parametrize("name", list(_REFUSED_TO_THE_END))
+@pytest.mark.usefixtures("budget_clock")
+async def test_the_budget_ends_with_the_last_refusal(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, name: str, operation: str
+) -> None:
+    monkeypatch.setattr(shared_module, "apply_jitter", lambda delay, **_kwargs: delay * 0.9999)
+    refusal, raises = _REFUSED_TO_THE_END[name]
+    stub.replies = [refusal]
+    with SIEClient(stub.url) as client, pytest.raises(raises) as sync_error:
+        await asyncio.to_thread(_call_sync, client, operation, provision_timeout_s=5.0625)
+    async with SIEAsyncClient(stub.url) as async_client:
+        with pytest.raises(raises) as async_error:
+            await _call_async(async_client, operation, provision_timeout_s=5.0625)
+    assert type(sync_error.value) is type(async_error.value) is raises
+
+
 # MODEL_LOADING and RESOURCE_EXHAUSTED through every ladder: without capacity
 # waiting, with a wait longer than the budget, and with a final wait just
 # under and just over 50 ms. Budgets are exact binary fractions so the

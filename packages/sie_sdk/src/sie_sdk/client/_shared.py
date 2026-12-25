@@ -785,6 +785,7 @@ from sie_sdk.types import (
     ExtractResult,
     GatewayTimingInfo,
     GenerateGrammar,
+    ModelInfo,
     Relation,
     RequestMetadata,
     RequestUsage,
@@ -810,6 +811,7 @@ from .errors import (
     ResourceExhaustedError,
     ServerError,
     SIEConnectionError,
+    SIEError,
     SpendLimitError,
 )
 
@@ -822,6 +824,7 @@ HTTP_CLIENT_ERROR = 400
 HTTP_SERVER_ERROR = 500
 HTTP_SERVICE_UNAVAILABLE = 503
 HTTP_GATEWAY_TIMEOUT = 504
+_TRANSIENT_POLL_STATUSES = frozenset({429, 502, HTTP_SERVICE_UNAVAILABLE, HTTP_GATEWAY_TIMEOUT})
 
 # A result ref can land on a gateway replica whose payload-store view has not
 # converged yet. The gateway uses this exact 404 code to tell the SDK to fetch
@@ -829,6 +832,8 @@ HTTP_GATEWAY_TIMEOUT = 504
 # storage outage is a distinct 503 and must never be hidden by this path.
 JOB_RESULT_NOT_FOUND_ERROR_CODE = "RESULT_NOT_FOUND"
 JOB_RESULT_REF_MAX_REFRESHES = 3
+# How often one ref is fetched again after a passing failure.
+JOB_RESULT_REF_MAX_RETRIES = 3
 
 # jobs.results() decodes chunk refs into per-item results. A non-terminal job
 # has no stable result set: its ref list is still growing, so decoding one would
@@ -1496,6 +1501,26 @@ def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoa
     )
 
 
+def is_transient_poll_error(error: SIEError) -> bool:
+    """Whether a repeated read can still succeed after ``error``.
+
+    A lost connection and a 429, 502, 503 or 504 reply say nothing about what
+    was read. Every other error is final.
+    """
+    return isinstance(error, SIEConnectionError) or getattr(error, "status_code", None) in _TRANSIENT_POLL_STATUSES
+
+
+def poll_retry_delay(error: SIEError, *, poll_s: float, remaining: float) -> float | None:
+    """The wait before the next poll after a failed one, or ``None`` to raise ``error``.
+
+    A ``Retry-After`` longer than ``poll_s`` is honoured. The wait never
+    passes the end of the time that is left.
+    """
+    if remaining <= 0 or not is_transient_poll_error(error):
+        return None
+    return min(max(getattr(error, "retry_after", None) or 0.0, poll_s), remaining)
+
+
 def compute_oom_backoff(
     retry_after: float | None,
     attempt: int,
@@ -1863,14 +1888,27 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
     return data
 
 
+def raise_if_not_success(response: _HttpResponse, *, owner: str) -> None:
+    """Raise :class:`RequestError` for a reply without a 2xx status, such as a redirect."""
+    if not 200 <= response.status_code < 300:
+        msg = f"Unexpected {owner} HTTP response ({_terminal_response_diagnostic(response)})"
+        raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
+
+
+def dump_json(body: Any) -> str:
+    """A request body as JSON, with the options of httpx's ``json=``. NaN and infinity are refused."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
     """A successful reply's JSON body, of any shape.
 
-    A body that is not JSON, or is nested too deeply to decode, raises
-    :class:`RequestError` as :func:`parse_terminal_json_object` does. The
-    decoder's error, which can hold the body, is neither chained nor kept as
-    the context.
+    A reply without a 2xx status, or whose body is not JSON or is nested too
+    deeply to decode, raises :class:`RequestError` as
+    :func:`parse_terminal_json_object` does. The decoder's error, which can
+    hold the body, is neither chained nor kept as the context.
     """
+    raise_if_not_success(response, owner=owner)
     malformed = False
     try:
         data = response.json()
@@ -1881,6 +1919,15 @@ def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
         msg = f"Malformed {owner} JSON response ({_terminal_response_diagnostic(response)})"
         raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
     return data
+
+
+def parse_model_list(response: _HttpResponse) -> list[ModelInfo]:
+    """The models of a ``GET /v1/models`` reply. A reply without a list of them raises :class:`RequestError`."""
+    models = parse_terminal_json_object(response, owner="models").get("models")
+    if not isinstance(models, list):
+        msg = f"Malformed models response: models is not a list ({_terminal_response_diagnostic(response)})"
+        raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
+    return models
 
 
 def watch_message_data(message: str | bytes, base_url: str, websocket_url: str) -> Any:
@@ -2744,6 +2791,8 @@ def sse_headers(resolved_gpu: str | None, pool_name: str | None) -> dict[str, st
 def _sse_error_object(chunk: dict[str, Any]) -> dict[str, Any] | None:
     """The error object of an SSE error chunk, or ``None`` for any other chunk."""
     err = chunk.get("error")
+    if isinstance(err, str) and err:
+        err = {"message": err}
     if chunk.get("type") == "response.failed":
         response = chunk.get("response")
         err = response.get("error") if isinstance(response, dict) else None
@@ -2826,12 +2875,36 @@ def _coerce_token_count(value: Any) -> int:
     return 0
 
 
-def parse_encode_results(items: list[dict[str, Any]]) -> list[EncodeResult]:
+def _output_arrays(
+    item: Mapping[str, Any], kind: str, keys: tuple[str, ...], request: RequestMetadata | None, status_code: int | None
+) -> list[np.ndarray] | None:
+    """The arrays of one encode output, or ``None`` when the item does not carry it."""
+    output = item.get(kind)
+    if output is None:
+        return None
+    arrays = [output.get(key) for key in keys] if isinstance(output, Mapping) else []
+    if len(arrays) != len(keys) or not all(isinstance(array, np.ndarray) for array in arrays):
+        msg = f"Malformed encode response: {kind} does not hold the arrays {', '.join(keys)}"
+        raise RequestError(msg, status_code=status_code, request=request)
+    return arrays
+
+
+def parse_encode_results(
+    items: Any, *, request: RequestMetadata | None = None, status_code: int | None = None
+) -> list[EncodeResult]:
     """Parse encode response items into EncodeResult TypedDicts.
 
     Extracts numpy arrays from the wire format. Arrays are expected to be
     numpy arrays from msgpack-numpy deserialization.
+
+    Raises:
+        RequestError: ``items`` is not a list of objects, or an output lacks
+            its arrays. The error carries the given ``request`` metadata and
+            ``status_code``.
     """
+    if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
+        msg = "Malformed encode response: items is not a list of objects"
+        raise RequestError(msg, status_code=status_code, request=request)
     results: list[EncodeResult] = []
 
     for item in items:
@@ -2842,25 +2915,19 @@ def parse_encode_results(items: list[dict[str, Any]]) -> list[EncodeResult]:
             result["id"] = item["id"]
 
         # Extract dense embedding (may be None if not requested)
-        if "dense" in item and item["dense"] is not None:
-            values = item["dense"]["values"]
-            assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
-            result["dense"] = values
+        dense = _output_arrays(item, "dense", ("values",), request, status_code)
+        if dense is not None:
+            result["dense"] = dense[0]
 
         # Extract sparse embedding (may be None if not requested)
-        if "sparse" in item and item["sparse"] is not None:
-            sparse = item["sparse"]
-            indices = sparse["indices"]
-            values = sparse["values"]
-            assert isinstance(indices, np.ndarray), "Expected numpy array from msgpack-numpy"
-            assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
-            result["sparse"] = SparseResult(indices=indices, values=values)
+        sparse = _output_arrays(item, "sparse", ("indices", "values"), request, status_code)
+        if sparse is not None:
+            result["sparse"] = SparseResult(indices=sparse[0], values=sparse[1])
 
         # Extract multivector embedding (may be None if not requested)
-        if "multivector" in item and item["multivector"] is not None:
-            values = item["multivector"]["values"]
-            assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
-            result["multivector"] = values
+        multivector = _output_arrays(item, "multivector", ("values",), request, status_code)
+        if multivector is not None:
+            result["multivector"] = multivector[0]
 
         # Only an explicit ``True`` is reported; absence means the server did
         # not report truncation for this item.
@@ -2895,7 +2962,7 @@ def _missing_result_ids(
         return None
     returned_ids: set[str] = set()
     for result in results:
-        result_id = result.get("id")
+        result_id = result.get("id", result.get("item_id"))
         if not isinstance(result_id, str):
             return None
         returned_ids.add(result_id)
@@ -2917,7 +2984,8 @@ def validate_batch_result_count(
 ) -> None:
     """Guard the positional batch contract: exactly one result per input item.
 
-    Encode and extract are positional — callers rely on a 1:1 input↔output
+    A score answer holds one score per item. Encode and extract are
+    positional — callers rely on a 1:1 input↔output
     correspondence: both return ``results[0]`` for a single-item request, and
     batch callers reassemble results by index. The contract can break with an
     HTTP 200 whose ``items`` list is *shorter* than the request: the gateway
@@ -2939,8 +3007,8 @@ def validate_batch_result_count(
         results: Parsed results from the server response.
         submitted: The input items submitted in this HTTP request.
         model: Model name, for the error message.
-        operation: ``"encode"`` or ``"extract"`` — selects the error code
-            and wording.
+        operation: ``"encode"``, ``"score"`` or ``"extract"`` — selects the
+            error code and wording.
         request: Request metadata parsed from the terminal response headers.
 
     Raises:
@@ -2950,6 +3018,8 @@ def validate_batch_result_count(
         return
     if operation == "encode":
         label, noun, code = "Encode", "embedding(s)", "ENCODE_RESULT_COUNT_MISMATCH"
+    elif operation == "score":
+        label, noun, code = "Score", "score(s)", "SCORE_RESULT_COUNT_MISMATCH"
     else:
         label, noun, code = "Extract", "extraction result(s)", "EXTRACT_RESULT_COUNT_MISMATCH"
     missing_ids = _missing_result_ids(results, submitted)
@@ -2973,8 +3043,24 @@ def validate_batch_result_count(
     )
 
 
-def parse_score_result(data: dict[str, Any]) -> ScoreResult:
-    """Parse score response into ScoreResult TypedDict."""
+def parse_score_result(
+    data: dict[str, Any], *, request: RequestMetadata | None = None, status_code: int | None = None
+) -> ScoreResult:
+    """Parse score response into ScoreResult TypedDict.
+
+    Raises:
+        RequestError: The model or the scores are missing, or a score lacks a
+            required key. The error carries the given ``request`` metadata
+            and ``status_code``.
+    """
+    scores = data.get("scores")
+    if (
+        "model" not in data
+        or not isinstance(scores, list)
+        or not all(isinstance(s, Mapping) and {"item_id", "score", "rank"} <= s.keys() for s in scores)
+    ):
+        msg = "Malformed score response: model or scores is missing, or a score lacks item_id, score or rank"
+        raise RequestError(msg, status_code=status_code, request=request)
     result: ScoreResult = {
         "model": data["model"],
         "scores": [
@@ -2983,7 +3069,7 @@ def parse_score_result(data: dict[str, Any]) -> ScoreResult:
                 score=s["score"],
                 rank=s["rank"],
             )
-            for s in data["scores"]
+            for s in scores
         ],
     }
     if data.get("query_id") is not None:
@@ -3061,7 +3147,7 @@ def parse_extract_results(
         # Copy optional fields
         if item.get("id") is not None:
             result["id"] = item["id"]
-        if item.get("data"):
+        if item.get("data") is not None:
             result["data"] = item["data"]
         error = item.get("error")
         if error is not None:

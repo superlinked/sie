@@ -331,6 +331,7 @@ def next_idempotent_retry_delay(
             delay,
             timeout,
         )
+        state.after_capacity_wait = True
         return delay
 
     # A 504 means the work was published but no result arrived in time. These
@@ -437,6 +438,7 @@ def next_generation_retry_delay(
             delay,
             timeout,
         )
+        state.after_capacity_wait = True
         return delay
 
     # A 504 means the work was published and a worker may already be
