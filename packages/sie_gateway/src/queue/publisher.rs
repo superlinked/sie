@@ -24,6 +24,7 @@ use super::dispatch::{DispatchDurability, PendingDispatchKind};
 use super::identity::canonical_work_item_id;
 use super::keyed_worker_pool::{KeyedWorkerPool, ShardKeyed};
 use super::lane_admission::{LaneAdmissionControl, LaneAdmissionOutcome, LaneKey, LaneReservation};
+use super::missed_results::{questions, ASK_AFTER};
 use super::payload_store::PayloadStore;
 use super::publish_retry::{
     may_resend, Delivery, DeliveryOwner, PublishRetrier, Resend, UnconfirmedItem, FIRST_ACK_WAIT,
@@ -1171,6 +1172,8 @@ pub struct WorkPublisher {
     /// tolerate ``None`` (cancellation simply becomes a no-op).
     nats_client: tokio::sync::RwLock<Option<async_nats::Client>>,
     inbox_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The client restored its connection, and with it the inbox subscription.
+    inbox_restored: tokio::sync::Notify,
     /// Runs inbox handlers off the single decode task, keyed by request id so
     /// one request's messages stay strictly ordered while different requests
     /// proceed concurrently. Created on the first
@@ -1386,6 +1389,13 @@ fn result_chunk_reservation_bytes(total_bytes: usize) -> Option<usize> {
 }
 
 impl ResultCollector {
+    fn items_without_result(&self) -> Vec<u32> {
+        (0..)
+            .zip(&self.results)
+            .filter_map(|(item, result)| result.is_none().then_some(item))
+            .collect()
+    }
+
     fn reserve_result_chunk_transfer(
         &mut self,
         total_bytes: usize,
@@ -3220,6 +3230,7 @@ impl WorkPublisher {
             offloaded_payload_keys: DashMap::new(),
             nats_client: tokio::sync::RwLock::new(None),
             inbox_handle: tokio::sync::Mutex::new(None),
+            inbox_restored: tokio::sync::Notify::new(),
             inbox_pool: tokio::sync::OnceCell::new(),
             cleanup_pool: tokio::sync::OnceCell::new(),
             fallback_buckets: DashMap::new(),
@@ -5505,7 +5516,8 @@ impl WorkPublisher {
 
     /// Start the inbox subscription for result collection, unless it is
     /// running. The client restores a running one after a reconnect; replacing
-    /// it would drop the results it has received but not yet handled.
+    /// it would drop the results it has received but not yet handled. The
+    /// results sent in between are lost, so the sidecars are asked for them.
     pub async fn start_inbox_subscription(
         self: &Arc<Self>,
         client: &async_nats::Client,
@@ -5529,6 +5541,7 @@ impl WorkPublisher {
             .as_ref()
             .is_some_and(|inbox| !inbox.is_finished())
         {
+            self.inbox_restored.notify_one();
             return Ok(());
         }
 
@@ -5540,12 +5553,67 @@ impl WorkPublisher {
             .map_err(|e| format!("subscribe inbox: {}", e))?;
 
         let publisher = Arc::clone(self);
+        let asking = tokio::spawn(Arc::clone(self).ask_for_missed_results(client.clone()));
         *handle_guard = Some(tokio::spawn(async move {
             publisher.handle_inbox(subscriber).await;
+            asking.abort();
         }));
 
         info!(subject = %inbox_subject, "inbox subscription started");
         Ok(())
+    }
+
+    /// After each reconnect, ask the sidecars for the results that this gateway
+    /// missed. Never returns.
+    async fn ask_for_missed_results(self: Arc<Self>, client: async_nats::Client) {
+        self.inbox_restored.notified().await;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.inbox_restored.notified() => {}
+                () = self.ask_in_rounds(&client) => self.inbox_restored.notified().await,
+            }
+        }
+    }
+
+    /// The results of later requests find the restored subscription, so only the
+    /// requests that are open now are asked for.
+    async fn ask_in_rounds(&self, client: &async_nats::Client) {
+        let reconnected_at = tokio::time::Instant::now();
+        let request_ids: Vec<String> = self
+            .pending_results
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for after in ASK_AFTER {
+            tokio::time::sleep_until(reconnected_at + after).await;
+            let missing: Vec<_> = request_ids
+                .iter()
+                .filter_map(|id| Some((id.as_str(), self.pending_results.get(id)?)))
+                .map(|(id, entry)| (id, entry.items_without_result()))
+                .filter(|(_, items)| !items.is_empty())
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            let messages = match questions(&missing) {
+                Ok(messages) => messages,
+                Err(e) => {
+                    warn!(error = %e, "failed to encode the request for missed results");
+                    return;
+                }
+            };
+            info!(
+                requests = missing.len(),
+                "asking the workers for results missed during a NATS reconnect"
+            );
+            for message in messages {
+                let subject = format!("results_wanted.{}", self.router_id);
+                if let Err(e) = client.publish(subject, message.into()).await {
+                    warn!(error = %e, "failed to ask for missed results");
+                }
+            }
+        }
     }
 
     /// The single inbox decode task.

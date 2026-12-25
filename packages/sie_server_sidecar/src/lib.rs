@@ -19,6 +19,7 @@ pub mod health_publisher;
 pub mod ipc_client;
 pub mod ipc_mux;
 pub mod ipc_types;
+mod kept_results;
 pub mod latency;
 pub mod local_ingest;
 pub mod log_util;
@@ -431,6 +432,12 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         let publisher = Arc::clone(&publisher);
         tokio::spawn(async move { publisher.repeat_results().await })
     };
+    let results_wanted_handle = spawn_results_wanted_subscriber(
+        nats_client.clone(),
+        Arc::clone(&publisher),
+        shutdown.clone(),
+    )
+    .await?;
 
     // --- Adaptive fetch / latency tracker (shared across dispatcher + loop).
     // 200-sample window, 10-sample warm-up before p50 is reported.
@@ -809,6 +816,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
     }
 
     repeat_handle.abort();
+    results_wanted_handle.abort();
     probe_handle.abort();
     info!("sie-server-sidecar shutdown complete");
     Ok(())
@@ -1401,7 +1409,7 @@ async fn spawn_work_cancel_subscriber(
                         }
                         continue;
                     };
-                    let Some(subject) = cancel_signal_subject(&msg, "work_cancel") else {
+                    let Some(subject) = client_signal_subject(&msg, "work_cancel") else {
                         continue;
                     };
                     let Some((router_id, request_id)) = request_id_from_work_cancel_subject(&subject) else {
@@ -1415,6 +1423,42 @@ async fn spawn_work_cancel_subscriber(
                         "work-cancel: recorded request-wide cancellation tombstone"
                     );
                 }
+            }
+        }
+    }))
+}
+
+/// A gateway that lost its NATS connection publishes the items it still waits
+/// for on `results_wanted.{router_id}` after its reconnect. Results that this
+/// sidecar published lately are sent again.
+async fn spawn_results_wanted_subscriber(
+    nats_client: async_nats::Client,
+    publisher: Arc<WorkPublisher>,
+    shutdown: Arc<Shutdown>,
+) -> anyhow::Result<JoinHandle<()>> {
+    let mut sub = nats_client
+        .subscribe("results_wanted.>")
+        .await
+        .context("subscribe to results_wanted.>")?;
+
+    Ok(tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = shutdown.wait() => return,
+                msg = sub.next() => msg,
+            };
+            // The client restores the subscription after a reconnect. It ends
+            // only with the client.
+            let Some(msg) = msg else {
+                warn!("results-wanted: subscription ended");
+                return;
+            };
+            let Some(subject) = client_signal_subject(&msg, "results_wanted") else {
+                continue;
+            };
+            if let Some(router_id) = subject.strip_prefix("results_wanted.") {
+                publisher.results_wanted(router_id, &msg.payload);
             }
         }
     }))
@@ -1449,7 +1493,7 @@ fn spawn_generation_cancel_subscriber(
                         warn!("generation: cancel subscription ended");
                         return;
                     };
-                    let Some(subject) = cancel_signal_subject(&msg, "cancel") else {
+                    let Some(subject) = client_signal_subject(&msg, "cancel") else {
                         continue;
                     };
                     if let Some((router_id, request_id)) =
@@ -1523,7 +1567,7 @@ async fn spawn_batch_direct_cancel_subscriber(
                         }
                         continue;
                     };
-                    let Some(subject) = cancel_signal_subject(&msg, "batch_cancel") else {
+                    let Some(subject) = client_signal_subject(&msg, "batch_cancel") else {
                         continue;
                     };
                     let Some(request_id) =
@@ -1544,15 +1588,15 @@ async fn spawn_batch_direct_cancel_subscriber(
     }))
 }
 
-/// The subject of a cancel signal, or `None` when the NATS server delivered it
-/// on another user's behalf.
-fn cancel_signal_subject(msg: &async_nats::Message, kind: &'static str) -> Option<String> {
+/// The subject of a gateway's signal, or `None` when the NATS server delivered
+/// it on another user's behalf.
+fn client_signal_subject(msg: &async_nats::Message, kind: &'static str) -> Option<String> {
     if let Some(reason) = config_subscriber::server_originated(msg) {
         warn!(
             subject = %msg.subject,
             kind,
             reason,
-            "dropping cancel signal that was not published directly by a client"
+            "dropping signal that was not published directly by a client"
         );
         return None;
     }
@@ -2480,17 +2524,17 @@ mod tests {
                 length: 0,
             };
         assert_eq!(
-            cancel_signal_subject(&message(None, None), "work_cancel").as_deref(),
+            client_signal_subject(&message(None, None), "work_cancel").as_deref(),
             Some("work_cancel.gw.req-1")
         );
         assert_eq!(
-            cancel_signal_subject(&message(Some("$JS.ACK.S.c.1.1.1.1.0"), None), "work_cancel"),
+            client_signal_subject(&message(Some("$JS.ACK.S.c.1.1.1.1.0"), None), "work_cancel"),
             None
         );
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Stream", "COPY");
         assert_eq!(
-            cancel_signal_subject(&message(None, Some(headers)), "work_cancel"),
+            client_signal_subject(&message(None, Some(headers)), "work_cancel"),
             None
         );
     }

@@ -4,6 +4,7 @@ pub mod dlq;
 pub mod identity;
 pub mod keyed_worker_pool;
 pub mod lane_admission;
+mod missed_results;
 #[cfg(feature = "cloud-storage")]
 pub mod oss_payload_store;
 pub mod payload_store;

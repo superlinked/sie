@@ -16,7 +16,7 @@ use crate::config::NatsCredentials;
 use crate::nats::manager::NatsManager;
 use crate::queue::dlq::DlqListener;
 use crate::queue::payload_store::DisabledPayloadStore;
-use crate::queue::publisher::{WorkPublisher, WorkStreamConfig};
+use crate::queue::publisher::{PublishTarget, WorkParams, WorkPublisher, WorkStreamConfig};
 use crate::state::config_epoch::ConfigEpoch;
 use crate::state::model_registry::ModelRegistry;
 use async_nats::jetstream;
@@ -431,6 +431,161 @@ async fn gateway_user_manages_work_streams_but_cannot_delete_them() {
         .await
         .expect("work stored");
     assert!(context.delete_stream("WORK_POOL_authpool").await.is_err());
+}
+
+/// Only the gateway loses its connection. The workers have acknowledged the
+/// work, so nobody but a sidecar still has the results sent in the meantime.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_asks_the_workers_for_the_results_it_missed() {
+    let Some(nats) = start_nats().await else {
+        return;
+    };
+    let proxy = ServiceProxy::start(&nats.url).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = Arc::new(
+        NatsManager::new(
+            "gateway-auth-test".to_string(),
+            proxy.url.clone(),
+            Arc::new(ModelRegistry::new(dir.path(), dir.path(), false)),
+            ConfigEpoch::new(),
+        )
+        .with_credentials(Some(NatsCredentials {
+            user: "sie-gateway".to_string(),
+            password: nats.passwords.gateway.clone(),
+        })),
+    );
+    manager.connect().await.expect("gateway connect");
+    let gateway = manager.get_client().await.expect("gateway client");
+    let publisher = Arc::new(WorkPublisher::new(
+        jetstream::new(gateway.clone()),
+        "gateway-auth-test".to_string(),
+        Arc::new(DisabledPayloadStore),
+        Duration::from_secs(30),
+        1024,
+        WorkStreamConfig {
+            max_age: Duration::from_secs(300),
+            storage: jetstream::stream::StorageType::Memory,
+            num_replicas: 1,
+        },
+    ));
+    publisher
+        .start_inbox_subscription(&gateway)
+        .await
+        .expect("inbox");
+    let reconnect = manager.reconnect_notify();
+    let reconnected = Arc::clone(&publisher);
+    tokio::spawn(async move {
+        loop {
+            reconnect.notified().await;
+            reconnected.clear_caches();
+            let _ = reconnected.start_inbox_subscription(&gateway).await;
+        }
+    });
+
+    publisher.ensure_stream("authpool").await.expect("stream");
+    let worker = connect_worker(&nats).await;
+    let consumer: jetstream::consumer::PullConsumer = jetstream::new(worker.clone())
+        .get_stream("WORK_POOL_authpool")
+        .await
+        .expect("pool stream")
+        .create_consumer(jetstream::consumer::pull::Config {
+            durable_name: Some("lane".into()),
+            ..Default::default()
+        })
+        .await
+        .expect("consumer");
+    // It has seen the stream without a consumer.
+    publisher.clear_caches();
+    let mut questions = worker
+        .subscribe("results_wanted.>")
+        .await
+        .expect("subscribe");
+    worker.flush().await.expect("worker flush");
+
+    let (request_id, results, durability) = publisher
+        .publish_work(
+            PublishTarget::Pool {
+                pool: "authpool".to_string(),
+                machine_profile: "cpu".to_string(),
+                bundle: "default".to_string(),
+                model: "model".to_string(),
+            },
+            "authpool",
+            "encode",
+            "model",
+            "model",
+            "engine",
+            "",
+            vec![rmpv::Value::Map(vec![("text".into(), "hello".into())]); 3],
+            &WorkParams::default(),
+        )
+        .await
+        .expect("publish work");
+    durability.wait().await.expect("work stored");
+    assert_eq!(consumer.get_info().await.expect("info").num_pending, 3);
+    let send_result = async |item: u32, run: &str| {
+        let result = serde_json::json!({
+            "work_item_id": format!("{request_id}.{item}"), "request_id": request_id,
+            "item_index": item, "success": false, "result_msgpack": [], "error": run,
+        });
+        worker
+            .publish(
+                format!("_INBOX.gateway-auth-test.{request_id}"),
+                rmp_serde::to_vec_named(&result).expect("encode").into(),
+            )
+            .await
+            .expect("publish result");
+        worker.flush().await.expect("worker flush");
+    };
+    send_result(0, "before the loss").await;
+    // Until the gateway has it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    proxy.strand().await;
+    send_result(1, "lost").await;
+
+    let mut next_question = async || {
+        let question = tokio::time::timeout(RECONNECT_BOUND, questions.next())
+            .await
+            .expect("the gateway asks after its reconnect")
+            .expect("subscription open");
+        assert_eq!(
+            question.subject.as_str(),
+            "results_wanted.gateway-auth-test"
+        );
+        assert_eq!(question.reply, None);
+        rmp_serde::from_slice::<serde_json::Value>(&question.payload).expect("question")
+    };
+    let missing = |items: &[u32]| serde_json::json!({"requests": [{"request_id": request_id, "items": items}]});
+    assert_eq!(next_question().await, missing(&[1, 2]));
+    send_result(1, "sent again").await;
+    assert_eq!(
+        next_question().await,
+        missing(&[2]),
+        "the first answer came"
+    );
+    // A second sidecar had it too, and the item in work ends normally.
+    send_result(1, "another copy").await;
+    send_result(0, "another copy").await;
+    send_result(2, "after the reconnect").await;
+
+    let results = tokio::time::timeout(Duration::from_secs(5), results)
+        .await
+        .expect("answered long before the request timeout")
+        .expect("results");
+    let runs: Vec<_> = results
+        .iter()
+        .map(|result| result.error.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        runs,
+        ["before the loss", "sent again", "after the reconnect"]
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), questions.next())
+            .await
+            .is_err(),
+        "nothing is missing any more"
+    );
 }
 
 async fn dead_letters(context: &jetstream::Context) -> u64 {
