@@ -8,16 +8,21 @@ Needs no download, GPU or server. It also checks data/ when make_data.py has wri
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 
+from ask_clef import best_cut, moved, texts_to_ask
+from make_data import hide_labels
 from recipe import (
     HERE,
     SPLITS,
+    chance,
     check_lengths,
     check_splits,
     choose_threshold,
@@ -29,10 +34,13 @@ from recipe import (
     losses,
     measure,
     server_config,
+    targets,
+    usable,
 )
 
 RULES = load_rules()
 LABELS = RULES["decision"]["labels"]
+POSITIVE = RULES["decision"]["positive"]
 
 
 def refuses(call: Callable[..., Any], *args: Any) -> bool:
@@ -58,6 +66,13 @@ def check_rows_are_refused() -> None:
             return path
 
         assert load_rows(write(good), LABELS) == good
+        more = [{"text": "c", "probability": 0.7}, {"text": "d"}, {"text": "e", "label": None}]
+        assert load_rows(write(good + more), LABELS, unlabelled=True) == good + more
+        for row in more:
+            assert refuses(load_rows, write([*good, row]), LABELS), row
+        for bad in ({"probability": 1.2}, {"probability": True}, {"probability": 0.5, "label": LABELS[0]}):
+            assert refuses(lambda p: load_rows(p, LABELS, unlabelled=True), write([*good, {"text": "c", **bad}])), bad
+        assert refuses(lambda p: load_rows(p, LABELS, unlabelled=True), write(more)), "no labels at all"
         for bad in (
             [*good, {"text": "c", "label": "other"}],
             [*good, {"text": " ", "label": LABELS[0]}],
@@ -68,6 +83,48 @@ def check_rows_are_refused() -> None:
         path.write_text("decision: {labels: [no, yes], positive: yes}\n", encoding="utf-8")
         assert refuses(load_rules, path), "unquoted yes and no"
     assert refuses(check_splits, {"train": good, "validation": good[:1], "test": []})
+
+
+def check_answers_become_targets() -> None:
+    rows = [{"text": "a", "label": name} for name in LABELS] + [{"text": "b", "probability": 0.7}]
+    assert [chance(row, POSITIVE) for row in rows] == [0.0, 1.0, 0.7]
+    assert [usable(row) for row in [*rows, {"text": "c"}]] == [True, True, True, False]
+    logits = torch.tensor([[0.3, -1.2], [2.0, 0.5], [0.0, 0.0]])
+    loss = torch.nn.functional.cross_entropy
+    # A label gives the loss that its class index gives.
+    for i in (0, 1):
+        assert torch.isclose(
+            loss(logits[[i]], targets([rows[i]], LABELS, POSITIVE)), loss(logits[[i]], torch.tensor([i]))
+        )
+    assert targets([rows[2]], LABELS, POSITIVE)[0, LABELS.index(POSITIVE)] == torch.tensor(0.7)
+    assert torch.equal(targets(rows, LABELS[::-1], POSITIVE), targets(rows, LABELS, POSITIVE).flip(1))
+
+
+def check_teacher() -> None:
+    truth, scores = np.array([0, 1, 0, 1, 0], bool), np.array([0.1, 0.4, 0.3, 0.9, 0.2])
+    assert best_cut(truth, scores) == 0.4
+    assert best_cut(np.array([1, 1, 0], bool), np.array([0.9, 0.5, 0.5])) == 0.5
+    assert moved(0.4, 0.4) == 0.5
+    assert 0 < moved(0.0, 0.4) < moved(0.3, 0.4) < 0.5 < moved(1.0, 0.4) < 1
+
+    class Words:
+        def __call__(self, texts: list[str]) -> dict[str, list[list[str]]]:
+            return {"input_ids": [text.split() for text in texts]}
+
+    rows = {
+        "train": [{"text": text} for text in ("Known ", "new", "new", "NEW", "in  test", "one too many words")],
+        "validation": [{"text": "known", "label": LABELS[0]}],
+        "test": [{"text": "in test", "label": LABELS[0]}],
+    }
+    assert texts_to_ask(rows, 3, Words()) == (["new"], 4, 1)
+
+
+def check_hidden_labels() -> None:
+    rows = [{"text": str(i), "label": LABELS[i % 2], "types": []} for i in range(100)]
+    hidden = hide_labels(rows, 30, 13)
+    assert hidden[:30] == random.Random(13).sample(rows, 30), "recipe.py --train-rows 30 draws the same rows"
+    assert all(row.keys() == {"text"} for row in hidden[30:])
+    assert sorted(int(row["text"]) for row in hidden) == list(range(100))
 
 
 def check_threshold() -> None:
@@ -147,13 +204,17 @@ def check_server_config() -> None:
 def check_data() -> bool:
     if not (HERE / "data").is_dir():
         return False
-    check_splits({name: load_rows(HERE / "data" / f"{name}.jsonl", LABELS) for name in SPLITS})
+    rows = {name: load_rows(HERE / "data" / f"{name}.jsonl", LABELS, unlabelled=name == "train") for name in SPLITS}
+    check_splits({**rows, "train": [row for row in rows["train"] if usable(row)]})
     return True
 
 
 def main() -> None:
     check_long_texts_are_refused()
     check_rows_are_refused()
+    check_answers_become_targets()
+    check_teacher()
+    check_hidden_labels()
     check_threshold()
     check_report_prints_losses()
     check_fingerprint()

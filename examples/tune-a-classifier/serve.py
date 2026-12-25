@@ -12,14 +12,16 @@ import argparse
 import json
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
-from openai import APIStatusError, OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 from sklearn.metrics import average_precision_score
 
 from recipe import HERE, fingerprint, flag, load_rows
 
+START_TIMEOUT_S = 120  # A container that was just started does not accept connections yet.
 LOAD_TIMEOUT_S = 600
 
 
@@ -29,17 +31,25 @@ def decide(client: OpenAI, model: str, name: str, text: str) -> float:
     return decision.answers[0].probability
 
 
-def wait_for_first_answer(client: OpenAI, model: str, name: str, text: str) -> float:
+def wait_for_first_answer(ask: Callable[[], float], load_timeout_s: float = LOAD_TIMEOUT_S) -> float:
     """Seconds to the first answer. The first request starts the load, and SIE answers 503 until it is done."""
-    start = time.perf_counter()
+    start = heard = time.perf_counter()
+    told = False
     while True:
         try:
-            decide(client, model, name, text)
+            ask()
             return time.perf_counter() - start
-        except APIStatusError as error:
-            if error.status_code != 503 or time.perf_counter() - start > LOAD_TIMEOUT_S:
+        except APIConnectionError as error:
+            if time.perf_counter() - heard > START_TIMEOUT_S:
                 raise
-            time.sleep(1)
+            if not told:
+                print(f"No connection to {error.request.url} yet, trying for {START_TIMEOUT_S} s", flush=True)
+                told = True
+        except APIStatusError as error:
+            heard = time.perf_counter()
+            if error.status_code != 503 or heard - start > load_timeout_s:
+                raise
+        time.sleep(1)
 
 
 def main() -> None:
@@ -58,7 +68,8 @@ def main() -> None:
 
     base_url = os.environ.get("SIE_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
     with OpenAI(base_url=f"{base_url}/v1", api_key=os.environ.get("SIE_API_KEY", "local")) as client:
-        waited = wait_for_first_answer(client.with_options(max_retries=0), model, positive, rows[0]["text"])
+        once = client.with_options(max_retries=0)
+        waited = wait_for_first_answer(lambda: decide(once, model, positive, rows[0]["text"]))
         print(f"First answer from {model} after {waited:.1f} s")
         served, seconds = np.zeros(len(rows)), np.zeros(len(rows))
         for i, row in enumerate(rows):
