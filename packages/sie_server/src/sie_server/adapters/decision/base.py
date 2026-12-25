@@ -22,9 +22,17 @@ MAX_FORWARD_ROWS = 8
 _ROW_CHARS = 384
 
 
+def row_too_long(length: int, window: int) -> InputTooLongError:
+    return InputTooLongError(
+        f"The text and its prompt need {length} tokens; the model reads at most {window}. No input was truncated"
+    )
+
+
 def check_token_budget(length: int, total: int, window: int) -> int:
     total += length
-    if length > window or total > MAX_ITEM_TOKENS:
+    if length > window:
+        raise row_too_long(length, window)
+    if total > MAX_ITEM_TOKENS:
         raise InputTooLongError("Decision rows exceed the token budget; no input was truncated")
     return total
 
@@ -148,10 +156,10 @@ class DecisionBatchAdapter(BaseAdapter):
         for index, item in enumerate(items):
             try:
                 item_rows = self._item_rows(index, item, questions)
-                if (
-                    any(row.length > self._max_seq_length for row in item_rows)
-                    or sum(row.length for row in item_rows) > MAX_ITEM_TOKENS
-                ):
+                longest = max((row.length for row in item_rows), default=0)
+                if longest > self._max_seq_length:
+                    raise row_too_long(longest, self._max_seq_length)
+                if sum(row.length for row in item_rows) > MAX_ITEM_TOKENS:
                     raise InputTooLongError("Decision rows exceed the token budget; no input was truncated")
                 rows.extend(item_rows)
             except InputTooLongError as exc:
