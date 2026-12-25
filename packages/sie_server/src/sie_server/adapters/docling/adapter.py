@@ -505,6 +505,8 @@ class DoclingAdapter(BaseAdapter):
         )
         from docling.document_converter import ImageFormatOption, PdfFormatOption  # ty: ignore[unresolved-import]
 
+        from sie_server.adapters.docling.pipeline import NoAutotunePdfPipeline
+
         # Pass do_ocr explicitly on both paths. Docling's PdfPipelineOptions defaults
         # do_ocr=True, so an unset default would silently OCR every PDF and make the
         # `ocr` profile a no-op vs. the default profile.
@@ -535,8 +537,8 @@ class DoclingAdapter(BaseAdapter):
         # auto-correct + deprecation-warn on every image request.
         return DocumentConverter(
             format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_opts),
-                InputFormat.IMAGE: ImageFormatOption(pipeline_options=pdf_opts),
+                InputFormat.PDF: PdfFormatOption(pipeline_cls=NoAutotunePdfPipeline, pipeline_options=pdf_opts),
+                InputFormat.IMAGE: ImageFormatOption(pipeline_cls=NoAutotunePdfPipeline, pipeline_options=pdf_opts),
             }
         )
 

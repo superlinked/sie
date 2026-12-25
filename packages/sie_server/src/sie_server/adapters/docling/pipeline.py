@@ -1,0 +1,34 @@
+"""Docling's PDF and image pipeline, without cuDNN autotuning."""
+
+from __future__ import annotations
+
+import logging
+
+from docling.datamodel.pipeline_options import ThreadedPdfPipelineOptions
+from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+from torch import nn
+
+from sie_server.adapters._conv_autotuning import skip_conv_autotuning
+
+logger = logging.getLogger(__name__)
+
+
+class NoAutotunePdfPipeline(StandardPdfPipeline):
+    """``StandardPdfPipeline`` whose layout and table models skip cuDNN autotuning.
+
+    Docling runs the stages of each document on new threads, and torch keeps
+    the autotuner's results per thread, so every document would search again.
+    """
+
+    def __init__(self, pipeline_options: ThreadedPdfPipelineOptions) -> None:
+        super().__init__(pipeline_options)
+        for stage, predictor in ((self.layout_model, "layout_predictor"), (self.table_model, "tf_predictor")):
+            model = getattr(getattr(stage, predictor, None), "_model", None)
+            if isinstance(model, nn.Module):
+                skip_conv_autotuning(model)
+            else:
+                logger.warning(
+                    "Docling's %s has no %s model; cuDNN autotunes its convolutions for each document",
+                    type(stage).__name__,
+                    predictor,
+                )
