@@ -48,8 +48,6 @@ import {
   HTTP_CLIENT_ERROR_MIN,
   HTTP_FORBIDDEN,
   HTTP_PAYMENT_REQUIRED,
-  HTTP_SERVER_ERROR_MAX,
-  HTTP_SERVER_ERROR_MIN,
   HTTP_TOO_MANY_REQUESTS,
   INSUFFICIENT_CREDITS_ERROR_CODE,
   KEY_SPEND_LIMIT_EXCEEDED_ERROR_CODE,
@@ -61,7 +59,7 @@ import {
 import { getRetryAfter as getRetryAfterFromHeader } from "./retry.js";
 
 const SIE_ERROR_CODE_HEADER = "X-SIE-Error-Code";
-const REQUEST_ID_HEADER = "x-sie-request-id";
+export const REQUEST_ID_HEADER = "x-sie-request-id";
 const INVALID_ERROR_MESSAGE = "Request failed";
 
 function normalizeErrorCode(code: string | undefined): string | undefined {
@@ -272,6 +270,31 @@ export function getRetryAfter(response: Response): number | undefined {
   return getRetryAfterFromHeader(header);
 }
 
+/** An error response's body: the object it holds (JSON or msgpack), or its text. */
+interface ErrorBody {
+  data?: Record<string, unknown>;
+  text?: string;
+}
+
+async function readErrorBody(response: Response): Promise<ErrorBody> {
+  const contentType = response.headers.get("content-type") ?? "";
+  try {
+    if (contentType.includes(MSGPACK_CONTENT_TYPE)) {
+      const data = unpackMessage(new Uint8Array(await response.arrayBuffer()));
+      return isWireObject(data) ? { data } : {};
+    }
+    const text = await response.text();
+    try {
+      const data: unknown = JSON.parse(text);
+      return isWireObject(data) ? { data } : { text };
+    } catch {
+      return { text };
+    }
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Extract the error-detail object from a response body (JSON or msgpack).
  *
@@ -282,30 +305,35 @@ export function getRetryAfter(response: Response): number | undefined {
 export async function getErrorDetail(
   response: Response,
 ): Promise<Record<string, unknown> | undefined> {
-  try {
-    const contentType = response.headers.get("content-type") ?? "";
-    let data: Record<string, unknown>;
+  return errorDetail(await readErrorBody(response));
+}
 
-    if (contentType.includes(MSGPACK_CONTENT_TYPE)) {
-      const buffer = await response.arrayBuffer();
-      data = unpackMessage<Record<string, unknown>>(new Uint8Array(buffer));
-    } else {
-      data = (await response.json()) as Record<string, unknown>;
-    }
+function errorDetail({ data }: ErrorBody): Record<string, unknown> | undefined {
+  if (isWireObject(data?.error)) return data.error;
+  if (isWireObject(data?.detail)) return data.detail;
+  return typeof data?.code === "string" ? data : undefined;
+}
 
-    if (data.error && typeof data.error === "object") {
-      return data.error as Record<string, unknown>;
-    }
-    if (data.detail && typeof data.detail === "object") {
-      return data.detail as Record<string, unknown>;
-    }
-    if (typeof data.code === "string") {
-      return data;
-    }
-  } catch {
-    // Ignore parsing errors
+/**
+ * The text of an error response, or `undefined` when it has none: the message
+ * of its `error` or `detail`, either one when it is itself text, a FastAPI
+ * `detail` list as JSON, a top-level `message`, or a body that is not an
+ * object, such as a proxy's plain text or HTML. An object without any of these
+ * is not quoted.
+ */
+export async function getErrorText(response: Response): Promise<string | undefined> {
+  return errorText(await readErrorBody(response));
+}
+
+function errorText({ data, text }: ErrorBody): string | undefined {
+  if (data === undefined) return text?.trim() || undefined;
+  const { error, detail, message } = data;
+  for (const member of [error, detail]) {
+    const own = isWireObject(member) ? member.message : member;
+    if (typeof own === "string" && own !== "") return own;
   }
-  return undefined;
+  if (Array.isArray(detail) && detail.length > 0) return JSON.stringify(detail);
+  return typeof message === "string" && message !== "" ? message : undefined;
 }
 
 /** Preserve the OpenAI-compatible nullable/string `error.param` contract. */
@@ -432,7 +460,7 @@ export function buildRecommendBody(
  * A slab-capacity 503 (`BILLING_CAPACITY_UNAVAILABLE`) is a retryable gateway
  * condition and deliberately stays a plain {@link ServerError}.
  */
-const ESTIMATE_UNROUTABLE_ERROR_CODES = new Set(["QUEUE_UNAVAILABLE"]);
+const ESTIMATE_UNROUTABLE_ERROR_CODES = new Set(["QUEUE_UNAVAILABLE", PROVISIONING_ERROR_CODE]);
 
 /**
  * The `POST /v1/estimate` envelope: the target path plus its verbatim body.
@@ -484,6 +512,7 @@ export async function throwIfEstimateUnroutable(response: Response): Promise<voi
     code,
     errorParamFromDetail(detail),
     parseRequestMetadata(response.headers),
+    getRetryAfter(response),
   );
 }
 
@@ -494,46 +523,20 @@ export async function handleError(response: Response, gpu?: string): Promise<nev
   const { status } = response;
 
   // Prefer nested ``error`` / ``detail`` objects (gateway + FastAPI dict detail),
-  // same as Python ``handle_error``. Legacy: string ``detail``, or top-level
-  // ``message``.
-  const detail = await getErrorDetail(response.clone());
-
-  let code: string | undefined;
-  let message: string;
-  let param: string | null | undefined;
-
-  if (detail) {
-    const c = detail.code;
-    code = typeof c === "string" ? c : undefined;
-    const m = detail.message;
-    message = typeof m === "string" ? m : INVALID_ERROR_MESSAGE;
-    param = errorParamFromDetail(detail);
-  } else {
-    try {
-      const data = (await response.json()) as Record<string, unknown>;
-      if (typeof data.detail === "string") {
-        code = typeof data.code === "string" ? data.code : undefined;
-        message = data.detail;
-      } else if (typeof data.message === "string") {
-        code = typeof data.code === "string" ? data.code : undefined;
-        message = data.message;
-      } else {
-        code = typeof data.code === "string" ? data.code : undefined;
-        message = response.statusText;
-      }
-      param = errorParamFromDetail(data);
-    } catch {
-      code = undefined;
-      message = response.statusText;
-      param = undefined;
-    }
-  }
-  code = response.headers.get(SIE_ERROR_CODE_HEADER) ?? normalizeErrorCode(code);
+  // same as Python ``handle_error``. Otherwise the text the body has.
+  const body = await readErrorBody(response);
+  const detail = errorDetail(body);
+  const message =
+    errorText(body) ?? (detail ? INVALID_ERROR_MESSAGE : response.statusText || `HTTP ${status}`);
+  const code =
+    response.headers.get(SIE_ERROR_CODE_HEADER) ??
+    normalizeErrorCode(typeof detail?.code === "string" ? detail.code : undefined);
+  const param = errorParamFromDetail(detail ?? body.data);
   const requestId = readRequestId(response);
   const request = parseRequestMetadata(response.headers);
+  const retryAfter = getRetryAfter(response);
 
   if (status === 503 && code === PROVISIONING_ERROR_CODE) {
-    const retryAfter = getRetryAfter(response);
     throw new ProvisioningError(message, gpu, retryAfter, param, request);
   }
 
@@ -543,7 +546,7 @@ export async function handleError(response: Response, gpu?: string): Promise<nev
   // always a typed RateLimitError rather than a generic RequestError.
   if (status === HTTP_TOO_MANY_REQUESTS) {
     throw new RateLimitError(message, {
-      retryAfter: getRetryAfter(response),
+      retryAfter,
       code,
       requestId,
       param,
@@ -578,7 +581,7 @@ export async function handleError(response: Response, gpu?: string): Promise<nev
     });
   }
   if (status === 503 && code === ACCOUNT_STATE_UNAVAILABLE_ERROR_CODE) {
-    throw new AccountStateUnavailableError(message, requestId, param, request);
+    throw new AccountStateUnavailableError(message, requestId, param, request, retryAfter);
   }
 
   if (status >= HTTP_CLIENT_ERROR_MIN && status <= HTTP_CLIENT_ERROR_MAX) {
@@ -590,11 +593,18 @@ export async function handleError(response: Response, gpu?: string): Promise<nev
     throw new RequestError(message, code, status, requestId, param, request);
   }
 
-  if (status >= HTTP_SERVER_ERROR_MIN && status <= HTTP_SERVER_ERROR_MAX) {
-    throw new ServerError(message, code, status, requestId, param, request);
+  if (status < HTTP_CLIENT_ERROR_MIN) {
+    throw new RequestError(
+      `Unexpected HTTP redirect (status=${status})`,
+      code,
+      status,
+      requestId,
+      param,
+      request,
+    );
   }
 
-  throw new ServerError(message, code, status, requestId, param, request);
+  throw new ServerError(message, code, status, requestId, param, request, retryAfter);
 }
 
 // Wire format types (what server sends)
@@ -799,19 +809,20 @@ function missingResultIds(
  * @throws {IncompleteBatchError} If the counts differ.
  */
 export function validateBatchResultCount(
-  results: readonly (EncodeResult | ExtractResult)[],
+  results: readonly (EncodeResult | ExtractResult | { id: string })[],
   submitted: readonly unknown[],
   model: string,
-  operation: "encode" | "extract",
+  operation: "encode" | "extract" | "score",
   request?: RequestMetadata,
 ): void {
   if (results.length === submitted.length) {
     return;
   }
-  const [label, noun, code] =
-    operation === "encode"
-      ? ["Encode", "embedding(s)", "ENCODE_RESULT_COUNT_MISMATCH"]
-      : ["Extract", "extraction result(s)", "EXTRACT_RESULT_COUNT_MISMATCH"];
+  const [label, noun, code] = {
+    encode: ["Encode", "embedding(s)", "ENCODE_RESULT_COUNT_MISMATCH"],
+    extract: ["Extract", "extraction result(s)", "EXTRACT_RESULT_COUNT_MISMATCH"],
+    score: ["Score", "score(s)", "SCORE_RESULT_COUNT_MISMATCH"],
+  }[operation] as [string, string, string];
   const missingIds = missingResultIds(results, submitted);
   let message = `${label} response desync for model ${JSON.stringify(model)}: server returned ${results.length} ${noun} for ${submitted.length} input item(s); expected exactly one per input. An input may have failed server-side (e.g. exceeding the model's max_sequence_length) and been dropped from the batch.`;
   if (missingIds !== undefined) {
@@ -824,7 +835,7 @@ export function validateBatchResultCount(
     model,
     missingIds,
     request,
-    results,
+    results: operation === "score" ? [] : (results as (EncodeResult | ExtractResult)[]),
   });
 }
 
@@ -917,7 +928,7 @@ export interface ExtractErrorContext {
   request?: RequestMetadata;
 }
 
-function isWireObject(value: unknown): value is Record<string, unknown> {
+export function isWireObject(value: unknown): value is Record<string, unknown> {
   return (
     value !== null &&
     typeof value === "object" &&

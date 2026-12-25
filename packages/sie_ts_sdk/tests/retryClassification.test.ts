@@ -340,6 +340,86 @@ describe("fetch failure classification", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  const GENERATIONS: Record<string, (client: SIEClient) => Promise<unknown>> = {
+    generate: (client) => client.generate("m", "hi", { maxNewTokens: 4 }),
+    chatCompletions: (client) => client.chatCompletions({ model: "m", messages: [] }),
+    responses: (client) => client.responses({ model: "m", input: "hi" }),
+    streamGenerate: async (client) => {
+      for await (const chunk of client.streamGenerate("m", "hi", { maxNewTokens: 4 })) return chunk;
+    },
+  };
+
+  const generated = (name: string) =>
+    name === "streamGenerate"
+      ? new Response('data: {"seq":0,"text_delta":"ok","done":true}\n\ndata: [DONE]\n\n')
+      : successFor(name === "generate" ? "generate" : "chatCompletions");
+
+  it.each(Object.entries(GENERATIONS))(
+    "%s sends a refused request again, because nothing was sent",
+    async (name, generation) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockFetch
+        .mockRejectedValueOnce(fetchFailure(codedError("ECONNREFUSED")))
+        .mockRejectedValueOnce(fetchFailure(codedError("ECONNREFUSED")))
+        .mockResolvedValueOnce(generated(name));
+
+      const outcome = await settle(generation(new SIEClient("http://localhost:8080")), 10_000);
+
+      expect(outcome.ok).toBe(true);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(warn).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
+    },
+  );
+
+  it.each(
+    Object.entries(GENERATIONS).flatMap(([name, generation]) => [
+      [name, "a reset connection", codedError("ECONNRESET"), {}, generation] as const,
+      [name, "a failure without a cause", undefined, {}, generation] as const,
+      [
+        name,
+        "one unreachable address",
+        new AggregateError([codedError("ECONNREFUSED"), codedError("ENETUNREACH")]),
+        {},
+        generation,
+      ] as const,
+      [
+        name,
+        "a refusal without waitForCapacity",
+        codedError("ECONNREFUSED"),
+        { waitForCapacity: false },
+        generation,
+      ] as const,
+    ]),
+  )("%s does not send again after %s", async (_name, _label, cause, options, generation) => {
+    mockFetch.mockRejectedValue(fetchFailure(cause));
+
+    const outcome = await settle(
+      generation(new SIEClient("http://localhost:8080", options)),
+      10_000,
+    );
+
+    expect(outcome.ok ? undefined : outcome.error).toBeInstanceOf(SIEConnectionError);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("generate stops waiting for a refused connection at the provisioning budget", async () => {
+    mockFetch.mockRejectedValue(fetchFailure(codedError("ECONNREFUSED")));
+    const client = new SIEClient("http://localhost:8080", { provisionTimeout: 12_000 });
+    const start = Date.now();
+    let ended = 0;
+
+    const outcome = await settle(
+      call(client, "generate").finally(() => {
+        ended = Date.now() - start;
+      }),
+      60_000,
+    );
+
+    expect(outcome.ok ? undefined : outcome.error).toMatchObject({ kind: "connect" });
+    expect(ended).toBe(12_000);
+  });
+
   it("does not retry a response timeout reported by the runtime", async () => {
     mockFetch
       .mockRejectedValueOnce(fetchFailure(codedError("UND_ERR_HEADERS_TIMEOUT")))
@@ -393,13 +473,13 @@ describe("per-call generation timeout", () => {
     },
   );
 
-  it("defaults to a per-attempt timeout longer than the gateway's 120 s deadline", async () => {
+  it("defaults to a per-attempt timeout of 180 s", async () => {
     const client = new SIEClient("http://localhost:8080");
 
     const outcome = settle(call(client, "generate"), 0);
-    await vi.advanceTimersByTimeAsync(121_000);
+    await vi.advanceTimersByTimeAsync(179_000);
     expect(mockFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     const settled = await outcome;
 
     expect(settled.ok).toBe(false);

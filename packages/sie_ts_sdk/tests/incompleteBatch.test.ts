@@ -5,7 +5,7 @@
  * only the *successful* items, and batch results are positional (item `id` is
  * optional). A shortened body therefore shifts every result after the dropped
  * item, so a zip-inputs-to-outputs consumer stores results against the wrong
- * inputs — silently. Both `encode` and `extract` guard the 1:1 contract and
+ * inputs — silently. `encode`, `score` and `extract` guard the 1:1 contract and
  * throw {@link IncompleteBatchError} instead of returning a desynced array.
  *
  * Mirrors the Python SDK's `test_incomplete_batch.py`, including error codes.
@@ -162,6 +162,39 @@ describe("encode batch guard", () => {
 
     const results = await client.encode("bge-m3", [{ text: "a" }, { text: "b" }]);
     expect(results).toHaveLength(2);
+  });
+});
+
+describe("score batch guard", () => {
+  const client = new SIEClient("http://localhost:8080");
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it.each([
+    ["fewer", ["a"], ["b"]],
+    ["no", [], ["a", "b"]],
+    ["more", ["a", "b", "c"], undefined],
+  ])("throws for %s scores than items", async (_label, ids, missingIds) => {
+    const scores = ids.map((id, rank) => ({ item_id: id, score: 0.5, rank }));
+    mockFetch.mockResolvedValueOnce(msgpackResponse({ model: "m", scores }));
+
+    const error = await client
+      .score("m", { text: "q" }, [
+        { id: "a", text: "x" },
+        { id: "b", text: "y" },
+      ])
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(IncompleteBatchError);
+    expect(error).toMatchObject({
+      code: "SCORE_RESULT_COUNT_MISMATCH",
+      expected: 2,
+      received: ids.length,
+      missingIds,
+      results: [],
+    });
   });
 });
 

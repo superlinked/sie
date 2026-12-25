@@ -247,6 +247,51 @@ describe("SIEClient construction", () => {
     }
   });
 
+  it.each(["https://host.example/v1?token=x", "https://host.example/?", "https://host.example/#a"])(
+    "rejects a baseUrl with a query or a fragment: %s",
+    (url) => {
+      expect(() => new SIEClient(url)).toThrow(
+        /^Invalid baseUrl "https:\/\/host\.example": must not hold a query or a fragment/,
+      );
+    },
+  );
+
+  it("rejects a user name or password in the baseUrl without repeating it", () => {
+    for (const url of ["https://user:s3cr3t@host.example", "https://s3cr3t@host.example/v1"]) {
+      expect(() => new SIEClient(url)).toThrow(
+        /^Invalid baseUrl "https:\/\/host\.example": must not hold a user name or password/,
+      );
+    }
+  });
+
+  it.each(["k\u2013ey", "k\ney", "\u201Ckey\u201D", "k\u0000ey"])(
+    "rejects an apiKey or gpu that cannot be a header value without repeating it: %j",
+    async (value) => {
+      const refusal = (label: string) =>
+        `${label} holds a control character or a non-ASCII character and cannot be sent as a header`;
+      expect(() => new SIEClient("http://h", { apiKey: value })).toThrow(refusal("apiKey"));
+      expect(() => new SIEClient("http://h", { gpu: value })).toThrow(refusal("gpu"));
+
+      const client = new SIEClient("http://h");
+      const calls = [
+        client.encode("m", { text: "x" }, { gpu: value }),
+        client.score("m", { text: "x" }, [{ text: "x" }], { gpu: value }),
+        client.extract("m", { text: "x" }, { labels: ["a"], gpu: value }),
+        client.generate("m", "x", { maxNewTokens: 1, gpu: value }),
+        client.streamGenerate("m", "x", { maxNewTokens: 1, gpu: value }).next(),
+      ];
+      for (const call of calls) await expect(call).rejects.toThrow(refusal("gpu"));
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps an apiKey that ends in a newline, which fetch removes", async () => {
+    mockFetch.mockResolvedValueOnce(createMockResponse({ models: [] }));
+    await new SIEClient("http://h", { apiKey: "key\n" }).listModels();
+    const { headers } = mockFetch.mock.calls[0]?.[1] as { headers: Record<string, string> };
+    expect(new Headers(headers).get("Authorization")).toBe("Bearer key");
+  });
+
   it("should normalize base URL by removing trailing slash", async () => {
     const client = new SIEClient("http://localhost:8080/");
 
@@ -364,6 +409,32 @@ describe("SIEClient construction - timeout unit (timeoutMs vs timeout)", () => {
     expect(await effectiveTimeoutMs({ timeout: 1234 })).toBe(
       await effectiveTimeoutMs({ timeoutMs: 1234 }),
     );
+  });
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
+    "rejects a timeout of %s ms",
+    async (value) => {
+      const refusal = "timeoutMs must be a number of milliseconds above 0 and at most 2147483647";
+      expect(() => new SIEClient("http://h", { timeoutMs: value })).toThrow(refusal);
+      expect(() => new SIEClient("http://h", { timeout: value })).toThrow(RangeError);
+
+      const client = new SIEClient("http://h");
+      const chat = { model: "m", messages: [] };
+      const calls = [
+        client.generate("m", "x", { maxNewTokens: 1, timeoutMs: value }),
+        client.streamGenerate("m", "x", { maxNewTokens: 1, timeoutMs: value }).next(),
+        client.chatCompletions(chat, { timeoutMs: value }),
+        client.responses({ model: "m", input: "x" }, { timeoutMs: value }),
+        client.estimate("/v1/encode/m", {}, { timeout: value }),
+        client.recommend("rerank", { timeout: value }),
+      ];
+      for (const call of calls) await expect(call).rejects.toThrow(refusal);
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts the longest timeout a timer takes", async () => {
+    expect(() => new SIEClient("http://h", { timeoutMs: 2_147_483_647 })).not.toThrow();
   });
 
   it("prefers timeoutMs over the deprecated timeout when both are set", async () => {
@@ -1045,17 +1116,12 @@ describe("SIEClient retry on connection errors and provisioning 503s", () => {
     await client.close();
   });
 
-  it("logs only the origin (no credentials, path, or query) in the connect-retry warning", async () => {
-    // A baseUrl carrying `user:secret@` AND a
-    // `?access_token=` query param must leak neither — only scheme://host:port.
+  it("logs only the origin (no path) in the connect-retry warning", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const client = new SIEClient(
-      "https://user:s3cr3t-token@gateway.example.test:8443/v1?access_token=querysecret",
-      {
-        timeout: 30_000,
-        provisionTimeout: 60_000,
-      },
-    );
+    const client = new SIEClient("https://gateway.example.test:8443/s3cr3t-path", {
+      timeout: 30_000,
+      provisionTimeout: 60_000,
+    });
 
     mockFetch.mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce(
       createMsgpackResponse({
@@ -1068,10 +1134,7 @@ describe("SIEClient retry on connection errors and provisioning 503s", () => {
     await promise;
 
     const warned = String(warnSpy.mock.calls[0]?.[0]);
-    expect(warned).not.toContain("s3cr3t-token");
-    expect(warned).not.toContain("querysecret");
-    expect(warned).not.toContain("user:");
-    expect(warned).not.toContain("access_token");
+    expect(warned).not.toContain("s3cr3t-path");
     expect(warned).toContain("https://gateway.example.test:8443");
 
     warnSpy.mockRestore();
@@ -1330,27 +1393,18 @@ describe("SIEClient retry on 503 RESOURCE_EXHAUSTED and 504 gateway timeout", ()
     await client.close();
   });
 
-  it("retries 503 RESOURCE_EXHAUSTED even when waitForCapacity is false", async () => {
-    // Python-SDK parity: the OOM budget is independent of waitForCapacity
-    // on the buffered paths (the worker already accepted the request).
+  it("throws 503 RESOURCE_EXHAUSTED at once when waitForCapacity is false", async () => {
     const client = new SIEClient("http://localhost:8080", {
       timeout: 30_000,
       provisionTimeout: 60_000,
     });
 
-    mockFetch.mockResolvedValueOnce(oomResponse()).mockResolvedValueOnce(
-      createMsgpackResponse({
-        items: [{ dense: { values: new Float32Array([0.1]) } }],
-      }),
-    );
+    mockFetch.mockResolvedValueOnce(oomResponse({ "Retry-After": "2" }));
 
-    const promise = client.encode("bge-m3", { text: "test" }, { waitForCapacity: false });
-
-    await vi.advanceTimersByTimeAsync(5_000);
-    const result = await promise;
-
-    expect(result.dense).toBeInstanceOf(Float32Array);
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await expect(
+      client.encode("bge-m3", { text: "test" }, { waitForCapacity: false }),
+    ).rejects.toMatchObject({ name: "ResourceExhaustedError", retries: 0, retryAfter: 2_000 });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
 
     await client.close();
   });
@@ -1511,6 +1565,206 @@ describe("SIEClient.createPool() - bundle / warm-floor / pinned-model args", () 
     expect(mockFetch).not.toHaveBeenCalled();
 
     await client.close();
+  });
+});
+
+describe("pool requests that fail", () => {
+  const POOL_CALLS = {
+    create: (client: SIEClient) => client.createPool("p", { l4: 1 }),
+    get: (client: SIEClient) => client.getPool("p"),
+    delete: (client: SIEClient) => client.deletePool("p"),
+  };
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it("getPool gives null and deletePool gives false for a 404 only", async () => {
+    mockFetch.mockImplementation(async () => createMockResponse({ detail: "no" }, { status: 404 }));
+    const client = new SIEClient("http://h");
+    expect(await client.getPool("p")).toBeNull();
+    expect(await client.deletePool("p")).toBe(false);
+  });
+
+  it("deletePool gives true when the pool was deleted", async () => {
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await new SIEClient("http://h").deletePool("p")).toBe(true);
+  });
+
+  it.each(Object.entries(POOL_CALLS))("%s throws PoolError for a refusal", async (name, call) => {
+    for (const [status, detail] of [
+      [401, "wrong key"],
+      [500, { message: "store down" }],
+    ] as const) {
+      mockFetch.mockResolvedValueOnce(createMockResponse({ detail }, { status }));
+      const text = typeof detail === "string" ? detail : detail.message;
+      await expect(call(new SIEClient("http://h"))).rejects.toMatchObject({
+        name: "PoolError",
+        message: `Failed to ${name} pool 'p': ${text}`,
+      });
+    }
+  });
+
+  it.each(Object.entries(POOL_CALLS))(
+    "%s throws SIEConnectionError for a lost connection or a timeout",
+    async (_name, call) => {
+      mockFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+      await expect(call(new SIEClient("http://h"))).rejects.toMatchObject({
+        name: "SIEConnectionError",
+        kind: "connect",
+      });
+      mockFetch.mockRejectedValueOnce(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      await expect(call(new SIEClient("http://h"))).rejects.toMatchObject({
+        name: "SIEConnectionError",
+        kind: "timeout",
+      });
+    },
+  );
+
+  it("renews the lease with a timer that does not keep the process running", async () => {
+    mockFetch.mockResolvedValueOnce(createMockResponse({ name: "p" }));
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
+    const client = new SIEClient("http://h");
+    try {
+      await client.createPool("p", { l4: 1 });
+      const lease = setTimer.mock.calls.findIndex(([, delay]) => delay === 60_000);
+      const timer = setTimer.mock.results[lease]?.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+    } finally {
+      setTimer.mockRestore();
+      await client.close();
+    }
+  });
+});
+
+describe("SIEClient.waitForCapacity()", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("stops the warm-up of a model at its own timeout", async () => {
+    mockFetch.mockImplementation(async () =>
+      createMockResponse({ error: { code: "PROVISIONING", message: "starting" } }, { status: 503 }),
+    );
+    const start = Date.now();
+    let ended = 0;
+    const outcome = new SIEClient("http://h")
+      .waitForCapacity("l4", { model: "m", timeout: 20_000 })
+      .catch((error: unknown) => {
+        ended = Date.now() - start;
+        return error;
+      });
+    await vi.advanceTimersByTimeAsync(1_000_000);
+
+    expect(await outcome).toBeInstanceOf(ProvisioningError);
+    expect(ended).toBe(20_000);
+  });
+
+  it.each([401, 403])("throws a %i at once", async (status) => {
+    mockFetch.mockImplementation(async () => createMockResponse({ detail: "no" }, { status }));
+    const outcome = new SIEClient("http://h")
+      .waitForCapacity("l4", { timeout: 20_000 })
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(await outcome).toMatchObject({ name: "RequestError", statusCode: status });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([429, 500])("polls again after a %i", async (status) => {
+    mockFetch
+      .mockResolvedValueOnce(createMockResponse({ detail: "no" }, { status }))
+      .mockImplementation(async () =>
+        createMockResponse({
+          type: "gateway",
+          workers: [{ name: "w", gpu: "l4", healthy: true }],
+          cluster: { worker_count: 1 },
+        }),
+      );
+    const outcome = new SIEClient("http://h").waitForCapacity("l4", { timeout: 20_000 });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect((await outcome).workerCount).toBe(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("capacity messages", () => {
+  it("name the GPU only when one was given", async () => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () =>
+      createMockResponse({ error: { code: "PROVISIONING", message: "starting" } }, { status: 503 }),
+    );
+    const client = new SIEClient("http://h", { waitForCapacity: false });
+    await expect(client.encode("m", { text: "x" })).rejects.toThrow(
+      /^No capacity available\. Server is provisioning\.$/,
+    );
+    await expect(client.encode("m", { text: "x" }, { gpu: "l4" })).rejects.toThrow(
+      "No capacity available for GPU 'l4'. Server is provisioning.",
+    );
+    const waiting = new SIEClient("http://h", { provisionTimeout: 0 });
+    await expect(waiting.encode("m", { text: "x" })).rejects.toThrow(/after \d+ms$/);
+  });
+});
+
+describe("ids in request paths", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  const ID_CALLS: Record<string, (client: SIEClient, id: string) => Promise<unknown>> = {
+    "jobs.get": (client, id) => client.jobs.get(id),
+    "jobs.cancel": (client, id) => client.jobs.cancel(id),
+    "files.retrieve": (client, id) => client.files.retrieve(id),
+    "files.content": (client, id) => client.files.content(id),
+    "files.delete": (client, id) => client.files.delete(id),
+    "batches.retrieve": (client, id) => client.batches.retrieve(id),
+    "batches.cancel": (client, id) => client.batches.cancel(id),
+    createPool: (client, id) => client.createPool(id, { l4: 1 }),
+    getPool: (client, id) => client.getPool(id),
+    deletePool: (client, id) => client.deletePool(id),
+  };
+  const MODEL_CALLS: Record<string, (client: SIEClient, id: string) => Promise<unknown>> = {
+    encode: (client, id) => client.encode(id, { text: "x" }),
+    score: (client, id) => client.score(id, { text: "x" }, [{ text: "x" }]),
+    extract: (client, id) => client.extract(id, { text: "x" }, { labels: ["a"] }),
+    generate: (client, id) => client.generate(id, "x", { maxNewTokens: 1 }),
+    streamGenerate: (client, id) => client.streamGenerate(id, "x", { maxNewTokens: 1 }).next(),
+    getModel: (client, id) => client.getModel(id),
+  };
+
+  it.each(Object.entries(ID_CALLS))("%s refuses an id that is not one segment", async (_, call) => {
+    for (const id of ["", ".", "..", "a/b", "a\\b", "a;b", "a\nb", "\u00e9"]) {
+      await expect(call(new SIEClient("http://h"), id)).rejects.toThrow(
+        /^(job|file|batch) id must not|^pool name must not/,
+      );
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(Object.entries(MODEL_CALLS))("%s refuses such a model name", async (_, call) => {
+    for (const id of ["", "..", "a?b", "a#b", "a;b", "a\\b", "a\nb", "a%2e%2e%2f..", "a\ud800"]) {
+      await expect(call(new SIEClient("http://h"), id)).rejects.toThrow(/^model name has/);
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps a model name with slashes, spaces or other scripts", async () => {
+    mockFetch.mockImplementation(async () => createMockResponse({ name: "m" }));
+    const client = new SIEClient("http://h");
+    for (const [name, sent] of [
+      ["org/name", "org%2Fname"],
+      ["org/name:profile", "org%2Fname%3Aprofile"],
+      ["50% \u00e9", "50%25%20%C3%A9"],
+    ] as const) {
+      await client.getModel(name);
+      expect(mockFetch.mock.lastCall?.[0]).toBe(`http://h/v1/models/${sent}`);
+    }
   });
 });
 
@@ -1723,7 +1977,7 @@ describe("SIEClient.score() - reranking", () => {
     mockFetch.mockResolvedValueOnce(
       createMsgpackResponse({
         model: "bge-reranker-v2",
-        scores: [],
+        scores: [{ item_id: "item-0", score: 0.9, rank: 0 }],
       }),
     );
 
@@ -1755,7 +2009,7 @@ describe("SIEClient.score() - reranking", () => {
     mockFetch.mockResolvedValueOnce(
       createMsgpackResponse({
         model: "bge-reranker-v2",
-        scores: [],
+        scores: [{ item_id: "item-0", score: 0.9, rank: 0 }],
       }),
     );
 

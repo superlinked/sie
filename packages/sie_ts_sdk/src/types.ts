@@ -923,10 +923,12 @@ export type StatusMessage = WorkerStatusMessage | ClusterStatusMessage;
 export interface SIEClientOptions {
   /**
    * Per-attempt timeout in MILLISECONDS for receiving a response once the
-   * request is sent (default: 150000, longer than the gateway's default 120 s
+   * request is sent (default: 180000, longer than the gateway's default 120 s
    * request deadline). A request that times out is never retried, because the
    * server may still be processing it. Connection establishment is bounded
-   * by the runtime's own connect timeout.
+   * by the runtime's own connect timeout. Must be above 0 and at most
+   * 2147483647. Node's `fetch` itself ends a request after 300 s without an
+   * answer.
    *
    * Note the unit: the Python SDK's equivalent knob (`read_timeout_s`, or
    * `timeout_s` for both phases) is in SECONDS, so a value ported verbatim is
@@ -957,20 +959,19 @@ export interface SIEClientOptions {
    * is non-idempotent while the encode/score/extract queue paths are
    * idempotent:
    *
-   * - `503 PROVISIONING` — controlled by this flag on EVERY operation:
-   *   `true` retries until `provisionTimeout` elapses; `false` throws
-   *   `ProvisioningError` on the first signal.
+   * - `503 PROVISIONING`, `503 MODEL_LOADING` and `503 RESOURCE_EXHAUSTED` —
+   *   controlled by this flag on EVERY operation: `true` retries until
+   *   `provisionTimeout` elapses (`RESOURCE_EXHAUSTED` additionally bounded
+   *   by a fixed retry count); `false` throws `ProvisioningError`,
+   *   `ModelLoadingError` or `ResourceExhaustedError` on the first signal.
    * - `504` gateway-result timeout and connect-time `SIEConnectionError`
    *   (`kind === "connect"`) — controlled by this flag on the idempotent
    *   encode/score/extract paths ONLY: retried when `true`, thrown when
    *   `false`. On the non-idempotent generate/chat paths a `504` and any
-   *   fetch-level connection failure are NEVER retried under any flag
-   *   value — the request may already be executing, so a retry could
-   *   double-bill a generation.
-   * - `503 MODEL_LOADING` and `503 RESOURCE_EXHAUSTED` — retried on ALL
-   *   operations regardless of this flag (each retry bounded by
-   *   `provisionTimeout`; `RESOURCE_EXHAUSTED` additionally bounded by a
-   *   fixed retry count): the worker has already accepted the request.
+   *   connection failure after the request was sent are NEVER retried under
+   *   any flag value — the request may already be executing, so a retry could
+   *   double-bill a generation. A refused connection sent nothing and is
+   *   retried when `true`.
    *
    * A read/pool `SIEConnectionError` (`kind === "timeout"`) is never
    * retried on any path. DNS name, TLS and certificate failures are
@@ -1595,19 +1596,16 @@ export interface ChatCompletionChunk {
  */
 export interface ChatCompletionOptions {
   /**
-   * Controls `503 PROVISIONING` only: when `true`, retry it until
-   * `provisionTimeoutMs` elapses; when `false`, the first `PROVISIONING`
-   * signal throws `ProvisioningError`. Chat runs the non-idempotent
-   * generate path, so the remaining outcomes do NOT depend on this flag:
+   * Controls `503 PROVISIONING`, `503 MODEL_LOADING`,
+   * `503 RESOURCE_EXHAUSTED` and a refused connection: when `true`, retry
+   * until `provisionTimeoutMs` elapses (`RESOURCE_EXHAUSTED` additionally
+   * bounded by a fixed retry count); when `false`, the first one throws its
+   * typed error.
    *
-   * - `503 MODEL_LOADING` and `503 RESOURCE_EXHAUSTED` are ALWAYS retried
-   *   (each retry bounded by `provisionTimeoutMs`; `RESOURCE_EXHAUSTED`
-   *   additionally bounded by a fixed retry count): the worker already
-   *   accepted the request.
-   * - `504` gateway timeouts and every fetch-level connection failure are
-   *   ALWAYS terminal — never retried under any flag value — because the
-   *   request may already be executing and a retry could double-bill a
-   *   generation.
+   * `504` gateway timeouts and connection failures after the request was sent
+   * are ALWAYS terminal — never retried under any flag value — because the
+   * request may already be executing and a retry could double-bill a
+   * generation.
    *
    * Defaults to the client's `waitForCapacity` (true unless the
    * constructor opted out).

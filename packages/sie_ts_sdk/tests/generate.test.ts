@@ -13,7 +13,7 @@ import {
   RequestError,
   ResourceExhaustedError,
   SIEConnectionError,
-  ServerError,
+  type ServerError,
 } from "../src/errors.js";
 import { MINIMAL_JPEG_BASE64, MINIMAL_JPEG_BYTES } from "./fixtures.js";
 
@@ -381,7 +381,11 @@ describe("SIEClient.generate retry semantics (B1c)", () => {
 
     await expect(
       client.generate("m", "hi", { maxNewTokens: 8, waitForCapacity: true }),
-    ).rejects.toBeInstanceOf(ServerError);
+    ).rejects.toMatchObject({
+      name: "RequestError",
+      statusCode: 303,
+      message: "Unexpected HTTP redirect (status=303)",
+    });
 
     expect(mockFetch).toHaveBeenCalledOnce();
     expect(mockFetch.mock.calls[0]?.[1].redirect).toBe("manual");
@@ -417,6 +421,109 @@ describe("SIEClient.generate retry semantics (B1c)", () => {
     expect(mockFetch.mock.calls[1]?.[1].method).toBe("GET");
     expect(mockFetch.mock.calls[1]?.[1].headers.Authorization).toBe("Bearer secret");
     expect(mockFetch.mock.calls[1]?.[1].redirect).toBe("manual");
+  });
+
+  describe("a request the server answers with a continuation", () => {
+    const RESULT = "https://gateway.example.test/result?__modal_attempt_token=opaque";
+    const CALLS: Record<string, (client: SIEClient) => Promise<unknown>> = {
+      generate: (client) => client.generate("m", "hi", { maxNewTokens: 8 }),
+      chatCompletions: (client) => client.chatCompletions({ model: "m", messages: [] }),
+      responses: (client) => client.responses({ model: "m", input: "hi" }),
+    };
+
+    /** Answers each fetch after `delayMs`, unless its signal fires first. */
+    function answerAfter(delayMs: number, response: Response) {
+      return (_url: string, init: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(response), delayMs);
+          init.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          });
+        });
+    }
+    const redirect = () => new Response(null, { status: 303, headers: { Location: RESULT } });
+
+    it.each(Object.entries(CALLS))("%s gives each hop its own timeout", async (_name, call) => {
+      vi.useFakeTimers();
+      mockFetch
+        .mockImplementationOnce(answerAfter(800, redirect()))
+        .mockImplementationOnce(answerAfter(800, redirect()))
+        .mockImplementationOnce(answerAfter(800, jsonResponse({ model: "m", text: "ok" })));
+      const client = new SIEClient("https://gateway.example.test", { timeoutMs: 1_000 });
+
+      const outcome = call(client).then(
+        () => "ok",
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(await outcome).toBe("ok");
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it("fetches a result that is ready after the provisioning budget", async () => {
+      vi.useFakeTimers();
+      mockFetch
+        .mockImplementationOnce(answerAfter(800, redirect()))
+        .mockImplementationOnce(answerAfter(800, jsonResponse({ model: "m", text: "ok" })));
+      const client = new SIEClient("https://gateway.example.test", {
+        timeoutMs: 1_000,
+        provisionTimeout: 100,
+      });
+
+      const outcome = client.generate("m", "hi", { maxNewTokens: 8 });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect((await outcome).text).toBe("ok");
+    });
+
+    it("still ends a hop that does not answer", async () => {
+      vi.useFakeTimers();
+      mockFetch
+        .mockImplementationOnce(answerAfter(800, redirect()))
+        .mockImplementationOnce(answerAfter(5_000, jsonResponse({ model: "m", text: "ok" })));
+      const client = new SIEClient("https://gateway.example.test", { timeoutMs: 1_000 });
+
+      const outcome = client
+        .generate("m", "hi", { maxNewTokens: 8 })
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(await outcome).toMatchObject({ name: "SIEConnectionError", kind: "timeout" });
+    });
+
+    it.each(
+      Object.entries(CALLS).flatMap(([name, call]) =>
+        [
+          [503, "PROVISIONING", "ProvisioningError"],
+          [503, "MODEL_LOADING", "ModelLoadingError"],
+          [503, "RESOURCE_EXHAUSTED", "ResourceExhaustedError"],
+          [503, "QUEUE_FULL", "ServerError"],
+          [429, "RATE_LIMIT", "RateLimitError"],
+        ].map(([status, code, error]) => [name, status, code, error, call] as const),
+      ),
+    )(
+      "%s does not send the request again after a %i %s from it",
+      async (_name, status, code, name, call) => {
+        vi.useFakeTimers();
+        mockFetch.mockImplementation(async (_url: string, init: RequestInit) =>
+          init.method === "POST"
+            ? redirect()
+            : new Response(JSON.stringify({ error: { code, message: "busy" } }), {
+                status: status as number,
+                headers: { "Content-Type": "application/json", "Retry-After": "1" },
+              }),
+        );
+        const client = new SIEClient("https://gateway.example.test");
+
+        const outcome = call(client).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(30_000);
+
+        expect(await outcome).toMatchObject({ name, retryAfter: 1_000 });
+        expect(mockFetch.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "GET"]);
+      },
+    );
   });
 
   it("does NOT retry a mid-flight TypeError when waitForCapacity is false", async () => {

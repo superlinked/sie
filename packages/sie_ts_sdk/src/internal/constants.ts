@@ -7,15 +7,14 @@ export const JSON_CONTENT_TYPE = "application/json";
 
 export const HTTP_CLIENT_ERROR_MIN = 400;
 export const HTTP_CLIENT_ERROR_MAX = 499;
-export const HTTP_SERVER_ERROR_MIN = 500;
-export const HTTP_SERVER_ERROR_MAX = 599;
 export const HTTP_GATEWAY_TIMEOUT = 504;
 
 // Default timeouts and delays. The per-attempt timeout must outlast the
-// gateway's default 120 s request deadline so its typed 504 reaches the caller
-// before the client gives up on a request the server is still running
-// (matches the Python SDK's DEFAULT_READ_TIMEOUT_S).
-export const DEFAULT_TIMEOUT = 150_000; // 150 seconds
+// gateway's default 120 s request deadline, so its typed 504 reaches the caller
+// before the client gives up on a request the server is still running, and the
+// 303 that a server on Modal sends a little after 150 s (matches the Python
+// SDK's DEFAULT_READ_TIMEOUT_S).
+export const DEFAULT_TIMEOUT = 180_000; // 180 seconds
 // Floor for long-running POSTs (jobs.submit / files.upload / batches.create) so
 // a large upload / job preflight / batch creation does not abort while the
 // server keeps working. Matches the Python SDK's 120s floor.

@@ -490,6 +490,60 @@ describe("handleError (gateway / FastAPI bodies)", () => {
   });
 });
 
+describe("handleError text of other bodies", () => {
+  async function messageOf(body: string, init: ResponseInit = {}): Promise<string> {
+    const response = new Response(body, { status: 502, statusText: "", ...init });
+    const error = await handleError(response).catch((caught: unknown) => caught);
+    return (error as Error).message;
+  }
+
+  it.each([
+    ["plain text", "upstream\r\ntimed out\n", "upstream  timed out"],
+    ["HTML", "<html><h1>502</h1></html>", "<html><h1>502</h1></html>"],
+    ["a string error", '{"error":"wrong key"}', "wrong key"],
+    ["a string detail", '{"detail":"wrong key"}', "wrong key"],
+    ["a string detail with a code", '{"detail":"wrong key","code":"X"}', "wrong key"],
+    [
+      "a FastAPI detail list",
+      '{"detail":[{"loc":["body","items"],"msg":"required"}]}',
+      '[{"loc":["body","items"],"msg":"required"}]',
+    ],
+    ["an empty body", "", "HTTP 502"],
+    ["an object without text", '{"other":"x"}', "HTTP 502"],
+  ])("shows %s", async (_label, body, message) => {
+    expect(await messageOf(body)).toBe(message);
+  });
+
+  it("shortens a long body", async () => {
+    expect(await messageOf("x".repeat(10_000))).toHaveLength(2048);
+  });
+
+  it("does not show a msgpack body as text", async () => {
+    const headers = { "Content-Type": "application/msgpack" };
+    expect(await messageOf("\x81\xa1", { headers })).toBe("HTTP 502");
+  });
+
+  it.each([301, 303, 304])("throws a RequestError for a %i", async (status) => {
+    const response = new Response(null, { status, headers: { Location: "https://x.example/t" } });
+    await expect(handleError(response)).rejects.toMatchObject({
+      name: "RequestError",
+      statusCode: status,
+      message: `Unexpected HTTP redirect (status=${status})`,
+    });
+  });
+
+  it.each([
+    [500, undefined, "ServerError"],
+    [503, "ACCOUNT_STATE_UNAVAILABLE", "AccountStateUnavailableError"],
+  ])("keeps the Retry-After of a %i %s", async (status, code, name) => {
+    const response = new Response(JSON.stringify({ error: { code, message: "later" } }), {
+      status,
+      headers: { "Retry-After": "2" },
+    });
+    await expect(handleError(response)).rejects.toMatchObject({ name, retryAfter: 2_000 });
+  });
+});
+
 describe("Capacity info parsing", () => {
   it("should parse gateway health response", () => {
     const wireData = {

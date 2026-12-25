@@ -41,18 +41,16 @@ import {
   JobFailedError,
   LoraLoadingError,
   MalformedChunkError,
-  ModelLoadingError,
   PoolError,
   ProvisioningError,
   RequestError,
-  ResourceExhaustedError,
   SIEConnectionError,
   SIEStreamError,
-  ServerError,
 } from "./errors.js";
 import { detectImageFormat, toImageBytes } from "./images.js";
 import type { ImageInput, ImageWireFormat } from "./images.js";
 import {
+  BACKPRESSURE_503_ERROR_CODES,
   DEFAULT_JOB_WAIT_POLL,
   DEFAULT_JOB_WAIT_TIMEOUT,
   DEFAULT_LEASE_RENEWAL_INTERVAL,
@@ -62,6 +60,7 @@ import {
   DEFAULT_TIMEOUT,
   HTTP_CLIENT_ERROR_MIN,
   HTTP_GATEWAY_TIMEOUT,
+  HTTP_TOO_MANY_REQUESTS,
   JSON_CONTENT_TYPE,
   LORA_LOADING_DEFAULT_DELAY,
   LORA_LOADING_ERROR_CODE,
@@ -76,14 +75,22 @@ import {
   SERVER_VERSION_HEADER,
 } from "./internal/constants.js";
 import {
+  describeFetchError,
+  fetchErrorCodes,
+  isConnectionRefused,
+} from "./internal/fetchErrors.js";
+import {
   ESTIMATE_PATH,
   RECOMMEND_PATH,
+  REQUEST_ID_HEADER,
   buildEstimateEnvelope,
   buildRecommendBody,
   getErrorCode,
   getErrorParam,
+  getErrorText,
   getRetryAfter,
   handleError,
+  isWireObject,
   parseCapacityInfo,
   parseCreditsDecimal,
   parseEncodeResults,
@@ -91,21 +98,26 @@ import {
   parseGenerateResult,
   parseRequestMetadata,
   parseScoreResult,
-  readRequestId,
   throwIfEstimateUnroutable,
   throwIfInputTooLong,
   throwIfModelLoadFailed,
   validateBatchResultCount,
   validateRequestId,
 } from "./internal/parsing.js";
+import { modelSegment, pathSegment } from "./internal/paths.js";
 import {
+  type GenerationRetryState,
+  type ProvisioningOptions,
   admissionRetryDelay,
+  generationRetryDelay,
+  modelLoadingRetryDelay,
   nextOomRetryDelay,
   submitRetryDelay,
   withProvisioningRetry,
 } from "./internal/provisioning.js";
 import { applyRetryJitter } from "./internal/retry.js";
 import { safeLabel } from "./internal/text.js";
+import { jsonText } from "./internal/wellFormed.js";
 import {
   type JobResultItem,
   type JobResults,
@@ -439,46 +451,78 @@ function terminalResponseDiagnostic(response: Response, bodyBytes: number): stri
   return `status=${response.status}, content_type=${contentType}, body_bytes=${bodyBytes}`;
 }
 
+function terminalResponseError(problem: string, response: Response, bodyBytes: number) {
+  return new RequestError(
+    `${problem} (${terminalResponseDiagnostic(response, bodyBytes)})`,
+    undefined,
+    response.status,
+    undefined,
+    undefined,
+    parseRequestMetadata(response.headers),
+  );
+}
+
+/** The error for a reply that decodes but lacks a member the SDK reads. */
+function malformedReply(owner: string, problem: string, response: Response): RequestError {
+  return new RequestError(
+    `Malformed ${owner} response: ${problem}`,
+    undefined,
+    response.status,
+    undefined,
+    undefined,
+    parseRequestMetadata(response.headers),
+  );
+}
+
+/** A successful reply's JSON body, of any shape. */
+function decodeJson(body: Uint8Array, response: Response, owner: string): unknown {
+  try {
+    return JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    throw terminalResponseError(`Malformed ${owner} JSON response`, response, body.byteLength);
+  }
+}
+
 async function parseTerminalJsonObject(
   response: Response,
   owner: string,
 ): Promise<Record<string, unknown>> {
   const body = new Uint8Array(await response.arrayBuffer());
-  const request = parseRequestMetadata(response.headers);
   if (!response.ok) {
-    throw new RequestError(
-      `Unexpected ${owner} HTTP response (${terminalResponseDiagnostic(response, body.byteLength)})`,
-      undefined,
-      response.status,
-      undefined,
-      undefined,
-      request,
-    );
+    throw terminalResponseError(`Unexpected ${owner} HTTP response`, response, body.byteLength);
   }
+  const data = decodeJson(body, response, owner);
+  if (!isWireObject(data)) {
+    throw terminalResponseError(`Unexpected ${owner} response shape`, response, body.byteLength);
+  }
+  return data;
+}
+
+/** A successful encode, score or extract reply, whose `rows` member is a list of objects. */
+async function parseTerminalMsgpackObject<Rows extends string>(
+  response: Response,
+  owner: string,
+  rows: Rows,
+): Promise<Record<string, unknown> & Record<Rows, Record<string, unknown>[]>> {
+  const body = new Uint8Array(await response.arrayBuffer());
   let data: unknown;
   try {
-    data = JSON.parse(new TextDecoder().decode(body));
+    data = unpackMessage(body);
   } catch {
-    throw new RequestError(
-      `Malformed ${owner} JSON response (${terminalResponseDiagnostic(response, body.byteLength)})`,
-      undefined,
-      response.status,
-      undefined,
-      undefined,
-      request,
+    throw terminalResponseError(
+      `Malformed ${owner} MessagePack response`,
+      response,
+      body.byteLength,
     );
   }
-  if (data === null || typeof data !== "object" || Array.isArray(data)) {
-    throw new RequestError(
-      `Unexpected ${owner} response shape (${terminalResponseDiagnostic(response, body.byteLength)})`,
-      undefined,
-      response.status,
-      undefined,
-      undefined,
-      request,
-    );
+  if (!isWireObject(data)) {
+    throw terminalResponseError(`Unexpected ${owner} response shape`, response, body.byteLength);
   }
-  return data as Record<string, unknown>;
+  const list = data[rows];
+  if (!Array.isArray(list) || !list.every(isWireObject)) {
+    throw malformedReply(owner, `${rows} is not a list of objects`, response);
+  }
+  return data as Record<string, unknown> & Record<Rows, Record<string, unknown>[]>;
 }
 
 const REMOTE_HEADER = "X-SIE-Remote";
@@ -836,28 +880,6 @@ const SENT_REQUEST_TIMEOUT_CODES: ReadonlySet<string> = new Set([
   "UND_ERR_BODY_TIMEOUT",
 ]);
 
-/** Error codes on a fetch failure's `cause` chain, including aggregated causes. */
-function fetchErrorCodes(error: unknown): string[] {
-  const codes: string[] = [];
-  let current: unknown = error;
-  for (let depth = 0; depth < 5 && typeof current === "object" && current !== null; depth += 1) {
-    const { code, errors, cause } = current as {
-      code?: unknown;
-      errors?: unknown;
-      cause?: unknown;
-    };
-    if (typeof code === "string") codes.push(code);
-    if (Array.isArray(errors)) {
-      for (const inner of errors) {
-        const innerCode = (inner as { code?: unknown } | null)?.code;
-        if (typeof innerCode === "string") codes.push(innerCode);
-      }
-    }
-    current = cause;
-  }
-  return codes;
-}
-
 /**
  * Convert a `fetch()` `TypeError` into a typed connection error.
  *
@@ -886,7 +908,7 @@ function connectionErrorFromFetchTypeError(error: TypeError): SIEConnectionError
   if (codes.length === 0) {
     return new SIEConnectionError(`Connection failed (${error.name})`, "connect");
   }
-  const detail = `${error.name} (${codes.join(", ")})`;
+  const detail = describeFetchError(error);
   if (codes.some((code) => SENT_REQUEST_TIMEOUT_CODES.has(code))) {
     return new SIEConnectionError(
       `Request timed out waiting for the response: ${detail}. Not retried because the server may already be processing the request.`,
@@ -897,6 +919,126 @@ function connectionErrorFromFetchTypeError(error: TypeError): SIEConnectionError
     return new SIEConnectionError(`Connection failed: ${detail}`, "connect");
   }
   return new SIEConnectionError(`Connection failed: ${detail}`, "other");
+}
+
+/** Statuses for which `new Response` refuses a body. */
+const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
+
+/**
+ * The response with its body read into memory, so a later read cannot fail or
+ * wait. Rejects when `signal` fires.
+ *
+ * In Node 22 and 24 a signal given to `fetch` stops ending the read of a body
+ * once the garbage collector has run, so the read is cancelled here.
+ */
+async function bufferResponse(response: Response, signal: AbortSignal): Promise<Response> {
+  const { status, statusText, headers } = response;
+  const chunks: Uint8Array[] = [];
+  const reader = response.body?.getReader();
+  if (reader) {
+    const cancel = () => {
+      reader.cancel().catch(() => {});
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      for (let read = await reader.read(); !read.done; read = await reader.read()) {
+        chunks.push(read.value);
+      }
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+    signal.throwIfAborted();
+  }
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  return new Response(NULL_BODY_STATUSES.has(status) ? null : body, {
+    status,
+    statusText,
+    headers,
+  });
+}
+
+/**
+ * `fetch` one buffered answer. `timeoutMs` covers the whole exchange, the body
+ * included, so a cut or endless body rejects here as a lost connection or a
+ * timeout does before the headers.
+ */
+async function fetchBuffered(
+  url: string,
+  init: Omit<RequestInit, "signal">,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    requireVisibleManualRedirect(response);
+    return await bufferResponse(response, controller.signal);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/** {@link fetchBuffered} with a lost connection or a timeout as `SIEConnectionError`. */
+async function exchange(
+  url: string,
+  init: Omit<RequestInit, "signal">,
+  timeoutMs: number,
+): Promise<Response> {
+  try {
+    return await fetchBuffered(url, init, timeoutMs);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new SIEConnectionError(`Request timeout after ${timeoutMs}ms`, "timeout");
+    }
+    if (error instanceof TypeError) {
+      throw connectionErrorFromFetchTypeError(error);
+    }
+    throw error;
+  }
+}
+
+/** The longest delay a timer takes; a longer one fires at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** `timeoutMs` when a timer can wait that long. */
+function checkedTimeout(timeoutMs: number): number {
+  if (!(timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS)) {
+    throw new RangeError(
+      `timeoutMs must be a number of milliseconds above 0 and at most ${MAX_TIMEOUT_MS}`,
+    );
+  }
+  return timeoutMs;
+}
+
+/**
+ * Refuse a value that cannot be sent in a header, without repeating it.
+ * `fetch` itself removes white space at the end of a header.
+ */
+function checkHeaderValue(value: string, label: string): void {
+  if (/[^\x20-\x7e]/.test(value.replace(/[\t\n\r ]+$/, ""))) {
+    throw new TypeError(
+      `${label} holds a control character or a non-ASCII character and cannot be sent as a header`,
+    );
+  }
+}
+
+/** A timer that does not keep a Node process running. */
+function backgroundTimeout(run: () => void, delayMs: number): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(run, delayMs);
+  // A browser's timer is a number.
+  (timer as { unref?: () => void }).unref?.();
+  return timer;
+}
+
+/** The error for a refused pool request, with the server's own text when it sent one. */
+async function poolError(action: string, name: string, response: Response): Promise<PoolError> {
+  const text = (await getErrorText(response)) ?? (response.statusText || `HTTP ${response.status}`);
+  return new PoolError(`Failed to ${action} pool '${safeLabel(name)}': ${safeLabel(text)}`, name);
 }
 
 const MODAL_CONTINUATION_MAX_HOPS = 20;
@@ -977,6 +1119,31 @@ function timingFromWire(timing: unknown): TimingInfo | undefined {
   };
 }
 
+/**
+ * Codes of a refusal that comes before any generation started. As the first
+ * event of a stream they mean the same as in an HTTP `503`.
+ */
+const FIRST_EVENT_REFUSAL_CODES: ReadonlySet<string | undefined> = new Set([
+  PROVISIONING_ERROR_CODE,
+  MODEL_LOADING_ERROR_CODE,
+  RESOURCE_EXHAUSTED_ERROR_CODE,
+  ...BACKPRESSURE_503_ERROR_CODES,
+]);
+
+/** The HTTP `503` a refusal would have been, had it come before the stream opened. */
+function refusalFromFirstEvent({
+  code,
+  message,
+  param,
+  requestId,
+  retryAfter,
+}: SIEStreamError): Response {
+  const headers = new Headers({ "Content-Type": JSON_CONTENT_TYPE });
+  if (requestId !== undefined) headers.set(REQUEST_ID_HEADER, requestId);
+  if (retryAfter !== undefined) headers.set("Retry-After", String(retryAfter / 1000));
+  return new Response(jsonText({ error: { code, message, param } }), { status: 503, headers });
+}
+
 /** SIE-native chunk variant — see `sse.rs::build_generate_chunk_event`. */
 function extractGenerateChunkError(chunk: GenerateChunk): SIEStreamError | null {
   if (!chunk.error) return null;
@@ -1055,10 +1222,11 @@ export class SIEClient {
    *   When omitted, the `SIE_BASE_URL` environment variable is used; without
    *   it, SIE Serverless (`https://api.superlinked.com`) is used when an API
    *   key is available (`options.apiKey` or `SIE_API_KEY`). With neither a
-   *   base URL nor a key, construction throws a `TypeError`. An `@` after
-   *   the host, in the path, query or fragment, must be percent-encoded as
-   *   `%40`; otherwise construction throws a `TypeError`, because the host
-   *   could be part of a password with an unencoded `/`.
+   *   base URL nor a key, construction throws a `TypeError`. A user name, a
+   *   password, a query or a fragment also throws one. An `@` in the path must
+   *   be percent-encoded as `%40`; otherwise construction throws a
+   *   `TypeError`, because the host could be part of a password with an
+   *   unencoded `/`.
    * @param options - Client options
    */
   constructor(baseUrl?: string, options: SIEClientOptions = {}) {
@@ -1099,6 +1267,16 @@ export class SIEClient {
         'Invalid baseUrl (not shown): "@" may appear only in the userinfo before the host. Percent-encode it as %40 in a path, query or fragment.',
       );
     }
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new TypeError(
+        `Invalid baseUrl "${urlOriginForMessage(url)}": must not hold a user name or password. Pass apiKey instead.`,
+      );
+    }
+    if (/[?#]/.test(url)) {
+      throw new TypeError(
+        `Invalid baseUrl "${urlOriginForMessage(url)}": must not hold a query or a fragment, because request paths are added to its end.`,
+      );
+    }
     // Remove trailing slashes, without a regex: `/\/+$/` backtracks
     // quadratically on a long run of slashes that is not at the end.
     let end = url.length;
@@ -1108,9 +1286,11 @@ export class SIEClient {
     this.baseUrl = url.slice(0, end);
     // `timeoutMs` is the unit-encoded name; `timeout` is a deprecated alias
     // for the same MILLISECONDS value. `timeoutMs` wins if both are set.
-    this.timeout = options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT;
+    this.timeout = checkedTimeout(options.timeoutMs ?? options.timeout ?? DEFAULT_TIMEOUT);
     this.gpu = options.gpu;
+    if (this.gpu) checkHeaderValue(this.gpu, "gpu");
     this.apiKey = options.apiKey ?? envApiKeyFor(this.baseUrl);
+    if (this.apiKey) checkHeaderValue(this.apiKey, "apiKey");
     // BREAKING CHANGE (0.7): default flipped from `false` to `true` to match
     // the Python SDK (`wait_for_capacity=True`). Callers that relied on
     // fail-fast 503 PROVISIONING / connect-error behaviour must now pass
@@ -1224,7 +1404,7 @@ export class SIEClient {
 
     // Model is in URL path: /v1/encode/{model}
     const response = await this.requestWithRetry(
-      `/v1/encode/${encodeURIComponent(model)}`,
+      `/v1/encode/${modelSegment(model)}`,
       body,
       pool,
       gpu,
@@ -1233,13 +1413,7 @@ export class SIEClient {
     );
 
     // Wire format response: {"model": "...", "items": [...], "timing": {...}}
-    interface WireResponse {
-      model?: unknown;
-      items: unknown[];
-      timing?: unknown;
-    }
-
-    const data = unpackMessage<WireResponse>(new Uint8Array(await response.arrayBuffer()));
+    const data = await parseTerminalMsgpackObject(response, "encode", "items");
 
     const results = parseEncodeResults(data.items);
     // The model and the timing breakdown describe the whole response; repeat
@@ -1315,14 +1489,15 @@ export class SIEClient {
     options: { timeout?: number } = {},
   ): Promise<CostEstimate> {
     const body = buildEstimateEnvelope(endpoint, request);
-    const quote = await this.jsonRequest<CostEstimate>(
+    const response = await this.exchangeJson(
       ESTIMATE_PATH,
       "POST",
       body,
       options.timeout ?? this.timeout,
       throwIfEstimateUnroutable,
     );
-    const { estimated_credits_decimal, ...rest } = quote;
+    const quote = await parseTerminalJsonObject(response, "estimate");
+    const { estimated_credits_decimal, ...rest } = quote as unknown as CostEstimate;
     const decimal = parseCreditsDecimal(estimated_credits_decimal);
     return decimal === undefined ? rest : { ...rest, estimated_credits_decimal: decimal };
   }
@@ -1365,12 +1540,13 @@ export class SIEClient {
    * ```
    */
   async recommend(task: string, options: RecommendOptions = {}): Promise<Recommendation> {
-    return this.jsonRequest<Recommendation>(
+    const response = await this.exchangeJson(
       RECOMMEND_PATH,
       "POST",
       buildRecommendBody(task, options.targetLanguage),
       options.timeout ?? this.timeout,
     );
+    return (await parseTerminalJsonObject(response, "recommendation")) as unknown as Recommendation;
   }
 
   /**
@@ -1382,13 +1558,12 @@ export class SIEClient {
     const response = await this.requestJson("/v1/models", "GET");
 
     // Wire format response: {"models": [...]}
-    interface WireModelsResponse {
-      models: WireModelInfo[];
+    const { models } = await parseTerminalJsonObject(response, "models");
+    if (!Array.isArray(models) || !models.every(isWireObject)) {
+      throw malformedReply("models", "models is not a list of objects", response);
     }
 
-    const data = (await response.json()) as WireModelsResponse;
-
-    return data.models.map(toModelInfo);
+    return (models as unknown as WireModelInfo[]).map(toModelInfo);
   }
 
   /**
@@ -1403,11 +1578,11 @@ export class SIEClient {
    * @returns Model information
    */
   async getModel(name: string): Promise<ModelInfo> {
-    const response = await this.requestJson(`/v1/models/${encodeURIComponent(name)}`, "GET");
+    const response = await this.requestJson(`/v1/models/${modelSegment(name)}`, "GET");
 
-    const data = (await response.json()) as WireModelInfo;
+    const data = await parseTerminalJsonObject(response, "model");
 
-    return toModelInfo(data);
+    return toModelInfo(data as unknown as WireModelInfo);
   }
 
   /**
@@ -1423,29 +1598,19 @@ export class SIEClient {
     const ws = this.createWebSocket(wsUrl);
 
     const queue: StatusMessage[] = [];
-    let resolveNext: (() => void) | null = null;
-    let rejectNext: ((error: unknown) => void) | null = null;
+    let wake: (() => void) | null = null;
     let closed = false;
+    let failure: SIEConnectionError | undefined;
 
     const notify = () => {
-      if (resolveNext) {
-        resolveNext();
-        resolveNext = null;
-      }
+      wake?.();
+      wake = null;
     };
 
-    const fail = (error: unknown) => {
-      if (rejectNext) {
-        rejectNext(error);
-        rejectNext = null;
-      }
+    const fail = (error: SIEConnectionError) => {
+      failure ??= error;
+      notify();
     };
-
-    const waitForMessage = () =>
-      new Promise<void>((resolve, reject) => {
-        resolveNext = resolve;
-        rejectNext = reject;
-      });
 
     const parseMessage = (data: unknown): StatusMessage => {
       if (typeof data === "string") {
@@ -1460,38 +1625,64 @@ export class SIEClient {
       throw new Error("Unsupported WebSocket message type");
     };
 
-    const openPromise = new Promise<void>((resolve, reject) => {
-      ws.addEventListener("open", () => resolve());
-      ws.addEventListener("error", (event) => reject(event));
+    let open = false;
+    const openTimer = setTimeout(
+      () =>
+        fail(
+          new SIEConnectionError(`WebSocket connection timeout after ${this.timeout}ms`, "timeout"),
+        ),
+      this.timeout,
+    );
+    ws.addEventListener("open", () => {
+      open = true;
+      clearTimeout(openTimer);
+      notify();
+    });
+
+    ws.addEventListener("error", (event) => {
+      // Node names the cause; a browser does not.
+      const cause = (event as Event & { error?: unknown }).error;
+      const detail = cause === undefined ? "no reason given" : describeFetchError(cause);
+      fail(
+        new SIEConnectionError(
+          `WebSocket connection failed (${detail})`,
+          open ? "other" : "connect",
+        ),
+      );
     });
 
     ws.addEventListener("message", (event) => {
       try {
         queue.push(parseMessage(event.data));
         notify();
-      } catch (error) {
-        fail(error);
+      } catch {
+        fail(new SIEConnectionError("Undecodable WebSocket status message", "other"));
       }
     });
 
     ws.addEventListener("close", () => {
       closed = true;
+      if (!open) fail(new SIEConnectionError("WebSocket closed before it opened", "connect"));
       notify();
     });
 
     try {
-      await openPromise;
-      while (!closed || queue.length > 0) {
-        if (queue.length === 0) {
-          await waitForMessage();
-          continue;
-        }
+      while (true) {
         const next = queue.shift();
         if (next) {
           yield next;
+        } else if (failure) {
+          throw failure;
+        } else if (closed) {
+          return;
+        } else {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
         }
       }
     } finally {
+      clearTimeout(openTimer);
       ws.close();
     }
   }
@@ -1566,19 +1757,15 @@ export class SIEClient {
     if (this.remote) headers[REMOTE_HEADER] = this.remote;
 
     const safeModel = model.replaceAll("/", "__");
-    const url = `${this.baseUrl}/v1/generate/${encodeURIComponent(safeModel)}`;
+    const url = `${this.baseUrl}/v1/generate/${modelSegment(safeModel)}`;
     const waitForCapacity = options.waitForCapacity ?? this.defaultWaitForCapacity;
 
-    const timeoutMs = options.timeoutMs ?? this.timeout;
-    const response = await withProvisioningRetry(
-      () => this.performJsonPost(url, body, headers, timeoutMs),
-      {
-        model,
-        gpu,
-        waitForCapacity,
-        provisionTimeoutMs: this.provisionTimeout,
-      },
-    );
+    const response = await this.generationPost(url, body, headers, options.timeoutMs, {
+      model,
+      gpu,
+      waitForCapacity,
+      provisionTimeoutMs: this.provisionTimeout,
+    });
 
     const data = await parseTerminalJsonObject(response, "generate");
     const result = parseGenerateResult(data);
@@ -1587,76 +1774,146 @@ export class SIEClient {
   }
 
   /**
-   * Per-attempt JSON POST used by the non-streaming surfaces
-   * ({@link generate}, {@link chatCompletions}) inside the
-   * {@link withProvisioningRetry} loop.
+   * A non-streaming generation POST with the shared provisioning retry loop.
    *
-   * Translates low-level transport failures into typed errors that the
-   * retry loop will surface verbatim:
-   *   - `AbortError` → `SIEConnectionError` (per-attempt timeout)
-   *   - `TypeError`  → `SIEConnectionError` (NOT retried — generation is
-   *     non-idempotent, so a mid-flight drop must surface instead of
-   *     silently re-issuing a billable generation)
-   *
-   * Each call uses a fresh `AbortController` so concurrent retries don't
-   * share state, and the per-attempt timeout is `timeoutMs` (NOT the
-   * cumulative provisioning budget).
+   * `generate()`, `chatCompletions()` and `responses()` are non-idempotent and
+   * carry no dedup key, so a request that may have reached the server is never
+   * sent again: a lost connection, a cut body and a timeout are terminal. A
+   * refused connection sent nothing and is retried under `waitForCapacity`, as
+   * are the pre-execution capacity signals (see {@link withProvisioningRetry}).
    */
-  private async performJsonPost(
+  private generationPost(
     url: string,
     body: unknown,
     headers: Record<string, string>,
-    timeoutMs: number,
+    timeoutMs: number | undefined,
+    provisioning: ProvisioningOptions,
   ): Promise<Response> {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const attemptTimeoutMs = checkedTimeout(timeoutMs ?? this.timeout);
+    const payload = jsonText(body);
+    return withProvisioningRetry(
+      (startTime) =>
+        this.postAndFollow(url, payload, headers, {
+          timeoutMs: attemptTimeoutMs,
+          budgetEnd: startTime + provisioning.provisionTimeoutMs,
+          patient: true,
+          retryRefused: provisioning.waitForCapacity,
+        }),
+      provisioning,
+    );
+  }
+
+  /** Say once per call that a connection failed and is tried again. */
+  private warnConnectRetry(error: unknown, budgetMs: number): void {
+    const detail = describeFetchError(error);
+    console.warn(
+      `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${detail}); ` +
+        `retrying for up to ${budgetMs}ms`,
+    );
+  }
+
+  /**
+   * Run `send` again while every address refuses the connection, until
+   * `budgetEnd`. Rejects with the raw `fetch` error, or with an `AbortError`
+   * when `signal` fires during a wait.
+   */
+  private async sendUntilConnected(
+    send: () => Promise<Response>,
+    budgetEnd: number,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    let warned = false;
+    while (true) {
+      try {
+        return await send();
+      } catch (error) {
+        const remaining = budgetEnd - Date.now();
+        if (remaining <= 0 || !isConnectionRefused(error)) throw error;
+        if (!warned) this.warnConnectRetry(error, remaining);
+        warned = true;
+        const delay = Math.min(applyRetryJitter(DEFAULT_RETRY_DELAY), remaining);
+        if (signal === undefined) await sleep(delay);
+        else if (await abortableSleep(delay, signal)) throw signal.reason;
+      }
+    }
+  }
+
+  /**
+   * POST, then fetch the result when the server answers with a Modal
+   * continuation. The POST is never sent again after an answer. `accepted`
+   * says that the response came through a continuation, so it answers a request
+   * the server had already accepted.
+   *
+   * Each hop has its own `timeoutMs`. No continuation is fetched past
+   * `budgetEnd`, or, for a `patient` request, past one `timeoutMs` after the
+   * later of `budgetEnd` and the first 303.
+   */
+  private async postAndFollow(
+    url: string,
+    payload: RequestInit["body"],
+    headers: Record<string, string>,
+    options: {
+      timeoutMs: number;
+      budgetEnd: number;
+      patient: boolean;
+      retryRefused?: boolean;
+      gpu?: string;
+    },
+  ): Promise<{ response: Response; accepted: boolean }> {
+    const { timeoutMs, budgetEnd, patient, retryRefused, gpu } = options;
+    const post = () =>
+      fetchBuffered(url, { method: "POST", headers, body: payload, redirect: "manual" }, timeoutMs);
+    let response: Response;
     try {
-      let response = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-        redirect: "manual",
-      });
-      for (let hop = 0; hop < MODAL_CONTINUATION_MAX_HOPS; hop += 1) {
-        requireVisibleManualRedirect(response);
-        const continuationUrl = modalContinuationUrl(this.baseUrl, response);
-        if (!continuationUrl) return response;
-        response = await fetch(continuationUrl, {
-          method: "GET",
-          headers,
-          signal: controller.signal,
-          redirect: "manual",
-        });
-      }
-      requireVisibleManualRedirect(response);
-      if (modalContinuationUrl(this.baseUrl, response)) {
-        throw new ProvisioningError(
-          `Provisioning result remained in flight after ${MODAL_CONTINUATION_MAX_HOPS} continuation hops`,
-        );
-      }
-      return response;
-    } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
+      response = await (retryRefused ? this.sendUntilConnected(post, budgetEnd) : post());
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") {
         throw new SIEConnectionError(`Request timeout after ${timeoutMs}ms`, "timeout");
       }
-      if (err instanceof TypeError) {
-        // `generate()` / `chatCompletions()` are non-idempotent and carry
-        // no dedup key, so a SECOND attempt issues a SECOND billable
-        // generation. `fetch` throws `TypeError` for ANY network failure,
-        // including a connection dropped AFTER the request body was sent
-        // (mid-flight) — and it cannot reliably distinguish that from a
-        // connect-time refusal. Retrying a mid-flight drop would
-        // double-bill, so surface as `SIEConnectionError` and let the
-        // retry loop propagate it. The SAFE pre-execution capacity
-        // signals (503 PROVISIONING / MODEL_LOADING) are HTTP statuses, not
-        // exceptions, so the retry loop still handles them.
-        throw connectionErrorFromFetchTypeError(err);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timeoutId);
+      if (error instanceof TypeError) throw connectionErrorFromFetchTypeError(error);
+      throw error;
     }
+
+    const answeredAt = Date.now();
+    const deadline = patient ? Math.max(budgetEnd, answeredAt) + timeoutMs : budgetEnd;
+    for (let hop = 0; hop < MODAL_CONTINUATION_MAX_HOPS; hop += 1) {
+      const continuationUrl = modalContinuationUrl(this.baseUrl, response);
+      if (!continuationUrl) return { response, accepted: hop > 0 };
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new ProvisioningError(
+          "Provisioning timeout while the request result was still in flight",
+          gpu,
+        );
+      }
+      const hopTimeoutMs = Math.min(timeoutMs, remaining);
+      try {
+        response = await fetchBuffered(
+          continuationUrl,
+          { method: "GET", headers, redirect: "manual" },
+          hopTimeoutMs,
+        );
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          throw new SIEConnectionError(`Request timeout after ${hopTimeoutMs}ms`, "timeout");
+        }
+        if (error instanceof TypeError) {
+          const detail = describeFetchError(error);
+          throw new SIEConnectionError(
+            `Failed to retrieve the in-flight request result (${detail})`,
+            "other",
+          );
+        }
+        throw error;
+      }
+    }
+    if (modalContinuationUrl(this.baseUrl, response)) {
+      throw new ProvisioningError(
+        `Provisioning result remained in flight after ${MODAL_CONTINUATION_MAX_HOPS} continuation hops`,
+        gpu,
+      );
+    }
+    return { response, accepted: true };
   }
 
   /**
@@ -1716,16 +1973,12 @@ export class SIEClient {
     // The loop also surfaces `ProvisioningError` when the caller opted out
     // (`waitForCapacity: false`) or the provision budget is exhausted,
     // matching `generate()`.
-    const timeoutMs = options.timeoutMs ?? this.timeout;
-    const response = await withProvisioningRetry(
-      () => this.performJsonPost(url, body, headers, timeoutMs),
-      {
-        model: req.model,
-        gpu: undefined,
-        waitForCapacity,
-        provisionTimeoutMs,
-      },
-    );
+    const response = await this.generationPost(url, body, headers, options.timeoutMs, {
+      model: req.model,
+      gpu: undefined,
+      waitForCapacity,
+      provisionTimeoutMs,
+    });
 
     this.checkServerVersion(response);
 
@@ -1850,16 +2103,12 @@ export class SIEClient {
     const headers = this.buildChatHeaders("application/json");
     const waitForCapacity = options.waitForCapacity ?? this.defaultWaitForCapacity;
     const provisionTimeoutMs = options.provisionTimeoutMs ?? this.provisionTimeout;
-    const timeoutMs = options.timeoutMs ?? this.timeout;
-    const response = await withProvisioningRetry(
-      () => this.performJsonPost(url, body, headers, timeoutMs),
-      {
-        model: req.model,
-        gpu: undefined,
-        waitForCapacity,
-        provisionTimeoutMs,
-      },
-    );
+    const response = await this.generationPost(url, body, headers, options.timeoutMs, {
+      model: req.model,
+      gpu: undefined,
+      waitForCapacity,
+      provisionTimeoutMs,
+    });
 
     this.checkServerVersion(response);
 
@@ -1960,7 +2209,7 @@ export class SIEClient {
     }
 
     const safeModel = model.replaceAll("/", "__");
-    const url = `${this.baseUrl}/v1/generate/${encodeURIComponent(safeModel)}`;
+    const url = `${this.baseUrl}/v1/generate/${modelSegment(safeModel)}`;
 
     // Routing headers (parallel to generate()) — pool / gpu are passed
     // here even though the SSE handler also reads them from the body
@@ -1990,14 +2239,12 @@ export class SIEClient {
    * if the consumer-supplied `extractError` returns an `SIEStreamError`, the
    * generator throws it instead of yielding the chunk.
    *
-   * Retry policy mirrors {@link generate}: only explicit SAFE
-   * pre-execution capacity signals — `503 PROVISIONING`,
-   * `503 MODEL_LOADING` and `503 RESOURCE_EXHAUSTED` (the latter only
-   * under `waitForCapacity`) — and the pre-dispatch admission rejections
-   * handled by `admissionRetryDelay` are retried while the provision budget
-   * remains; a `504` is post-publish and therefore terminal.
-   * Once the body opens we never retry (the call is non-idempotent; a
-   * mid-stream failure must not re-issue generation).
+   * Retry policy mirrors {@link generate}: a refused connection and the
+   * explicit SAFE pre-execution refusals of `generationRetryDelay` are
+   * retried while the provision budget remains, whether a refusal is an HTTP
+   * status or the first event of the stream; a `504` is post-publish and
+   * therefore terminal. Once a chunk was yielded we never retry (the call is
+   * non-idempotent; a mid-stream failure must not re-issue generation).
    *
    * @internal
    */
@@ -2015,8 +2262,9 @@ export class SIEClient {
     if (routing?.pool) headers["X-SIE-Pool"] = routing.pool;
     if (routing?.gpu) headers["X-SIE-MACHINE-PROFILE"] = routing.gpu;
     const waitForCapacity = provisioning?.waitForCapacity ?? this.defaultWaitForCapacity;
-    const preStreamTimeoutMs = provisioning?.timeoutMs ?? this.timeout;
+    const preStreamTimeoutMs = checkedTimeout(provisioning?.timeoutMs ?? this.timeout);
     const gpu = routing?.gpu;
+    const payload = jsonText(body);
 
     // Compose the caller's signal with our internal timeout-controller so
     // both can cancel the fetch. We use a fresh controller per call so
@@ -2031,211 +2279,124 @@ export class SIEClient {
     }
 
     try {
-      const startTime = Date.now();
-      let oomRetries = 0;
-      let response: Response | undefined;
+      const retry: GenerationRetryState = { startTime: Date.now(), oomRetries: 0 };
 
-      // Pre-stream provisioning retry loop. We re-fetch on explicit SAFE
-      // pre-execution capacity signals only (503 PROVISIONING / MODEL_LOADING /
-      // RESOURCE_EXHAUSTED), parallel to `generate()`. The loop terminates by
-      // `break`-ing on a 200 (the only status that opens a body) or by throwing.
+      // Open the stream again on explicit SAFE pre-execution refusals only,
+      // parallel to `generate()`. The loop ends by returning or by throwing.
       while (true) {
         if (signal?.aborted) {
           throw new SIEConnectionError("Stream aborted before request", "other");
         }
-        // Pre-stream timeout only — once the body starts flowing we rely on
-        // inter-chunk timeouts on the gateway side (`sse.rs` has its own
-        // three-tier taxonomy). Setting `this.timeout` for the whole stream
-        // would cap long generations at 30s. A fresh per-attempt timeout
-        // covers each pre-stream fetch.
-        const preStreamTimeoutId = setTimeout(() => controller.abort(), preStreamTimeoutMs);
-        let attemptResponse: Response;
-        try {
-          attemptResponse = await fetch(url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-            signal: controller.signal,
-            redirect: "error",
-          });
-        } catch (error) {
-          if (signal?.aborted) {
-            throw new SIEConnectionError("Stream aborted before response", "other");
-          }
-          if (error instanceof Error && error.name === "AbortError") {
-            throw new SIEConnectionError(
-              `Stream open timeout after ${preStreamTimeoutMs}ms`,
-              "timeout",
-            );
-          }
-          if (error instanceof TypeError) {
-            throw connectionErrorFromFetchTypeError(error);
-          }
-          throw error;
-        } finally {
-          clearTimeout(preStreamTimeoutId);
-        }
-
-        // 502 MODEL_LOAD_FAILED is terminal — surface immediately.
-        await throwIfModelLoadFailed(attemptResponse, model);
-
-        // Retry explicit SAFE pre-execution signals before the stream opens.
-        // Without `waitForCapacity`, provisioning falls through to
-        // `handleError` and rejects immediately.
-        if (attemptResponse.status === 503) {
-          const errorCode = await getErrorCode(attemptResponse.clone());
-          if (errorCode === PROVISIONING_ERROR_CODE) {
-            if (!waitForCapacity) {
-              throw new ProvisioningError(
-                "No capacity available. Server is provisioning.",
-                gpu,
-                getRetryAfter(attemptResponse),
-                await getErrorParam(attemptResponse.clone()),
-                parseRequestMetadata(attemptResponse.headers),
-              );
-            }
-            const elapsed = Date.now() - startTime;
-            if (elapsed >= this.provisionTimeout) {
-              throw new ProvisioningError(
-                `Provisioning timeout after ${elapsed}ms`,
-                gpu,
-                getRetryAfter(attemptResponse),
-                await getErrorParam(attemptResponse.clone()),
-                parseRequestMetadata(attemptResponse.headers),
-              );
-            }
-            const retryAfter = getRetryAfter(attemptResponse);
-            const delay = retryAfter ?? applyRetryJitter(DEFAULT_RETRY_DELAY);
-            // Abortable: a long Retry-After sleep must yield promptly if the
-            // caller aborts (`controller.signal` fires on caller-abort), not
-            // wait out the full delay before the next loop's abort check.
-            if (
-              await abortableSleep(
-                Math.min(delay, this.provisionTimeout - elapsed),
-                controller.signal,
-              )
-            ) {
-              throw new SIEConnectionError("Stream aborted while provisioning", "other");
-            }
-            continue;
-          }
-          if (errorCode === MODEL_LOADING_ERROR_CODE) {
-            const elapsed = Date.now() - startTime;
-            if (elapsed >= this.provisionTimeout) {
-              throw new ModelLoadingError(
-                `Model loading timeout for '${model}'`,
-                model,
-                await getErrorParam(attemptResponse.clone()),
-                parseRequestMetadata(attemptResponse.headers),
-              );
-            }
-            const delay = getRetryAfter(attemptResponse) ?? MODEL_LOADING_DEFAULT_DELAY;
-            if (
-              await abortableSleep(
-                Math.min(delay, this.provisionTimeout - elapsed),
-                controller.signal,
-              )
-            ) {
-              throw new SIEConnectionError("Stream aborted while provisioning", "other");
-            }
-            continue;
-          }
-          if (errorCode === RESOURCE_EXHAUSTED_ERROR_CODE) {
-            // Pre-stream capacity signal. Mirrors the Python streaming
-            // surface (`next_stream_retry_delay`): retried only under
-            // `waitForCapacity`, bounded by the shared OOM budget.
-            if (!waitForCapacity) {
-              throw new ResourceExhaustedError(
-                `Server resource exhausted after ${oomRetries} retry attempt(s) for model '${model}'`,
-                {
-                  model,
-                  retries: oomRetries,
-                  param: await getErrorParam(attemptResponse.clone()),
-                  request: parseRequestMetadata(attemptResponse.headers),
-                },
-              );
-            }
-            const delay = nextOomRetryDelay({
-              retryAfter: getRetryAfter(attemptResponse),
-              oomRetries,
-              maxOomRetries: RESOURCE_EXHAUSTED_MAX_RETRIES,
-              elapsedMs: Date.now() - startTime,
-              provisionTimeoutMs: this.provisionTimeout,
-              model,
-              param: await getErrorParam(attemptResponse.clone()),
-              request: parseRequestMetadata(attemptResponse.headers),
-            });
-            oomRetries += 1;
-            if (await abortableSleep(delay, controller.signal)) {
-              throw new SIEConnectionError("Stream aborted while provisioning", "other");
-            }
-            continue;
-          }
-        }
-
-        const admissionDelay = await admissionRetryDelay(attemptResponse, {
-          startTime,
-          provisionTimeoutMs: this.provisionTimeout,
+        const response = await this.openStream(url, payload, headers, {
+          controller,
+          signal,
+          timeoutMs: preStreamTimeoutMs,
+          refusedRetryEnd: waitForCapacity ? retry.startTime + this.provisionTimeout : undefined,
         });
-        if (admissionDelay !== undefined) {
-          if (await abortableSleep(admissionDelay, controller.signal)) {
-            throw new SIEConnectionError("Stream aborted while provisioning", "other");
+
+        let refusal: Response | undefined;
+        if (response.status === 200) {
+          this.checkServerVersion(response);
+          if (!response.body) {
+            throw new RequestError("Streaming response has no body");
           }
-          continue;
+          let yielded = false;
+          const reader = response.body.getReader();
+          const events = parseSseStream(reader, signal ?? controller.signal, completion);
+          for await (const event of events) {
+            let chunk: T;
+            try {
+              chunk = JSON.parse(event) as T;
+            } catch (err) {
+              throw new RequestError(
+                `Failed to parse SSE chunk as JSON (${err instanceof Error ? err.name : typeof err})`,
+              );
+            }
+            const streamErr = extractError(chunk);
+            if (streamErr) {
+              if (yielded || !FIRST_EVENT_REFUSAL_CODES.has(streamErr.code)) throw streamErr;
+              refusal = refusalFromFirstEvent(streamErr);
+              break;
+            }
+            completion.observe(chunk);
+            yielded = true;
+            yield chunk;
+          }
+          if (!refusal) {
+            completion.requireComplete();
+            return;
+          }
         }
 
-        // 504 is terminal on the streaming path: post-publish, a worker may
-        // already be generating, and generation is non-idempotent (Python
-        // SDK parity — see `next_stream_retry_delay`).
-        if (attemptResponse.status === HTTP_GATEWAY_TIMEOUT) {
-          throw new ServerError(
-            "Gateway timed out (504) after the request was published to the queue; " +
-              "a worker may already be generating. Not retried because generation is " +
-              "non-idempotent (retrying could double-bill).",
-            await getErrorCode(attemptResponse.clone()),
-            HTTP_GATEWAY_TIMEOUT,
-            readRequestId(attemptResponse),
-            await getErrorParam(attemptResponse.clone()),
-            parseRequestMetadata(attemptResponse.headers),
-          );
+        const delay = await generationRetryDelay(
+          refusal ?? response,
+          { model, gpu, waitForCapacity, provisionTimeoutMs: this.provisionTimeout },
+          retry,
+        );
+        // Abortable: a long Retry-After sleep must yield promptly if the
+        // caller aborts, not wait out the full delay before the next attempt.
+        if (await abortableSleep(delay, controller.signal)) {
+          throw new SIEConnectionError("Stream aborted while provisioning", "other");
         }
-
-        // Any remaining non-200 is an error.
-        if (attemptResponse.status !== 200) {
-          await handleError(attemptResponse);
-        }
-
-        response = attemptResponse;
-        break;
       }
-
-      if (!response) {
-        throw new RequestError("Streaming request failed without producing a response");
-      }
-      this.checkServerVersion(response);
-
-      const bodyStream = response.body;
-      if (!bodyStream) {
-        throw new RequestError("Streaming response has no body");
-      }
-      const reader = bodyStream.getReader();
-      for await (const payload of parseSseStream(reader, signal ?? controller.signal, completion)) {
-        let chunk: T;
-        try {
-          chunk = JSON.parse(payload) as T;
-        } catch (err) {
-          throw new RequestError(
-            `Failed to parse SSE chunk as JSON (${err instanceof Error ? err.name : typeof err})`,
-          );
-        }
-        const streamErr = extractError(chunk);
-        if (streamErr) throw streamErr;
-        completion.observe(chunk);
-        yield chunk;
-      }
-      completion.requireComplete();
     } finally {
       if (signal) signal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+
+  /**
+   * One attempt to open a stream. A status other than 200 comes back with its
+   * body already read.
+   *
+   * The timeout covers the time until the stream opens only: once the body
+   * flows, the gateway's own inter-chunk timeouts apply, so a long generation
+   * is not cut.
+   */
+  private async openStream(
+    url: string,
+    payload: string,
+    headers: Record<string, string>,
+    options: {
+      controller: AbortController;
+      signal: AbortSignal | undefined;
+      timeoutMs: number;
+      refusedRetryEnd: number | undefined;
+    },
+  ): Promise<Response> {
+    const { controller, signal, timeoutMs, refusedRetryEnd } = options;
+    const post = async (): Promise<Response> => {
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers,
+          body: payload,
+          signal: controller.signal,
+          redirect: "manual",
+        });
+        requireVisibleManualRedirect(response);
+        return response.status === 200
+          ? response
+          : await bufferResponse(response, controller.signal);
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+    try {
+      return await (refusedRetryEnd === undefined
+        ? post()
+        : this.sendUntilConnected(post, refusedRetryEnd, controller.signal));
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new SIEConnectionError("Stream aborted before response", "other");
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new SIEConnectionError(`Stream open timeout after ${timeoutMs}ms`, "timeout");
+      }
+      if (error instanceof TypeError) {
+        throw connectionErrorFromFetchTypeError(error);
+      }
+      throw error;
     }
   }
 
@@ -2283,7 +2444,7 @@ export class SIEClient {
     const { pool, gpu } = this.parseGpuParam(options.gpu);
 
     const response = await this.requestWithRetry(
-      `/v1/score/${encodeURIComponent(model)}`,
+      `/v1/score/${modelSegment(model)}`,
       body,
       pool,
       gpu,
@@ -2292,9 +2453,16 @@ export class SIEClient {
     );
 
     // Wire format response matches ScoreResult structure
-    const data = unpackMessage<unknown>(new Uint8Array(await response.arrayBuffer()));
+    const data = await parseTerminalMsgpackObject(response, "score", "scores");
 
     const result = parseScoreResult(data);
+    validateBatchResultCount(
+      result.scores.map(({ itemId }) => ({ id: itemId })),
+      items,
+      model,
+      "score",
+      parseRequestMetadata(response.headers),
+    );
     attachRequestMetadata([result], response.headers, data);
     return result;
   }
@@ -2478,7 +2646,7 @@ export class SIEClient {
     const { pool, gpu } = this.parseGpuParam(options.gpu);
 
     const response = await this.requestWithRetry(
-      `/v1/extract/${encodeURIComponent(model)}`,
+      `/v1/extract/${modelSegment(model)}`,
       body,
       pool,
       gpu,
@@ -2487,16 +2655,11 @@ export class SIEClient {
     );
 
     // Wire format response: {"model": "...", "items": [...]}
-    interface WireResponse {
-      model?: unknown;
-      items?: unknown;
-    }
-
-    const data = unpackMessage<WireResponse>(new Uint8Array(await response.arrayBuffer()));
+    const data = await parseTerminalMsgpackObject(response, "extract", "items");
 
     // Header metadata only, as for other malformed terminal bodies: nothing
     // from a malformed body reaches the error.
-    const results = parseExtractResults(data?.items, {
+    const results = parseExtractResults(data.items, {
       statusCode: response.status,
       request: parseRequestMetadata(response.headers),
     });
@@ -2584,6 +2747,7 @@ export class SIEClient {
     queuePool?: string,
     options: CreatePoolOptions = {},
   ): Promise<void> {
+    const poolPath = `/v1/pools/${pathSegment(name, "pool name")}`;
     const alreadyTracking = this.pools.has(name);
 
     if (options.minimumWorkerCount !== undefined && options.minimumWorkerCount < 0) {
@@ -2621,141 +2785,102 @@ export class SIEClient {
       requestBody.pinned_models = options.pinnedModels;
     }
 
-    const url = `${this.baseUrl}/v1/pools`;
-    const headers: Record<string, string> = {
-      "Content-Type": JSON_CONTENT_TYPE,
-      Accept: JSON_CONTENT_TYPE,
-      [SDK_VERSION_HEADER]: SDK_VERSION,
-    };
-
-    if (this.apiKey) {
-      headers.Authorization = `Bearer ${this.apiKey}`;
-    }
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-
+    let response: Response;
     try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-        redirect: "error",
-      });
-
-      if (response.status >= HTTP_CLIENT_ERROR_MIN) {
-        // The server's own text when it sent one, never the whole body.
-        let errorMsg = response.statusText || `HTTP ${response.status}`;
-        try {
-          const data = (await response.json()) as { detail?: { message?: unknown } };
-          const detailMessage = data.detail?.message;
-          if (typeof detailMessage === "string") errorMsg = detailMessage;
-        } catch {
-          // Use the status
-        }
-        throw new PoolError(
-          `Failed to create pool '${safeLabel(name)}': ${safeLabel(errorMsg)}`,
-          name,
-        );
-      }
-
-      if (alreadyTracking || this.pools.has(name)) {
-        return;
-      }
-
-      // Start lease renewal loop for this pool (recursive setTimeout
-      // prevents overlapping runs unlike setInterval)
-      const abortController = new AbortController();
-      const poolState = {
-        timeoutId: null as ReturnType<typeof setTimeout> | null,
-        abortController,
-        isRenewing: false,
-      };
-
-      const renewLoop = async () => {
-        if (abortController.signal.aborted) return;
-        if (poolState.isRenewing) return;
-        poolState.isRenewing = true;
-
-        try {
-          const renewUrl = `${this.baseUrl}/v1/pools/${encodeURIComponent(name)}/renew`;
-          const renewHeaders: Record<string, string> = {
-            Accept: JSON_CONTENT_TYPE,
-          };
-
-          if (this.apiKey) {
-            renewHeaders.Authorization = `Bearer ${this.apiKey}`;
-          }
-
-          for (let attempt = 0; attempt < _LEASE_RENEWAL_MAX_RETRIES; attempt++) {
-            if (abortController.signal.aborted) return;
-
-            // Per-attempt controller: times out individual fetches and
-            // forwards the pool-level abort so close()/deletePool() cancels
-            // in-flight requests immediately.
-            const perAttempt = new AbortController();
-            const onPoolAbort = () => perAttempt.abort();
-            abortController.signal.addEventListener("abort", onPoolAbort, { once: true });
-            const attemptTimeout = setTimeout(() => perAttempt.abort(), this.timeout);
-
-            try {
-              const resp = await fetch(renewUrl, {
-                method: "POST",
-                headers: renewHeaders,
-                signal: perAttempt.signal,
-                redirect: "error",
-              });
-              if (resp.ok) break;
-            } catch {
-              // Pool-level abort → stop entirely
-              if (abortController.signal.aborted) return;
-              // Per-attempt timeout or network error → fall through to retry
-            } finally {
-              clearTimeout(attemptTimeout);
-              abortController.signal.removeEventListener("abort", onPoolAbort);
-            }
-            if (attempt < _LEASE_RENEWAL_MAX_RETRIES - 1) {
-              const aborted = await abortableSleep(
-                Math.min(2 ** attempt * 1000, 10000),
-                abortController.signal,
-              );
-              if (aborted) return;
-            }
-          }
-        } finally {
-          poolState.isRenewing = false;
-        }
-
-        // Schedule next renewal only after current run finishes
-        if (!abortController.signal.aborted) {
-          poolState.timeoutId = setTimeout(renewLoop, DEFAULT_LEASE_RENEWAL_INTERVAL);
-        }
-      };
-
-      poolState.timeoutId = setTimeout(renewLoop, DEFAULT_LEASE_RENEWAL_INTERVAL);
-      this.pools.set(name, poolState);
+      response = await this.poolRequest("/v1/pools", "POST", requestBody);
     } catch (error) {
-      if (error instanceof PoolError) {
-        throw error;
-      }
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new PoolError(`Timeout creating pool '${safeLabel(name)}'`, name);
-      }
+      if (error instanceof SIEConnectionError) throw error;
       throw new PoolError(
         `Failed to create pool '${safeLabel(name)}' (${error instanceof Error ? error.name : "Unknown error"})`,
         name,
       );
-    } finally {
-      clearTimeout(timeoutId);
     }
+    if (response.status >= HTTP_CLIENT_ERROR_MIN) throw await poolError("create", name, response);
+
+    if (alreadyTracking || this.pools.has(name)) {
+      return;
+    }
+
+    // Start lease renewal loop for this pool (recursive setTimeout
+    // prevents overlapping runs unlike setInterval)
+    const abortController = new AbortController();
+    const poolState = {
+      timeoutId: null as ReturnType<typeof setTimeout> | null,
+      abortController,
+      isRenewing: false,
+    };
+
+    const renewLoop = async () => {
+      if (abortController.signal.aborted) return;
+      if (poolState.isRenewing) return;
+      poolState.isRenewing = true;
+
+      try {
+        const renewUrl = `${this.baseUrl}${poolPath}/renew`;
+        const renewHeaders: Record<string, string> = {
+          Accept: JSON_CONTENT_TYPE,
+        };
+
+        if (this.apiKey) {
+          renewHeaders.Authorization = `Bearer ${this.apiKey}`;
+        }
+
+        for (let attempt = 0; attempt < _LEASE_RENEWAL_MAX_RETRIES; attempt++) {
+          if (abortController.signal.aborted) return;
+
+          // Per-attempt controller: times out individual fetches and
+          // forwards the pool-level abort so close()/deletePool() cancels
+          // in-flight requests immediately.
+          const perAttempt = new AbortController();
+          const onPoolAbort = () => perAttempt.abort();
+          abortController.signal.addEventListener("abort", onPoolAbort, { once: true });
+          const attemptTimeout = setTimeout(() => perAttempt.abort(), this.timeout);
+
+          try {
+            const resp = await fetch(renewUrl, {
+              method: "POST",
+              headers: renewHeaders,
+              signal: perAttempt.signal,
+              redirect: "error",
+            });
+            if (resp.ok) break;
+          } catch {
+            // Pool-level abort → stop entirely
+            if (abortController.signal.aborted) return;
+            // Per-attempt timeout or network error → fall through to retry
+          } finally {
+            clearTimeout(attemptTimeout);
+            abortController.signal.removeEventListener("abort", onPoolAbort);
+          }
+          if (attempt < _LEASE_RENEWAL_MAX_RETRIES - 1) {
+            const aborted = await abortableSleep(
+              Math.min(2 ** attempt * 1000, 10000),
+              abortController.signal,
+            );
+            if (aborted) return;
+          }
+        }
+      } finally {
+        poolState.isRenewing = false;
+      }
+
+      // Schedule next renewal only after current run finishes
+      if (!abortController.signal.aborted) {
+        poolState.timeoutId = backgroundTimeout(renewLoop, DEFAULT_LEASE_RENEWAL_INTERVAL);
+      }
+    };
+
+    poolState.timeoutId = backgroundTimeout(renewLoop, DEFAULT_LEASE_RENEWAL_INTERVAL);
+    this.pools.set(name, poolState);
   }
 
   /**
    * Get information about a pool.
    *
    * @param name - Pool name to query
-   * @returns PoolInfo if pool exists, null otherwise
+   * @returns PoolInfo if pool exists, null if there is no such pool
+   * @throws {PoolError} If the server refuses the request for another reason.
+   * @throws {SIEConnectionError} If the server cannot be reached.
    *
    * @example
    * ```typescript
@@ -2766,33 +2891,34 @@ export class SIEClient {
    * ```
    */
   async getPool(name: string): Promise<PoolInfo | null> {
-    try {
-      const response = await this.requestJson(`/v1/pools/${encodeURIComponent(name)}`);
-      const data = (await response.json()) as {
-        name: string;
-        spec: PoolSpec;
-        status: {
-          state: string;
-          assigned_workers: Array<{ name: string; url: string; gpu: string }>;
-          created_at?: number;
-          last_renewed?: number;
-        };
-      };
+    const response = await this.poolRequest(`/v1/pools/${pathSegment(name, "pool name")}`, "GET");
+    if (response.status === 404) return null;
+    if (response.status >= HTTP_CLIENT_ERROR_MIN) throw await poolError("get", name, response);
 
-      return {
-        name: data.name,
-        spec: data.spec,
-        status: {
-          state: data.status.state,
-          assignedWorkers: data.status.assigned_workers,
-          createdAt: data.status.created_at,
-          lastRenewed: data.status.last_renewed,
-        },
-      };
-    } catch {
-      // Pool might not exist
-      return null;
+    const data = await parseTerminalJsonObject(response, "pool");
+    if (!isWireObject(data.status)) {
+      throw malformedReply("pool", "status is not an object", response);
     }
+    const { spec, status } = data as unknown as {
+      spec: PoolSpec;
+      status: {
+        state: string;
+        assigned_workers: Array<{ name: string; url: string; gpu: string }>;
+        created_at?: number;
+        last_renewed?: number;
+      };
+    };
+
+    return {
+      name: data.name as string,
+      spec,
+      status: {
+        state: status.state,
+        assignedWorkers: status.assigned_workers,
+        createdAt: status.created_at,
+        lastRenewed: status.last_renewed,
+      },
+    };
   }
 
   /**
@@ -2800,6 +2926,8 @@ export class SIEClient {
    *
    * @param name - Pool name to delete
    * @returns true if pool was deleted, false if pool didn't exist
+   * @throws {PoolError} If the server refuses the request for another reason.
+   * @throws {SIEConnectionError} If the server cannot be reached.
    *
    * @example
    * ```typescript
@@ -2811,6 +2939,8 @@ export class SIEClient {
    * ```
    */
   async deletePool(name: string): Promise<boolean> {
+    const poolPath = `/v1/pools/${pathSegment(name, "pool name")}`;
+
     // Stop lease renewal first if we're tracking this pool
     const poolState = this.pools.get(name);
     if (poolState) {
@@ -2821,34 +2951,33 @@ export class SIEClient {
       this.pools.delete(name);
     }
 
-    try {
-      const url = `${this.baseUrl}/v1/pools/${encodeURIComponent(name)}`;
-      const headers: Record<string, string> = {
-        Accept: JSON_CONTENT_TYPE,
-      };
+    const response = await this.poolRequest(poolPath, "DELETE");
+    if (response.status === 404) return false;
+    if (response.status >= HTTP_CLIENT_ERROR_MIN) throw await poolError("delete", name, response);
+    return true;
+  }
 
-      if (this.apiKey) {
-        headers.Authorization = `Bearer ${this.apiKey}`;
-      }
-
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-
-      try {
-        const response = await fetch(url, {
-          method: "DELETE",
-          headers,
-          signal: controller.signal,
-          redirect: "error",
-        });
-
-        return response.ok || response.status === 404;
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    } catch {
-      return false;
-    }
+  private poolRequest(
+    path: string,
+    method: "GET" | "POST" | "DELETE",
+    body?: unknown,
+  ): Promise<Response> {
+    const headers: Record<string, string> = {
+      Accept: JSON_CONTENT_TYPE,
+      [SDK_VERSION_HEADER]: SDK_VERSION,
+    };
+    if (body !== undefined) headers["Content-Type"] = JSON_CONTENT_TYPE;
+    if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+    return exchange(
+      `${this.baseUrl}${path}`,
+      {
+        method,
+        headers,
+        body: body === undefined ? undefined : jsonText(body),
+        redirect: "error",
+      },
+      this.timeout,
+    );
   }
 
   private checkServerVersion(response: Response): void {
@@ -2893,6 +3022,7 @@ export class SIEClient {
     if (!effectiveGpu) {
       return {};
     }
+    checkHeaderValue(effectiveGpu, "gpu");
 
     // Parse "pool/gpu" format
     const parts = effectiveGpu.split("/");
@@ -2927,7 +3057,7 @@ export class SIEClient {
    */
   async getCapacity(gpu?: string): Promise<CapacityInfo> {
     const response = await this.requestJson("/health");
-    const data = (await response.json()) as { type?: string };
+    const data = await parseTerminalJsonObject(response, "health");
 
     // Check if this is a gateway (has 'type': 'gateway') or worker
     if (data.type !== "gateway") {
@@ -2972,7 +3102,17 @@ export class SIEClient {
     // If model is specified, use encode with waitForCapacity to trigger
     // both scale-up and model loading
     if (options.model) {
-      await this.encode(options.model, { text: "warmup" }, { gpu, waitForCapacity: true });
+      const target = this.parseGpuParam(gpu);
+      await this.requestWithRetry(
+        `/v1/encode/${modelSegment(options.model)}`,
+        { items: [{ text: "warmup" }] },
+        target.pool,
+        target.gpu,
+        true,
+        options.model,
+        MSGPACK_CONTENT_TYPE,
+        timeout,
+      );
       // After successful encode, get capacity info
       return this.getCapacity(gpu);
     }
@@ -2984,8 +3124,16 @@ export class SIEClient {
         if (capacity.workerCount > 0) {
           return capacity;
         }
-      } catch {
-        // Keep trying on errors
+      } catch (error) {
+        // A refusal such as a wrong key does not go away; anything else may.
+        if (
+          error instanceof RequestError &&
+          error.statusCode !== undefined &&
+          error.statusCode >= HTTP_CLIENT_ERROR_MIN &&
+          error.statusCode !== HTTP_TOO_MANY_REQUESTS
+        ) {
+          throw error;
+        }
       }
 
       const elapsed = Date.now() - startTime;
@@ -3007,14 +3155,15 @@ export class SIEClient {
    * Make an idempotent POST with retry logic, in msgpack unless `contentType` is JSON.
    *
    * Retried (capped by `provisionTimeout`):
-   *  - 503 `PROVISIONING` when `waitForCapacity: true`
-   *  - 503 `MODEL_LOADING` / `LORA_LOADING`
-   *  - 503 `RESOURCE_EXHAUSTED` regardless of `waitForCapacity` (bounded
+   *  - 503 `PROVISIONING` / `MODEL_LOADING` when `waitForCapacity: true`
+   *  - 503 `LORA_LOADING`
+   *  - 503 `RESOURCE_EXHAUSTED` when `waitForCapacity: true` (bounded
    *    exponential backoff, at most `RESOURCE_EXHAUSTED_MAX_RETRIES`)
    *  - 504 gateway timeout when `waitForCapacity: true` — encode/score/
    *    extract are idempotent queue paths, so a post-publish retry is safe
    *    (unlike generate/chat, where a 504 is terminal)
-   *  - `SIEConnectionError` with `kind === "connect"` (issue #95)
+   *  - `SIEConnectionError` with `kind === "connect"` when
+   *    `waitForCapacity: true` (issue #95), a cut response body included
    *
    * `kind === "timeout"` is NOT retried — would extend the user-visible
    * timeout from `timeout` to `provisionTimeout`.
@@ -3027,8 +3176,10 @@ export class SIEClient {
     waitForCapacity: boolean,
     model: string,
     contentType = MSGPACK_CONTENT_TYPE,
+    provisionTimeout = this.provisionTimeout,
   ): Promise<Response> {
     const startTime = Date.now();
+    const gpuNote = gpu === undefined ? "" : ` for GPU '${gpu}'`;
 
     // LoRA loading is bounded by a retry count and by provisionTimeout.
     // Model loading uses cumulative time check, not retry counter
@@ -3040,24 +3191,34 @@ export class SIEClient {
     // logging seam, cf. the version-skew warning) so a user does not silently
     // wait out the whole provision budget against an unreachable server.
     let warnedConnectRetry = false;
+    // The attempt sent after a capacity wait may start when the budget ends,
+    // so its in-flight result is fetched past the budget.
+    let afterCapacityWait = false;
+    const waitCapacity = async (delayMs: number): Promise<void> => {
+      afterCapacityWait = true;
+      await sleep(delayMs);
+    };
 
     while (true) {
+      const patient = afterCapacityWait;
+      afterCapacityWait = false;
       let response: Response;
       try {
-        response = await this.request(path, body, pool, gpu, startTime, contentType);
+        response = await this.request(path, body, pool, gpu, {
+          contentType,
+          budgetEnd: startTime + provisionTimeout,
+          patient,
+        });
       } catch (err) {
         // Only retry connect-time failures; see docstring for rationale.
         if (waitForCapacity && err instanceof SIEConnectionError && err.kind === "connect") {
           const elapsed = Date.now() - startTime;
-          if (elapsed < this.provisionTimeout) {
+          if (elapsed < provisionTimeout) {
             if (!warnedConnectRetry) {
               warnedConnectRetry = true;
-              console.warn(
-                `[SIE SDK] Connection to ${urlOriginForLogging(this.baseUrl)} failed (${err.name}); ` +
-                  `retrying for up to ${this.provisionTimeout}ms`,
-              );
+              this.warnConnectRetry(err, provisionTimeout);
             }
-            const remaining = this.provisionTimeout - elapsed;
+            const remaining = provisionTimeout - elapsed;
             const delay = Math.min(DEFAULT_RETRY_DELAY, remaining);
             await sleep(delay);
             continue;
@@ -3086,7 +3247,7 @@ export class SIEClient {
 
           if (!waitForCapacity) {
             throw new ProvisioningError(
-              `No capacity available for GPU '${gpu}'. Server is provisioning.`,
+              `No capacity available${gpuNote}. Server is provisioning.`,
               gpu,
               retryAfter,
               await getErrorParam(response.clone()),
@@ -3095,9 +3256,9 @@ export class SIEClient {
           }
 
           const elapsed = Date.now() - startTime;
-          if (elapsed >= this.provisionTimeout) {
+          if (elapsed >= provisionTimeout) {
             throw new ProvisioningError(
-              `Provisioning timeout after ${elapsed}ms waiting for GPU '${gpu}'`,
+              `Provisioning timeout after ${elapsed}ms${gpuNote}`,
               gpu,
               retryAfter,
               await getErrorParam(response.clone()),
@@ -3106,17 +3267,17 @@ export class SIEClient {
           }
 
           const delay = retryAfter ?? applyRetryJitter(DEFAULT_RETRY_DELAY);
-          const remaining = this.provisionTimeout - elapsed;
+          const remaining = provisionTimeout - elapsed;
           const actualDelay = Math.min(delay, remaining);
-          await sleep(actualDelay);
+          await waitCapacity(actualDelay);
           continue;
         }
 
         if (errorCode === LORA_LOADING_ERROR_CODE) {
           const elapsed = Date.now() - startTime;
-          if (elapsed >= this.provisionTimeout) {
+          if (elapsed >= provisionTimeout) {
             throw new ProvisioningError(
-              `Provision timeout (${this.provisionTimeout}ms) exceeded while a LoRA for '${model}' was loading`,
+              `Provision timeout (${provisionTimeout}ms) exceeded while a LoRA for '${model}' was loading`,
               gpu,
               getRetryAfter(response),
               await getErrorParam(response.clone()),
@@ -3139,48 +3300,36 @@ export class SIEClient {
           // Wait and retry
           const retryAfter = getRetryAfter(response);
           const delay = retryAfter ?? LORA_LOADING_DEFAULT_DELAY;
-          await sleep(Math.min(delay, this.provisionTimeout - elapsed));
+          await waitCapacity(Math.min(delay, provisionTimeout - elapsed));
           continue;
         }
 
         if (errorCode === MODEL_LOADING_ERROR_CODE) {
-          // Check if we've exceeded the provision timeout (cumulative wall-clock time)
-          const elapsed = Date.now() - startTime;
-          if (elapsed >= this.provisionTimeout) {
-            throw new ModelLoadingError(
-              `Model loading timeout after ${(elapsed / 1000).toFixed(1)}s for '${model}'`,
+          await waitCapacity(
+            await modelLoadingRetryDelay(response, {
+              waitForCapacity,
+              elapsedMs: Date.now() - startTime,
+              provisionTimeoutMs: provisionTimeout,
               model,
-              await getErrorParam(response.clone()),
-              parseRequestMetadata(response.headers),
-            );
-          }
-
-          // Wait and retry, respecting remaining time
-          const retryAfter = getRetryAfter(response);
-          const delay = retryAfter ?? MODEL_LOADING_DEFAULT_DELAY;
-          const remaining = this.provisionTimeout - elapsed;
-          const actualDelay = Math.min(delay, remaining);
-          await sleep(actualDelay);
+            }),
+          );
           continue;
         }
 
         if (errorCode === RESOURCE_EXHAUSTED_ERROR_CODE) {
-          // Server-side OOM. Retried regardless of `waitForCapacity`
-          // (bounded budget), matching the Python SDK: the worker already
-          // accepted the request and is recovering from transient capacity
-          // exhaustion.
           const delay = nextOomRetryDelay({
+            waitForCapacity,
             retryAfter: getRetryAfter(response),
             oomRetries,
             maxOomRetries: RESOURCE_EXHAUSTED_MAX_RETRIES,
             elapsedMs: Date.now() - startTime,
-            provisionTimeoutMs: this.provisionTimeout,
+            provisionTimeoutMs: provisionTimeout,
             model,
             param: await getErrorParam(response.clone()),
             request: parseRequestMetadata(response.headers),
           });
           oomRetries += 1;
-          await sleep(delay);
+          await waitCapacity(delay);
           continue;
         }
       }
@@ -3193,10 +3342,10 @@ export class SIEClient {
       // 503. 402/403 credit/account errors are terminal and NOT handled here.
       const admissionDelay = await admissionRetryDelay(response, {
         startTime,
-        provisionTimeoutMs: this.provisionTimeout,
+        provisionTimeoutMs: provisionTimeout,
       });
       if (admissionDelay !== undefined) {
-        await sleep(admissionDelay);
+        await waitCapacity(admissionDelay);
         continue;
       }
 
@@ -3207,9 +3356,9 @@ export class SIEClient {
       // parity). On budget exhaustion this falls through to handleError.
       if (response.status === HTTP_GATEWAY_TIMEOUT && waitForCapacity) {
         const elapsed = Date.now() - startTime;
-        if (elapsed < this.provisionTimeout) {
+        if (elapsed < provisionTimeout) {
           const delay = getRetryAfter(response) ?? MODEL_LOADING_DEFAULT_DELAY;
-          await sleep(Math.min(delay, this.provisionTimeout - elapsed));
+          await waitCapacity(Math.min(delay, provisionTimeout - elapsed));
           continue;
         }
       }
@@ -3230,12 +3379,12 @@ export class SIEClient {
    */
   private async request(
     path: string,
-    body?: unknown,
-    pool?: string,
-    gpu?: string,
-    startTime = Date.now(),
-    contentType = MSGPACK_CONTENT_TYPE,
+    body: unknown,
+    pool: string | undefined,
+    gpu: string | undefined,
+    options: { contentType: string; budgetEnd: number; patient: boolean },
   ): Promise<Response> {
+    const { contentType, budgetEnd, patient } = options;
     const url = `${this.baseUrl}${path}`;
 
     const headers: Record<string, string> = {
@@ -3264,80 +3413,16 @@ export class SIEClient {
       headers[REMOTE_HEADER] = this.remote;
     }
 
-    const fetchWithinBudget = async (
-      requestUrl: string,
-      init: Omit<RequestInit, "signal">,
-      followingContinuation: boolean,
-    ): Promise<Response> => {
-      const remaining = this.provisionTimeout - (Date.now() - startTime);
-      if (followingContinuation && remaining <= 0) {
-        throw new ProvisioningError(
-          `Provisioning timeout after ${this.provisionTimeout}ms awaiting request result`,
-          gpu,
-        );
-      }
-      const requestTimeout = followingContinuation
-        ? Math.min(this.timeout, remaining)
-        : this.timeout;
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), requestTimeout);
-      try {
-        return await fetch(requestUrl, { ...init, signal: controller.signal });
-      } catch (error) {
-        if (error instanceof Error && error.name === "AbortError") {
-          throw new SIEConnectionError(`Request timeout after ${requestTimeout}ms`, "timeout");
-        }
-        if (error instanceof TypeError) {
-          if (followingContinuation) {
-            throw new SIEConnectionError(
-              `Failed to retrieve the in-flight request result (${error.name})`,
-              "other",
-            );
-          }
-          throw connectionErrorFromFetchTypeError(error);
-        }
-        throw error;
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    };
-
     let payload: RequestInit["body"];
     if (body !== undefined) {
-      payload = contentType === JSON_CONTENT_TYPE ? JSON.stringify(body) : packMessage(body);
+      payload = contentType === JSON_CONTENT_TYPE ? jsonText(body) : packMessage(body);
     }
-    let response = await fetchWithinBudget(
-      url,
-      {
-        method: "POST",
-        headers,
-        body: payload,
-        redirect: "manual",
-      },
-      false,
-    );
-
-    for (let hop = 0; hop < MODAL_CONTINUATION_MAX_HOPS; hop += 1) {
-      requireVisibleManualRedirect(response);
-      const continuationUrl = modalContinuationUrl(this.baseUrl, response);
-      if (!continuationUrl) return response;
-      response = await fetchWithinBudget(
-        continuationUrl,
-        {
-          method: "GET",
-          headers,
-          redirect: "manual",
-        },
-        true,
-      );
-    }
-    requireVisibleManualRedirect(response);
-    if (modalContinuationUrl(this.baseUrl, response)) {
-      throw new ProvisioningError(
-        `Provisioning result remained in flight after ${MODAL_CONTINUATION_MAX_HOPS} continuation hops`,
-        gpu,
-      );
-    }
+    const { response } = await this.postAndFollow(url, payload, headers, {
+      timeoutMs: this.timeout,
+      budgetEnd,
+      patient,
+      gpu,
+    });
     return response;
   }
 
@@ -3357,38 +3442,39 @@ export class SIEClient {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const response = await exchange(url, { method, headers, redirect: "error" }, this.timeout);
 
-    try {
-      const response = await fetch(url, {
-        method,
-        headers,
-        signal: controller.signal,
-        redirect: "error",
-      });
-
-      if (!response.ok) {
-        await handleError(response);
-      }
-
-      return response;
-    } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new SIEConnectionError(`Request timeout after ${this.timeout}ms`, "timeout");
-      }
-      if (error instanceof TypeError) {
-        throw connectionErrorFromFetchTypeError(error);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+    if (!response.ok) {
+      await handleError(response);
     }
+
+    return response;
   }
 
   // ---------------------------------------------------------------------------
   // Jobs namespace, on the keyed gateway (`/v1/jobs`).
   // ---------------------------------------------------------------------------
+
+  /**
+   * One JSON request whose reply is an object, a list, or an empty body, which
+   * reads as `{}`.
+   */
+  private async jsonRequest<T>(
+    path: string,
+    method: "GET" | "POST" | "DELETE",
+    body?: unknown,
+    timeoutMs?: number,
+    onError?: (response: Response) => Promise<void>,
+  ): Promise<T> {
+    const response = await this.exchangeJson(path, method, body, timeoutMs, onError);
+    const reply = new Uint8Array(await response.arrayBuffer());
+    if (reply.byteLength === 0) return {} as T;
+    const data = decodeJson(reply, response, "gateway");
+    if (data === null || typeof data !== "object") {
+      throw terminalResponseError("Unexpected gateway response shape", response, reply.byteLength);
+    }
+    return data as T;
+  }
 
   /**
    * One JSON request over `fetch` to a path under the base URL, with the
@@ -3400,49 +3486,32 @@ export class SIEClient {
    *
    * A string `body` is sent as it is: it is JSON already.
    */
-  private async jsonRequest<T>(
+  private async exchangeJson(
     path: string,
     method: "GET" | "POST" | "DELETE",
     body?: unknown,
     timeoutMs: number = this.timeout,
     onError?: (response: Response) => Promise<void>,
-  ): Promise<T> {
+  ): Promise<Response> {
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
       Accept: JSON_CONTENT_TYPE,
       [SDK_VERSION_HEADER]: SDK_VERSION,
     };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
-    const init: RequestInit = { method, headers };
+    const init: Omit<RequestInit, "signal"> = { method, headers, redirect: "error" };
     if (body !== undefined) {
       headers["Content-Type"] = JSON_CONTENT_TYPE;
-      init.body = typeof body === "string" ? body : JSON.stringify(body);
+      init.body = typeof body === "string" ? body : jsonText(body);
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    init.signal = controller.signal;
-    init.redirect = "error";
-    try {
-      const response = await fetch(url, init);
-      if (!response.ok) {
-        if (onError) await onError(response);
-        await handleError(response);
-      }
-      this.checkServerVersion(response);
-      const text = await response.text();
-      return (text ? JSON.parse(text) : {}) as T;
-    } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new SIEConnectionError(`Request timeout after ${timeoutMs}ms`, "timeout");
-      }
-      if (error instanceof TypeError) {
-        throw connectionErrorFromFetchTypeError(error);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+    const response = await exchange(url, init, checkedTimeout(timeoutMs));
+    if (!response.ok) {
+      if (onError) await onError(response);
+      await handleError(response);
     }
+    this.checkServerVersion(response);
+    return response;
   }
 
   /**
@@ -3456,7 +3525,7 @@ export class SIEClient {
   private async submitJson<T>(path: string, body: unknown): Promise<T> {
     // Serialized once, so a caller that changes its items during a wait does
     // not change the job.
-    const json = JSON.stringify(body);
+    const json = jsonText(body);
     const timeoutMs = Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT);
     const provisionTimeoutMs = Math.min(timeoutMs, this.provisionTimeout);
     const startTime = Date.now();
@@ -3480,7 +3549,7 @@ export class SIEClient {
   }
 
   private async jobGet(jobId: string): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(`/v1/jobs/${encodeURIComponent(jobId)}`, "GET");
+    return this.jsonRequest<JobStatus>(`/v1/jobs/${pathSegment(jobId, "job id")}`, "GET");
   }
 
   private async jobList(): Promise<JobStatus[]> {
@@ -3489,7 +3558,7 @@ export class SIEClient {
   }
 
   private async jobCancel(jobId: string): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(`/v1/jobs/${encodeURIComponent(jobId)}/cancel`, "POST");
+    return this.jsonRequest<JobStatus>(`/v1/jobs/${pathSegment(jobId, "job id")}/cancel`, "POST");
   }
 
   private async jobResults(jobId: string): Promise<JobResults> {
@@ -3612,29 +3681,15 @@ export class SIEClient {
         400,
       );
     }
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-    try {
-      const response = await fetch(ref, {
-        headers: { Accept: "application/octet-stream" },
-        signal: controller.signal,
-        redirect: "error",
-      });
-      if (!response.ok) {
-        await handleError(response);
-      }
-      return new Uint8Array(await response.arrayBuffer());
-    } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new SIEConnectionError(`Request timeout after ${this.timeout}ms`, "timeout");
-      }
-      if (error instanceof TypeError) {
-        throw connectionErrorFromFetchTypeError(error);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+    const response = await exchange(
+      ref,
+      { headers: { Accept: "application/octet-stream" }, redirect: "error" },
+      this.timeout,
+    );
+    if (!response.ok) {
+      await handleError(response);
     }
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   // ---------------------------------------------------------------------------
@@ -3649,7 +3704,8 @@ export class SIEClient {
     path: string,
     body: FileUploadInput,
     contentType: string,
-    timeoutMs: number = this.timeout,
+    timeoutMs: number,
+    owner: string,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
@@ -3659,33 +3715,16 @@ export class SIEClient {
     };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers,
-        body,
-        signal: controller.signal,
-        redirect: "error",
-      });
-      if (!response.ok) {
-        await handleError(response);
-      }
-      this.checkServerVersion(response);
-      const text = await response.text();
-      return (text ? JSON.parse(text) : {}) as T;
-    } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new SIEConnectionError(`Request timeout after ${timeoutMs}ms`, "timeout");
-      }
-      if (error instanceof TypeError) {
-        throw connectionErrorFromFetchTypeError(error);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+    const response = await exchange(
+      url,
+      { method: "POST", headers, body, redirect: "error" },
+      timeoutMs,
+    );
+    if (!response.ok) {
+      await handleError(response);
     }
+    this.checkServerVersion(response);
+    return (await parseTerminalJsonObject(response, owner)) as T;
   }
 
   /** GET raw bytes (bearer auth reused); used to download a file's content. */
@@ -3697,31 +3736,16 @@ export class SIEClient {
     };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-    try {
-      const response = await fetch(url, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-        redirect: "error",
-      });
-      if (!response.ok) {
-        await handleError(response);
-      }
-      this.checkServerVersion(response);
-      return new Uint8Array(await response.arrayBuffer());
-    } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new SIEConnectionError(`Request timeout after ${this.timeout}ms`, "timeout");
-      }
-      if (error instanceof TypeError) {
-        throw connectionErrorFromFetchTypeError(error);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
+    const response = await exchange(
+      url,
+      { method: "GET", headers, redirect: "error" },
+      this.timeout,
+    );
+    if (!response.ok) {
+      await handleError(response);
     }
+    this.checkServerVersion(response);
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   private async fileUpload(
@@ -3737,11 +3761,12 @@ export class SIEClient {
       body,
       "application/jsonl",
       Math.max(this.timeout, DEFAULT_LONG_RUNNING_TIMEOUT),
+      "file",
     );
   }
 
   private async fileRetrieve(fileId: string): Promise<SIEFile> {
-    return this.jsonRequest<SIEFile>(`/v1/files/${encodeURIComponent(fileId)}`, "GET");
+    return this.jsonRequest<SIEFile>(`/v1/files/${pathSegment(fileId, "file id")}`, "GET");
   }
 
   private async fileList(options?: {
@@ -3777,11 +3802,11 @@ export class SIEClient {
   }
 
   private async fileContent(fileId: string): Promise<Uint8Array> {
-    return this.rawGetBytes(`/v1/files/${encodeURIComponent(fileId)}/content`);
+    return this.rawGetBytes(`/v1/files/${pathSegment(fileId, "file id")}/content`);
   }
 
   private async fileDelete(fileId: string): Promise<FileDeleted> {
-    return this.jsonRequest<FileDeleted>(`/v1/files/${encodeURIComponent(fileId)}`, "DELETE");
+    return this.jsonRequest<FileDeleted>(`/v1/files/${pathSegment(fileId, "file id")}`, "DELETE");
   }
 
   private async batchCreate(options: {
@@ -3802,7 +3827,7 @@ export class SIEClient {
   }
 
   private async batchRetrieve(batchId: string): Promise<Batch> {
-    return this.jsonRequest<Batch>(`/v1/batches/${encodeURIComponent(batchId)}`, "GET");
+    return this.jsonRequest<Batch>(`/v1/batches/${pathSegment(batchId, "batch id")}`, "GET");
   }
 
   private async batchList(options?: {
@@ -3832,7 +3857,10 @@ export class SIEClient {
   }
 
   private async batchCancel(batchId: string): Promise<Batch> {
-    return this.jsonRequest<Batch>(`/v1/batches/${encodeURIComponent(batchId)}/cancel`, "POST");
+    return this.jsonRequest<Batch>(
+      `/v1/batches/${pathSegment(batchId, "batch id")}/cancel`,
+      "POST",
+    );
   }
 
   private buildWsUrl(path: string): string {
@@ -3852,13 +3880,12 @@ export class SIEClient {
       if (!headers) {
         return new WebSocket(url);
       }
-      // In Node, `WebSocket` resolves to the `ws` package which accepts
-      // a third `{ headers }` options argument. In browsers, the native
-      // WebSocket only takes `(url, protocols)` and the third arg is
-      // silently dropped. Use `Reflect.construct` with a runtime args
-      // array so the call site doesn't statically appear to pass
-      // superfluous trailing arguments to the lib.dom WebSocket type.
-      const args: unknown[] = [url, [], { headers }];
+      // Node takes the headers in an options object as the second argument. A
+      // browser takes `(url, protocols)` only and drops a third argument. Use
+      // `Reflect.construct` with a runtime args array so the call site doesn't
+      // statically appear to pass arguments the lib.dom WebSocket type lacks.
+      const inNode = typeof process !== "undefined" && process.versions?.node !== undefined;
+      const args: unknown[] = inNode ? [url, { headers }] : [url, [], { headers }];
       return Reflect.construct(WebSocket, args) as WebSocket;
     } catch (error) {
       if (headers) {
@@ -3877,16 +3904,12 @@ export class SIEClient {
       headers.Authorization = `Bearer ${this.apiKey}`;
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-
     try {
-      const response = await fetch(url, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-        redirect: "error",
-      });
+      const response = await fetchBuffered(
+        url,
+        { method: "GET", headers, redirect: "error" },
+        this.timeout,
+      );
 
       if (!response.ok) {
         return "worker";
@@ -3896,8 +3919,6 @@ export class SIEClient {
       return data.type === "gateway" ? "cluster" : "worker";
     } catch {
       return "worker";
-    } finally {
-      clearTimeout(timeoutId);
     }
   }
 }

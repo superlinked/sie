@@ -41,7 +41,8 @@ An omitted `apiKey` selects `SIE_API_KEY` only for a base URL with the same
 origin as `SIE_BASE_URL`, or as SIE Serverless while `SIE_BASE_URL` is unset;
 a client for any other URL, such as `http://localhost:8080`, does not pick it
 up. An explicit value always wins; `apiKey: ""` sends no credential and does
-not select SIE Serverless.
+not select SIE Serverless. A base URL must not hold a user name, a password, a
+query or a fragment.
 
 > **Warning:** only pass `apiKey` in server-side code. Shipping it in a
 > browser bundle exposes the bearer key to anyone who loads the page.
@@ -322,12 +323,17 @@ Retry semantics for transient `503` codes:
   `waitForCapacity: false` it throws `ProvisioningError` immediately.
 - `MODEL_LOADING` — the worker is cold-loading the model. The SDK
   retries automatically until `provisionTimeout` (default 900000 ms),
-  then throws `ModelLoadingError`.
+  then throws `ModelLoadingError`; with `waitForCapacity: false` it
+  throws at once.
 - `LORA_LOADING` — the requested LoRA adapter is still loading. Retried
   a bounded number of times, then throws `LoraLoadingError`.
 - `RESOURCE_EXHAUSTED` — server-side GPU OOM. Retried with bounded
   exponential backoff; throws `ResourceExhaustedError` (a `ServerError`
-  subclass) when retries run out.
+  subclass) when retries run out, or at once with `waitForCapacity: false`.
+
+A stream treats one of these codes as its first event like the same `503`.
+The error that is thrown carries the server's `Retry-After` as
+`retryAfter`, in milliseconds.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provisionTimeout`, honouring
@@ -369,20 +375,25 @@ retries it. Branch on `.code`:
   the API key's region. `.keyRegion` and `.deploymentRegion` name the
   regions when the response includes them.
 
-Each attempt waits up to `timeoutMs` (default 150000 ms, longer than the
+Each attempt waits up to `timeoutMs` (default 180000 ms, longer than the
 gateway's default 120 s request deadline) for a response. A timed-out
 request is never retried, because the server may still be processing it.
 `generate`, `chatCompletions` and `responses` accept a per-call
 `timeoutMs`; set it to at least the model profile's `overall_timeout_s`
-for long generations.
+for long generations. Node's `fetch` itself ends a request after 300 s
+without an answer, whatever `timeoutMs` is. For a longer generation use
+streaming, or raise `headersTimeout` and `bodyTimeout` with undici's
+`setGlobalDispatcher`.
 Connection failures are classified by their cause: refused, unreachable
 or reset connections are retried under `waitForCapacity`, while DNS name,
-TLS and certificate failures fail immediately.
+TLS and certificate failures fail immediately. Generation is retried only
+after a refused connection, because then nothing was sent.
 
-When a batch response carries fewer items than were sent, `encode` and
-`extract` throw `IncompleteBatchError`. Its `results` holds the items
-that did come back (match them by `id`), and `missingIds` names the
-dropped items when every submitted item carried an `id`.
+When a batch response carries fewer items than were sent, `encode`, `score`
+and `extract` throw `IncompleteBatchError`. For `encode` and `extract` its
+`results` holds the items that did come back (match them by `id`).
+`missingIds` names the dropped items when every submitted item carried an
+`id`.
 
 Streaming calls throw `SIEStreamError` for mid-stream error chunks —
 the HTTP connection was healthy but the worker or gateway emitted an

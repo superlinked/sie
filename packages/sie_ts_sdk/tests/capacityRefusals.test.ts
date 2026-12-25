@@ -148,8 +148,29 @@ describe("the final attempt at the end of the provisioning budget", () => {
       const { error } = await settled;
 
       expect(error).toBeInstanceOf(type);
-      expect((error as ProvisioningError | ModelLoadingError).request).toEqual(REFUSAL_METADATA);
+      expect(error).toMatchObject({ retryAfter: 900_000, request: REFUSAL_METADATA });
       expect(mockFetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(OPERATIONS)(
+    "%s shortens a RESOURCE_EXHAUSTED wait to the budget and sends a last request",
+    async (operation) => {
+      const start = Date.now();
+      const sentAt: number[] = [];
+      mockFetch.mockImplementation(async () => {
+        sentAt.push(Date.now() - start);
+        return refusal("RESOURCE_EXHAUSTED", "15");
+      });
+      const client = new SIEClient("http://localhost:8080", { provisionTimeout: 10_000 });
+
+      const settled = settle(call(client, operation));
+      await vi.advanceTimersByTimeAsync(60_000);
+      const { error } = await settled;
+
+      expect(error).toBeInstanceOf(ResourceExhaustedError);
+      expect(error).toMatchObject({ retries: 1, retryAfter: 15_000, request: REFUSAL_METADATA });
+      expect(sentAt).toEqual([0, 10_000]);
     },
   );
 
@@ -179,13 +200,21 @@ describe("request metadata on capacity refusals", () => {
     vi.useRealTimers();
   });
 
-  it.each(OPERATIONS)("%s without waiting throws ProvisioningError with it", async (operation) => {
-    mockFetch.mockImplementation(async () => refusal("PROVISIONING", "30"));
+  it.each(
+    OPERATIONS.flatMap((operation) => [
+      { operation, code: "PROVISIONING", type: ProvisioningError },
+      { operation, code: "MODEL_LOADING", type: ModelLoadingError },
+      { operation, code: "RESOURCE_EXHAUSTED", type: ResourceExhaustedError },
+    ]),
+  )("$operation without waiting throws at once for $code", async ({ operation, code, type }) => {
+    mockFetch.mockImplementation(async () => refusal(code, "30"));
     const client = new SIEClient("http://localhost:8080");
 
-    const { error } = await settle(call(client, operation, false));
+    const settled = settle(call(client, operation, false));
+    await vi.advanceTimersByTimeAsync(0);
+    const { error } = await settled;
 
-    expect(error).toBeInstanceOf(ProvisioningError);
+    expect(error).toBeInstanceOf(type);
     expect(error).toMatchObject({ retryAfter: 30_000, request: REFUSAL_METADATA });
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });

@@ -438,6 +438,21 @@ describe("SIEClient.chatCompletions", () => {
     expect(body.stream).toBe(false);
   });
 
+  it("sends a lone surrogate as U+FFFD and other text unchanged", async () => {
+    mockFetch.mockImplementation(async () => jsonResponse(SAMPLE_COMPLETION));
+    const client = new SIEClient("http://localhost:8080");
+    // The last text holds the characters of an escape, not a surrogate.
+    for (const [content, sent] of [
+      ["cut \ud83d", "cut \ufffd"],
+      ['\udc00 \u{1F600} \n"', '\ufffd \u{1F600} \n"'],
+      ["\\ud83d", "\\ud83d"],
+    ]) {
+      await client.chatCompletions({ model: "m", messages: [{ role: "user", content }] });
+      const { body } = mockFetch.mock.lastCall?.[1] as { body: string };
+      expect(JSON.parse(body).messages[0].content).toBe(sent);
+    }
+  });
+
   it("forwards include_reasoning and surfaces reasoning_content on the message", async () => {
     const completion: ChatCompletion = {
       ...SAMPLE_COMPLETION,
