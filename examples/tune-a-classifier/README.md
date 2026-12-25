@@ -175,12 +175,12 @@ the same rows. Rows that you or another model gave a `probability` work the same
 
 **Time and price.** On an L4, the sample's 7,632 texts and one training took 17 minutes:
 two and a half to load Clef Flash with its weights, nine for the answers and five for
-the training. We ran the server from its source, so add the download of the image, which
-was 9 GB for version 0.13.0. For 20,000 texts of this length, about 40 tokens, we
-calculate 45 minutes. At 0.74 USD an hour, Modal's list price for an L4 on 25 December
-2026, that is 0.56 USD for the GPU, for each question. Longer texts take longer. For
-another card, take the texts a second that `check` prints, the time of your first
-training, and the card's hourly price.
+the training. We ran the server from its source, so add the download of the image, 9.4
+GB. For 20,000 texts of this length, about 40 tokens, we calculate 45 minutes. At 0.74
+USD an hour, Modal's list price for an L4 on 25 December 2026, that is 0.56 USD for the
+GPU, for each question. Longer texts take longer. For another card, take the texts a
+second that `check` prints, the time of your first training, and the card's hourly
+price.
 
 Clef Flash is published under the [Apache License
 2.0](https://huggingface.co/Cloudflare/clef-flash/blob/22b75507981345858dd152fbd9a6f8c0c4068b0a/LICENSE);
@@ -279,9 +279,8 @@ answers with the training run's. With server 0.13.0 run from source on the L4 an
 the model trained on all labels, the first answer came after 24 seconds, average
 precision was 0.9101 against 0.9102 in training, and no row was decided
 differently at the threshold. One decision at a time took 27 ms at the median.
-A model that learned from Clef Flash's answers, on the server's source of 25
-December 2026, had 0.8370 against 0.8367, and 1 of 1,607 rows was decided
-differently.
+A model that learned from Clef Flash's answers, on server 0.14.0 run from source,
+had 0.8370 against 0.8367, and 1 of 1,607 rows was decided differently.
 
 A caller asks for one class by its name:
 
