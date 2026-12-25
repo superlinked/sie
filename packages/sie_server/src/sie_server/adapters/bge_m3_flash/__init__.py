@@ -154,7 +154,13 @@ class BGEM3FlashAdapter(BGEM3ScoreMixin, PEFTLoRAMixin, FlashBaseAdapter):
         # Resolve the actual directory: could be a local path or HF model ID
         base_path = Path(model_path)
         if not base_path.is_dir():
-            base_path = Path(snapshot_download(model_path, revision=self._revision))
+            base_path = Path(
+                snapshot_download(
+                    model_path,
+                    revision=self._revision,
+                    allow_patterns=["colbert_linear.pt", "sparse_linear.pt"],
+                )
+            )
 
         colbert_path = base_path / "colbert_linear.pt"
         if colbert_path.exists():
