@@ -167,11 +167,6 @@ struct Sidecar {
 
 impl Sidecar {
     fn spawn(dir: &Path, ipc: &Path, config_url: &str) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let ingest = dir.join("ingest.sock");
         let child = Command::new(env!("CARGO_BIN_EXE_sie-server-sidecar"))
             .env("SIE_SIDECAR_INGEST", "local")
@@ -182,7 +177,7 @@ impl Sidecar {
             .env("SIE_IPC_SOCKET_PATH", ipc)
             .env("SIE_CONFIG_SERVICE_URL", config_url)
             .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
-            .env("SIE_WORKER_PROBE_PORT", port.to_string())
+            .env("SIE_WORKER_PROBE_PORT", "0")
             .env("SIE_WORKER_ID", "apply-worker")
             .env("RUST_LOG", "info")
             .env_remove("SIE_NATS_URL")

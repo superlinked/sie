@@ -5,6 +5,8 @@
 //! worker is a fake that keeps the configs it receives in memory and starts
 //! empty after each restart.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -397,14 +399,10 @@ struct Sidecar {
 }
 
 impl Sidecar {
-    fn spawn(dir: &Path, sockets: &[PathBuf], config_url: &str) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+    async fn spawn(dir: &Path, sockets: &[PathBuf], config_url: &str) -> Self {
         let sockets: Vec<&str> = sockets.iter().map(|path| path.to_str().unwrap()).collect();
-        let child = Command::new(env!("CARGO_BIN_EXE_sie-server-sidecar"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sie-server-sidecar"));
+        command
             .env("SIE_SIDECAR_INGEST", "local")
             .env("SIE_SIDECAR_LOCAL_SOCKET", dir.join("local.sock"))
             .env("SIE_POOL", "default")
@@ -413,7 +411,6 @@ impl Sidecar {
             .env("SIE_IPC_SOCKET_PATHS", sockets.join(","))
             .env("SIE_CONFIG_SERVICE_URL", config_url)
             .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
-            .env("SIE_WORKER_PROBE_PORT", port.to_string())
             .env("SIE_WORKER_ID", "restart-worker")
             .env(
                 "SIE_WORKER_PING_INTERVAL_MS",
@@ -421,11 +418,9 @@ impl Sidecar {
             )
             .env("RUST_LOG", "info")
             .env_remove("SIE_NATS_URL")
-            .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn sie-server-sidecar");
+            .kill_on_drop(true);
+        let (child, port) = support::spawn_sidecar(command).await;
         Self {
             _child: child,
             readyz: format!("http://127.0.0.1:{port}/readyz"),
@@ -451,7 +446,7 @@ async fn restarted_worker_gets_its_configs_back_at_an_unchanged_epoch() {
     let socket = dir.path().join("ipc.sock");
     let config = config_service().await;
     let mut worker = FakeWorker::start(socket.clone(), true);
-    let sidecar = Sidecar::spawn(dir.path(), &[socket], &config.uri());
+    let sidecar = Sidecar::spawn(dir.path(), &[socket], &config.uri()).await;
     wait_for("the startup export is applied", || {
         worker.models() == [MODEL]
     })
@@ -489,7 +484,7 @@ async fn restarted_worker_keeps_its_configs_when_only_the_epoch_changes() {
     let epoch = Arc::new(AtomicU64::new(7));
     let config = config_service_at(Arc::clone(&epoch)).await;
     let mut worker = FakeWorker::start(socket.clone(), true);
-    let _sidecar = Sidecar::spawn(dir.path(), &[socket], &config.uri());
+    let _sidecar = Sidecar::spawn(dir.path(), &[socket], &config.uri()).await;
     wait_for("the startup export is applied", || {
         worker.models() == [MODEL]
     })
@@ -530,7 +525,7 @@ async fn only_the_restarted_child_is_configured_again() {
     let config = config_service().await;
     let sibling = FakeWorker::start(sockets[0].clone(), true);
     let mut worker = FakeWorker::start(sockets[1].clone(), true);
-    let _sidecar = Sidecar::spawn(dir.path(), &sockets, &config.uri());
+    let _sidecar = Sidecar::spawn(dir.path(), &sockets, &config.uri()).await;
     wait_for("the startup export is applied", || {
         sibling.models() == [MODEL] && worker.models() == [MODEL]
     })
