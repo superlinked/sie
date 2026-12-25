@@ -21,6 +21,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies_environment, proxy_bypass
 
 import httpx
 import numpy as np
@@ -416,6 +417,34 @@ def url_is_not_valid(url: str) -> bool:
     except (ValueError, UnicodeError):
         return True
     return False
+
+
+def environment_proxy(url: str) -> tuple[str, tuple[str, str] | None] | None:
+    """The proxy the environment names for ``url``, without its userinfo, and that userinfo.
+
+    For the async client; httpx reads the same variables for the sync client.
+    aiohttp's ``trust_env`` is not used: it also reads ``.netrc``, and sends a
+    login found there to the server. The userinfo is apart because aiohttp
+    quotes the proxy URL in an error.
+    """
+    if url_is_not_valid(url):
+        return None
+    proxies = getproxies_environment()
+    parts = urlsplit(url)
+    proxy = proxies.get(parts.scheme) or proxies.get("all")
+    host = parts.hostname or ""
+    if not proxy or any(proxy_bypass(name) for name in (host, f"{host}:{parts.port}")):
+        return None
+    if "://" not in proxy:
+        proxy = f"http://{proxy}"
+    if url_is_not_valid(proxy):
+        msg = f"The proxy that the environment names for {parts.scheme} requests is not a valid URL"
+        raise ValueError(msg)
+    scheme = urlsplit(proxy).scheme
+    if scheme not in {"http", "https"}:
+        _logger.warning("SIEAsyncClient cannot use a %s proxy and connects directly", safe_label(scheme))
+        return None
+    return split_base_url_credentials(proxy)
 
 
 def request_under_base_url(base_url: str, request_url: str) -> bool:

@@ -162,6 +162,7 @@ from ._shared import (
     convert_score_images_for_wire,
     copy_base_url_headers,
     dump_json,
+    environment_proxy,
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
@@ -384,6 +385,17 @@ async def _aiter_text_lines(content: aiohttp.StreamReader) -> AsyncIterator[str]
             yield decode_line(line)
 
 
+def _proxy_arguments(url: str) -> dict[str, Any]:
+    """The aiohttp arguments that send a request for ``url`` through the environment's proxy, if it names one."""
+    proxy = environment_proxy(url)
+    if proxy is None:
+        return {}
+    address, credentials = proxy
+    if credentials is None:
+        return {"proxy": address}
+    return {"proxy": address, "proxy_auth": aiohttp.BasicAuth(*credentials, encoding="utf-8")}
+
+
 async def _close_session(session: aiohttp.ClientSession) -> None:
     """Close a session whose event loop has ended."""
     with contextlib.suppress(Exception):
@@ -527,6 +539,7 @@ class SIEAsyncClient:
             check_header_value(pool["name"], "pool name")
         self._base_url = base_url.rstrip("/")
         self._request_base_url, self._base_url_auth = split_base_url_credentials(self._base_url)
+        self._proxy = _proxy_arguments(self._base_url)
         self._base_url_headers = copy_base_url_headers(base_url_headers)
         if self._base_url_headers:
             check_base_url_headers_origin(self._base_url)
@@ -856,6 +869,7 @@ class SIEAsyncClient:
         elif timeout_s is not None:
             kw["timeout"] = aiohttp.ClientTimeout(total=timeout_s)
         kw["allow_redirects"] = False
+        kw.update(self._proxy)
         if final is None or "timeout" not in kw:
             slot = self._throttle() if retry_by is None else self._retry_slot(retry_by)
             async with slot, self._ensure_session().post(self._url(url), **kw) as resp:
@@ -882,6 +896,7 @@ class SIEAsyncClient:
         if client_timeout is not None:
             kw["timeout"] = client_timeout
         kw["allow_redirects"] = False
+        kw.update(self._proxy)
 
         async def fetch() -> _AioResponse:
             async with self._ensure_session().get(self._url(url), **kw) as resp:
@@ -906,6 +921,7 @@ class SIEAsyncClient:
         if request_headers:
             kw["headers"] = request_headers
         kw["allow_redirects"] = False
+        kw.update(self._proxy)
         async with self._throttle(), self._ensure_session().delete(self._url(url), **kw) as resp:
             body = await resp.read()
             return _AioResponse(resp.status, body, resp.headers)
@@ -1015,6 +1031,7 @@ class SIEAsyncClient:
                     headers=self._headers_for_request(path, {"Accept": accept}, traceparent=traceparent),
                     timeout=self._attempt_timeout(left, min(read_s, left)),
                     allow_redirects=False,
+                    **self._proxy,
                 ) as raw:
                     content = await raw.read()
                     response = _AioResponse(raw.status, content, raw.headers)
@@ -2741,6 +2758,7 @@ class SIEAsyncClient:
                         headers=self._headers_for_request(f"/v1/generate/{safe_model}", headers),
                         timeout=attempt_timeout,
                         allow_redirects=False,
+                        **self._proxy,
                     ) as raw,
                 ):
                     content = await raw.read()
@@ -2905,6 +2923,7 @@ class SIEAsyncClient:
                         headers=self._headers_for_request("/v1/responses", headers),
                         timeout=attempt_timeout,
                         allow_redirects=False,
+                        **self._proxy,
                     ) as raw,
                 ):
                     content = await raw.read()
@@ -3143,6 +3162,7 @@ class SIEAsyncClient:
                         headers=self._headers_for_request("/v1/chat/completions", headers),
                         timeout=attempt_timeout,
                         allow_redirects=False,
+                        **self._proxy,
                     ) as raw,
                 ):
                     content = await raw.read()
@@ -3440,6 +3460,7 @@ class SIEAsyncClient:
                         # aiohttp refuses a line longer than twice ``read_bufsize``.
                         read_bufsize=SSE_MAX_LINE_BYTES // 2,
                         allow_redirects=False,
+                        **self._proxy,
                     ) as raw,
                 ):
                     if raw.status != 200:
@@ -4099,7 +4120,7 @@ class _AsyncJobs(_AsyncNamespace):
         try:
             async with (
                 aiohttp.ClientSession(timeout=timeout) as session,
-                session.get(ref, headers=headers, allow_redirects=False) as resp,
+                session.get(ref, headers=headers, allow_redirects=False, **_proxy_arguments(ref)) as resp,
             ):
                 response = _AioResponse(resp.status, await resp.read(), resp.headers)
         except (aiohttp.InvalidURL, UnicodeError):

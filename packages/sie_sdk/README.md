@@ -388,8 +388,10 @@ and integrations that construct a client without credentials use a gateway
 with token auth. An explicit argument always wins; `api_key=""` sends no
 credential and does not select SIE Serverless.
 
-`SIEClient` reads the proxy variables `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
-and `NO_PROXY`; `SIEAsyncClient` does not.
+Both clients read the proxy variables `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
+and `NO_PROXY` when they are created. Add the host of a gateway that the proxy
+cannot reach to `NO_PROXY`. `SIEAsyncClient` cannot use a SOCKS proxy: it logs a
+warning and connects directly. `watch()` always connects directly.
 
 ## Encode timing evidence
 
