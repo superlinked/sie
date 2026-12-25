@@ -11,6 +11,7 @@ pip install sie-chroma
 ## Features
 
 - **SIEEmbeddingFunction**: Custom embedding function for ChromaDB collections
+- **SIESparseEmbeddingFunction**: Sparse embedding function for a ChromaDB sparse vector index
 
 ## Quick Start
 
@@ -88,24 +89,21 @@ results = collection.query(
 
 ### With LangChain or LlamaIndex
 
-The SIEEmbeddingFunction works with ChromaDB's LangChain and LlamaIndex integrations:
+Their Chroma vector stores take an embedding class of the framework, not a ChromaDB
+embedding function. Use `sie-langchain` or `sie-llamaindex` there:
 
 ```python
-# LangChain
 from langchain_chroma import Chroma
-from sie_chroma import SIEEmbeddingFunction
+from sie_langchain import SIEEmbeddings
 
-embedding_function = SIEEmbeddingFunction(model="BAAI/bge-m3")
 vectorstore = Chroma(
     collection_name="docs",
-    embedding_function=embedding_function,  # Works directly!
+    embedding_function=SIEEmbeddings(base_url="http://localhost:8080", model="BAAI/bge-m3"),
 )
-
-# LlamaIndex
-from llama_index.vector_stores.chroma import ChromaVectorStore
-
-# SIE can also be used via LlamaIndex's SIEEmbedding
 ```
+
+With LlamaIndex, pass `sie_llamaindex.SIEEmbedding` as the `embed_model` of the index
+that holds the `ChromaVectorStore`.
 
 ## SIE Server
 
