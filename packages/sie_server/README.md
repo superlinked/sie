@@ -158,6 +158,10 @@ the reference ones (KL divergence 0.217 and 0.209).
 An item may hold at most 16,384 tokens with all its questions. A longer one
 returns `INPUT_TOO_LONG`; the published code cuts the state instead.
 
+`clean_text: true` under `adapter_options.loadtime` puts an item's state into
+plain letters before it is tokenized, as described for the label-token adapter
+below. It is off by default. Questions and options stay as they are.
+
 On CUDA the backbone runs packed rows in bf16. `linear: fp8_triton` under
 `adapter_options.loadtime` runs it in FP8, which is faster but moves single
 probabilities, so set thresholds on scores that FP8 produced. Measured on an RTX
