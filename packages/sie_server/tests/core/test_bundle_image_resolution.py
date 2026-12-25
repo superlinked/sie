@@ -3,11 +3,16 @@
 These dry runs check installer compatibility for all release targets and the
 documented CPU arm64 targets without installing model packages. Actual image
 builds additionally verify the installed inventory before copying the receipt.
+
+The images install the saved locks, which apply dependency overrides. A native
+install has no overrides, so what `sie-server resolve-deps` prints is resolved
+here on its own.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -17,7 +22,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sie_server import cli
 from sie_server.bundle_lock import UV_VERSION, Target, check_lock
+from typer.testing import CliRunner
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _COMPILER_SPEC = importlib.util.spec_from_file_location("bundle_lock_compiler", _REPO_ROOT / "tools/ci/bundle_lock.py")
@@ -26,6 +33,7 @@ assert _COMPILER_SPEC.loader is not None
 compiler = importlib.util.module_from_spec(_COMPILER_SPEC)
 _COMPILER_SPEC.loader.exec_module(compiler)
 _TARGETS = compiler.targets(_REPO_ROOT)
+_BUNDLES = json.loads((_REPO_ROOT / ".github/release-matrix.json").read_text())["bundles"]
 
 
 def _uv_executable() -> str:
@@ -104,4 +112,48 @@ def test_saved_bundle_is_consumed_without_fresh_resolution(target: Target) -> No
             cwd=temp,
             timeout=900,
         )
+    assert completed.returncode == 0, (completed.stderr or completed.stdout or "")[-4000:]
+
+
+@pytest.mark.skipif(
+    os.environ.get("SIE_RUN_IMAGE_RESOLUTION") != "1",
+    reason="opt-in installer compatibility check",
+)
+@pytest.mark.parametrize("constrained", [False, True], ids=["requirements", "with-constraints"])
+@pytest.mark.parametrize("bundle", _BUNDLES)
+def test_resolve_deps_output_can_be_installed_without_overrides(bundle: str, constrained: bool, tmp_path: Path) -> None:
+    models = _REPO_ROOT / "packages/sie_server/models"
+    constraints = tmp_path / "constraints.txt"
+    arguments = ["resolve-deps", "-b", bundle, "--cpu", "--models-dir", str(models)]
+    if constrained:
+        arguments += ["--lock", str(_REPO_ROOT / "uv.lock"), "--constraints-output", str(constraints)]
+    printed = CliRunner().invoke(cli.app, arguments)
+    assert printed.exit_code == 0, printed.output
+    (tmp_path / "requirements.txt").write_text(printed.stdout)
+    manifest = json.loads((_REPO_ROOT / compiler.LOCKS / f"cpu-{bundle}-amd64" / "manifest.json").read_text())
+    command = [
+        _uv_executable(),
+        "pip",
+        "compile",
+        "requirements.txt",
+        "--no-config",
+        "--python",
+        sys.executable,
+        "--python-platform",
+        manifest["target"]["python_platform"],
+        "--python-version",
+        manifest["target"]["python_version"],
+        "--exclude-newer",
+        manifest["root_exclude_newer"],
+        *(["--constraint", str(constraints)] if constrained else []),
+    ]
+    completed = subprocess.run(  # noqa: S603 - fixed resolver arguments and checked repository requirements
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=compiler.resolver_environment(),
+        cwd=tmp_path,
+        timeout=900,
+    )
     assert completed.returncode == 0, (completed.stderr or completed.stdout or "")[-4000:]
