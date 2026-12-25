@@ -456,9 +456,10 @@ def test_images_evict_from_the_cache_they_own(dockerfile: str) -> None:
     text = (docker_task.ROOT / "packages" / "sie_server" / dockerfile).read_text()
     logical = _dockerfile_logical_lines(text)
     runtime = logical[max(i for i, line in enumerate(logical) if line.startswith("FROM ")) :]
-    environment = " ".join(line for line in runtime if line.startswith("ENV ")).split()
-    assert "HF_HOME=/app/.cache/huggingface" in environment
-    assert "SIE_DISK_CACHE_ENABLED=true" in environment
+    assignments = " ".join(line for line in runtime if line.startswith("ENV ")).split()
+    environment = dict(item.split("=", 1) for item in assignments if "=" in item)
+    assert environment["HF_HOME"] == "/app/.cache/huggingface"
+    assert environment["SIE_DISK_CACHE_ENABLED"] == "true"
 
 
 def test_image_builds_leave_out_python_bytecode():

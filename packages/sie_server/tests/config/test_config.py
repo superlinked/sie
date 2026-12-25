@@ -24,8 +24,9 @@ from sie_server.config.package_artifacts import PackageArtifactMode
 class TestEngineConfig:
     """Tests for EngineConfig."""
 
-    def test_defaults(self) -> None:
+    def test_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """EngineConfig has sensible defaults."""
+        monkeypatch.delenv("SIE_DISK_CACHE_ENABLED", raising=False)
         config = EngineConfig()
         # Note: max_batch_tokens is per-model (in ModelConfig), not engine-level
         assert config.max_batch_requests == 64
