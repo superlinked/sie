@@ -266,9 +266,9 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/3c/06/49c0c4eefd76720
 
 [[packages]]
 name = "gliner"
-version = "0.2.26"
-sdist = { url = "https://files.pythonhosted.org/packages/49/18/e199cb97147c4a9260c75e4caf51e17be6ff969b0604a029c9c62810cbe0/gliner-0.2.26.tar.gz", upload-time = 2026-03-19T15:07:22Z, size = 181224, hashes = { sha256 = "6783be92b4b81caa878dcc4269ba37800207c37118d8ff9be028b93bddd6813d" } }
-wheels = [{ url = "https://files.pythonhosted.org/packages/7c/6e/d54d3d2867e29b68a22b144f570c8204209647fccc7879cec5218d6ed5fb/gliner-0.2.26-py3-none-any.whl", upload-time = 2026-03-19T15:07:19Z, size = 170429, hashes = { sha256 = "b9baa47641efb90b9d069add0528ed2464d137991ff097f42b0cab37a91ba991" } }]
+version = "0.2.29"
+sdist = { url = "https://files.pythonhosted.org/packages/93/02/ab43b9ad919d3cc1bcbb35485b2cdf7508ede0cddcebf72e765711795c30/gliner-0.2.29.tar.gz", upload-time = 2026-09-08T12:50:50Z, size = 299687, hashes = { sha256 = "39fa8f33c027627e1d6724bff972ab197bf37cea27e401cd3d40f2f95909b0a4" } }
+wheels = [{ url = "https://files.pythonhosted.org/packages/78/76/74ec5493e2167350c53a51c0f1db8e6a096c1b99f7110e2d9fc7daaf5cdc/gliner-0.2.29-py3-none-any.whl", upload-time = 2026-09-08T12:50:48Z, size = 261988, hashes = { sha256 = "0c8cfb9f5c2daf7aff329ebb5ab1609052d7ad0aca0ef26049b9476b018b3fde" } }]
 
 [[packages]]
 name = "gliner2"

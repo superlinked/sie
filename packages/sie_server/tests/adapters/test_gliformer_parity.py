@@ -8,9 +8,9 @@ translate to; this module sends the request through the catalog-configured
 adapter on CPU and checks the mapped results against the package output.
 
 The goldens record the stack that produced them (``generated_with``), here the
-default bundle's transformers 4.57 and gliner 0.2.26. The package as its
-authors run it (transformers 5.16, gliner 0.2.29) gives the same results on
-these cases, with scores within 1.1e-6.
+transformers 4.57 and gliner 0.2.26. The package as its authors run it
+(transformers 5.16, gliner 0.2.29) gives the same results on these cases, with
+scores within 1.1e-6.
 """
 
 from __future__ import annotations

@@ -73,9 +73,9 @@ def test_default_bundle_ranges_pin_to_uv_lock_versions() -> None:
     original = _bundle_requirements("default")
     merged = merge_locked_requirements(original, locked)
 
-    assert "gliner>=0.2.26,<1" in original
+    assert "gliner>=0.2.29,<0.2.30" in original
     assert f"gliner=={locked['gliner']}" in merged
-    assert "gliner>=0.2.26,<1" not in merged
+    assert "gliner>=0.2.29,<0.2.30" not in merged
     assert f"torch=={locked['torch']}" in merged
     assert f"requests=={locked['requests']}" in merged
 
@@ -575,6 +575,13 @@ def test_sglang_images_ship_the_flashinfer_jit_cache_of_their_flashinfer(target:
     locked = _locked_versions(target)
 
     assert locked["flashinfer-jit-cache"].split("+")[0] == locked["flashinfer-python"]
+
+
+@pytest.mark.parametrize("target", sorted(path.name for path in _LOCKS.glob("*-default-*") if path.is_dir()))
+def test_default_images_ship_the_ocr_runtime_that_rapidocr_does_not_declare(target: str) -> None:
+    locked = _locked_versions(target)
+
+    assert {"docling", "rapidocr", "onnxruntime"} <= locked.keys()
 
 
 @pytest.mark.parametrize("target", sorted(path.name for path in _LOCKS.glob("cpu-*") if path.is_dir()))

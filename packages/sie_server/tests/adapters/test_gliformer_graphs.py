@@ -770,6 +770,8 @@ def tiny_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "allow",
         "block",
         "works_for",
+        "[ENTITY]",
+        "[RELATION]",
     ]
     vocab.write_text("\n".join(vocabulary))
     tokenizer = BertTokenizerFast(vocab_file=str(vocab), do_lower_case=False)
