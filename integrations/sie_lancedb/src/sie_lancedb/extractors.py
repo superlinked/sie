@@ -1,8 +1,8 @@
 """SIE entity extraction for LanceDB table enrichment.
 
 Provides entity extraction that integrates with LanceDB's lakehouse workflows.
-Results are stored as Arrow struct arrays, enabling filtered search on
-extracted entities.
+Results are stored as lists of Arrow structs. A filter can test the list, for
+example its length, but not the fields of its entities.
 
 The extractor supports two usage patterns:
 1. Direct extraction: extract(texts, labels=...) for manual workflows
@@ -54,7 +54,7 @@ class SIEExtractor:
 
     Wraps SIEClient.extract() to provide entity extraction that integrates
     with LanceDB's read-transform-merge enrichment pattern. Results are
-    stored as Arrow struct arrays for efficient filtered search.
+    stored as lists of Arrow structs.
 
     Example (direct extraction):
         >>> extractor = SIEExtractor(model="urchade/gliner_multi-v2.1")
@@ -175,6 +175,9 @@ class SIEExtractor:
             id_column: Column to join on when merging results back.
             batch_size: Number of texts per SIE request.
 
+        Raises:
+            ValueError: If the table already has a column named ``target_column``.
+
         Example:
             >>> extractor = SIEExtractor(model="urchade/gliner_multi-v2.1")
             >>> extractor.enrich_table(
@@ -185,24 +188,29 @@ class SIEExtractor:
             ...     id_column="id",
             ... )
             >>> # Table now has an "entities" column:
-            >>> table.search("Apple").where("entities.label = 'organization'").to_list()
+            >>> table.search("Apple").where("array_length(entities) > 0").to_list()
         """
-        # Stream batch-by-batch: read only needed columns, extract, merge back.
-        # Scanner uses Lance's default batch size (~8K rows) to minimize merge
-        # operations, while self.extract() internally batches SIE requests at
-        # batch_size (default 100) which suits NER model throughput.
+        if target_column in table.schema.names:
+            msg = f"Column '{target_column}' already exists in the table"
+            raise ValueError(msg)
+
+        # A merge can only add a column the table does not have yet, so the
+        # results of all batches are merged at once.
+        enrichment = []
         scanner = table.to_lance().scanner(columns=[source_column, id_column])
         for batch in scanner.to_batches():
             texts = batch.column(source_column).to_pylist()
             entities_per_row = self.extract(texts, labels=labels, batch_size=batch_size)
-            entities_array = _build_entities_array(entities_per_row)
-            enrichment = pa.table(
-                {
-                    id_column: batch.column(id_column),
-                    target_column: entities_array,
-                }
+            enrichment.append(
+                pa.table(
+                    {
+                        id_column: batch.column(id_column),
+                        target_column: _build_entities_array(entities_per_row),
+                    }
+                )
             )
-            table.merge(enrichment, id_column)
+        if enrichment:
+            table.merge(pa.concat_tables(enrichment), id_column)
 
 
 def _raise_for_item_error(result: Any, index: int) -> None:

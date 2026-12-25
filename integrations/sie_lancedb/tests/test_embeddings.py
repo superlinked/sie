@@ -8,6 +8,7 @@ import pytest
 from lancedb.embeddings import get_registry
 from lancedb.pydantic import LanceModel, Vector
 from sie_lancedb import SIEEmbeddingFunction, SIEMultiVectorEmbeddingFunction
+from sie_sdk import RequestError
 
 
 @pytest.fixture
@@ -130,6 +131,48 @@ class TestSIEEmbeddingFunction:
 
         call_kwargs = mock_sie_client.encode.call_args.kwargs
         assert call_kwargs.get("output_dtype") == "float16"
+
+    def test_final_error_is_not_repeated_by_lancedb(
+        self, mock_sie_client: object, db, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """LanceDB's own retry would sleep for about half an hour before it reports the error."""
+        slept: list[float] = []
+        monkeypatch.setattr(lancedb.embeddings.utils.time, "sleep", slept.append)
+        monkeypatch.setattr(SIEEmbeddingFunction, "client", mock_sie_client)
+        func = SIEEmbeddingFunction.create(model="test-model")
+
+        class Documents(LanceModel):
+            text: str = func.SourceField()
+            vector: Vector(func.ndims()) = func.VectorField()
+
+        table = db.create_table("final_error", schema=Documents)
+        mock_sie_client.encode.side_effect = RequestError("text too long", code="INVALID_INPUT", status_code=400)
+
+        with pytest.raises(Exception, match="text too long"):
+            table.add([{"text": "Machine learning"}])
+
+        assert mock_sie_client.encode.call_count == 1
+        assert slept == []
+
+    def test_table_search_encodes_the_query_as_a_query(
+        self, mock_sie_client: object, db, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Asymmetric models need is_query=True for the search text, and only there."""
+        monkeypatch.setattr(SIEEmbeddingFunction, "client", mock_sie_client)
+        func = SIEEmbeddingFunction.create(model="test-model")
+
+        class Documents(LanceModel):
+            text: str = func.SourceField()
+            vector: Vector(func.ndims()) = func.VectorField()
+
+        table = db.create_table("query_mode", schema=Documents)
+        table.add([{"text": "Machine learning"}])
+        assert mock_sie_client.encode.call_args.kwargs["options"] is None
+
+        table.search("How do machines learn?").limit(1).to_list()
+
+        assert mock_sie_client.encode.call_args.args[1] == [{"text": "How do machines learn?"}]
+        assert mock_sie_client.encode.call_args.kwargs["options"] == {"is_query": True}
 
     def test_lazy_client_initialization(self) -> None:
         """Client is not created until first use."""
