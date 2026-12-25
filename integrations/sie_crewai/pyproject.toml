@@ -17,7 +17,7 @@ classifiers = [
 
 dependencies = [
     "sie-sdk>=0.1.0",
-    "crewai>=0.50.0",
+    "crewai>=0.201.0",
     "crewai-tools>=0.10.0",
 ]
 
