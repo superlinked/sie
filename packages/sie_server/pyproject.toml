@@ -77,14 +77,7 @@ dependencies = [
     # opencv-python request is suppressed via [tool.uv] override-dependencies
     # in the root pyproject.toml.
     "opencv-python-headless>=4,<5",
-    # Kokoro-82M text-to-speech adapter: misaki's English G2P without extras,
-    # plus the English packages misaki.en imports. Mirrors bundles/default.yaml
-    # `deps`. spaCy 3.8.15 and later require click>=8.2.1, above the root lock's
-    # click. misaki also loads the en_core_web_sm model, a URL wheel the bundle
-    # declares; without it misaki runs `spacy download` at load.
-    "misaki==0.9.4",
-    "num2words>=0.5.14,<1",
-    "spacy>=3.8,<3.8.16",
+    # gliner/glirel/gliclass shared dep
     "loguru>=0.7,<1",
     # SigLIP (Marqo/marqo-ecommerce-embeddings-B native open_clip loader)
     "open-clip-torch>=2.24",
@@ -135,6 +128,18 @@ flash-attn = ["flash-attn>=2.7,<3 ; sys_platform == 'linux'"]
 # xformers for memory-efficient attention (required by Stella models)
 xformers = ["xformers>=0.0.30,<0.1 ; sys_platform == 'linux'"]
 gpu-metrics = ["nvidia-ml-py>=13.5,<14"]
+# Kokoro-82M text-to-speech adapter: misaki's English G2P without extras, plus
+# the English packages misaki.en imports. An extra because num2words is LGPL and
+# no other adapter needs these packages. Mirrors bundles/default.yaml `deps`,
+# which install them in the default images. spaCy 3.8.15 and later require
+# click>=8.2.1, above the root lock's click. misaki also loads the en_core_web_sm
+# model, a URL wheel the bundle declares; without it misaki runs `spacy download`
+# at load.
+kokoro = [
+    "misaki==0.9.4",
+    "num2words>=0.5.14,<1",
+    "spacy>=3.8,<3.8.16",
+]
 # TUI dependencies
 top = ["textual>=3.0,<4"]
 # Local embeddings + reranking on Apple Silicon / CPU (no Docker/mise). The torch /

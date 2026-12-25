@@ -109,6 +109,10 @@ _BOUNDARY_IDS_PER_CHUNK = 2
 # letter-to-sound model runs as well.
 _WARMUP_TEXT = "Hello from Zorvexa, the speech model is warming up."
 
+_ERR_MISSING_G2P = (
+    "Kokoro text-to-speech needs the misaki, num2words and spacy packages. The default images "
+    "have them; for a pip installation run: pip install 'sie-server[kokoro]'"
+)
 _ERR_ENCODE_NOT_SUPPORTED = "KokoroAdapter does not support encode(). Use extract() instead."
 _ERR_NOTHING_TO_SPEAK = (
     "text has nothing to speak: it has no English words, numbers or symbols, only other scripts, emoji or punctuation"
@@ -154,6 +158,10 @@ class KokoroAdapter(BaseAdapter):
         self._device: str | None = None
 
     def load(self, device: str) -> None:
+        try:
+            import misaki.en  # ty: ignore[unresolved-import]
+        except ImportError as exc:
+            raise RuntimeError(_ERR_MISSING_G2P) from exc
         directory = resolve_checkpoint(
             self._model_name_or_path, revision=self._revision, allow_patterns=_CHECKPOINT_FILES
         )

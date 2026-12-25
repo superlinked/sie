@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -140,14 +141,15 @@ def test_default_bundle_packages_ship_with_the_server_distribution() -> None:
     assert any(item.url for item in requirements), "expected the URL wheels to be parsed as URL requirements"
 
     project = tomllib.loads((SIE_SERVER_ROOT / "pyproject.toml").read_text())["project"]
-    declared = {canonicalize_name(Requirement(line).name) for line in project["dependencies"]}
+    mirrored = [*project["dependencies"], *project["optional-dependencies"]["kokoro"]]
+    declared = {canonicalize_name(Requirement(line).name) for line in mirrored}
     locked = tomllib.loads((SIE_SERVER_ROOT.parents[1] / "uv.lock").read_text())["package"]
     locked_versions: dict[str, set[str]] = {}
     for package in locked:
         locked_versions.setdefault(canonicalize_name(package["name"]), set()).add(package["version"])
     assert declared, "server project.dependencies is empty"
 
-    assert sorted(indexed.keys() - declared) == [], "add these to sie-server project.dependencies"
+    assert sorted(indexed.keys() - declared) == [], "add these to sie-server project.dependencies or an extra"
     assert sorted(indexed.keys() - locked_versions.keys()) == [], "the root uv.lock does not resolve these"
     unsatisfied = {
         name: sorted(locked_versions[name])
@@ -155,6 +157,42 @@ def test_default_bundle_packages_ship_with_the_server_distribution() -> None:
         if not any(item.specifier.contains(version, prereleases=True) for version in locked_versions[name])
     }
     assert unsatisfied == {}, "the root lock's version is outside the default bundle's range"
+
+
+def _locked_closure(packages: list[dict[str, Any]], root: str) -> set[str]:
+    """Names the root lock installs with ``root`` and none of its extras."""
+    rows: dict[str, list[dict[str, Any]]] = {}
+    for package in packages:
+        rows.setdefault(package["name"], []).append(package)
+    seen: set[tuple[str, str]] = set()
+    pending = [(root, "")]
+    while pending:
+        name, extra = pending.pop()
+        if (name, extra) in seen:
+            continue
+        seen.add((name, extra))
+        for row in rows[name]:
+            wanted = row.get("optional-dependencies", {}).get(extra, []) if extra else row.get("dependencies", [])
+            for item in wanted:
+                pending += [(item["name"], ""), *((item["name"], other) for other in item.get("extra", []))]
+    return {name for name, _extra in seen}
+
+
+def test_copyleft_packages_are_not_base_dependencies() -> None:
+    # warc3-wet* are GPLv2 and nothing here imports them. num2words is LGPL and
+    # only Kokoro-82M needs it, so it comes with the `kokoro` extra and, through
+    # the default bundle, with the default images.
+    packages = tomllib.loads((SIE_SERVER_ROOT.parents[1] / "uv.lock").read_text())["package"]
+    closure = _locked_closure(packages, "sie-server")
+    assert "flagembedding" in closure
+    assert closure & {"warc3-wet", "warc3-wet-clueweb09", "num2words", "misaki", "spacy"} == set()
+
+    locks = sorted((SIE_SERVER_ROOT / "bundle-locks").glob("*/pylock.toml"))
+    assert locks
+    for path in locks:
+        names = {package["name"] for package in tomllib.loads(path.read_text())["packages"]}
+        assert names & {"warc3-wet", "warc3-wet-clueweb09"} == set(), path.parent.name
+        assert ("num2words" in names) == ("-default-" in path.parent.name), path.parent.name
 
 
 def test_tensorrt_llm_bundle_pins_qualified_cuda_tile() -> None:

@@ -1132,8 +1132,10 @@ two windows share is counted in both.
 ### Kokoro-82M text-to-speech
 
 `hexgrad/Kokoro-82M` turns text into speech through `extract`, in the default
-bundle. Each text item is one utterance; each result's `data` holds a mono
-16-bit PCM WAV at 24 kHz, base64-encoded, with its length and voice:
+bundle. The default images have the packages it needs; a pip installation needs
+`pip install "sie-server[kokoro]"`. Each text item is one utterance; each
+result's `data` holds a mono 16-bit PCM WAV at 24 kHz, base64-encoded, with its
+length and voice:
 
 ```python
 import base64
