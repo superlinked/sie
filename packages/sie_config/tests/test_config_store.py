@@ -3,7 +3,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sie_config.config_store import ConfigStore
+from sie_config.config_store import ConfigStore, as_replacement, is_replacement
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "sie_id: m\n",
+        "sie_id: m\n# Replaces the built-in model.\n",
+        "\n# Replaces the built-in model.\nsie_id: m\n",
+        " # Replaces the built-in model.\nsie_id: m\n",
+        "# Replaces the built-in model. Not really.\nsie_id: m\n",
+        "# replaces the built-in model.\nsie_id: m\n",
+    ],
+)
+def test_only_the_exact_first_line_marks_a_replacement(stored: str) -> None:
+    assert not is_replacement(stored)
+    assert is_replacement(as_replacement(stored))
 
 
 class TestConfigStore:
@@ -71,11 +87,12 @@ class TestConfigStore:
 
     def test_load_all_models(self) -> None:
         self.store.write_model("m1", "sie_id: m1\nfield: a\n")
-        self.store.write_model("m2", "sie_id: m2\nfield: b\n")
+        self.store.write_model("m2", as_replacement("sie_id: m2\nfield: b\n"))
         all_models = self.store.load_all_models()
-        assert len(all_models) == 2
-        assert all_models["m1"]["sie_id"] == "m1"
-        assert all_models["m2"]["field"] == "b"
+        assert all_models == {
+            "m1": ({"sie_id": "m1", "field": "a"}, False),
+            "m2": ({"sie_id": "m2", "field": "b"}, True),
+        }
 
     def test_write_overwrites_existing(self) -> None:
         self.store.write_model("m1", "version: 1\n")

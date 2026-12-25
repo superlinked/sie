@@ -16,7 +16,7 @@
     "root_versions_sha256": "29d6bcc4560cf6ec391baaac6279151dfa1234c117f81bffd5e6c9a7829c8ff5"
   },
   "lock_sha256": "9eaa4bd40254eecfaddca4d33ecc259c5bb7c9dde758d8dcf4a623688fda8074",
-  "policy_sha256": "3e0c8b1f62ab7d15f3f7ce777251e8b904b93b14f9bb679a8588ac4e8e00c6ce",
+  "policy_sha256": "aed9d8aae983b7670ae0fc1565299d0ad7fd100ba1bc1fd97ff65b02d7355e6b",
   "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "4042e4637edf1c70def38d3f0ccccb56d13aa9f64e6d7a7e3efeec6dc32c5727",

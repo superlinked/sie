@@ -178,6 +178,19 @@ field:
 The field does not change how a model is served. Leave it out of the configs you
 send while you may still go back to 0.13.0.
 
+## Built-in models replaced with `PUT` before 0.14.0
+
+0.13.0 and earlier do not record that a model config in the `sie-config` store
+came from `PUT /v1/configs/models/<model id>`. So after an upgrade from one of
+these versions, a field or profile that such a `PUT` removed from a built-in
+model comes back. The values that a complete config changed stay. If it named
+only other weights, such as another `hf_id`, nothing comes back.
+
+To remove it for good, send the same complete config with `PUT` again after the
+upgrade. From 0.14.0, `sie-config` marks a complete config stored by `PUT` with a
+first comment line and restores it exactly. Older versions ignore this line, and
+drop it when they store the model again.
+
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 
 ---
