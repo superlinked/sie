@@ -172,22 +172,29 @@ def read_comments(
     usable = [(line, row) for line, row in rows if row["text"].strip() and row[attribute].strip()]
     if not usable:
         raise SystemExit(f"{path} has no row with both a text and a {attribute} score")
+    scored = f"sie:{label}"
+    unscored = [row for _, row in usable if not row.get(scored, "").strip()]
+    target = path.with_name(f"{path.name.removesuffix('.csv').removesuffix('.scored')}.scored.csv")
     # Before the scoring, which takes long and costs money.
     old_scores = [score_in(row, attribute, path, line) for line, row in usable]
+    for line, row in usable:
+        if row.get(scored, "").strip():
+            score_in(row, scored, path, line)
+    if unscored and target != path and target.exists():
+        raise SystemExit(f"{target} exists and may hold other scores. Give that file instead, or move it away")
 
-    scored = f"sie:{label}"
-    if scored in columns:
-        new_scores = [score_in(row, scored, path, line) for line, row in usable]
-    else:
-        new_scores = score([row["text"] for _, row in usable], label)
-        for (_, row), value in zip(usable, new_scores, strict=True):
+    if unscored:
+        for row, value in zip(unscored, score([row["text"] for row in unscored], label), strict=True):
             row[scored] = repr(value)
-        target = path.with_name(f"{path.name.removesuffix('.csv').removesuffix('.scored')}.scored.csv")
-        with target.open("w", newline="", encoding="utf-8") as file:
-            writer = csv.DictWriter(file, [*columns, scored])
+        # The file can be the only copy of the old scores, so it is replaced whole and keeps every row.
+        part = target.with_name(f"part.{target.name}")
+        with part.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, columns if scored in columns else [*columns, scored])
             writer.writeheader()
-            writer.writerows(row for _, row in usable)
+            writer.writerows(row for _, row in rows)
+        part.replace(target)
         print(f"Wrote the scores to {target}")
+    new_scores = [float(row[scored]) for _, row in usable]
     comments = [
         Comment(
             text=row["text"],

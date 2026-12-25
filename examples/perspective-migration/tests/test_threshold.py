@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import fetch
+import serve
 import threshold
 from threshold import Comment
 
@@ -119,7 +120,72 @@ def test_a_file_is_scored_once_and_then_read_back(tmp_path: Path) -> None:
         [Comment("one, two", 0.9, 0.123456789012345, True), Comment("five", 0.1, 0.5, False)],
         2,
     )
-    assert again == (first[0], 0)
+    assert again == first
+
+
+def test_a_scored_file_keeps_every_row_and_scores_only_what_is_missing(tmp_path: Path) -> None:
+    source = tmp_path / "comments.csv"
+    source.write_text(
+        "text,TOXICITY,THREAT,INSULT\nboth,0.1,0.2,0.3\nno threat,0.4,,0.5\nno toxicity, ,0.6,0.7\n,0.8,0.8,0.8\n",
+        encoding="utf-8",
+    )
+    calls: list[tuple[str, list[str]]] = []
+
+    def score(texts: Sequence[str], label: str) -> list[float]:
+        calls.append((label, list(texts)))
+        return [len(calls) / 10] * len(texts)
+
+    threshold.read_comments(source, "TOXICITY", "unsafe", score)
+    scored = tmp_path / "comments.scored.csv"
+    threshold.read_comments(scored, "THREAT", "violence_and_weapons", score)
+    comments, left_out = threshold.read_comments(scored, "INSULT", "unsafe", score)
+
+    assert calls == [
+        ("unsafe", ["both", "no threat"]),
+        ("violence_and_weapons", ["both", "no toxicity"]),
+        ("unsafe", ["no toxicity"]),
+    ]
+    assert [(comment.old, comment.new) for comment in comments] == [(0.3, 0.1), (0.5, 0.1), (0.7, 0.3)]
+    assert left_out == 1
+    columns, rows = threshold.read_rows(scored)
+    assert columns == ["text", "TOXICITY", "THREAT", "INSULT", "sie:unsafe", "sie:violence_and_weapons"]
+    assert [list(row.values()) for _, row in rows] == [
+        ["both", "0.1", "0.2", "0.3", "0.1", "0.2"],
+        ["no threat", "0.4", "", "0.5", "0.1", ""],
+        ["no toxicity", " ", "0.6", "0.7", "0.3", "0.2"],
+        ["", "0.8", "0.8", "0.8", "", ""],
+    ]
+    scales = serve.read_scales(scored)
+    assert {attribute: scale.old for attribute, scale in scales.items()} == {
+        "THREAT": (0.2, 0.6),
+        "TOXICITY": (0.1, 0.4),
+        "INSULT": (0.3, 0.5, 0.7),
+    }
+
+
+def test_another_scored_file_is_not_overwritten(tmp_path: Path) -> None:
+    source = tmp_path / "comments.csv"
+    source.write_text("text,TOXICITY,THREAT\nhello,0.1,0.2\n", encoding="utf-8")
+    threshold.read_comments(source, "TOXICITY", "unsafe", lambda *_: [0.5])
+    before = (tmp_path / "comments.scored.csv").read_bytes()
+
+    def score(*_: object) -> list[float]:
+        raise AssertionError("scored")
+
+    with pytest.raises(SystemExit, match="Give that file instead"):
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
+    assert (tmp_path / "comments.scored.csv").read_bytes() == before
+
+
+def test_a_broken_saved_score_is_named_before_anything_is_scored(tmp_path: Path) -> None:
+    source = tmp_path / "comments.scored.csv"
+    source.write_text("text,THREAT,sie:violence_and_weapons\nhello,0.1,\nbye,0.2,high\n", encoding="utf-8")
+
+    def score(*_: object) -> list[float]:
+        raise AssertionError("scored")
+
+    with pytest.raises(SystemExit, match="line 3: the sie:violence_and_weapons score is not a number"):
+        threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
 
 
 def test_a_missing_column_names_the_ones_there(tmp_path: Path) -> None:

@@ -84,8 +84,9 @@ script also prints the precision and recall of the old and the new rule.
   and a GPU, and can change when you update the server.
 
 Half of the comments set the threshold, and the other half check it. The scores
-are saved next to your file as `<name>.scored.csv`. Pass that file to try another
-threshold or another attribute. Only scores that are missing are computed.
+are saved next to your file as `<name>.scored.csv`, with all your rows and
+columns. Pass that file to try another threshold or another attribute. Only
+scores that are missing are computed.
 
 | Attribute | GLiGuard score used |
 | --- | --- |
@@ -120,9 +121,8 @@ curl http://localhost:8090/v1alpha1/comments:analyze \
   }'
 ```
 
-The file holds GLiGuard's scores only for the attributes that you ran
-`threshold.py` for. If your code also asks for `THREAT`, add its scores and start
-`serve.py` again:
+The steps above saved only the score that `TOXICITY` needs. If your code also
+asks for `THREAT`, add its score and start `serve.py` again:
 
 ```bash
 uv run python threshold.py sample.scored.csv --attribute THREAT --old-threshold 0.5

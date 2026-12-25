@@ -141,7 +141,7 @@ def read_scales(path: Path) -> dict[str, Scale]:
         pairs = [
             (score_in(row, column, path, line), score_in(row, attribute, path, line))
             for line, row in rows
-            if row.get(column) and row.get(attribute)
+            if row.get(column, "").strip() and row.get(attribute, "").strip()
         ]
         if pairs:
             scales[attribute] = Scale.fit(pairs)
