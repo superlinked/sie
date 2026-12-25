@@ -119,9 +119,8 @@ describe("Retry-After header parsing", () => {
     expect(delay).toBeUndefined();
   });
 
-  it("should honor zero as retry-immediately (0ms)", () => {
-    // `Retry-After: 0` means "retry immediately" per the HTTP spec; it
-    // must return 0, not undefined (which would fall back to the default
+  it("should parse zero as a hint of 0ms", () => {
+    // It must return 0, not undefined (which would fall back to the default
     // delay).
     const delay = getRetryAfter("0");
     expect(delay).toBe(0);
@@ -145,7 +144,7 @@ describe("Retry-After header parsing", () => {
     expect(delay).toBeLessThan(12000);
   });
 
-  it("should treat a past date as retry-immediately (0ms)", () => {
+  it("should parse a past date as a hint of 0ms", () => {
     const pastDate = new Date(Date.now() - 10000);
     const httpDate = pastDate.toUTCString();
 

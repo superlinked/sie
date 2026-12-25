@@ -590,9 +590,10 @@ inference call retries them within `provision_timeout_s`, honouring
 `429 RATE_LIMIT`, `503 QUEUE_FULL`, `503 BILLING_CAPACITY_UNAVAILABLE`,
 the gateway's queue backpressure, a `503 QUEUE_UNAVAILABLE` that
 carries `Retry-After`, and a `503 KEY_STATE_UNAVAILABLE` that carries
-`Retry-After`. Either code without `Retry-After` is terminal. On SIE
-Cloud, `429 RATE_LIMIT` means the API key or its account has reached its
-limit on requests in flight or per second,
+`Retry-After`. Either code without `Retry-After` is terminal. After a
+`Retry-After` below 0.1 s, such as `0` or a date in the past, the SDK
+waits about 0.1 s. On SIE Cloud, `429 RATE_LIMIT` means the API key or its
+account has reached its limit on requests in flight or per second,
 `503 BILLING_CAPACITY_UNAVAILABLE` means the gateway could not reserve
 billing capacity for the request in time, and
 `503 KEY_STATE_UNAVAILABLE` means the gateway has not yet decided whether

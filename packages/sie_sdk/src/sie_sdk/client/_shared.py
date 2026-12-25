@@ -900,6 +900,10 @@ def validate_generate_request_body(request_body: MutableMapping[str, Any]) -> No
 # Default provisioning settings
 DEFAULT_PROVISION_TIMEOUT_S = 900.0  # 15 minutes
 DEFAULT_RETRY_DELAY_S = 5.0  # Retry every 5 seconds if no Retry-After header
+# The shortest wait for a Retry-After hint. A server that keeps answering
+# "Retry-After: 0", or a date in the past, would otherwise get thousands of
+# requests a second from one client for the whole retry budget.
+RETRY_AFTER_MIN_DELAY_S = 0.1
 
 # Per-attempt transport timeouts. The read timeout must outlast the gateway's
 # default 120 s request deadline so its typed 504 reaches the caller before
@@ -1477,9 +1481,17 @@ def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> 
     return value
 
 
-def retry_after_or_default(retry_after: float | None, default: float) -> float:
-    """Return a parsed ``Retry-After`` hint, preserving explicit zero."""
-    return retry_after if retry_after is not None else default
+def retry_after_or_default(retry_after: float | None, default: float, *, rng: random.Random | None = None) -> float:
+    """The wait before a retry: the ``Retry-After`` hint, or ``default`` without one.
+
+    A hint is honoured as it is, except that one below
+    :data:`RETRY_AFTER_MIN_DELAY_S` waits that long, with jitter.
+    """
+    if retry_after is None:
+        return default
+    if retry_after < RETRY_AFTER_MIN_DELAY_S:
+        return apply_jitter(RETRY_AFTER_MIN_DELAY_S, rng=rng)
+    return retry_after
 
 
 def capacity_retry_delay(delay: float, remaining: float) -> float | None:
@@ -1535,17 +1547,15 @@ def compute_oom_backoff(
     attempt, then applies bounded exponential backoff:
     ``base * 2**attempt`` capped at ``max_delay``. The cap exists because
     a misbehaving server that holds OOM forever shouldn't push the SDK
-    into multi-minute sleeps; the floor at ``0.0`` defends against a
-    negative or malformed header value being passed straight to
-    ``time.sleep`` (which raises ``ValueError`` on negative input).
+    into multi-minute sleeps.
 
     Bounded downward jitter (see :func:`apply_jitter`) de-correlates a
     fleet of clients all evicted by the same OOM event. Jitter is applied
     *after* the cap, so the returned value is still ``<= max_delay`` and
     ``>= 0`` — preserving the documented bound. A first-attempt
-    ``Retry-After`` hint is honoured verbatim (no jitter): when the
-    server explicitly tells us "wait N seconds" we respect it, only
-    de-correlating the SDK-derived exponential schedule.
+    ``Retry-After`` hint is honoured as :func:`retry_after_or_default`
+    describes: when the server explicitly tells us "wait N seconds" we
+    respect it, only de-correlating the SDK-derived exponential schedule.
 
     Args:
         retry_after: Value parsed from the ``Retry-After`` header, or None.
@@ -1558,14 +1568,10 @@ def compute_oom_backoff(
         Seconds to sleep before the next attempt. Always non-negative and
         never greater than ``max_delay``.
     """
-    # Defensive floor: a negative ``Retry-After`` (malformed / malicious
-    # upstream) would otherwise crash ``time.sleep``.
-    safe_retry_after = max(retry_after, 0.0) if retry_after is not None else None
-    if safe_retry_after is not None and attempt == 0:
+    if retry_after is not None and attempt == 0:
         # Trust the first server hint (capped to ``max_delay`` so a buggy
-        # header can't strand the caller). Honoured verbatim — no jitter,
-        # because the server gave an explicit instruction.
-        return min(safe_retry_after, max_delay)
+        # header can't strand the caller).
+        return min(retry_after_or_default(retry_after, base_delay, rng=rng), max_delay)
     # On subsequent attempts, the exponential base is the larger of
     # ``base_delay`` and the server-supplied hint:
     #
@@ -1579,7 +1585,7 @@ def compute_oom_backoff(
     #
     # ``max(...)`` covers both: a zero hint falls back to ``base_delay``,
     # and a hint above ``base_delay`` keeps the schedule non-decreasing.
-    base = max(base_delay, safe_retry_after) if safe_retry_after is not None else base_delay
+    base = max(base_delay, retry_after) if retry_after is not None else base_delay
     capped = max(0.0, min(base * (2**attempt), max_delay))
     # Jitter is applied after the cap and is downward-only, so the result
     # remains ``0 <= result <= max_delay``.
@@ -2413,9 +2419,7 @@ def provisioning_retry_delay(
             msg, gpu=gpu, retry_after=retry_after, param=param, request=parse_request_metadata(response.headers)
         )
     remaining = timeout - elapsed
-    if retry_after is not None:
-        return min(retry_after, remaining)
-    return apply_jitter(min(DEFAULT_RETRY_DELAY_S, remaining))
+    return min(retry_after_or_default(retry_after, apply_jitter(min(DEFAULT_RETRY_DELAY_S, remaining))), remaining)
 
 
 def is_backpressure_503(response: _HttpResponse) -> bool:
@@ -2465,8 +2469,8 @@ def admission_retry_delay(
     decisions for both SDKs.
 
     Retry timing mirrors :func:`provisioning_retry_delay`: the server-supplied
-    ``Retry-After`` is honored verbatim, and only the SDK's own fallback default
-    is jittered. Give-up mirrors ``next_oom_retry_delay``: when the budget is
+    ``Retry-After`` is honored as :func:`retry_after_or_default` describes, and
+    the SDK's own fallback default is jittered. Give-up mirrors ``next_oom_retry_delay``: when the budget is
     spent OR the next wait would consume the rest of it (leaving no room for the
     retried request to run), the typed root cause is surfaced NOW instead of
     sleeping the budget away and letting the outer loop's ``remaining <= 0``
@@ -2481,7 +2485,7 @@ def admission_retry_delay(
         retry_after = get_retry_after(response)
         elapsed = time.monotonic() - start_time
         remaining = timeout - elapsed
-        delay = retry_after if retry_after is not None else apply_jitter(min(RATE_LIMIT_DEFAULT_DELAY_S, remaining))
+        delay = retry_after_or_default(retry_after, apply_jitter(min(RATE_LIMIT_DEFAULT_DELAY_S, remaining)))
         if remaining <= 0 or delay >= remaining:
             msg = f"Rate limited (429); retry budget ({timeout:.1f}s) exhausted after {elapsed:.1f}s"
             raise RateLimitError(
@@ -2495,9 +2499,7 @@ def admission_retry_delay(
         retry_after = get_retry_after(response)
         elapsed = time.monotonic() - start_time
         remaining = timeout - elapsed
-        delay = (
-            retry_after if retry_after is not None else apply_jitter(min(BACKPRESSURE_503_DEFAULT_DELAY_S, remaining))
-        )
+        delay = retry_after_or_default(retry_after, apply_jitter(min(BACKPRESSURE_503_DEFAULT_DELAY_S, remaining)))
         if remaining <= 0 or delay >= remaining:
             # Budget spent (or the next wait would consume it): surface the
             # server's terminal 503 (ServerError, code preserved) now.

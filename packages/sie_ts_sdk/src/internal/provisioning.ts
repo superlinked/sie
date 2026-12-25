@@ -54,7 +54,7 @@ import {
   readRequestId,
   throwIfModelLoadFailed,
 } from "./parsing.js";
-import { applyRetryJitter, computeOomBackoff } from "./retry.js";
+import { applyRetryJitter, computeOomBackoff, retryAfterOrDefault } from "./retry.js";
 
 /** Options controlling the provisioning retry loop. */
 export interface ProvisioningOptions {
@@ -162,7 +162,10 @@ export async function modelLoadingRetryDelay(
       retryAfter,
     );
   }
-  return Math.min(retryAfter ?? MODEL_LOADING_DEFAULT_DELAY, provisionTimeoutMs - elapsedMs);
+  return Math.min(
+    retryAfterOrDefault(retryAfter, MODEL_LOADING_DEFAULT_DELAY),
+    provisionTimeoutMs - elapsedMs,
+  );
 }
 
 /**
@@ -195,7 +198,8 @@ export async function modelLoadingRetryDelay(
  * both SDKs.
  *
  * Retry timing mirrors the PROVISIONING arm: the server-supplied `Retry-After`
- * is honored verbatim, and only the SDK's own fallback default is jittered.
+ * is honored as `retryAfterOrDefault` describes, and the SDK's own fallback
+ * default is jittered.
  * Give-up mirrors `nextOomRetryDelay`: when the budget is spent OR the next
  * wait would consume the rest of it (leaving no room for the retried request to
  * run), the typed root cause is surfaced NOW instead of sleeping the budget
@@ -219,7 +223,10 @@ export async function admissionRetryDelay(
     const retryAfter = getRetryAfter(response);
     const elapsed = Date.now() - startTime;
     const remaining = provisionTimeoutMs - elapsed;
-    const delay = retryAfter ?? applyRetryJitter(Math.min(RATE_LIMIT_DEFAULT_DELAY, remaining));
+    const delay = retryAfterOrDefault(
+      retryAfter,
+      applyRetryJitter(Math.min(RATE_LIMIT_DEFAULT_DELAY, remaining)),
+    );
     if (remaining <= 0 || delay >= remaining) {
       // Preserve the gateway request id from the final 429 so the typed
       // give-up stays correlatable with gateway logs, matching the direct
@@ -247,8 +254,10 @@ export async function admissionRetryDelay(
     if (backpressure) {
       const elapsed = Date.now() - startTime;
       const remaining = provisionTimeoutMs - elapsed;
-      const delay =
-        retryAfter ?? applyRetryJitter(Math.min(BACKPRESSURE_503_DEFAULT_DELAY, remaining));
+      const delay = retryAfterOrDefault(
+        retryAfter,
+        applyRetryJitter(Math.min(BACKPRESSURE_503_DEFAULT_DELAY, remaining)),
+      );
       if (remaining <= 0 || delay >= remaining) {
         // Budget spent (or the next wait would consume it): surface the
         // server's terminal 503 (ServerError, code preserved). `handleError`
@@ -330,7 +339,7 @@ export async function generationRetryDelay(
         );
       }
       return Math.min(
-        retryAfter ?? applyRetryJitter(DEFAULT_RETRY_DELAY),
+        retryAfterOrDefault(retryAfter, applyRetryJitter(DEFAULT_RETRY_DELAY)),
         provisionTimeoutMs - elapsed,
       );
     }

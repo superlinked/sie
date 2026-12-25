@@ -397,7 +397,7 @@ class TestModelLoadingRetry:
 
         mock_response_503 = MagicMock()
         mock_response_503.status_code = 503
-        mock_response_503.headers = {"Retry-After": "0.05", "content-type": "application/json"}
+        mock_response_503.headers = {"Retry-After": "0.5", "content-type": "application/json"}
         mock_response_503.json.return_value = {"detail": {"code": MODEL_LOADING_ERROR_CODE, "message": "Model loading"}}
 
         mock_response_200 = MagicMock()
@@ -414,7 +414,7 @@ class TestModelLoadingRetry:
                 client.encode("bge-m3", {"text": "hello"})
 
                 # Should have slept with the Retry-After value
-                mock_sleep.assert_called_with(0.05)
+                mock_sleep.assert_called_with(0.5)
             client.close()
 
 

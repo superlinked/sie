@@ -299,6 +299,116 @@ def _lora_loading(retry_after: str = "1", headers: dict[str, str] | None = None)
     return _Reply(503, json.dumps(body).encode(), {**_JSON_HEADERS, "Retry-After": retry_after, **(headers or {})})
 
 
+class _RecordedWaits:
+    """Stands in for ``time`` and ``asyncio`` in the clients, and records each wait instead of waiting."""
+
+    def __init__(self, module: Any, waits: list[float]) -> None:
+        self._module = module
+        self._waits = waits
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def sleep(self, seconds: float) -> Any:
+        self._waits.append(seconds)
+        return None if self._module is time else asyncio.sleep(0)
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    recorded: list[float] = []
+    monkeypatch.setattr(sync_module, "time", _RecordedWaits(time, recorded))
+    monkeypatch.setattr(async_module, "asyncio", _RecordedWaits(asyncio, recorded))
+    return recorded
+
+
+_NO_WAIT_HINTS = ("0", "0.001", "Wed, 21 Oct 2015 07:28:00 GMT")
+_HINTED_CASES = [case for case in _RESPONSE_CASES if "Retry-After" in case["headers"] and case["idempotent"] == "retry"]
+
+
+def _hinted(hint: str) -> list[tuple[str, _Reply, str]]:
+    replies = [
+        (operation, _fixture_reply({**case, "headers": {**case["headers"], "Retry-After": hint}}), case["name"])
+        for case in _HINTED_CASES
+        for operation in _INFERENCE_OPERATIONS
+        if case[_operation_class(operation)] == "retry"
+    ]
+    return [*replies, *((operation, _lora_loading(hint), "lora_loading") for operation in _LORA_OPERATIONS)]
+
+
+@pytest.mark.parametrize("hint", _NO_WAIT_HINTS)
+def test_sync_client_waits_a_short_time_when_the_server_asks_for_none(
+    stub: _StubServer, waits: list[float], hint: str
+) -> None:
+    client = SIEClient(stub.url)
+    try:
+        for operation, refusal, name in _hinted(hint):
+            waits.clear()
+            stub.replies = [refusal, _success(operation)]
+            _call_sync(client, operation)
+            assert len(waits) == 1, (name, operation)
+            assert 0.075 <= waits[0] <= 0.1, (name, operation, waits)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("hint", _NO_WAIT_HINTS)
+async def test_async_client_waits_a_short_time_when_the_server_asks_for_none(
+    stub: _StubServer, waits: list[float], hint: str
+) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        for operation, refusal, name in _hinted(hint):
+            waits.clear()
+            stub.replies = [refusal, _success(operation)]
+            await _call_async(client, operation)
+            assert len(waits) == 1, (name, operation)
+            assert 0.075 <= waits[0] <= 0.1, (name, operation, waits)
+
+
+@pytest.mark.parametrize("hint", _NO_WAIT_HINTS)
+async def test_submit_waits_a_short_time_when_the_server_asks_for_none(
+    stub: _StubServer, waits: list[float], hint: str
+) -> None:
+    case = next(case for case in _HINTED_CASES if case["submit"] == "retry")
+    refusal = _fixture_reply({**case, "headers": {**case["headers"], "Retry-After": hint}})
+    accepted = _Reply(202, json.dumps({"id": "job-1", "status": "queued"}).encode(), dict(_JSON_HEADERS))
+    stub.replies = [refusal, accepted]
+    client = SIEClient(stub.url)
+    try:
+        client.jobs.submit(source=["a"], model="m")
+    finally:
+        client.close()
+    stub.replies = [refusal, accepted]
+    async with SIEAsyncClient(stub.url) as async_client:
+        await async_client.jobs.submit(source=["a"], model="m")
+    assert len(waits) == 2
+    assert all(0.075 <= wait <= 0.1 for wait in waits), waits
+
+
+def test_a_hint_of_a_tenth_of_a_second_or_more_is_kept(stub: _StubServer, waits: list[float]) -> None:
+    client = SIEClient(stub.url)
+    try:
+        for operation, refusal, name in _hinted("0.25"):
+            waits.clear()
+            stub.replies = [refusal, _success(operation)]
+            _call_sync(client, operation)
+            assert waits == [0.25], (name, operation)
+    finally:
+        client.close()
+
+
+def test_the_error_keeps_the_hint_the_server_sent(stub: _StubServer) -> None:
+    case = next(case for case in _RESPONSE_CASES if case["name"] == "rate_limit")
+    stub.replies = [_fixture_reply({**case, "headers": {"Retry-After": "0"}})]
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(RateLimitError) as raised:
+            client.encode("m", {"id": "a", "text": "hi"}, provision_timeout_s=0.05)
+    finally:
+        client.close()
+    assert raised.value.retry_after == 0
+
+
 @pytest.mark.usefixtures("no_sleep")
 @pytest.mark.parametrize("operation", _LORA_OPERATIONS)
 def test_sync_lora_loading_is_retried(stub: _StubServer, operation: str) -> None:

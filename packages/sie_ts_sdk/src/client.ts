@@ -115,7 +115,7 @@ import {
   submitRetryDelay,
   withProvisioningRetry,
 } from "./internal/provisioning.js";
-import { applyRetryJitter } from "./internal/retry.js";
+import { applyRetryJitter, retryAfterOrDefault } from "./internal/retry.js";
 import { safeLabel } from "./internal/text.js";
 import { jsonText } from "./internal/wellFormed.js";
 import {
@@ -3266,7 +3266,7 @@ export class SIEClient {
             );
           }
 
-          const delay = retryAfter ?? applyRetryJitter(DEFAULT_RETRY_DELAY);
+          const delay = retryAfterOrDefault(retryAfter, applyRetryJitter(DEFAULT_RETRY_DELAY));
           const remaining = provisionTimeout - elapsed;
           const actualDelay = Math.min(delay, remaining);
           await waitCapacity(actualDelay);
@@ -3299,7 +3299,7 @@ export class SIEClient {
 
           // Wait and retry
           const retryAfter = getRetryAfter(response);
-          const delay = retryAfter ?? LORA_LOADING_DEFAULT_DELAY;
+          const delay = retryAfterOrDefault(retryAfter, LORA_LOADING_DEFAULT_DELAY);
           await waitCapacity(Math.min(delay, provisionTimeout - elapsed));
           continue;
         }
@@ -3357,7 +3357,7 @@ export class SIEClient {
       if (response.status === HTTP_GATEWAY_TIMEOUT && waitForCapacity) {
         const elapsed = Date.now() - startTime;
         if (elapsed < provisionTimeout) {
-          const delay = getRetryAfter(response) ?? MODEL_LOADING_DEFAULT_DELAY;
+          const delay = retryAfterOrDefault(getRetryAfter(response), MODEL_LOADING_DEFAULT_DELAY);
           await waitCapacity(Math.min(delay, provisionTimeout - elapsed));
           continue;
         }

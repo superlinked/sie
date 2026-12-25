@@ -147,6 +147,72 @@ describe("shared retry classification table", () => {
     });
   }
 
+  const LORA_LOADING: ResponseCase = {
+    name: "lora_loading",
+    status: 503,
+    headers: { "Retry-After": "1" },
+    body: { detail: { code: "LORA_LOADING", message: "The selected LoRA is loading" } },
+    idempotent: "retry",
+    generation: "terminal",
+  };
+  const withHint = (testCase: ResponseCase, hint: string): Response =>
+    fixtureResponse({ ...testCase, headers: { ...testCase.headers, "Retry-After": hint } });
+
+  for (const hint of ["0", "0.001", "Wed, 21 Oct 2015 07:28:00 GMT"]) {
+    for (const operation of OPERATIONS) {
+      const operationClass = operation === "encode" ? "idempotent" : "generation";
+      for (const testCase of [...fixture.responses, LORA_LOADING]) {
+        if (testCase[operationClass] !== "retry" || !testCase.headers["Retry-After"]) continue;
+        it(`${operation}: ${testCase.name} with Retry-After ${hint} waits a short time`, async () => {
+          mockFetch
+            .mockResolvedValueOnce(withHint(testCase, hint))
+            .mockResolvedValueOnce(successFor(operation));
+          const answered = call(new SIEClient("http://localhost:8080"), operation);
+          await vi.advanceTimersByTimeAsync(74);
+          expect(mockFetch).toHaveBeenCalledTimes(1);
+          await vi.advanceTimersByTimeAsync(27);
+          await answered;
+          expect(mockFetch).toHaveBeenCalledTimes(2);
+        });
+      }
+    }
+
+    it(`jobs.submit: a refusal with Retry-After ${hint} waits a short time`, async () => {
+      const refused = fixture.responses.find(
+        ({ name }) => name === "queue_unavailable_backpressure",
+      );
+      if (refused === undefined) throw new Error("the fixture has no queue backpressure case");
+      mockFetch.mockResolvedValueOnce(withHint(refused, hint)).mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: "job-1", status: "queued" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      const submitted = new SIEClient("http://localhost:8080").jobs.submit({
+        source: ["a"],
+        model: "m",
+      });
+      await vi.advanceTimersByTimeAsync(74);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(27);
+      await submitted;
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+  }
+
+  it("the error keeps the Retry-After the server sent", async () => {
+    const limited = fixture.responses.find(({ name }) => name === "rate_limit");
+    if (limited === undefined) throw new Error("the fixture has no rate limit case");
+    mockFetch.mockImplementation(async () => withHint(limited, "0"));
+    const client = new SIEClient("http://localhost:8080", { provisionTimeout: 50 });
+    const outcome = await settle(call(client, "encode"), 200);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(outcome).toMatchObject({
+      ok: false,
+      error: { name: "RateLimitError", retryAfter: 0 },
+    });
+  });
+
   it("retries queue backpressure before a stream opens", async () => {
     const backpressure = fixture.responses.find(
       (testCase) => testCase.name === "openai_transport_failure_backpressure",
