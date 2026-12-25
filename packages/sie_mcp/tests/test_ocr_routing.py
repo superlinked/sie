@@ -275,6 +275,30 @@ def test_render_turns_a_tiff_page_upright() -> None:
     assert rendered.size == (80, 40)
 
 
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "L"])
+def test_render_puts_a_transparent_image_on_white(mode: str) -> None:
+    # Black everywhere, and opaque only in the left half.
+    image = Image.new("RGBA", (20, 10), (0, 0, 0, 0))
+    image.paste((0, 0, 0, 255), (0, 0, 10, 10))
+    if mode == "P":
+        palette = Image.new("P", image.size, 1)
+        palette.putpalette([0, 0, 0, 0, 0, 0])
+        palette.paste(0, (0, 0, 10, 10))
+        data = _image_bytes(palette, "PNG", transparency=1)
+    elif mode == "L":
+        gray = Image.new("L", image.size, 7)
+        gray.paste(0, (0, 0, 10, 10))
+        data = _image_bytes(gray, "PNG", transparency=7)
+    else:
+        data = _image_bytes(image.convert(mode), "PNG")
+
+    (rendered,) = ocr_routing.render_to_images(data)
+
+    assert rendered.mode == "RGB"
+    assert rendered.getpixel((2, 5)) == (0, 0, 0)
+    assert rendered.getpixel((17, 5)) == (255, 255, 255)
+
+
 def _filled_form_pdf() -> bytes:
     """One 200 x 100 pt page whose text field paints its whole box black."""
     stream = b"0 0 0 rg 0 0 100 20 re f"

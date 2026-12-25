@@ -275,7 +275,7 @@ def render_to_images(data: bytes, *, scale: float = _RENDER_SCALE) -> list[Image
         return _render_tiff(data)
     if _is_image(data):
         try:
-            return [_downscale_to_budget(Image.open(io.BytesIO(data)).convert("RGB"))]
+            return [_image_page(Image.open(io.BytesIO(data)))]
         except (OSError, ValueError) as exc:
             # PIL's UnidentifiedImageError/truncated-file errors subclass OSError;
             # wrap so a magic-byte false positive degrades cleanly in ``auto``.
