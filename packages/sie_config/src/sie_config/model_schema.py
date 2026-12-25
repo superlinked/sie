@@ -88,6 +88,27 @@ def can_stand_alone(config: dict[str, Any]) -> bool:
     )
 
 
+def missing_for_a_worker(config: dict[str, Any]) -> list[str]:
+    """What a whole model lacks so that no worker can load it, in the words of an answer to its author.
+
+    A worker checks more than that.
+    """
+    missing = [f"'{field}' is missing" for field in _schema()["required"] if field not in config]
+    if not any(config.get(source) for source in WEIGHT_SOURCES):
+        missing.append(f"one of {', '.join(repr(source) for source in WEIGHT_SOURCES)} is missing")
+    profiles = config.get("profiles") or {}
+    for name, profile in profiles.items():
+        parent = profile.get("extends")
+        if parent is None:
+            if profile.get("max_batch_tokens") is None:
+                missing.append(f"profile '{name}' has no 'max_batch_tokens'")
+        elif parent not in profiles:
+            missing.append(f"profile '{name}' extends '{parent}', which the model does not have")
+        elif profiles[parent].get("extends") is not None:
+            missing.append(f"profile '{name}' extends '{parent}', which extends another profile")
+    return missing
+
+
 def profiles_without_parent(profiles: dict[str, Any]) -> set[str]:
     """The profiles that extend one that ``profiles`` does not have."""
     return {

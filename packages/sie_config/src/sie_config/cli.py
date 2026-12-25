@@ -69,6 +69,19 @@ def setup_logging(level: str, *, json_format: bool = False) -> None:
     root_logger.addHandler(handler)
 
 
+_LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
+_LOG_LEVEL_ALIASES = {"trace": "debug", "warn": "warning", "fatal": "critical"}
+
+
+def _parse_log_level(value: str) -> str:
+    level = value.strip().lower()
+    level = _LOG_LEVEL_ALIASES.get(level, level)
+    if level not in _LOG_LEVELS:
+        msg = f"{value!r} is not one of {', '.join(_LOG_LEVELS)}"
+        raise typer.BadParameter(msg)
+    return level
+
+
 @app.command()
 def serve(
     port: Annotated[int, typer.Option("--port", "-p", help="Port to listen on")] = 8080,
@@ -79,7 +92,8 @@ def serve(
             "--log-level",
             "-l",
             envvar="SIE_LOG_LEVEL",
-            help="Log level (DEBUG, INFO, WARNING, ERROR).",
+            help="Log level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
+            parser=_parse_log_level,
         ),
     ] = "info",
     json_logs: Annotated[
@@ -102,7 +116,7 @@ def serve(
         "sie_config.app_factory:AppFactory.create_app",
         host=host,
         port=port,
-        log_level=log_level.lower(),
+        log_level=log_level,
         reload=reload,
         factory=True,
     )

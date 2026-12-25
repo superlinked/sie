@@ -33,7 +33,7 @@ from sie_config.model_registry import (
     undeclared_upstreams,
     validate_routing_config,
 )
-from sie_config.model_schema import can_stand_alone, model_config_schema_errors
+from sie_config.model_schema import can_stand_alone, missing_for_a_worker, model_config_schema_errors
 from sie_config.nats_publisher import NatsPublisher, PartialPublishError
 from sie_config.types import AuditEntry
 
@@ -53,6 +53,9 @@ _MAX_CONFIG_BODY_BYTES = 1_048_576  # 1 MiB
 # '/' -> '__' on disk while ':'/'@' are ordinary POSIX filename chars that
 # introduce no separator and cannot escape the models dir.
 _MODEL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$")
+# The store names a file after the id with '/' as '__'. A file name holds at most
+# 255 bytes, and a temporary one adds 19 of its own: a prefix and two suffixes.
+_MAX_MODEL_FILE_STEM = 236
 # An alias is matched lower-cased by the gateway, which also reads a trailing
 # ':profile' and a '__' path spelling on the requested name, so neither may
 # appear in the alias itself.
@@ -406,6 +409,17 @@ def _validate_model_id(model_id: str) -> None:
             status_code=400,
             detail={"error": "invalid_model_id", "message": "Model ID contains invalid characters."},
         )
+    if "__" in model_id or len(model_id.replace("/", "__")) > _MAX_MODEL_FILE_STEM:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_model_id",
+                "message": (
+                    f"Model ID must not contain '__' and may hold at most {_MAX_MODEL_FILE_STEM} characters, "
+                    "each '/' counted twice."
+                ),
+            },
+        )
     # The gateway's `GET /v1/configs/models/{*id}` uses a `/status` suffix
     # as an in-band signal for the worker-ack status endpoint. A model id
     # ending in `/status` would collide with that dispatcher and make the
@@ -419,6 +433,12 @@ def _validate_model_id(model_id: str) -> None:
                 "message": "Model ID must not end with '/status' (reserved for the gateway status endpoint).",
             },
         )
+
+
+def _incomplete_warning(config: dict[str, Any] | None) -> list[str]:
+    """The warning for a stored model that no worker can load."""
+    missing = missing_for_a_worker(config) if config else []
+    return [f"model_incomplete: No worker can load this model: {'; '.join(missing)}."] if missing else []
 
 
 async def _read_capped_body(request: Request, limit: int, message: str) -> bytes:
@@ -592,6 +612,17 @@ class _RequestLoader(yaml.SafeLoader):
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
         self._held_keys = 0
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        # PyYAML keeps the last of two equal keys and drops the first without a word.
+        node = super().compose_mapping_node(anchor)
+        given = set()
+        for key, _value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.tag != "tag:yaml.org,2002:merge":
+                if (key.tag, key.value) in given:
+                    raise _yaml_refusal(key, f"'{key.value[:64]}' is given twice")
+                given.add((key.tag, key.value))
+        return node
 
     def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
         # PyYAML's int, float, bool and timestamp constructors raise these on
@@ -869,7 +900,10 @@ async def list_models(request: Request) -> dict[str, Any]:
 
 @router.get("/models/{model_id:path}")
 async def get_model(request: Request, model_id: str) -> Response:
-    """Return stored YAML config for a model."""
+    """Return the YAML config of a model as it is served, built-in parts included.
+
+    The id of one of its profiles (``org/model:fast``) returns the same model.
+    """
     _check_read_auth(request)
     _validate_model_id(model_id)
     config_store: ConfigStore | None = getattr(request.app.state, "config_store", None)
@@ -885,8 +919,13 @@ async def get_model(request: Request, model_id: str) -> Response:
             },
         )
 
+    model_id = model_registry.get_catalog_model_name(model_id)
     content = (await asyncio.to_thread(config_store.read_model, model_id)) if config_store else None
     if content:
+        served = None if is_replacement(content) else model_registry.get_full_config(model_id)
+        if served is not None:
+            # The store keeps an append as it was sent.
+            content = _dump_stored_config(served)
         return Response(content=content, media_type="application/x-yaml")
 
     raw_yaml = await asyncio.to_thread(_load_filesystem_yaml, model_registry.models_dir, model_id)
@@ -1102,7 +1141,9 @@ async def add_model(request: Request) -> Response:
             # the export write the model it holds, so that model is checked
             # before anything is written, when the append grows it.
             appended = model_registry.appended_full_config(config, created_profiles)
-            if created_profiles and appended is not None:
+            # A new top-level field changes the model as a new profile does.
+            changed = appended is not None
+            if appended is not None:
                 broken_aliases = _aliases_broken_by_replacement(
                     model_registry, aliases, model_id, existing_config or {}, appended
                 )
@@ -1122,7 +1163,7 @@ async def add_model(request: Request) -> Response:
 
             epoch = 0
             config_yaml = ""
-            if config_store and created_profiles:
+            if config_store and changed:
                 existing_yaml = await asyncio.to_thread(config_store.read_model, model_id)
                 if existing_yaml:
                     try:
@@ -1215,7 +1256,7 @@ async def add_model(request: Request) -> Response:
             # the built-in file still apply. The delta carries the registry's full
             # model, which the bundle hash covers: a worker rejects a partial
             # config, and then takes no work for the whole bundle.
-            if created_profiles:
+            if changed:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
                     config_yaml = _dump_stored_config(merged)
@@ -1227,14 +1268,14 @@ async def add_model(request: Request) -> Response:
 
             # 5. Increment epoch atomically. This is a read-modify-write
             #    on `ConfigStore`, so it MUST stay inside `write_lock`.
-            if config_store and created_profiles:
+            if config_store and changed:
                 epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
             # Refresh the canonical `sie.config.models` OTel gauge now that the
             # registry has been mutated. Cheap (in-memory dict scan)
             # and inside the write lock so the count we report is the
             # one that corresponds to the epoch we just bumped.
-            if created_profiles:
+            if changed:
                 total = len(model_registry.list_models())
                 api_count = 0
                 if config_store:
@@ -1260,7 +1301,7 @@ async def add_model(request: Request) -> Response:
 
             nats_publish_failed = False
             partial_publish_failed_bundles: list[str] = []
-            if nats_publisher and nats_publisher.connected and created_profiles:
+            if nats_publisher and nats_publisher.connected and changed:
                 try:
                     await _await_committed(
                         nats_publisher.publish_config_notification(
@@ -1291,7 +1332,7 @@ async def add_model(request: Request) -> Response:
                     nats_publish_failed = True
 
         router_id = nats_publisher.router_id if nats_publisher else "standalone"
-        warnings: list[str] = []
+        warnings = _incomplete_warning(model_registry.get_full_config(model_id))
         if partial_publish_failed_bundles:
             warnings.append(
                 "nats_publish_partial: Config persisted but NATS notification failed for bundle(s) "
@@ -1603,7 +1644,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                     nats_publish_failed = True
 
         router_id = nats_publisher.router_id if nats_publisher else "standalone"
-        warnings: list[str] = []
+        warnings = _incomplete_warning(model_registry.get_full_config(model_id))
         if partial_publish_failed_bundles:
             warnings.append(
                 "nats_publish_partial: Config persisted but NATS notification failed for bundle(s) "
@@ -2241,6 +2282,13 @@ async def resolve_config(request: Request) -> Response:
             status_code=400,
             detail={"error": "invalid_model_spec", "message": str(e)},
         ) from e
+
+    # As in the gateway, a model id wins over an alias, and the request's bundle over the alias's.
+    if not model_registry.model_exists(model_name):
+        target = model_registry.get_model_aliases().get(model_name.lower())
+        if target is not None:
+            alias_bundle, model_name = parse_model_spec(_split_alias_target(target)[0])
+            bundle_override = bundle_override or alias_bundle
 
     # Allow explicit bundle override from request body
     if not bundle_override:
