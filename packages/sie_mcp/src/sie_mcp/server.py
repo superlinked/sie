@@ -6,6 +6,7 @@ requests.
 
 import base64
 import binascii
+import codecs
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -32,7 +33,18 @@ def _decode_base64_text(content_base64: str, max_bytes: int) -> str:
         raise ValueError("content_base64 must be valid base64") from exc
     if len(raw) > max_bytes:
         raise ValueError(f"decoded content exceeds {max_bytes} bytes")
-    return raw.decode("utf-8", errors="replace")
+    # Both codecs drop the byte order mark.
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        text = "\0"
+    if "\0" in text:
+        raise ValueError(
+            "content_base64 must be UTF-8 text, or UTF-16 text with a byte order mark; "
+            "convert the text to UTF-8, or send a file that is not plain text as document_base64"
+        )
+    return text
 
 
 def _validate_plain_text_size(content: str, max_bytes: int) -> str:

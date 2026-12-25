@@ -8,9 +8,11 @@ import string
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from operator import itemgetter
 from typing import Any
 
 from sie_mcp.config import DEFAULT_EXTRACT_MODEL, DEFAULT_PII_MODEL
+from sie_mcp.ocr_routing import _item_error
 
 SUMMARY_CHUNK_CHARS = 12_000
 SUMMARY_MAP_MAX_TOKENS = 400
@@ -292,6 +294,10 @@ async def _gliner_entities(
             wait_for_capacity=True,
             provision_timeout_s=REQUEST_TIMEOUT_S,
         )
+        # A window that failed has no entities, which must not pass for text that holds none.
+        for result in results:
+            if error := _item_error(result):
+                raise OffloadError(f"a part of the text could not be processed: {error}")
         return [list(result.get("entities", [])) for result in results]
 
     windows = _extract_windows(content, EXTRACT_WINDOW_WORDS, EXTRACT_OVERLAP_WORDS)
@@ -409,6 +415,8 @@ async def redact_pii(
     entities = await _gliner_entities(
         client, content=content, labels=resolved_labels, model=model, gpu=gpu, threshold=MIN_PII_SCORE
     )
+    if any(entity.get("start") is None or entity.get("end") is None for entity in entities):
+        raise OffloadError(f"model {model!r} gave no position for a detection, so the text cannot be redacted")
     redacted, placeholder_map, span_count = await asyncio.to_thread(redact_text, content, entities)
     return {
         "redacted_text": redacted,
@@ -448,24 +456,44 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
         if _claim(masked, int(span["start"]), int(span["end"])):
             chosen.append(span)
 
+    # Overlapping detections are masked as one range, so that no detected character stays
+    # in the text. ``rank`` is the place in ``spans`` of the highest-scoring one, which
+    # gives the range its label.
+    ranges: list[tuple[int, int, int]] = []
+    for rank, span in sorted(enumerate(spans), key=lambda item: int(item[1]["start"])):
+        start, end = int(span["start"]), int(span["end"])
+        if ranges and start < ranges[-1][1]:
+            range_start, range_end, range_rank = ranges[-1]
+            ranges[-1] = (range_start, max(range_end, end), min(range_rank, rank))
+        else:
+            ranges.append((start, end, rank))
+    ranges.sort(key=itemgetter(2))
+
     placeholder_map: dict[str, str] = {}
     label_counters: dict[str, int] = {}
     assignments: dict[tuple[str, str], str] = {}
     replacements: list[tuple[int, int, str]] = []
-    # Placeholder of the highest-scoring detection of each value (``chosen`` is score-ordered).
-    value_placeholders: dict[str, str] = {}
-    for span in chosen:
-        start, end = int(span["start"]), int(span["end"])
-        label = str(span["label"])
-        key = (text[start:end], label)
+
+    def _placeholder(value: str, label: str) -> str:
+        key = (value, label)
         if key not in assignments:
             base = _placeholder_base(label)
             label_counters[base] = label_counters.get(base, 0) + 1
-            placeholder = f"[{base}_{label_counters[base]}]"
-            assignments[key] = placeholder
-            placeholder_map[placeholder] = key[0]
-        replacements.append((start, end, assignments[key]))
-        value_placeholders.setdefault(key[0], assignments[key])
+            assignments[key] = f"[{base}_{label_counters[base]}]"
+            placeholder_map[assignments[key]] = value
+        return assignments[key]
+
+    # Label of the highest-scoring detection of each value (``ranges`` and ``chosen`` are
+    # score-ordered). A detection inside a longer range gets a placeholder of its own only
+    # when a copy of it is found.
+    value_labels: dict[str, str] = {}
+    for start, end, rank in ranges:
+        value, label = text[start:end], str(spans[rank]["label"])
+        replacements.append((start, end, _placeholder(value, label)))
+        value_labels.setdefault(value, label)
+        masked[start:end] = b"\x01" * len(value)
+    for span in chosen:
+        value_labels.setdefault(text[int(span["start"]) : int(span["end"])], str(span["label"]))
 
     # The model can find a value in one place and miss it in another (a name in a
     # signature line, a fax number in a page header). Mask every other copy of each
@@ -476,8 +504,8 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     # claim part of a longer one; a copy that overlaps an already-masked span is left
     # to that span. Word edges hold so "Al" never masks "Also". A one-word value of
     # letters matches only its own spelling or capitals, so "Will" never masks "will".
-    run_starts = _word_run_starts(text, value_placeholders)
-    for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(" ".join(item[0].split()))):
+    run_starts = _word_run_starts(text, value_labels)
+    for value, label in sorted(value_labels.items(), key=lambda item: -len(" ".join(item[0].split()))):
         word = value.strip()
         if not word:
             continue
@@ -486,7 +514,7 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
             if word.isalpha() and match.group() not in (word, word.upper()):
                 continue
             if _claim(masked, start, end):
-                replacements.append((start, end, placeholder))
+                replacements.append((start, end, _placeholder(value, label)))
 
     pieces: list[str] = []
     position = 0
