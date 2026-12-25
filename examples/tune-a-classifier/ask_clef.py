@@ -72,7 +72,8 @@ def ask(teacher: dict[str, str], texts: list[str], kept: Path) -> np.ndarray:
                     known[text] = probability
                     out.write(json.dumps({"teacher": teacher, "text": text, "probability": probability}) + "\n")
                 seconds = time.monotonic() - start
-                print(f"  {done + len(part)} of {len(missing)} texts asked in {seconds:.0f} s", flush=True)
+                asked = done + len(part)
+                print(f"  {asked} of {len(missing)} texts asked, {asked / max(seconds, 1):.0f} a second", flush=True)
     return np.array([known[text] for text in texts])
 
 
@@ -133,8 +134,8 @@ def check(rows: dict[str, Rows], rules: dict[str, Any], kept: Path) -> None:
     mine, own = (average_precision_score(right, found) for found in (judged, tfidf))
     print(f"\n{rules['teacher']['model']} on {len(right)} validation rows, {right.sum()} {positive}. A probability of")
     print(f"at least {cut:.3f} counts as {positive}: that fits your {len(texts['train'])} training labels best.\n")
-    print(f"  right when it says {positive}: {hits} of {said.sum()}")
-    print(f"  finds: {hits} of {right.sum()}")
+    print(f"  right when it says {positive}: {hits} of {said.sum()}, {hits / max(said.sum(), 1):.0%}")
+    print(f"  finds: {hits} of {right.sum()}, {hits / right.sum():.0%}")
     print(f"  average precision: {mine:.3f}, against {own:.3f} of TF-IDF trained on your labels")
 
 
@@ -167,7 +168,7 @@ def label(
     (out / "train.jsonl").write_text("".join(lines), encoding="utf-8")
     yes = sum(chance >= 0.5 for chance in chances)
     print(f"Wrote {out}: {len(given)} training rows as they were and {len(answered)} with an answer,")
-    print(f"{yes} of these {decision['positive']}: a probability of at least {cut:.3f}, which fits your labels best")
+    print(f"{yes} of these {decision['positive']}. Clef Flash's {cut:.3f}, which fits your labels best, is now 0.5")
 
 
 def main() -> None:
