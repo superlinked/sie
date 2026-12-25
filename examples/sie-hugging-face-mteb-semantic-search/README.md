@@ -467,7 +467,7 @@ Response:
 - **Auto:** `POST /api/generate/save` calls `upsert_embedding(storage_id, hf_id, short, long)`
   after every save, keeping both Chroma entries in sync. Clearing a description
   deletes that `kind`'s entry.
-- **Bulk (re)build:** `python cli_reindex.py <storage_id>`: see [How to use](#6-rebuild-the-vector-index-only--cli_reindexpy).
+- **Bulk (re)build:** `python cli_reindex.py <storage_id>`: see [How to use](#6-rebuild-the-vector-index-only-cli_reindexpy).
 
 ---
 
