@@ -195,7 +195,6 @@ def _groups(texts_by_lora):
     ("options", "match"),
     [
         ({"linear": "fp8"}, "linear"),
-        ({"linear": "bf16", "lora_paths": {"a": "acme/a"}}, "fp8_triton"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 257}, "max_loaded_loras"),
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),

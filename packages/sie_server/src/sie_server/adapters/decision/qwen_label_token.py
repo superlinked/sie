@@ -7,7 +7,8 @@ label tokens after a fixed prompt (for example ``Message: {text}\nLabel:``) scor
 Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``none_label``, ``scoring`` and
 ``calibration`` as on the SGLang lane, plus:
 
-- ``linear``: ``bf16``, or ``fp8_triton`` (FP8 weights and activations with per-channel and per-token scales);
+- ``linear``: ``bf16``, or ``fp8_triton`` (FP8 weights and activations with per-channel and per-token scales). A device
+  without CUDA runs eager bf16 forwards whatever ``linear`` and ``graph_tokens`` say;
 - ``max_prompt_tokens``: cut a longer rendered prompt to this many tokens by dropping the end of the text, keeping
   the template after ``{text}`` so the label cue stays last; unset, a longer prompt than ``max_seq_length`` is an
   error. With it set, an item's text is read up to 64 characters per allowed
@@ -21,7 +22,7 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   longest row the model accepts, less the shared prefix, does not fit that bucket;
 - ``max_forward_tokens``: tokens per forward;
 - ``lora_paths`` (with ``lora_revisions``, ``max_loaded_loras`` up to 256 and ``lora_rank``): declared PEFT adapters
-  of that rank that a request selects with its LoRA option (``fp8_triton`` only). Each resident adapter has a slot
+  of that rank that a request selects with its LoRA option. Each resident adapter has a slot
   that loading writes in place while the model serves, so the recorded graphs serve it without being recorded again;
   rows of different adapters share one forward, each with the result it has alone in a forward of the same size. A
   ``head.pt`` with its ``label_tokens.json`` (the order of its rows), fetched with the adapter weights at their
@@ -122,6 +123,13 @@ _DRAIN_S = 30.0
 
 def _cached_bytes(prompt: str, ids: list[int]) -> int:
     return sys.getsizeof(prompt) + sys.getsizeof(ids) + sum(map(sys.getsizeof, ids))
+
+
+def _reserved(device: str | None) -> int:
+    """Device memory this process holds; 0 on the CPU, whose weights are host memory."""
+    if str(device).startswith("cuda"):
+        return torch.cuda.memory_reserved(device)
+    return torch.mps.driver_allocated_memory() if str(device).startswith("mps") else 0
 
 
 def _logsumexp_of_others(logits: torch.Tensor) -> torch.Tensor:
@@ -366,8 +374,6 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 raise ValueError("LoRA served names may contain only letters, digits, dots, underscores, and hyphens")
             if any(alias in lora_paths.values() and alias != source for alias, source in lora_paths.items()):
                 raise ValueError("A LoRA served name cannot shadow another declared source id")
-            if linear != "fp8_triton":
-                raise ValueError("LoRA slots need linear fp8_triton")
             if type(max_loaded_loras) is not int or not 1 <= max_loaded_loras <= MAX_LORA_SLOTS:
                 raise ValueError(f"max_loaded_loras must be between 1 and {MAX_LORA_SLOTS}")
             if type(lora_rank) is not int or not 1 <= lora_rank <= 64:
@@ -449,9 +455,9 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
         from sie_server.adapters import _qwen3_5_fast as fast
 
-        if not device.startswith("cuda"):
-            raise ValueError("The in-process label-token engine runs on CUDA devices only")
-        if self._linear == "fp8_triton":
+        cuda = device.startswith("cuda")
+        linear = self._linear if cuda else "bf16"
+        if linear == "fp8_triton":
             capability = torch.cuda.get_device_capability(device)
             if capability < _FP8_CAPABILITY:
                 raise ValueError(
@@ -459,7 +465,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                     f"{capability[0]}.{capability[1]}. Use linear bf16 there"
                 )
         directory = resolve_checkpoint(self._model_name_or_path, revision=self._revision, allow_patterns=_FILES)
-        reserved = torch.cuda.memory_reserved(device)
+        reserved = _reserved(device)
         install_transformers_security_fixes()
         tokenizer = AutoTokenizer.from_pretrained(str(directory), local_files_only=True, trust_remote_code=False)
         escapes: list[str] = [str(token) for token in tokenizer.all_special_tokens]
@@ -479,7 +485,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         self._check_graphs_cover_rows(len(shared_prefix))
         # Before the base weights, so an adapter that cannot be fetched fails the load in seconds, not minutes.
         preloads = {source: self.fetch_lora(source) for source in sorted(self._preloaded)}
-        engine = fast.Engine(fast.Model(directory, label_ids, device, self._linear))
+        engine = fast.Engine(fast.Model(directory, label_ids, device, linear))
         if self._lora_aliases:
             self._slot_bytes = engine.m.enable_lora(self._max_loaded_loras, self._lora_rank)
             self._inactive = torch.zeros(
@@ -494,12 +500,13 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             engine.prime(
                 max(row_limit, min(self._max_forward_tokens, max(self._graph_tokens, default=self._max_forward_tokens)))
             )
-            if self._reuse_prefix:
+            if self._reuse_prefix and cuda:
                 engine.set_prefix(shared_prefix)
-        self._warm_up(tokenizer)
+        if cuda:
+            self._warm_up(tokenizer)
         for source, fetched in preloads.items():
             self.load_lora(source, source=fetched)
-        self._footprint = torch.cuda.memory_reserved(device) - reserved
+        self._footprint = _reserved(device) - reserved
 
     def _check_graphs_cover_rows(self, prefix: int) -> None:
         """Refuse graphs that the longest accepted row, less the ``prefix`` tokens it shares, does not fit."""
@@ -515,11 +522,11 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
 
     def warmup(self) -> None:
         """Record the CUDA graphs; the model loader holds every recording off while ``load`` runs."""
-        if self._engine is None or not self._graph_tokens:
+        if self._engine is None or not self._graph_tokens or not str(self._device).startswith("cuda"):
             return
         from sie_server.adapters import _qwen3_5_fast as fast
 
-        reserved = torch.cuda.memory_reserved(self._device)
+        reserved = _reserved(self._device)
         row_limit = min(self._max_prompt_tokens or self._max_seq_length, self._max_seq_length)
         sample = [
             self._tokenizer.encode(self._config.render("warm up " * (i % 24), "warm up"), add_special_tokens=False)[
@@ -531,7 +538,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         with torch.inference_mode():
             graphs.capture(sample)
         self._graphs = graphs
-        self._footprint += torch.cuda.memory_reserved(self._device) - reserved
+        self._footprint += _reserved(self._device) - reserved
 
     def memory_footprint(self) -> int:
         """Device memory the load and warm-up reserved: weights, LoRA slots, prefix state and CUDA graph pools."""
@@ -663,25 +670,36 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             if not resident:
                 if not free:
                     raise LoraUnavailableError("LoRA slots are full; evict before attaching")
-                device = engine.m.head.device
-                if self._load_stream is None:
-                    self._load_stream = torch.cuda.Stream(device=device)
-                stream = self._load_stream
-                with self._graph_lock, self._launch_lock:
-                    stream.wait_stream(torch.cuda.current_stream(device))
-                with self._launch_lock, torch.inference_mode(), torch.cuda.stream(stream):
+                with self._writing_slot():
                     engine.m.place_lora(free[0], blocks, head)
                     if self._inactive is not None:
                         self._inactive[free[0]].copy_(inactive)
                     if self._reuse_prefix:
                         engine.refresh_prefix(free[0])
-                stream.synchronize()
                 with self._lora_lock:
                     self._lora_slots[canonical] = free[0]
                     self._slot_scoring[free[0]] = scoring
                     if restricted:
                         self._restricted[free[0]] = inactive
         return self._slot_bytes
+
+    @contextlib.contextmanager
+    def _writing_slot(self) -> Iterator[None]:
+        """Order writes to a free LoRA slot after the forwards queued before it was freed: on CUDA on a stream of
+        their own, elsewhere on the device's only queue, between two forwards.
+        """
+        if not str(self._device).startswith("cuda"):
+            with self._launch_lock, torch.inference_mode():
+                yield
+            return
+        if self._load_stream is None:
+            self._load_stream = torch.cuda.Stream(device=self._device)
+        stream = self._load_stream
+        with self._graph_lock, self._launch_lock:
+            stream.wait_stream(torch.cuda.current_stream(self._device))
+        with self._launch_lock, torch.inference_mode(), torch.cuda.stream(stream):
+            yield
+        stream.synchronize()
 
     def _read_scoring(self, directory: Path) -> _Scoring:
         config = read_scoring_config(
