@@ -102,7 +102,8 @@ def test_the_readme_configuration_reaches_the_server_it_names(
     server: _Server, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("CREWAI_STORAGE_DIR", str(tmp_path))
-    monkeypatch.setenv("CREWAI_DISABLE_TELEMETRY", "true")
+    # Chroma's path is read when crewai is imported.
+    monkeypatch.setattr("crewai.rag.chromadb.config.DEFAULT_STORAGE_PATH", str(tmp_path))
     monkeypatch.setenv("CREWAI_TESTING", "true")
     monkeypatch.setenv("SIE_API_KEY", "sie-key")
     monkeypatch.setenv("OPENAI_API_KEY", "another-key")
