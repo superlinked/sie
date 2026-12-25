@@ -436,7 +436,10 @@ def test_a_reference_to_another_document_is_refused() -> None:
 
 @pytest.mark.parametrize(
     "schema",
-    [{"type": "string", "pattern": "a{99999999999999999999}"}, {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}}],
+    [
+        {"type": "string", "pattern": "a{99999999999999999999}"},
+        {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}},
+    ],
 )
 def test_a_schema_that_the_check_cannot_run_gets_a_clear_error(schema: dict[str, Any]) -> None:
     with pytest.raises(StructuredOutputError, match="cannot be used to check"):
