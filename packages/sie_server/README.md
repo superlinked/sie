@@ -820,7 +820,7 @@ not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 
 `sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter` serves
 label-token checkpoints, the contract of the SGLang label-token adapter, in the
-server process on CUDA (transformers5 bundle). A label-token checkpoint is a
+server process (transformers5 bundle). A label-token checkpoint is a
 Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
 prompt score its policies, usually with a `none` label. Every question about an
 item is answered from one forward of its row. A batch whose rows hold more than
@@ -912,7 +912,12 @@ first eager forward of a model with graphs is logged as a warning, and every one
 is counted in `sie.worker.cuda_graph.eager_forwards`.
 
 `linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
-the model does not load on an older one.
+the model does not load on an older one. Use `bf16` there, whose weights take
+twice the memory.
+
+On Apple Silicon and on a CPU the same profile loads too: the model then runs in
+bf16 without graphs, whatever `linear`, `graph_tokens` and `reuse_prefix` say.
+That is slow, so use it to try a model out, not to serve traffic.
 
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
@@ -938,9 +943,9 @@ Hub fallback (`SIE_HF_FALLBACK`, on by default), a cached adapter that lacks
 these files or its `decision_config.json` asks the Hub for them once, and does
 not load while the Hub cannot be reached; without it, the cache is used as it
 stands. Slots
-require `linear: fp8_triton` and plain PEFT LoRA weights of
-rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
-modules, bias, or activated-LoRA invocation tokens.
+require plain PEFT LoRA weights of rank `lora_rank`, without DoRA, rsLoRA,
+rank or alpha patterns, saved modules, bias, or activated-LoRA invocation
+tokens.
 
 An adapter loads on the first request that selects it, which is answered with
 HTTP 503 `LORA_LOADING`, also after a worker restart. `preload_loras` names the
