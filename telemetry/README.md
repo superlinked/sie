@@ -722,8 +722,9 @@ when the model output does not match `output_schema`. The dispatch succeeded and
 the answer is still a `200`, so request and dispatch outcomes do not show it.
 `sie.gateway.item.errors` counts these items once per completed dispatch by
 operation, model and error code. The code is `INFERENCE_ERROR`,
-`INPUT_TOO_LONG`, `INVALID_INPUT` or `other`. The first 256 models keep their
-name and later ones count as `other`. The error message is never a label.
+`INPUT_TOO_LONG`, `INVALID_INPUT` or `other`. In each gateway process, the first
+256 models with an item error keep their name and later ones count as `other`.
+The error message is never a label.
 
 ### Billing faults
 
