@@ -2240,6 +2240,11 @@ class JobResultItem(TypedDict, total=False):
     units: Any
     dims: int | None
     dense: Any
+    #: The item's whole result, or ``None`` when it failed. Encode: an object with
+    #: ``dense``, ``sparse`` or ``multivector``. Score: the list of ``item_id``,
+    #: ``score`` and ``rank``. Extract: an object with ``entities`` and the other
+    #: kinds. Generate: an object with ``text`` and ``finish_reason``.
+    result: Any
     #: Per-item failure reason, present only when the item did not succeed.
     error: JobItemErrorDetail
 

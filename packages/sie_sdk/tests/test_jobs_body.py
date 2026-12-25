@@ -142,6 +142,35 @@ def test_decode_result_item_yields_numpy_dense() -> None:
     assert decoded["dense"].shape == (4,)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param([{"item_id": "d1", "score": 0.9, "rank": 0}], id="score"),
+        pytest.param({"entities": [{"text": "Ada", "label": "person", "score": 0.9}]}, id="extract"),
+        pytest.param({"text": "Hello", "finish_reason": "stop"}, id="generate"),
+    ],
+)
+def test_decode_result_item_returns_the_payload_of_every_operation(payload: object) -> None:
+    decoded = decode_result_item(
+        {"work_item_id": "0", "success": True, "result_msgpack": msgpack.packb(payload, use_bin_type=True)}
+    )
+    assert decoded["result"] == payload
+    assert decoded["dense"] is None
+
+
+def test_decode_result_item_returns_sparse_vectors() -> None:
+    payload = {"sparse": {"indices": [3, 7], "values": [0.5, 0.25]}}
+    decoded = decode_result_item(
+        {"work_item_id": "0", "success": True, "result_msgpack": msgpack.packb(payload, use_bin_type=True)}
+    )
+    assert list(decoded["result"]["sparse"]["indices"]) == [3, 7]
+
+
+def test_decode_result_item_has_no_result_for_a_failed_item() -> None:
+    decoded = decode_result_item({"work_item_id": "0", "success": False, "error": "boom", "result_msgpack": None})
+    assert decoded["result"] is None
+
+
 def test_decode_chunk_bytes_all_items() -> None:
     decoded = decode_chunk_bytes(_chunk_bytes(n=3, dims=8))
     assert len(decoded) == 3

@@ -167,8 +167,9 @@ def decode_result_item(result: Any) -> JobResultItem:
     """Decode one WorkResult map (from a chunk ref) into a per-item result.
 
     The chunk's ``result_msgpack`` bytes carry the same wire shape the realtime
-    path returns per item; the dense vector decodes to a numpy array (SDK-native,
-    like :meth:`SIEClient.encode`). A failed item carries no ``result_msgpack``
+    path returns per item. ``result`` holds it whole, for every operation; a dense
+    vector is also given as ``dense``, a numpy array (SDK-native, like
+    :meth:`SIEClient.encode`). A failed item carries no ``result_msgpack``
     but does carry ``success=False`` plus an ``error``/``error_code`` pair, which
     surfaces as :data:`JobResultItem.error`.
     """
@@ -198,6 +199,7 @@ def decode_result_item(result: Any) -> JobResultItem:
         "units": result.get("units") if isinstance(result, dict) else None,
         "dims": dims,
         "dense": vector,
+        "result": decoded,
     }
     error = _result_item_error(result) if isinstance(result, dict) else None
     if error is not None:
