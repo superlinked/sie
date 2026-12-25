@@ -5,6 +5,8 @@
 /**
  * Compute MaxSim score between a query and a document (both multivector)
  * MaxSim: for each query token, find max similarity to any document token, then sum
+ *
+ * @throws {RangeError} If a query and a document token differ in dimension.
  */
 export function maxsim(query: Float32Array[], document: Float32Array[]): number {
   if (query.length === 0 || document.length === 0) {
@@ -17,6 +19,11 @@ export function maxsim(query: Float32Array[], document: Float32Array[]): number 
     let maxSim = Number.NEGATIVE_INFINITY;
 
     for (const docToken of document) {
+      if (docToken.length !== queryToken.length) {
+        throw new RangeError(
+          `query and document tokens must have the same dimension, got ${queryToken.length} and ${docToken.length}`,
+        );
+      }
       // Dot product (assumes vectors are normalized)
       let sim = 0;
       for (let i = 0; i < queryToken.length; i++) {
