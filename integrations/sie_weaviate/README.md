@@ -52,15 +52,15 @@ vectorizer config (`Configure.Vectorizer.text2vec_sie(...)`). See
 ## Named vectors (dense + multivector)
 
 `SIENamedVectorizer` produces multiple vector types in one SIE call.
-Use it with ColBERT models that output both dense and multivector
-(per-token) embeddings:
+Use it with a model that outputs both dense and multivector (per-token)
+embeddings. A ColBERT model outputs only the multivector:
 
 ```python
 from sie_weaviate import SIENamedVectorizer
 
 vectorizer = SIENamedVectorizer(
     base_url="http://localhost:8080",
-    model="jinaai/jina-colbert-v2",
+    model="BAAI/bge-m3",
     output_types=["dense", "multivector"],
 )
 
@@ -69,7 +69,7 @@ collection = client.collections.create(
     properties=[wvc.config.Property(name="text", data_type=wvc.config.DataType.TEXT)],
     vector_config=[
         wvc.config.Configure.Vectors.self_provided(name="dense"),
-        wvc.config.Configure.Vectors.self_provided(name="multivector"),
+        wvc.config.Configure.MultiVectors.self_provided(name="multivector"),
     ],
 )
 
