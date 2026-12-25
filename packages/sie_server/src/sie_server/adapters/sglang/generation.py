@@ -804,6 +804,15 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         )
         return MLXGenerationAdapter(**_translate_to_mlx_kwargs(kwargs))
 
+    @classmethod
+    def reject_unservable_device(cls, device: str, loadtime: Mapping[str, Any], *, model_name: str) -> None:
+        """Refuse a device without CUDA for a model that has no MLX copy."""
+        if device.startswith("cuda") or loadtime.get("mlx_repo"):
+            return
+        from sie_server.adapters.mlx.generation import missing_mlx_repo_error
+
+        raise missing_mlx_repo_error(model_name)
+
     @property
     def server_url(self) -> str | None:
         """Return the managed child's loopback base URL when loaded."""

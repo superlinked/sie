@@ -52,6 +52,7 @@ from sie_server.core.load_errors import (
 from sie_server.core.loader import (
     expand_profile_variants,
     load_model_configs,
+    reject_unservable_device,
     serves_remotely,
     validate_loadtime_options,
 )
@@ -1559,6 +1560,7 @@ class ModelRegistry:
             # post-download timeout in ``ModelLoader`` does not cover the
             # potentially long download — slow networks remain supported via
             # ``HF_HUB_DOWNLOAD_TIMEOUT`` stall detection only.
+            reject_unservable_device(config, model_dir, load_device)
             self._loader.ensure_weights_cached(config)
 
             # Instantiate the adapter on the resolved concrete device.
@@ -1734,6 +1736,7 @@ class ModelRegistry:
                 # same model from fetching twice.
                 width = declared_tensor_parallel_size(config)
                 self._reject_unservable_width(name, width)
+                await asyncio.to_thread(reject_unservable_device, config, self._model_dirs.get(name, Path()), device)
                 await self._loader.ensure_weights_cached_async(name, config)
 
                 async with self._get_load_admission_lock():

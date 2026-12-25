@@ -136,6 +136,15 @@ def normalize_mlx_seed(seed: int) -> int:
     return seed & ((1 << 64) - 1)
 
 
+def missing_mlx_repo_error(model: str) -> ModelConfigurationError:
+    """Return the error for a generation model that has no MLX copy to serve."""
+    return ModelConfigurationError(
+        f"Generation model '{model}' needs an NVIDIA GPU: it has no mlx_repo set, the MLX copy that "
+        "Apple Silicon serves. On a Mac use Qwen/Qwen3.5-4B, or add adapter_options.loadtime.mlx_repo "
+        "to the model YAML (e.g. 'mlx-community/<model>-4bit')."
+    )
+
+
 class MLXGenerationAdapter(GenerationAdapter):
     """Streaming MLX generation adapter (Apple-Silicon, ``mlx_lm.server`` subprocess).
 
@@ -230,12 +239,7 @@ class MLXGenerationAdapter(GenerationAdapter):
         # module but lack adapter_options.loadtime.mlx_repo — without this, mlx_lm would
         # download the full-precision HF weights (e.g. a 27B model) and OOM on Metal.
         if not self._mlx_repo:
-            raise ModelConfigurationError(
-                f"Generation model '{self._model_name_or_path}' has no mlx_repo set; the Mac MLX "
-                "backend requires an MLX-quantized repo. Add adapter_options.loadtime.mlx_repo "
-                "to the model YAML (e.g. 'mlx-community/<model>-4bit'), or serve a curated Mac model "
-                "(Qwen/Qwen3.5-4B)."
-            )
+            raise missing_mlx_repo_error(self._model_name_or_path)
         mlx_repo = self._mlx_repo  # narrowed to str for the calls below
         # mlx-lm is installed by the device-agnostic ``sglang`` bundle on Apple Silicon.
         # If it is missing, the child launch would fail with an opaque error — surface

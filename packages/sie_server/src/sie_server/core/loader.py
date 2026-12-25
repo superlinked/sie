@@ -546,6 +546,15 @@ def validate_loadtime_options(config: ModelConfig, model_dir: Path) -> None:
     )
 
 
+def reject_unservable_device(config: ModelConfig, model_dir: Path, device: str) -> None:
+    """Refuse a device the model's adapter can never serve on, before any download."""
+    resolve_adapter_class(config, model_dir).reject_unservable_device(
+        device,
+        config.resolve_profile("default").loadtime,
+        model_name=config.sie_id,
+    )
+
+
 def load_adapter(
     config: ModelConfig,
     model_dir: Path,

@@ -12,6 +12,7 @@ import asyncio
 import logging
 import math
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,7 @@ from sie_server.adapters.sglang_vision_extract._compat.sie_mistral_regex_compat 
     install as install_fix_mistral_regex_compat,
 )
 from sie_server.core.inference_output import ExtractOutput
+from sie_server.core.load_errors import ModelConfigurationError
 from sie_server.types.inputs import InvalidMediaError
 from sie_server.types.responses import Entity
 
@@ -158,6 +160,13 @@ class SGLangVisionExtractAdapter(SGLangGenerationAdapter):
             msg = f"SGLangVisionExtractAdapter requires CUDA, got {device!r}"
             raise ValueError(msg)
         return cls(**kwargs)
+
+    @classmethod
+    def reject_unservable_device(cls, device: str, loadtime: Mapping[str, Any], *, model_name: str) -> None:
+        """Refuse every device without CUDA; an MLX copy does not help this profile."""
+        if not device.startswith("cuda"):
+            msg = f"Model '{model_name}' needs an NVIDIA GPU, got device {device!r}"
+            raise ModelConfigurationError(msg)
 
     @property
     def capabilities(self) -> ModelCapabilities:
