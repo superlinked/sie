@@ -564,9 +564,12 @@ export interface Entity {
   label: string;
   /** Confidence score */
   score: number;
-  /** Start character offset in the original text */
+  /**
+   * Start offset in the original text, counted in Unicode code points. `String.slice` counts
+   * UTF-16 units; use `Array.from(text).slice(start, end).join("")` for text with emoji.
+   */
   start?: number;
-  /** End character offset in the original text */
+  /** End offset in the original text, counted in Unicode code points */
   end?: number;
   /** Bounding box [x, y, width, height] for image-based extraction */
   bbox?: number[];
