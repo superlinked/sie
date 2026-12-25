@@ -348,6 +348,11 @@ def _failure_summary(error: BaseException) -> str:
 
 _LEASE_RENEWAL_MAX_RETRIES = 5
 
+# An idle connection is given up before the server closes it: uvicorn does so
+# after 5 s, common proxies after 60 s or more. A request that is sent while the
+# server closes its connection is lost, and a generation is not sent again.
+_KEEPALIVE_TIMEOUT_S = 4.0
+
 # Per-task retry counts keyed by client. Each update stores a new mapping, so
 # a task spawned from this context never shares counts with its parent. The
 # mapping holds each client weakly: a collected client's entry goes away with
@@ -633,7 +638,7 @@ class SIEAsyncClient:
             connector = aiohttp.TCPConnector(
                 limit=self._max_connections,
                 limit_per_host=self._max_connections,
-                keepalive_timeout=90,
+                keepalive_timeout=_KEEPALIVE_TIMEOUT_S,
                 enable_cleanup_closed=True,
             )
             # No session base_url: aiohttp before 3.11 refuses one with a path,
