@@ -261,9 +261,15 @@ export class SIEEmbeddingFunction extends TextEmbeddingFunction<SIEEmbeddingFunc
 }
 
 // A process can load both the ESM and the CommonJS build of this package, and
-// LanceDB throws when a name is registered twice.
+// LanceDB throws when a name is registered twice. The second class only gets
+// the name, in the metadata key LanceDB's register() sets, so that its tables
+// are saved as "sie" too.
 if (!getRegistry().get("sie")) {
   register("sie")(SIEEmbeddingFunction);
+} else {
+  (
+    Reflect as unknown as { defineMetadata(key: string, value: string, target: object): void }
+  ).defineMetadata("lancedb::embedding::name", "sie", SIEEmbeddingFunction);
 }
 
 /**

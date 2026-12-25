@@ -87,9 +87,16 @@ describe("SIEEmbeddingFunction in a LanceDB table", () => {
     expect(await getRegistry().get("sie")?.create(OPTIONS)).toBeInstanceOf(SIEEmbeddingFunction);
   });
 
-  it("can be loaded twice in one process", async () => {
+  it("works from a second copy of the package in one process", async () => {
+    stubEncode();
     vi.resetModules();
-    await expect(import("../src/index.js")).resolves.toHaveProperty("SIEEmbeddingFunction");
+    const { SIEEmbeddingFunction: Second } = await import("../src/index.js");
+    expect(Second).not.toBe(SIEEmbeddingFunction);
+
+    const table = await db.createEmptyTable("docs", schemaFor(new Second(OPTIONS)));
+    await table.add([{ text: "red apple" }]);
+
+    expect(await table.search("fruit").limit(1).toArray()).toHaveLength(1);
   });
 
   it("saves the options without the client, and refuses a client without a baseUrl", () => {
