@@ -24,7 +24,7 @@ class TestSIEClientInit:
             assert call_kwargs["base_url"] == "http://localhost:8080"
             assert call_kwargs["timeout"] == httpx.Timeout(180.0, connect=10.0)
             assert call_kwargs["headers"]["Content-Type"] == "application/msgpack"
-            assert "limits" not in call_kwargs
+            assert call_kwargs["limits"] == httpx.Limits(max_connections=100, max_keepalive_connections=100)
             client.close()
 
     def test_max_connections(self) -> None:
