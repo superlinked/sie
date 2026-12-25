@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import io
+import re
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import pypdfium2 as pdfium
 import pytest
 import yaml
-from docling.datamodel.base_models import ConversionStatus, InputFormat
-from docling_core.types.doc import DocItemLabel, DoclingDocument, TableCell, TableData
+from docling.datamodel.base_models import Cluster, ConversionStatus, InputFormat, LayoutPrediction, Page
+from docling_core.types.doc import BoundingBox, DocItemLabel, DoclingDocument, TableCell, TableData
 from huggingface_hub.utils import filter_repo_objects
 from sie_sdk.cache import HF_IGNORE_PATTERNS, HF_LEGACY_WEIGHT_PATTERNS
-from sie_server.adapters.docling.adapter import _RAPIDOCR_PP_OCRV4_DETECTOR, DoclingAdapter
+from sie_server.adapters.docling.adapter import _RAPIDOCR_PP_OCRV4_DETECTOR, _TINY_PDF_BYTES, DoclingAdapter
 from sie_server.config.model import ModelConfig
 from sie_server.types.inputs import Item
 
@@ -27,6 +32,124 @@ def test_catalog_download_keeps_the_ocr_detector() -> None:
     )
     detector = _RAPIDOCR_PP_OCRV4_DETECTOR.as_posix()
     assert list(filter_repo_objects([detector], ignore_patterns=ignore_patterns)) == [detector]
+
+
+def _pdf(page_count: int) -> bytes:
+    """Return a PDF with ``page_count`` copies of one page."""
+    document = pdfium.PdfDocument.new()
+    source = pdfium.PdfDocument(_TINY_PDF_BYTES)
+    for _ in range(page_count):
+        document.import_pages(source)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def _docling_with_layout(
+    monkeypatch: pytest.MonkeyPatch, before_page: Callable[[int], None], *, document_timeout_s: float = 60.0
+) -> DoclingAdapter:
+    """Build an adapter on Docling's real PDF pipeline without model files.
+
+    One stand-in takes the place of the layout and the table model. It calls
+    ``before_page`` with the number of each page and marks the page as one text,
+    so ``_pages_in`` can read from the result which pages it holds.
+    """
+
+    def _layout(_result: Any, pages: Iterable[Page]) -> Iterable[Page]:
+        for page in pages:
+            before_page(page.page_no)
+            assert page.size is not None
+            box = BoundingBox(l=0, t=0, r=page.size.width, b=page.size.height)
+            cluster = Cluster(id=0, label=DocItemLabel.TEXT, bbox=box)
+            page.predictions.layout = LayoutPrediction(clusters=[cluster])
+            yield page
+
+    def _no_tables(_result: Any, pages: Iterable[Page]) -> Iterable[Page]:
+        return pages
+
+    pipeline = "docling.pipeline.standard_pdf_pipeline"
+    monkeypatch.setattr(f"{pipeline}.get_layout_factory", lambda **_: MagicMock(create_instance=lambda **_: _layout))
+    monkeypatch.setattr(
+        f"{pipeline}.get_table_structure_factory", lambda **_: MagicMock(create_instance=lambda **_: _no_tables)
+    )
+    adapter = DoclingAdapter(document_timeout_s=document_timeout_s)
+    adapter._loaded = True
+    adapter._device = "cpu"
+    return adapter
+
+
+def _pages_in(document: dict[str, Any]) -> list[int]:
+    return [text["prov"][0]["page_no"] for text in document["texts"]]
+
+
+class TestDocumentReadInPart:
+    def test_a_document_that_is_read_to_its_end_names_no_missing_pages(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = _docling_with_layout(monkeypatch, lambda _page: None)
+
+        out = adapter.extract([Item(document={"data": _pdf(6), "format": "pdf"})])
+
+        assert out.errors is None
+        assert out.pages == [6]
+        assert out.data is not None
+        assert _pages_in(out.data[0]["document"]) == [1, 2, 3, 4, 5, 6]
+        assert "missing_pages" not in out.data[0]
+
+    def test_a_document_that_runs_out_of_time_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _slow_from_page_5(page: int) -> None:
+            if page > 4:
+                time.sleep(3)
+
+        adapter = _docling_with_layout(monkeypatch, _slow_from_page_5, document_timeout_s=2)
+
+        out = adapter.extract([Item(document={"data": _pdf(6), "format": "pdf"})])
+
+        assert out.data == [{}]
+        assert out.pages == [0]
+        assert out.errors is not None
+        assert out.errors[0] is not None
+        assert out.errors[0].code == "INPUT_TOO_LONG"
+        # A page can share its batch with a slow one, so the number is not fixed.
+        assert re.fullmatch(
+            r"Only [0-4] of 6 pages were read in the 2 seconds that a document may take\. Send it in smaller parts\.",
+            out.errors[0].message,
+        )
+
+    @pytest.mark.parametrize(("page_count", "advice"), [(1, ""), (2, " Send it in smaller parts.")])
+    def test_a_document_without_a_finished_page_fails(
+        self, monkeypatch: pytest.MonkeyPatch, page_count: int, advice: str
+    ) -> None:
+        adapter = _docling_with_layout(monkeypatch, lambda _page: time.sleep(1), document_timeout_s=0.2)
+
+        out = adapter.extract([Item(document={"data": _pdf(page_count), "format": "pdf"})])
+
+        assert out.data == [{}]
+        assert out.pages == [0]
+        assert out.errors is not None
+        assert out.errors[0] is not None
+        assert out.errors[0].code == "INPUT_TOO_LONG"
+        assert out.errors[0].message == (
+            f"Only 0 of {page_count} pages were read in the 0.2 seconds that a document may take.{advice}"
+        )
+
+    def test_pages_that_fail_are_named_next_to_the_others(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _fail_from_page_5(page: int) -> None:
+            if page > 4:
+                raise RuntimeError("layout failed")
+
+        adapter = _docling_with_layout(monkeypatch, _fail_from_page_5)
+
+        out = adapter.extract([Item(document={"data": _pdf(6), "format": "pdf"})])
+
+        assert out.errors is None
+        assert out.data is not None
+        found = _pages_in(out.data[0]["document"])
+        missing = out.data[0]["missing_pages"]
+        assert found + missing == [1, 2, 3, 4, 5, 6]
+        # A failed page takes its batch with it. A batch has at most four pages,
+        # so page 1 is never in one with page 5.
+        assert 1 in found
+        assert {5, 6} <= set(missing)
+        assert out.pages == [len(found)]
 
 
 def _make_adapter(*, ocr_factory: Any = None) -> tuple[DoclingAdapter, MagicMock]:
@@ -280,8 +403,9 @@ class TestDoclingExtract:
         converter.convert.return_value = SimpleNamespace(
             status=ConversionStatus.PARTIAL_SUCCESS,
             document=document,
-            pages=[object(), object()],
-            input=SimpleNamespace(format=InputFormat.PDF),
+            pages=[SimpleNamespace(page_no=1), SimpleNamespace(page_no=4)],
+            errors=[],
+            input=SimpleNamespace(format=InputFormat.PDF, page_count=5),
         )
         adapter._make_converter = MagicMock(return_value=converter)  # type: ignore[method-assign]
 
@@ -290,6 +414,7 @@ class TestDoclingExtract:
         assert out.pages == [2]
         assert out.data is not None
         assert out.data[0]["text"] == "text"
+        assert out.data[0]["missing_pages"] == [2, 3, 5]
         assert out.errors is None
 
     def test_failed_conversion_retains_processed_pages(self) -> None:

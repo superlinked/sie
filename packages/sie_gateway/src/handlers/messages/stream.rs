@@ -6,8 +6,9 @@
 //! and adds a `ping` whenever no event was sent for the ping interval.
 //! Dropping the returned body drops the chat body with it, so a client that
 //! goes away cancels the generation the same way a chat client does. An
-//! `error` event ends the body the same way, so a stream the translation
-//! cannot follow stops generating.
+//! `error` event ends the body too, so a stream the translation cannot follow
+//! stops generating, and [`StreamConversion`] tells the chat route that the
+//! client did not leave.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -20,6 +21,7 @@ use serde_json::{json, Value};
 
 use super::error::{translate_error_body, ErrorContext};
 use super::response::{anthropic_usage, stop_reason, THINKING_SIGNATURE};
+use crate::handlers::sse::StreamConversion;
 use crate::handlers::worker_outcome::worker_error_http_status;
 use crate::queue::streaming::MODEL_LOAD_FAILED_ERROR_CODE;
 
@@ -426,6 +428,7 @@ struct Driver {
     inner: axum::body::BodyDataStream,
     parser: FrameParser,
     machine: StreamMachine,
+    conversion: StreamConversion,
     pending: VecDeque<Bytes>,
     ping_every: Duration,
     deadline: tokio::time::Instant,
@@ -439,12 +442,18 @@ impl Driver {
 }
 
 /// The Anthropic SSE body for a chat SSE body.
-pub(crate) fn stream_body(inner: Body, mut machine: StreamMachine, ping_every: Duration) -> Body {
+pub(crate) fn stream_body(
+    inner: Body,
+    mut machine: StreamMachine,
+    conversion: StreamConversion,
+    ping_every: Duration,
+) -> Body {
     let start = machine.start();
     let mut driver = Driver {
         inner: inner.into_data_stream(),
         parser: FrameParser::default(),
         machine,
+        conversion,
         pending: VecDeque::new(),
         ping_every,
         deadline: tokio::time::Instant::now() + ping_every,
@@ -469,6 +478,9 @@ pub(crate) fn stream_body(inner: Body, mut machine: StreamMachine, ping_every: D
                             let failed = events.iter().any(|event| event.name == "error");
                             driver.queue(events);
                             if failed {
+                                driver.conversion.fail();
+                                // Ends the generation now, however slowly the client reads.
+                                driver.inner = Body::empty().into_data_stream();
                                 driver.finished = true;
                                 break;
                             }

@@ -128,8 +128,9 @@ pub async fn proxy_responses(State(state): State<Arc<AppState>>, request: Reques
     if translation.stream {
         let (mut parts, body) = answer.into_parts();
         parts.headers.remove(header::CONTENT_LENGTH);
+        let conversion = parts.extensions.remove().unwrap_or_default();
         let machine = stream::StreamMachine::new(shell);
-        return Response::from_parts(parts, stream::stream_body(body, machine));
+        return Response::from_parts(parts, stream::stream_body(body, machine, conversion));
     }
     buffered_response(answer, &shell).await
 }

@@ -6099,7 +6099,7 @@ requires-dist = [
     { name = "flash-attn", marker = "sys_platform == 'linux' and extra == 'flash-attn'", url = "https://huggingface.co/superlinked/sie-wheels/resolve/43a7ce6286d60d5b8feaad1417e20a412b4b761e/flash_attn-2.7.4+cu129torch2.9-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl" },
     { name = "gliclass", specifier = ">=0.1.17,<1" },
     { name = "gliformer", specifier = "==0.1.2" },
-    { name = "gliner", specifier = ">=0.2.26,<1" },
+    { name = "gliner", specifier = ">=0.2.26,<0.2.30" },
     { name = "gliner2", specifier = ">=1.3.2,<=2.0.0" },
     { name = "glirel", specifier = ">=1.0,<2" },
     { name = "httpcore", specifier = ">=1.0.7,<2" },

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -24,8 +25,10 @@ from sie_server.config.package_artifacts import PackageArtifactMode
 class TestEngineConfig:
     """Tests for EngineConfig."""
 
-    def test_defaults(self) -> None:
+    def test_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """EngineConfig has sensible defaults."""
+        for name in [name for name in os.environ if name.upper().startswith("SIE_")]:
+            monkeypatch.delenv(name)
         config = EngineConfig()
         # Note: max_batch_tokens is per-model (in ModelConfig), not engine-level
         assert config.max_batch_requests == 64
@@ -34,6 +37,8 @@ class TestEngineConfig:
         assert config.coalesce_ratio == 0.5
         assert config.max_concurrent_requests == 512
         assert config.memory_pressure_threshold_percent == 95
+        assert config.disk_cache_enabled is False
+        assert config.disk_pressure_threshold_percent == 85
         assert config.max_loras_per_model == 10
         assert config.preprocessor_workers == 4
         assert config.attention_backend == "auto"

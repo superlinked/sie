@@ -2,6 +2,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sie_server.config.engine import EngineConfig
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.registry import ModelRegistry
 
@@ -453,7 +454,7 @@ class TestRegistryPinnedModels:
 
     def test_disk_cache_manager_wired_with_pinned_provider(self) -> None:
         """The registry feeds its pinned set into the disk cache manager's eviction guard."""
-        registry = ModelRegistry(pinned_models=["org/pinned"])
+        registry = ModelRegistry(pinned_models=["org/pinned"], engine_config=EngineConfig(disk_cache_enabled=True))
         registry.add_config(_make_config(name="org/pinned", hf_id="org/pinned-hf"))
 
         assert registry._disk_cache_manager is not None

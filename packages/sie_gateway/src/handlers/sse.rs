@@ -49,6 +49,7 @@
 //! close. Same shape for timeouts originating in the gateway.
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -345,6 +346,8 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
     let (first_output_tx, first_output_rx) = tokio::sync::oneshot::channel();
     let first_output = prefetch_first_output.then_some(first_output_tx);
 
+    let conversion = StreamConversion::default();
+    let driver_conversion = conversion.clone();
     let driver_publisher = Arc::clone(&work_publisher);
     let driver_request_id = request_id.clone();
     let driver_model = model.clone();
@@ -364,6 +367,7 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
         async move {
             run_sse_driver(SseDriverArgs {
                 first_output,
+                conversion: driver_conversion,
                 local_serving_model,
                 event_tx,
                 chunk_rx,
@@ -422,6 +426,7 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
     // Build the response and stamp the SIE-specific headers that
     // the non-SSE path also emits.
     let mut response = sse.into_response();
+    response.extensions_mut().insert(conversion);
     let headers = response.headers_mut();
     headers.insert(
         axum::http::header::CACHE_CONTROL,
@@ -492,10 +497,28 @@ impl PreOutputFailure {
     }
 }
 
+/// Set by a route that converts the chat stream to another format when it ends
+/// its answer with a failure. It then drops the chat body, which the driver
+/// would otherwise take for a client that left. Travels in the extensions of
+/// the chat answer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamConversion(Arc<AtomicBool>);
+
+impl StreamConversion {
+    pub(crate) fn fail(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 type FirstOutputGate = Option<tokio::sync::oneshot::Sender<Result<(), PreOutputFailure>>>;
 
 struct SseDriverArgs {
     first_output: FirstOutputGate,
+    conversion: StreamConversion,
     local_serving_model: Option<String>,
     event_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
     chunk_rx: broadcast::Receiver<ChunkEnvelope>,
@@ -653,6 +676,7 @@ async fn run_sse_driver_with_lifecycle(
 ) {
     let SseDriverArgs {
         mut first_output,
+        conversion,
         mut local_serving_model,
         event_tx,
         mut chunk_rx,
@@ -751,6 +775,21 @@ async fn run_sse_driver_with_lifecycle(
     // for an already-completed request. #1602
     let mut stream_succeeded = false;
     let mut durability_done = false;
+
+    macro_rules! end_if_conversion_failed {
+        () => {
+            if conversion.failed() {
+                warn!(request_id = %request_id, "stream conversion failed; ending the generation");
+                record_wait!(telemetry::QueueResultOutcome::WorkerError);
+                cancel_guard.defuse();
+                publisher.drop_pending_stream(&request_id);
+                if !stream_succeeded {
+                    publisher.publish_cancel(&request_id).await;
+                }
+                return;
+            }
+        };
+    }
 
     // Helper: send an SSE event onto the mpsc channel. Returns false
     // if the receiver is closed (HTTP client disconnect), which is
@@ -962,6 +1001,7 @@ async fn run_sse_driver_with_lifecycle(
             // the next chunk was the only signal. Tying the driver
             // explicitly to the receiver's lifecycle closes that leak.
             _ = event_tx.closed() => {
+                end_if_conversion_failed!();
                 debug!(request_id = %request_id, "SSE receiver dropped; tearing down driver");
                 record_wait!(telemetry::QueueResultOutcome::Cancelled);
                 telemetry::record_generation_event(
@@ -1221,6 +1261,7 @@ async fn run_sse_driver_with_lifecycle(
                     return;
                 }
                 TerminalDurabilityWait::ClientClosed => {
+                    end_if_conversion_failed!();
                     debug!(request_id = %request_id, "SSE receiver dropped while awaiting terminal durability");
                     record_wait!(telemetry::QueueResultOutcome::Cancelled);
                     telemetry::record_generation_event(
@@ -1344,6 +1385,7 @@ async fn run_sse_driver_with_lifecycle(
                 // here instead of relying on the guard's Drop (which spawns
                 // a detached task and can race the outer return / next
                 // request).
+                end_if_conversion_failed!();
                 debug!(request_id = %request_id, "SSE client disconnected mid-stream");
                 record_wait!(telemetry::QueueResultOutcome::Cancelled);
                 telemetry::record_generation_event(
@@ -1922,8 +1964,9 @@ mod tests {
         pub(super) struct TeardownRecorder {
             cancels: AtomicUsize,
             plain_drops: AtomicUsize,
-            disconnect_drops: AtomicUsize,
+            pub(super) disconnect_drops: AtomicUsize,
             pub(super) republishes: AtomicUsize,
+            pub(super) cancels_after_drop: AtomicUsize,
         }
 
         #[async_trait::async_trait]
@@ -1992,6 +2035,9 @@ mod tests {
 
             async fn publish_cancel(&self, _request_id: &str) {
                 self.cancels.fetch_add(1, Ordering::Relaxed);
+                if self.plain_drops.load(Ordering::Relaxed) > 0 {
+                    self.cancels_after_drop.fetch_add(1, Ordering::Relaxed);
+                }
             }
 
             fn begin_work_abandonment(&self, _request_id: &str) -> bool {
@@ -2324,6 +2370,7 @@ mod tests {
         };
         let args = SseDriverArgs {
             first_output: None,
+            conversion: StreamConversion::default(),
             local_serving_model: Some("test/model".to_string()),
             event_tx,
             chunk_rx,
@@ -2629,6 +2676,7 @@ mod tests {
 
             run_sse_driver(SseDriverArgs {
                 first_output: None,
+                conversion: StreamConversion::default(),
                 local_serving_model: None,
                 event_tx,
                 chunk_rx,
@@ -2677,58 +2725,94 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_generation_that_cannot_be_claimed_keeps_its_attempt_until_the_overall_deadline() {
+    /// A driver whose lane says nothing, and what keeps its channels open.
+    fn silent_driver(
+        publisher: Arc<dyn WorkDispatcher>,
+        event_tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+        conversion: StreamConversion,
+    ) -> (SseDriverArgs, impl Sized) {
         use crate::queue::streaming::StreamCollector;
         use crate::state::demand_tracker::PhysicalLaneCatalog;
 
-        let recorder = Arc::new(client_disconnect_grace::TeardownRecorder::default());
         let lane = ["default"; 3].map(String::from);
         let catalog = PhysicalLaneCatalog::try_from_raw([lane.into()]).expect("catalog");
         let demand_tracker = Arc::new(DemandTracker::new(catalog));
         let physical_lane = demand_tracker
             .resolve_lane("default", "default", "default")
             .expect("lane");
-        let (collector_tx, _collector_rx) = tokio::sync::oneshot::channel();
+        let (collector_tx, collector_rx) = tokio::sync::oneshot::channel();
         let mut collector =
             StreamCollector::new(collector_tx, "model".to_string(), "default".to_string());
-        let (_outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         let (durability_tx, durability_completion) = tokio::sync::oneshot::channel();
         durability_tx.send(Ok(())).expect("send durability result");
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
-        let started = tokio::time::Instant::now();
-
-        run_sse_driver(SseDriverArgs {
+        let args = SseDriverArgs {
             first_output: None,
+            conversion,
             local_serving_model: None,
             event_tx,
             chunk_rx: collector.install_chunk_tap(),
             outcome_rx,
             durability_completion,
-            publisher: recorder.clone(),
+            publisher,
             demand_tracker,
             physical_lane,
-            request_id: "req-resent".to_string(),
+            request_id: "req-silent".to_string(),
             model: "model".to_string(),
             pool: "default".to_string(),
             bundle: "default".to_string(),
             gpu: "default".to_string(),
             endpoint: SseEndpoint::Generate,
-            stream_chat_id: "chatcmpl-resent".to_string(),
+            stream_chat_id: "chatcmpl-silent".to_string(),
             created: 1,
             first_chunk_timeout: Duration::from_secs(1),
             inter_chunk_timeout: Duration::from_secs(1),
             overall_timeout: Duration::from_secs(10),
             was_direct_dispatched: true,
             pool_fallback_lane_worker_count: 2,
-        })
-        .await;
+        };
+        (args, (collector, collector_rx, outcome_tx))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_generation_that_cannot_be_claimed_keeps_its_attempt_until_the_overall_deadline() {
+        let recorder = Arc::new(client_disconnect_grace::TeardownRecorder::default());
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let started = tokio::time::Instant::now();
+
+        let (args, _open) = silent_driver(recorder.clone(), event_tx, StreamConversion::default());
+        run_sse_driver(args).await;
 
         assert!(started.elapsed() >= Duration::from_secs(10));
         let republishes = recorder
             .republishes
             .load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(republishes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_dropped_by_a_failed_conversion_is_not_a_client_that_left() {
+        for failed in [true, false] {
+            let recorder = Arc::new(client_disconnect_grace::TeardownRecorder::default());
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel(8);
+            let conversion = StreamConversion::default();
+            if failed {
+                conversion.fail();
+            }
+            drop(event_rx);
+
+            let (args, _open) = silent_driver(recorder.clone(), event_tx, conversion);
+            run_sse_driver(args).await;
+
+            assert_eq!(
+                recorder.cancels_after_drop.load(Ordering::Relaxed),
+                usize::from(failed)
+            );
+            assert_eq!(
+                recorder.disconnect_drops.load(Ordering::Relaxed),
+                usize::from(!failed)
+            );
+        }
     }
 
     #[tokio::test]
@@ -4570,6 +4654,7 @@ mod tests {
         let driver = tokio::spawn(run_sse_driver_with_lifecycle(
             SseDriverArgs {
                 first_output: bridge.then_some(gate_tx),
+                conversion: StreamConversion::default(),
                 local_serving_model: Some("test/model".to_string()),
                 event_tx,
                 chunk_rx,

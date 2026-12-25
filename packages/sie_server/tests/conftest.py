@@ -510,6 +510,8 @@ def sie_docker_server() -> Generator[str]:
         "environment": {
             "SIE_AUTH_MODE": "none",
             "HF_HOME": "/app/.cache/huggingface",
+            # The mounted cache is the developer's own: the image must not delete from it.
+            "SIE_DISK_CACHE_ENABLED": "false",
             # Propagate the deployment-env tag from the host (set to "ci" by
             # the GH workflow, "development" by `mise run serve`) into the
             # container so heartbeats from the dockerised sie-server don't
