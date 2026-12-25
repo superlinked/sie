@@ -8,14 +8,11 @@ dependencies = [
   "langchain-openai==1.8.11",
   "litellm[proxy]==1.115.1",
   "openai-agents==0.30.0",
-  "sie-sdk",
+  "sie-sdk==0.14.0",
 ]
 
 [tool.uv]
 package = false
-
-[tool.uv.sources]
-sie-sdk = { path = "../../packages/sie_sdk" }
 
 [dependency-groups]
 dev = [

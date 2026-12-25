@@ -2299,8 +2299,8 @@ wheels = [
 
 [[package]]
 name = "sie-sdk"
-version = "0.13.0"
-source = { directory = "../../packages/sie_sdk" }
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "httpx" },
@@ -2313,29 +2313,9 @@ dependencies = [
     { name = "websockets" },
     { name = "yarl" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9,<4" },
-    { name = "alibabacloud-credentials", marker = "extra == 'storage'", specifier = ">=1.0.12,<2" },
-    { name = "azure-identity", marker = "extra == 'storage'", specifier = ">=1.17,<2" },
-    { name = "azure-storage-blob", marker = "extra == 'storage'", specifier = ">=12.20,<13" },
-    { name = "boto3", marker = "extra == 'storage'", specifier = ">=1.35,<2" },
-    { name = "google-cloud-storage", marker = "extra == 'storage'", specifier = ">=2.18,<3" },
-    { name = "haystack-ai", marker = "extra == 'haystack'", specifier = ">=2.7,<3" },
-    { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "huggingface-hub", extras = ["hf-transfer"], marker = "extra == 'storage'", specifier = ">=0.26,<2" },
-    { name = "langchain-core", marker = "extra == 'langchain'", specifier = ">=0.3,<2" },
-    { name = "llama-index-core", marker = "extra == 'llamaindex'", specifier = ">=0.12,<1" },
-    { name = "msgpack", specifier = ">=1.2.1,<2" },
-    { name = "msgpack-numpy", specifier = ">=0.4,<1" },
-    { name = "numpy", specifier = ">=2,<3" },
-    { name = "oss2", marker = "extra == 'storage'", specifier = ">=2.19.1,<3" },
-    { name = "pillow", specifier = ">=12.2.0" },
-    { name = "pyyaml", specifier = ">=6,<7" },
-    { name = "typing-extensions", specifier = ">=4.12,<5" },
-    { name = "websockets", specifier = ">=14,<16" },
-    { name = "yarl", specifier = ">=1.0,<2" },
+sdist = { url = "https://files.pythonhosted.org/packages/ea/cf/fd10fb5bccc907b831c6aa7ac2a256c071d373d88e96c2cbeefb12f04b07/sie_sdk-0.14.0.tar.gz", hash = "sha256:028959de383463ee3144e6ae32514550edf78e28de5d14b58dafba30a9ac6fe3", size = 442535 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/7d/5ea9be78be56b95aa0320d705d90149f4b6a140410b705e204ab110ea9f3/sie_sdk-0.14.0-py3-none-any.whl", hash = "sha256:729b4dd66e9e19a38a8812648f31cd50a97f2473971a980adbb08451c8fe4886", size = 223052 },
 ]
 
 [[package]]
@@ -2447,7 +2427,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = "==1.8.11" },
     { name = "litellm", extras = ["proxy"], specifier = "==1.115.1" },
     { name = "openai-agents", specifier = "==0.30.0" },
-    { name = "sie-sdk", directory = "../../packages/sie_sdk" },
+    { name = "sie-sdk", specifier = "==0.14.0" },
 ]
 
 [package.metadata.requires-dev]

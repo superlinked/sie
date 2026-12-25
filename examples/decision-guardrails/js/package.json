@@ -6,7 +6,7 @@
   "scripts": { "chat": "node chat.mjs", "test": "node --test" },
   "dependencies": {
     "@ai-sdk/openai-compatible": "3.0.112",
-    "@superlinked/sie-sdk": "file:../../../packages/sie_ts_sdk",
+    "@superlinked/sie-sdk": "0.14.0",
     "ai": "7.1.20"
   }
 }

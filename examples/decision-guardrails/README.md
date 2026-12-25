@@ -76,7 +76,7 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 
 | | LiteLLM | Agents SDK, LangChain, AI SDK |
 | --- | --- | --- |
-| SIE does not answer | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
+| SIE does not answer within 5 seconds (`timeout`, `timeout_s`) | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
 | Unknown model or wrong key | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
 | Message longer than the model reads | Checked in parts of `max_input_chars` | Checked in halves until each fits |
 | Message that cannot be checked | Stopped. `fail_open` lets it pass. | Stopped, also with `"allow"` |
