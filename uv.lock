@@ -5885,7 +5885,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "jsonschema", specifier = ">=4" },
-    { name = "mcp", specifier = ">=1.9,<2" },
+    { name = "mcp", specifier = ">=1.29.0,<2" },
     { name = "pillow", specifier = ">=12.2.0" },
     { name = "pypdfium2", specifier = ">=5.6.0" },
     { name = "sie-sdk", editable = "packages/sie_sdk" },

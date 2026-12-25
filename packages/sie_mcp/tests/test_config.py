@@ -107,6 +107,68 @@ def test_image_top_k_falls_back_on_bad_value(monkeypatch: pytest.MonkeyPatch, ba
     assert MCPConfig.from_env().image_top_k == _DEFAULT_IMAGE_TOP_K
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://mcp.example.com", "https://mcp.example.com"),
+        (" https://mcp.example.com/ \n", "https://mcp.example.com"),
+        ("http://127.0.0.1:8088", "http://127.0.0.1:8088"),
+        ("http://[::1]:8088/", "http://[::1]:8088"),
+        ("", None),
+        ("   ", None),
+    ],
+)
+def test_public_url_is_an_origin(monkeypatch: pytest.MonkeyPatch, raw: str, expected: str | None) -> None:
+    monkeypatch.setenv("SIE_MCP_PUBLIC_URL", raw)
+    assert MCPConfig.from_env().public_base_url == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://mcp.example.com/mcp",
+        "https://example.com/sie/",
+        "https://mcp.example.com?x=1",
+        "https://mcp.example.com#x",
+        "https://user:placeholder@mcp.example.com",
+        "https://mcp.example.com:port",
+        "https://mcp. example.com",
+        "https://",
+        "mcp.example.com",
+        "ftp://mcp.example.com",
+    ],
+)
+def test_public_url_that_is_not_an_origin_is_a_startup_error(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("SIE_MCP_PUBLIC_URL", raw)
+    with pytest.raises(ValueError, match=r"SIE_MCP_PUBLIC_URL must be an origin") as excinfo:
+        MCPConfig.from_env()
+    assert "placeholder" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("window", "overlap", "expected"),
+    [
+        (None, None, (1200, 200)),
+        (None, "0", (1200, 0)),
+        ("100", None, (100, 25)),
+        ("100", "40", (100, 40)),
+        ("100", "200", (100, 99)),
+        ("1", None, (1, 0)),
+        ("100", "-5", (100, 25)),
+    ],
+)
+def test_qa_chunk_overlap(
+    monkeypatch: pytest.MonkeyPatch, window: str | None, overlap: str | None, expected: tuple[int, int]
+) -> None:
+    for name, value in (("SIE_MCP_QA_CHUNK_CHARS", window), ("SIE_MCP_QA_CHUNK_OVERLAP_CHARS", overlap)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    cfg = MCPConfig.from_env()
+    assert (cfg.qa_chunk_chars, cfg.qa_chunk_overlap_chars) == expected
+
+
 def test_gliner_models_default_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SIE_MCP_EXTRACT_MODEL", raising=False)
     monkeypatch.delenv("SIE_MCP_PII_MODEL", raising=False)

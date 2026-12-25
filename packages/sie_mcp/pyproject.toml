@@ -6,7 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
-    "mcp>=1.9,<2",
+    # 1.29.0 adds the request size setting of FastMCP.
+    "mcp>=1.29.0,<2",
     # 0.10.1 adds the SIE Serverless default and the URL helpers sie_mcp imports.
     "sie-sdk>=0.10.1",
     "starlette>=1.3.1",
@@ -29,6 +30,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sie_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"plugin" = "sie_mcp/plugin"
 
 [dependency-groups]
 dev = [

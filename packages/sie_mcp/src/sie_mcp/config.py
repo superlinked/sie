@@ -6,6 +6,7 @@ can integrate at that boundary later.
 """
 
 import os
+import re
 from dataclasses import dataclass
 
 from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL
@@ -111,6 +112,22 @@ def _resolve_base_url(sie_api_key: str | None) -> str:
     if raw is None and sie_api_key:
         return SIE_SERVERLESS_BASE_URL
     return _DEFAULT_BASE_URL
+
+
+_ORIGIN = re.compile(r"https?://(?:\[[0-9a-f:.]+\]|[^\s/?#@:\[\]]+)(?::\d{1,5})?", re.IGNORECASE)
+
+
+def _resolve_public_url() -> str | None:
+    """Read ``SIE_MCP_PUBLIC_URL``, the origin that the OAuth metadata URLs are built from."""
+    origin = os.getenv("SIE_MCP_PUBLIC_URL", "").strip().rstrip("/")
+    if origin and not _ORIGIN.fullmatch(origin):
+        # The value is left out of the message, because a URL can hold a password.
+        msg = (
+            "SIE_MCP_PUBLIC_URL must be an origin, scheme://host[:port], such as https://mcp.example.com, "
+            "without a path such as /mcp"
+        )
+        raise ValueError(msg)
+    return origin or None
 
 
 def _parse_connector_secrets(raw: str) -> dict[str, str]:
@@ -241,8 +258,10 @@ class MCPConfig:
         # silently-wrong slicing (negative limits) or an opaque per-request
         # ValueError (overlap >= window); overlap is pinned below the window.
         chunk_chars = max(1, _env_int("SIE_MCP_QA_CHUNK_CHARS", default=_DEFAULT_QA_CHUNK_CHARS))
+        # The default is at most a quarter of the window, so that a small window still moves on.
+        default_overlap = min(_DEFAULT_QA_CHUNK_OVERLAP_CHARS, chunk_chars // 4)
         chunk_overlap = min(
-            max(0, _env_int("SIE_MCP_QA_CHUNK_OVERLAP_CHARS", default=_DEFAULT_QA_CHUNK_OVERLAP_CHARS)), chunk_chars - 1
+            _env_int("SIE_MCP_QA_CHUNK_OVERLAP_CHARS", default=default_overlap, min_value=0), chunk_chars - 1
         )
         # One global GPU lane (SIE_MCP_GPU); each per-tool override below falls back
         # to it, so a single-knob setup keeps working while a multi-lane cluster can
@@ -300,6 +319,6 @@ class MCPConfig:
             qa_max_questions=max(1, _env_int("SIE_MCP_QA_MAX_QUESTIONS", default=_DEFAULT_QA_MAX_QUESTIONS)),
             qa_max_chunks=max(1, _env_int("SIE_MCP_QA_MAX_CHUNKS", default=_DEFAULT_QA_MAX_CHUNKS)),
             oauth_enabled=_env_flag("SIE_MCP_OAUTH_ENABLED", default=True),
-            public_base_url=(os.getenv("SIE_MCP_PUBLIC_URL") or "").rstrip("/") or None,
+            public_base_url=_resolve_public_url(),
             oauth_redirect_uris=_parse_redirect_uris(os.getenv("SIE_MCP_OAUTH_REDIRECT_URIS", "")),
         )
