@@ -257,6 +257,10 @@ _LEASE_RENEWAL_MAX_RETRIES = 5
 
 _DEFAULT_MAX_CONNECTIONS = 100
 
+# Less than the 5 s after which uvicorn and Node.js close an idle connection by
+# default: a request sent at that moment is lost.
+_KEEPALIVE_EXPIRY_S = 4.0
+
 
 def _close_transport(transport: httpx.Client) -> None:
     """Safety net: close httpx transport if SIEClient.close() was not called.
@@ -568,6 +572,7 @@ class SIEClient:
         client_kwargs["limits"] = httpx.Limits(
             max_connections=connection_limit,
             max_keepalive_connections=connection_limit,
+            keepalive_expiry=_KEEPALIVE_EXPIRY_S,
         )
         if http_client is None:
             self._client = httpx.Client(**client_kwargs)
