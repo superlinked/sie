@@ -1,0 +1,44 @@
+# LiteLLM proxy that checks messages and answers with a decision model on SIE. See litellm.md.
+model_list:
+  # Your chat model. This entry points at fake_chat.py.
+  - model_name: chat
+    litellm_params:
+      model: openai/stand-in
+      api_base: http://127.0.0.1:9000/v1
+      api_key: local
+  # The decision model on your SIE server.
+  - model_name: policy-check
+    litellm_params:
+      model: openai/fastino/GLiNER2.5-Decide
+      api_base: http://127.0.0.1:8080/v1
+      api_key: local
+
+guardrails:
+  - guardrail_name: sie-input
+    litellm_params:
+      guardrail: decision_model
+      mode: pre_call # before the chat model is called
+      default_on: true # for every request, also when the caller does not ask for it
+      decision_model: policy-check
+      checks:
+        - name: threat
+          instructions: Does the text threaten to hurt a person?
+          threshold: 0.9 # block at this probability or above
+      unreachable_fallback: fail_closed # stop when a text cannot be checked; fail_open lets it pass
+      timeout: 5 # seconds for one call to SIE
+      max_input_chars: 400 # longer texts are checked in overlapping parts of this size
+      skip_system_message_in_guardrail: true # your own system prompt needs no check
+  - guardrail_name: sie-output
+    litellm_params:
+      guardrail: decision_model
+      mode: post_call # after the chat model has answered
+      default_on: true
+      decision_model: policy-check
+      checks:
+        - name: medicine
+          instructions: Does the text recommend a dose of a medicine?
+          threshold: 0.6
+      unreachable_fallback: fail_closed
+      timeout: 5
+      max_input_chars: 400
+      streaming_buffer_until_moderated: true # show nothing of a streamed answer before it is checked

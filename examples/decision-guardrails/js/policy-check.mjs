@@ -1,0 +1,102 @@
+// Check a text against the policies in policies.json with a decision model on your SIE server.
+// This is policy_check.py for JavaScript: same file, same rules.
+import { readFileSync } from "node:fs";
+import {
+  InputTooLongError,
+  LoraLoadingError,
+  ModelLoadingError,
+  ProvisioningError,
+  RateLimitError,
+  RequestError,
+  ServerError,
+  SIEClient,
+  SIEConnectionError,
+} from "@superlinked/sie-sdk";
+
+// SIE gave no answer. Any other error, such as an unknown model or a wrong key, is a mistake in
+// the setup: it is thrown, so that it cannot let every message pass unnoticed.
+const NO_ANSWER = [
+  LoraLoadingError,
+  ModelLoadingError,
+  ProvisioningError,
+  RateLimitError,
+  ServerError,
+  SIEConnectionError,
+];
+// A text this short that still does not fit leaves no room for any text.
+const SHORTEST_PIECE = 40;
+const KNOWN_TEXTS = 4096;
+
+export class PolicyCheck {
+  #client;
+  #known = new Map();
+
+  // SIE_BASE_URL and SIE_API_KEY name the server and its token.
+  constructor(path = new URL("../policies.json", import.meta.url)) {
+    this.config = JSON.parse(readFileSync(path, "utf8"));
+    if (!["allow", "block"].includes(this.config.when_unavailable)) {
+      throw new Error('when_unavailable must be "allow" or "block"');
+    }
+    const milliseconds = this.config.timeout_s * 1000;
+    this.#client = new SIEClient(process.env.SIE_BASE_URL ?? "http://127.0.0.1:8080", {
+      timeoutMs: milliseconds,
+      provisionTimeout: milliseconds,
+    });
+  }
+
+  // The verdict for a user message (side "input") or an answer of the chat model (side "output").
+  async check(text, side) {
+    if (!text.trim()) return { allowed: true };
+    if (text.length > this.config.max_chars) return this.#stop("unreadable");
+    let probabilities;
+    try {
+      probabilities = await this.#remembered(text, side);
+    } catch (error) {
+      if (NO_ANSWER.some((type) => error instanceof type)) {
+        console.warn(`policy check got no answer (${this.config.when_unavailable}): ${error.message}`);
+        return this.config.when_unavailable === "allow" ? { allowed: true } : this.#stop("unavailable");
+      }
+      if (error instanceof RequestError && ["INPUT_TOO_LONG", "INVALID_INPUT"].includes(error.code)) {
+        return this.#stop("unreadable");
+      }
+      throw error;
+    }
+    const hit = probabilities.findIndex((probability, index) => probability >= this.config[side][index].threshold);
+    if (hit === -1) return { allowed: true };
+    return this.#stop("blocked", { policy: this.config[side][hit].name, probability: probabilities[hit] });
+  }
+
+  #stop(reason, details) {
+    return { allowed: false, reason, message: this.config.messages[reason], ...details };
+  }
+
+  // A chat sends its earlier messages again with every turn. Errors are not kept.
+  async #remembered(text, side) {
+    const key = `${side}:${text}`;
+    if (!this.#known.has(key)) {
+      const probabilities = await this.#probabilities(text, side);
+      if (this.#known.size >= KNOWN_TEXTS) this.#known.delete(this.#known.keys().next().value);
+      this.#known.set(key, probabilities);
+    }
+    return this.#known.get(key);
+  }
+
+  // For each policy of this side, the probability that the text violates it.
+  async #probabilities(text, side) {
+    const questions = this.config[side].map(({ name, instructions }) => ({ type: "predicate", name, instructions }));
+    let reply;
+    try {
+      reply = await this.#client.decisions({ model: this.config.model, input: text, questions });
+    } catch (error) {
+      if (!(error instanceof InputTooLongError) || text.length <= SHORTEST_PIECE) throw error;
+      // SIE never cuts a text silently, so read it in halves that share a few words.
+      const middle = Math.floor(text.length / 2);
+      const shared = Math.min(100, Math.floor(text.length / 8));
+      const first = await this.#probabilities(text.slice(0, middle + shared), side);
+      const second = await this.#probabilities(text.slice(middle - shared), side);
+      return first.map((probability, index) => Math.max(probability, second[index]));
+    }
+    // A model that refuses to answer about a text gives no reason to let the text pass.
+    return reply.answers.map(({ type, probability }) => (type === "refusal" ? 1 : (probability ?? 0)));
+  }
+}

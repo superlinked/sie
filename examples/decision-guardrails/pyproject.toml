@@ -1,0 +1,32 @@
+[project]
+name = "superlinked-sie-decision-guardrails-example"
+version = "0.1.0"
+description = "Check chat messages and answers against your policies with /v1/decisions, in LiteLLM, the OpenAI Agents SDK and LangChain"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "langchain==1.7.1",
+  "langchain-openai==1.8.11",
+  "litellm[proxy]==1.115.1",
+  "openai-agents==0.30.0",
+  "sie-sdk",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+sie-sdk = { path = "../../packages/sie_sdk" }
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "ruff>=0.14",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
+testpaths = ["tests"]
