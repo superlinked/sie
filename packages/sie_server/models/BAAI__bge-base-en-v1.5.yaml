@@ -1,6 +1,7 @@
 sie_id: BAAI/bge-base-en-v1.5
 license: mit
 hf_id: BAAI/bge-base-en-v1.5
+hf_revision: a5beb1e3e68b9ab74eb54cfd186867f64f240e1a
 inputs:
   text: true
   image: false
@@ -16,6 +17,17 @@ tasks:
   extract: null
 max_sequence_length: 512
 profiles:
+  default:
+    max_batch_tokens: 16384
+    compute_precision: null
+    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter
+    adapter_options:
+      loadtime: {}
+      runtime:
+        pooling: cls
+        normalize: true
+        query_template: 'Represent this sentence for searching relevant passages: {text}'
+        doc_template: '{text}'
   candle:
     max_batch_tokens: 16384
     compute_precision: null
