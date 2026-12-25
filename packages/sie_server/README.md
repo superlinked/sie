@@ -917,6 +917,13 @@ the model does not load on an older one.
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
 
+`clean_text: true` puts each text into plain letters before it is tokenized:
+styled letters (full width, mathematical, circled, small capitals), invisible
+characters, marks that no spelling uses, Cyrillic and Greek letters inside Latin
+words, and words spelled with a separator between the letters. Other text stays
+as it is. It is off by default, because a model reads what it was trained on:
+compare the answers on your own texts before you turn it on.
+
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
 slots (at most 256) while the model serves. The `max_loras_per_model` engine
 setting (`SIE_MAX_LORAS_PER_MODEL`, default 10) is the number of slots unless
