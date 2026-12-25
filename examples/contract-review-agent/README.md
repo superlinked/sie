@@ -31,8 +31,9 @@ example binds that interface to `SIEAsyncClient.generate` in
 Agent(
     name="Risk Analyst",
     model=SIENativeModel(
-        "Qwen/Qwen3.5-4B",
+        "Qwen/Qwen3.6-27B",
         sie_client,
+        stage="analyze_clause_risks",
         provision_timeout_s=900,
     ),
 )
@@ -67,18 +68,12 @@ structured risks, and exact SQL rows if the investigator's prose is incomplete:
 
 ## Run it
 
-You need Python 3.12 and a **GPU-backed SIE deployment**. The generative models run on SIE's generation bundle (CUDA), so the `latest-cpu-default` image can't serve them.
+You need Python 3.12 and a **GPU-backed SIE cluster**. The ten roles use models from three bundles: `sglang` (the generative models), `sglang-vision-extract` (OCR), and `default` (embedding, rerank, entities). One `sie-server` container serves one bundle, so a single container can't run the example. The [Helm chart](../../deploy/helm/sie-cluster/README.md) sets up a cluster with one gateway URL for all bundles.
 
 ```bash
-# 1. SIE on a local NVIDIA GPU, or point SIE_CLUSTER_URL / SIE_API_KEY at a managed GPU cluster.
-export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
-SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
-  -v sie-hf-cache:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:latest-cuda12-default
-
-# In another terminal, export the same SIE_API_KEY or set it in .env.
+# 1. Point the example at your cluster.
 cd examples/contract-review-agent
-cp .env.example .env          # edit SIE_CLUSTER_URL if not localhost
+cp .env.example .env          # set SIE_CLUSTER_URL and SIE_API_KEY
 uv sync --frozen
 
 # 2. Fetch a handful of real contracts from CUAD (CC BY 4.0). Downloads a ~18 MB archive once.

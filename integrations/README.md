@@ -196,7 +196,7 @@ Framework integrations implement **callback protocols** - the framework calls SI
 The following integrations provide sparse embedding adapters for hybrid search:
 
 ```python
-# LangChain - works with PineconeHybridSearchRetriever
+# LangChain: encode_queries() and encode_documents() take a list of texts and return {"indices", "values"}
 from sie_langchain import SIESparseEncoder
 sparse_encoder = SIESparseEncoder(model="BAAI/bge-m3")
 
@@ -251,7 +251,7 @@ For ColBERT-style late interaction retrieval, use the SDK with a vector DB that 
 from sie_sdk import SIEClient
 from sie_sdk.types import Item
 from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance, MultiVectorConfig, MultiVectorComparator
+from qdrant_client.models import Distance, MultiVectorComparator, MultiVectorConfig, PointStruct, VectorParams
 
 sie = SIEClient("http://localhost:8080")
 qdrant = QdrantClient("http://localhost:6333")
@@ -269,13 +269,14 @@ qdrant.create_collection(
 )
 
 # Index documents
+documents = ["Machine learning learns from data.", "The weather is sunny."]
 doc_results = sie.encode(
     "jinaai/jina-colbert-v2",
     [Item(text=doc) for doc in documents],
     output_types=["multivector"],
 )
 qdrant.upsert("docs", points=[
-    {"id": i, "vector": {"colbert": r["multivector"].tolist()}}
+    PointStruct(id=i, vector={"colbert": r["multivector"].tolist()})
     for i, r in enumerate(doc_results)
 ])
 
@@ -286,15 +287,19 @@ query_result = sie.encode(
     output_types=["multivector"],
     options={"is_query": True},
 )
-results = qdrant.query_points("docs", query_vector=("colbert", query_result["multivector"].tolist()), limit=10)
+results = qdrant.query_points("docs", query=query_result["multivector"].tolist(), using="colbert", limit=10)
 ```
 
 **Note:** For ColBERT **reranking** (not retrieval), use the framework rerankers with a ColBERT model name - the `score()` API handles encoding + MaxSim internally:
 
 ```python
-# LangChain - ColBERT reranking just works
+# LangChain
+from langchain_core.documents import Document
+from sie_langchain import SIEReranker
+
+documents = [Document(page_content="ML learns from data."), Document(page_content="The weather is sunny.")]
 reranker = SIEReranker(model="jinaai/jina-colbert-v2")
-reranked = reranker.compress_documents(documents, query)
+reranked = reranker.compress_documents(documents, "What is machine learning?")
 ```
 
 ### Multimodal/Images (SDK Directly)
@@ -309,15 +314,15 @@ from PIL import Image
 client = SIEClient("http://localhost:8080")
 
 # Text-to-image search
-text_emb = client.encode("openai/clip-vit-large-patch14", "a cat on a windowsill")
+text_emb = client.encode("openai/clip-vit-large-patch14", Item(text="a cat on a windowsill"))
 
 # Image embedding
 image = Image.open("photo.jpg")
-image_emb = client.encode("openai/clip-vit-large-patch14", Item(image=image))
+image_emb = client.encode("openai/clip-vit-large-patch14", Item(images=[image]))
 
 # Visual document retrieval with ColPali
 page_image = Image.open("document_page.png")
-page_emb = client.encode("vidore/colpali-v1.3-hf", Item(image=page_image), output_types=["multivector"])
+page_emb = client.encode("vidore/colpali-v1.3-hf", Item(images=[page_image]), output_types=["multivector"])
 ```
 
 **Supported vector databases for multi-vector:**

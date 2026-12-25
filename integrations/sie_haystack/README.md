@@ -48,7 +48,7 @@ embedded_docs = result["documents"]
 # Rerank documents
 ranker = SIERanker(
     base_url="http://localhost:8080",
-    model="jinaai/jina-reranker-v2-base-multilingual"
+    model="BAAI/bge-reranker-v2-m3"
 )
 result = ranker.run(query="What is Python?", documents=embedded_docs, top_k=3)
 ranked_docs = result["documents"]

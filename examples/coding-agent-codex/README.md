@@ -41,8 +41,8 @@ must match the `context_length` and `max_output_tokens` the gateway's
 `GET /v1/models` declares for the model:
 
 ```sh
-export SIE_MODEL=zai-org/GLM-5.3-Flash:relay
-export SIE_CONTEXT_TOKENS=131072
+export SIE_MODEL=Qwen/Qwen3.8-27B-FP8:h100-256k-batch
+export SIE_CONTEXT_TOKENS=262144
 export SIE_OUTPUT_TOKENS=32768
 source recipes/cluster.sh
 ```

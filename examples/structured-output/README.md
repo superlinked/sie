@@ -45,7 +45,7 @@ python3 score.py         # reproduces the figure offline
 python3 run.py --check   # rebuilds the 13 page requests from the inputs
 ```
 
-These three need nothing installed: they are standard library only, and none
+These three need only Python 3.11 or newer: they are standard library only, and none
 of them needs an API key, a Hugging Face token or any inference spend.
 `fetch.py` pins a commit SHA, not `main`, and checks every downloaded file
 against a digest. It replaces `--dest` wholesale, so it refuses to touch
@@ -62,7 +62,7 @@ SIE_API_KEY=... uv run python run.py --record --out run-output/calls.json
 
 `run.py` sends through `sie_sdk.SIEClient`. The import is deferred into
 `main()`, so `--check` and `--show` keep working on a bare `python3` with
-nothing installed. `python3 run.py --show <id>` prints a request without
+no packages installed. `python3 run.py --show <id>` prints a request without
 sending it.
 
 ## What to expect
@@ -117,16 +117,16 @@ structured-output/
   inputs/cases.json      13 cases: source excerpt, instruction, JSON Schema, provenance
   inputs/checks.json     the acceptance checks, with the date they were written
   inputs/excluded.json   3 CPSC cases excluded from every published total, with the reason
-  calls.json             86 calls: request, response, status, timing, one file
+  calls.json             94 calls: request, response, status, timing, one file
   manifest.json          endpoint, model, served revision, run dates, file digests
 ```
 
-`calls.json` holds 86 calls. 13 of them are the `page` set the figure is
-computed from, after the 3 excluded cases are dropped, leaving 10. The other 73
+`calls.json` holds 94 calls. 13 of them are the `page` set the figure is
+computed from, after the 3 excluded cases are dropped, leaving 10. Another 73
 are `diagnostics/*`: archival probes from earlier revisions of the sie-web
 runner, kept so nothing was dropped in the move. They are in no total.
 
-Those 86 calls were 172 separate JSON files in sie-web. Merging them changed no
+The page and diagnostics calls were 172 separate JSON files before. Merging them changed no
 byte of any request or response.
 
 ## What this does NOT establish

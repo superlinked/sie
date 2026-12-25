@@ -26,7 +26,7 @@ with **no API key and no inference spend**.
 
 ## Reproduce the figures
 
-Both steps are standard library only:
+Both steps are standard library only, with Python 3.10 or newer:
 
 ```sh
 python3 fetch.py

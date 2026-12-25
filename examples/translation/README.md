@@ -103,7 +103,7 @@ To translate something else, pass `--text` and `--into`, the target language
 named in English:
 
 ```sh
-uv run --frozen python run.py --text "Your order has shipped." --into German
+SIE_API_KEY=sk-sie-... uv run --frozen python run.py --text "Your order has shipped." --into German
 ```
 
 The comparison with the recording is then left out. `run.py` sizes

@@ -36,7 +36,7 @@ In order to run this demo, you will need to start the SIE server. Please refer t
 
 ## Setup
 
-From this folder:
+From `examples/wine-recommender`:
 
 ```bash
 cd wine_picture_detection
@@ -54,7 +54,8 @@ DATABASE_PATH=wine_flavor.db
 TOP_N=5
 SCORE_THRESHOLD=0
 SIE_OCR_MODEL=microsoft/Florence-2-base
-OCR_GPU=l4-spot
+# Only for a cluster: the machine profile, for example l4-spot. A single server refuses it.
+OCR_GPU=
 OCR_PROVISION_TIMEOUT_S=900
 ```
 

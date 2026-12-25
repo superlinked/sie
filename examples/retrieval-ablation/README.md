@@ -68,6 +68,8 @@ Three model families. One endpoint. No container orchestration.
 
 ## Run the full pipeline
 
+Create `.env` first, see [API Keys Required](#api-keys-required). The dry run reads it too.
+
 ```bash
 # Install
 uv sync

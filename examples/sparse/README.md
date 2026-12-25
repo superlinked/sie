@@ -62,7 +62,7 @@ python3 score.py         # reproduces every published figure offline
 python3 run.py --check   # rebuilds all 26 recorded requests from the inputs
 ```
 
-These three need nothing installed: they are standard library only, and none
+These three need only Python 3.11 or newer: they are standard library only, and none
 of them needs an API key, a Hugging Face token, any inference spend or any
 model weights. `fetch.py` pins a commit SHA, not `main`, and checks every
 downloaded file against a digest. It replaces `--dest` wholesale, so it
@@ -80,7 +80,7 @@ SIE_API_KEY=... uv run python run.py --record --out run-output/calls.json
 
 `run.py` sends through `sie_sdk.SIEClient`. The import is deferred into
 `main()`, so `--check` and `--show` keep working on a bare `python3` with
-nothing installed. `python3 run.py --show <id>` prints a request without
+no packages installed. `python3 run.py --show <id>` prints a request without
 sending it.
 
 ## What to expect

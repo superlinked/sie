@@ -54,7 +54,7 @@ from sie_dspy import SIEReranker
 # Create reranker module
 reranker = SIEReranker(
     base_url="http://localhost:8080",
-    model="jinaai/jina-reranker-v2-base-multilingual",
+    model="BAAI/bge-reranker-v2-m3",
 )
 
 # Rerank passages
@@ -84,7 +84,7 @@ extractor = SIEExtractor(
 # Extract entities
 text = "John Smith is the CEO of TechCorp in San Francisco."
 result = extractor(text=text)
-print(result.entities)  # [{"text": "John Smith", "label": "person", ...}, ...]
+print(result.entities)  # [Entity(text='John Smith', label='person', ...), ...]
 ```
 
 ### RAG Pipeline with Reranking
@@ -120,9 +120,11 @@ class RAGWithReranking(dspy.Module):
         context = "\n".join(reranked.passages)
         return self.generate(context=context, question=question)
 
-# Usage
+# Usage (this LLM needs OPENAI_API_KEY)
+dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
+
 embedder = SIEEmbedder(base_url="http://localhost:8080", model="BAAI/bge-m3")
-reranker = SIEReranker(base_url="http://localhost:8080")
+reranker = SIEReranker(base_url="http://localhost:8080", model="BAAI/bge-reranker-v2-m3")
 
 rag = RAGWithReranking(
     corpus=["...your documents..."],
@@ -143,9 +145,9 @@ mise run serve -- -d cpu -p 8080
 ## Testing
 
 ```bash
-# Unit tests (no server required)
-pytest
+# Unit tests (no server required). --confcutdir finds the shared fixtures in integrations/
+pytest --confcutdir=..
 
 # Integration tests (requires running server)
-pytest -m integration
+pytest --confcutdir=.. -m integration
 ```

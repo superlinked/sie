@@ -109,7 +109,7 @@ python3 fetch.py
 python3 score.py
 ```
 
-Look at a request without sending it:
+Look at a request without sending it, with Python 3.10 or newer:
 
 ```sh
 python3 run.py --show commitments__late-laptop-credit 1   # the system prompt and a plain question

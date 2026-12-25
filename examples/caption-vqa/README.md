@@ -42,7 +42,7 @@ Expect `10 of 12 answers matched`, and a per-case line for each question
 showing the answer the model gave. `score.py` exits non-zero if that is not what
 it computes, rather than printing whatever it found.
 
-Look at a request without sending it:
+Look at a request without sending it, with Python 3.11 or newer:
 
 ```sh
 python3 run.py --show fire-hose-gauge

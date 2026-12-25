@@ -149,8 +149,8 @@ Example:
 
 ```json
 [
-  ["AMAZON FASHION", 613],
-  ["Amazon Home", 549]
+  ["AMAZON FASHION", 1634],
+  ["Amazon Home", 558]
 ]
 ```
 

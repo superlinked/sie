@@ -135,8 +135,8 @@ canonical form; `runs/confirm/bodies.show.jsonl` is then byte-identical to the
 published readable bodies.
 
 The pilot works the same way and scores 90.15. One pilot page was re-encoded
-to JPEG by the study, and only Pillow 12.2.0 is known to reproduce its bytes,
-so use `uv run`, which installs that version:
+to JPEG by the study, and only Pillow 12.2.0 and 13.0.0 are known to reproduce
+its bytes, so use `uv run`, which installs 13.0.0:
 
 ```sh
 uv run fetch.py --set pilot
@@ -146,13 +146,16 @@ uv run run.py --set pilot --dry-run
 
 ### Rerun against your own SIE server
 
-Serve the measured profile from a checkout of this repository with GPU
-dependencies, then send the confirmation set:
+On a Linux machine with one 80 GB NVIDIA GPU, serve the measured profile, then
+send the confirmation set with the same `SIE_API_KEY`:
 
 ```sh
-mise run serve -- -p 8080 -d cuda:0 \
-  -m 'Qwen/Qwen3.8-27B-FP8:h100-256k-batch-no-spec' \
-  --preload 'Qwen/Qwen3.8-27B-FP8:h100-256k-batch-no-spec'
+export SIE_API_KEY=$(openssl rand -hex 24)
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -d --gpus all -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN \
+  -v sie-hf-cache:/app/.cache/huggingface \
+  ghcr.io/superlinked/sie-server:latest-cuda13-sglang-cu130 \
+  serve --host 0.0.0.0 --port 8080 --models-dir /app/models \
+  --preload Qwen/Qwen3.8-27B-FP8:h100-256k-batch-no-spec
 uv run run.py --set confirm --base-url http://127.0.0.1:8080
 ```
 

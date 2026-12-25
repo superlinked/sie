@@ -71,7 +71,7 @@ swap the slug for another screen with its correct figures and the run stays
 green. That is why this file no longer says what the page's grid contains. The
 page's `SOURCES.md` is where the selection is recorded.
 
-Look at a request without sending it:
+Look at a request without sending it, with Python 3.11 or newer:
 
 ```sh
 python3 run.py --show gitlab-runner-fleet

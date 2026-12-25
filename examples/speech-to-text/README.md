@@ -64,8 +64,8 @@ which of the wrong terms it shows are decided in sie-web; nothing here can reach
 the page to read them, so a constant asserting them would go stale on the next
 reselection while this script still exited 0.
 
-Look at a request without sending it, and check that this runner is the one
-that sent them:
+With Python 3.11 or newer, look at a request without sending it, and check that
+this runner is the one that sent them:
 
 ```sh
 python3 run.py --show primock-uti-antibiotics

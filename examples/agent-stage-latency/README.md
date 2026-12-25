@@ -54,7 +54,7 @@ mise exec -- uv run --frozen --project . --no-sync --package sie-sdk python \
   examples/agent-stage-latency/run.py \
   --packet examples/agent-stage-latency/packets/trial-1.json \
   --out examples/agent-stage-latency/runs/trial-1.jsonl \
-  --sie-base-url http://127.0.0.1:8000 --execute
+  --sie-base-url http://127.0.0.1:8080 --execute
 
 mise exec -- python examples/agent-stage-latency/score.py \
   --packet examples/agent-stage-latency/packets/trial-1.json \
@@ -68,6 +68,8 @@ arm mode, placement label and timing budgets. The placement label must be a
 nonsecret name using letters, digits, dots, underscores or hyphens. Supply the
 actual endpoint with `--sie-base-url` or `SIE_BASE_URL`; there is no default
 endpoint. `SIE_API_KEY` is optional and is passed explicitly to this origin.
+Load the models on the endpoint before the run: a request to a model that is
+still loading fails at once.
 URLs with userinfo, query strings or fragments are rejected.
 
 For paired runs prepare with `--arms paired`. Only selected rivals need their
@@ -137,7 +139,7 @@ synced before the next operation. No background writer is used. An SDK per-item
 error, malformed verdict, bad vector or invalid ranking remains a failure.
 Ordinary failed M operations join both paths and preserve earlier subcalls.
 There is no outer retry campaign: capacity waits and OOM retries are disabled.
-The SDK can still retry admission/model-loading responses; those attempts and
+The SDK can still retry admission responses; those attempts and
 their full elapsed time remain recorded.
 
 One declared request timeout sets the connect/read/provision component budgets.
@@ -230,6 +232,7 @@ root. Tests use tiny embedded fixtures and localhost fake HTTP servers; no
 weights or paid providers are contacted.
 
 ```sh
+mise exec -- uv sync --frozen --inexact
 mise exec -- uv run --frozen --project . --no-sync ruff format --check examples/agent-stage-latency
 mise exec -- uv run --frozen --project . --no-sync ruff check --select E,F,I,UP,B examples/agent-stage-latency
 mise exec -- uv run --frozen --project . --no-sync ty check examples/agent-stage-latency
