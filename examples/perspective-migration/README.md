@@ -85,8 +85,9 @@ script also prints the precision and recall of the old and the new rule.
 
 Half of the comments set the threshold, and the other half check it. The scores
 are saved next to your file as `<name>.scored.csv`, with all your rows and
-columns. Pass that file to try another threshold or another attribute. Only
-scores that are missing are computed.
+columns. Only your own user can read that file, because it holds the comments.
+Pass it to try another threshold or another attribute. Only scores that are
+missing are computed.
 
 | Attribute | GLiGuard score used |
 | --- | --- |

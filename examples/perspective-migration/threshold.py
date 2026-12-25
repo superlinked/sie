@@ -23,7 +23,6 @@ import csv
 import math
 import os
 import random
-import stat
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -178,11 +177,14 @@ def version_of(path: Path) -> tuple[int, int, int] | None:
 
 
 @contextmanager
-def replacement(target: Path, seen: tuple[int, int, int] | None, mode: int) -> Iterator[TextIO]:
+def replacement(target: Path, seen: tuple[int, int, int] | None) -> Iterator[TextIO]:
     """A new file that takes the place of `target` once it is complete.
 
     `target` can be the only copy of the old scores. If it is no longer the
-    version `seen`, somebody else wrote it, and both files are kept.
+    version `seen`, somebody else wrote it, and both files are kept. This is no
+    lock: of two runs that finish in the same instant, the later one wins.
+
+    Only the owner can read the new file, because it holds the comments.
     """
     place = target.resolve()
     handle, name = tempfile.mkstemp(dir=place.parent, prefix=f"{place.stem}.", suffix=".csv")
@@ -190,7 +192,6 @@ def replacement(target: Path, seen: tuple[int, int, int] | None, mode: int) -> I
     try:
         with open(handle, "w", newline="", encoding="utf-8") as file:
             yield file
-        new.chmod(mode)
     except BaseException:
         new.unlink()
         raise
@@ -225,9 +226,7 @@ def read_comments(
         raise SystemExit(f"{target} is read-only, so the new scores cannot be saved in it")
 
     if unscored:
-        # The comments stay as private as they were.
-        mode = stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR
-        with replacement(target, seen, mode) as file:
+        with replacement(target, seen) as file:
             for row, value in zip(unscored, score([row["text"] for row in unscored], label), strict=True):
                 row[scored] = repr(value)
             writer = csv.DictWriter(file, columns if scored in columns else [*columns, scored])

@@ -219,18 +219,21 @@ def test_a_scored_file_that_changes_during_the_scoring_is_kept(tmp_path: Path, n
         threshold.read_comments(source, "THREAT", "violence_and_weapons", score)
     assert target.read_text(encoding="utf-8") == "the scores of another run"
     kept = Path(str(stopped.value).rpartition(" ")[2])
+    assert kept.stat().st_mode & 0o777 == 0o600
     assert threshold.read_rows(kept)[1][0][1]["sie:violence_and_weapons"] == "0.5"
 
 
-def test_the_scored_file_is_as_private_as_the_comments_and_a_link_stays_a_link(tmp_path: Path) -> None:
+def test_only_the_owner_can_read_the_scored_file_and_a_link_stays_a_link(tmp_path: Path) -> None:
     store = tmp_path / "store"
     store.mkdir()
     source = tmp_path / "comments.csv"
     source.write_text("text,THREAT,TOXICITY\nhello,0.1,0.2\n", encoding="utf-8")
-    source.chmod(0o400)
+    source.chmod(0o640)
     link = tmp_path / "comments.scored.csv"
     link.symlink_to(store / "scores.csv")
     threshold.read_comments(source, "THREAT", "violence_and_weapons", lambda *_: [0.5])
+    assert (store / "scores.csv").stat().st_mode & 0o777 == 0o600
+    (store / "scores.csv").chmod(0o640)
     threshold.read_comments(link, "TOXICITY", "unsafe", lambda *_: [0.6])
     assert link.is_symlink()
     assert (store / "scores.csv").stat().st_mode & 0o777 == 0o600
