@@ -23,6 +23,12 @@ os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
 if sys.platform == "darwin":
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
+# Transformers 5.27 downloads compiled kernels from the Hugging Face Hub during
+# a model load and prefers them to the packages of the bundle, which changes the
+# model's answers. Serve with the locked packages only.
+# Override by exporting USE_HUB_KERNELS=YES.
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
+
 import hashlib
 import logging
 import shlex

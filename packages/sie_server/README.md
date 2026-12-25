@@ -74,14 +74,14 @@ pip install sie-server
   ```
 
 - **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
-  multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
-  `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. The GLiNER2.5-Decide
+  multi-vector models, Perplexity decisions, EmbeddingGemma 2, hyper3-embed-deu, and Cohere Transcribe 2) — requires `transformers` 5.x, and is served with `-b transformers5`.
+  `CohereLabs/cohere-transcribe-2.0-nano` needs `CohereAsrV2ForConditionalGeneration`, which first shipped in `transformers` 5.27.0. The GLiNER2.5-Decide
   and entity models also need `gliner2` 2.x. `sie-server` itself asks for `gliner2<2`, which the default bundle's GLiNER2
   models need, so pip reports that conflict when the second command below installs 2.x; the transformers5
   bundle's GLiNER2 models are pinned to 2.0.0:
 
   ```bash
-  pip install sie-server "transformers>=5.19,<6"
+  pip install sie-server "transformers>=5.27.1,<6"
   pip install "gliner2==2.0.0"  # for the GLiNER2.5 and GLiNER2 PII models
   sie-server serve -b transformers5
   ```

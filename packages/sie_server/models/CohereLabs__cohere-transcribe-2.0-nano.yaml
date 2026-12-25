@@ -1,0 +1,24 @@
+sie_id: CohereLabs/cohere-transcribe-2.0-nano
+license: apache-2.0
+hf_id: CohereLabs/cohere-transcribe-2.0-nano
+hf_revision: d99838e261282b5198596c33d7a106ca66230ff0
+inputs:
+  text: false
+  image: false
+  audio: true
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: {}
+profiles:
+  default:
+    # Audio milliseconds per extract call: one 12-minute request (the longest
+    # SIE accepts) or several shorter ones. The adapter also caps each forward
+    # pass at 12 minutes of padded audio (max_padded_batch_ms).
+    max_batch_tokens: 720000
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.cohere_asr.adapter:CohereAsrAdapter
+    adapter_options:
+      loadtime: {}
+      runtime: {}
