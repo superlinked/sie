@@ -20,8 +20,8 @@ from functools import lru_cache
 
 # Unicode's Default_Ignorable_Code_Point.
 _IGNORABLE = re.compile(
-    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
-    "\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+    r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
+    r"\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
 )
 _ZWNJ, _ZWJ = "\u200c", "\u200d"
 _TEXT_STYLE, _EMOJI_STYLE, _KEYCAP, _BLACK_FLAG = "\ufe0e", "\ufe0f", "\u20e3", "\U0001f3f4"
@@ -33,7 +33,7 @@ _JOINING = frozenset(
     }
 )
 _STYLED = re.compile(
-    "[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\u2460-\u24ea\u2100-\u214f\U0001d400-\U0001d7ff\U0001f100-\U0001f189]"
+    r"[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\u2460-\u24ea\u2100-\u214f\U0001d400-\U0001d7ff\U0001f100-\U0001f189]"
 )
 _SQUARED = range(0x1F130, 0x1F18A)
 # Small capitals; their writers take the Cyrillic letter for f.
