@@ -31,6 +31,7 @@ members = [
     "sie-weaviate",
 ]
 overrides = [
+    { name = "crewai", specifier = "==0.95.0" },
     { name = "opencv-python", marker = "sys_platform == 'never'" },
     { name = "pillow", specifier = ">=13,<14" },
 ]
@@ -5721,7 +5722,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "crewai", specifier = ">=0.50.0" },
+    { name = "crewai", specifier = ">=0.201.0" },
     { name = "crewai-tools", specifier = ">=0.10.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
