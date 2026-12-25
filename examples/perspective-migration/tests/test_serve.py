@@ -168,6 +168,21 @@ def test_a_file_without_scores_stops_the_start(tmp_path: Path) -> None:
         serve.read_scales(source)
 
 
+@pytest.mark.parametrize("settings", [{}, None, {"scoreThreshold": None, "scoreType": None}, {"scoreThreshold": 0}])
+def test_every_score_is_returned_without_a_threshold(post: Callable, settings: Any) -> None:
+    status, answer = post({**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": settings}})
+    assert status == 200
+    assert set(answer["attributeScores"]) == {"TOXICITY"}
+
+
+@pytest.mark.parametrize("least", [{}, [], [1], "", "high", "nan", "inf", True, False, float("nan"), 10**400])
+def test_a_threshold_that_is_no_number_is_refused(client: RecordedClient, post: Callable, least: Any) -> None:
+    status, answer = post({**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": {"scoreThreshold": least}}})
+    assert status == 400
+    assert "scoreThreshold of TOXICITY must be a number" in answer["error"]["message"]
+    assert client.calls == 0
+
+
 @pytest.mark.parametrize("least", [0.9, "0.9"])
 def test_a_score_below_the_requested_threshold_is_left_out(post: Callable, least: Any) -> None:
     request = ask(FRIENDLY, "TOXICITY", "THREAT")
@@ -182,20 +197,13 @@ def test_a_score_below_the_requested_threshold_is_left_out(post: Callable, least
         (ask(FRIENDLY, "TOXICITY", languages=["de"]), "does not support request languages: de"),
         (ask(FRIENDLY, "TOXICITY", languages=["en", "es"]), "does not support request languages: es"),
         (ask(FRIENDLY, "TOXICITY", languages={"en": 1}), "list of language codes"),
+        (ask(FRIENDLY, "TOXICITY", languages={}), "list of language codes"),
         (ask("  ", "TOXICITY"), "Comment must be non-empty"),
         (ask(FRIENDLY), "at least one attribute"),
         ([], "Comment must be non-empty"),
         (b"{", "not valid JSON"),
         ({**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": "x"}}, "settings of TOXICITY must be an object"),
         ({**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": ["x"]}}, "settings of TOXICITY must be an object"),
-        (
-            {**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": {"scoreThreshold": "high"}}},
-            "scoreThreshold of TOXICITY must be a number",
-        ),
-        (
-            {**ask(FRIENDLY), "requestedAttributes": {"TOXICITY": {"scoreThreshold": [1]}}},
-            "scoreThreshold of TOXICITY must be a number",
-        ),
         (
             {"comment": {"text": FRIENDLY}, "requestedAttributes": {"TOXICITY": {"scoreType": "PERCENTILE"}}},
             "Only the scoreType PROBABILITY",

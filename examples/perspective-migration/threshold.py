@@ -82,7 +82,8 @@ def propose(new_scores: Sequence[float], flagged: int) -> float:
     """The threshold whose `score >= threshold` count is nearest to `flagged`.
 
     Equal scores are flagged together, so the count can miss `flagged`. Of two
-    thresholds equally near, the higher one wins.
+    thresholds equally near, the higher one wins. A threshold that flags nothing
+    is never proposed, however near its count is.
     """
     if not 0 < flagged <= len(new_scores):
         raise ValueError("the old threshold must flag at least one comment")

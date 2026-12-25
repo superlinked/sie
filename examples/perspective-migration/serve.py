@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping
@@ -112,13 +113,19 @@ def score_threshold(attribute: str, settings: Any) -> float:
     settings = {} if settings is None else settings
     if not isinstance(settings, dict):
         raise Refused(400, "INVALID_ARGUMENT", f"The settings of {attribute} must be an object.")
-    if settings.get("scoreType", "PROBABILITY") not in ("PROBABILITY", "SCORE_TYPE_UNSPECIFIED"):
+    if settings.get("scoreType") not in (None, "PROBABILITY", "SCORE_TYPE_UNSPECIFIED"):
         raise Refused(400, "INVALID_ARGUMENT", "Only the scoreType PROBABILITY is served.")
+    least = settings.get("scoreThreshold")
+    if least is None:
+        return 0.0
     try:
         # Google's JSON format allows a number as text.
-        return float(settings.get("scoreThreshold") or 0)
-    except (TypeError, ValueError):
-        raise Refused(400, "INVALID_ARGUMENT", f"The scoreThreshold of {attribute} must be a number.") from None
+        threshold = math.nan if isinstance(least, bool) else float(least)
+    except (TypeError, ValueError, OverflowError):
+        threshold = math.nan
+    if not math.isfinite(threshold):
+        raise Refused(400, "INVALID_ARGUMENT", f"The scoreThreshold of {attribute} must be a number.")
+    return threshold
 
 
 def label_of(attribute: str) -> str:
@@ -154,7 +161,8 @@ def analyze(
     requested = request.get("requestedAttributes")
     if not isinstance(requested, dict) or not requested:
         raise Refused(400, "INVALID_ARGUMENT", "requestedAttributes must name at least one attribute.")
-    languages = request.get("languages") or ["en"]
+    languages = request.get("languages")
+    languages = ["en"] if languages in (None, []) else languages
     # Google also reads one language that is not in a list.
     languages = [languages] if isinstance(languages, str) else languages
     if not isinstance(languages, list):

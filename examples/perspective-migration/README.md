@@ -116,8 +116,16 @@ curl http://localhost:8090/v1alpha1/comments:analyze \
   -d '{
     "comment": {"text": "Only an idiot would write something this stupid."},
     "languages": ["en"],
-    "requestedAttributes": {"TOXICITY": {}, "THREAT": {}}
+    "requestedAttributes": {"TOXICITY": {}}
   }'
+```
+
+The file holds GLiGuard's scores only for the attributes that you ran
+`threshold.py` for. If your code also asks for `THREAT`, add its scores and start
+`serve.py` again:
+
+```bash
+uv run python threshold.py sample.scored.csv --attribute THREAT --old-threshold 0.5
 ```
 
 With Google's own clients, change the discovery address:

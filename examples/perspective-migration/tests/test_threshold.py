@@ -39,6 +39,10 @@ def test_equal_scores_are_flagged_together_and_the_nearest_count_wins() -> None:
     assert threshold.propose([0.9, 0.5, 0.5, 0.1], 2) == 0.9  # one or three: the higher threshold
 
 
+def test_a_threshold_that_flags_nothing_is_never_proposed() -> None:
+    assert threshold.propose([0.5] * 100, 1) == 0.5
+
+
 @pytest.mark.parametrize("flagged", [0, 3])
 def test_there_is_no_threshold_without_a_share_to_match(flagged: int) -> None:
     with pytest.raises(ValueError, match="at least one"):
