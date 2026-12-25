@@ -14,7 +14,8 @@ dependencies = [
     "typer>=0.14,<1",
     # Post-validation of cluster output against the requested schema. Already a
     # transitive dependency via ``mcp``; declared directly since we import it.
-    "jsonschema>=4",
+    # 4.18 is the first with the ``registry`` argument and the ``referencing`` dependency.
+    "jsonschema>=4.18",
     # VL-OCR routing: rasterize scanned or complex PDF pages for the VL-OCR model.
     "pypdfium2>=5.6.0",
     "pillow>=12.2.0",
