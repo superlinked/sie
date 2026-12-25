@@ -1183,6 +1183,17 @@ impl StreamCollector {
                     );
                     return ChunkApplied::Stale;
                 }
+                // After a republish, an attempt first seen past its start is
+                // the replaced one, whose own first chunk never arrived, so
+                // its id could not be recorded above.
+                if chunk.seq > 0 && self.attempt_generation > 0 {
+                    telemetry::record_generation_event(
+                        GenerationEvent::Chunk,
+                        GenerationEventReason::StaleAttempt,
+                        GenerationEventOutcome::Dropped,
+                    );
+                    return ChunkApplied::Stale;
+                }
                 self.current_attempt_id = Some(chunk.attempt_id.clone());
                 // A genuinely-new attempt has latched: the abandoned-id
                 // guard has done its job and must not reject this
@@ -1224,24 +1235,31 @@ impl StreamCollector {
         // terminal that skips ahead of the watermark means the content
         // chunk(s) directly before it were lost in transit, and accepting
         // it would complete the request with silently truncated output.
+        //
+        // H6: a gap in the per-attempt ``seq`` means a required
+        // content chunk was dropped between worker and gateway.
+        // The worker's own H6 fix guarantees ``seq`` is only
+        // advanced after a successful enqueue, so a gap on the
+        // wire is a genuine transport failure (not a worker-side
+        // skip). The stream is no longer reconstructable —
+        // fail the pending request with ``transport_failure``;
+        // the caller (handle_chunk) drops the collector and
+        // surfaces the error to the client. Every attempt starts at 0, so
+        // a first chunk past it is a gap as well, unless it is the error of an
+        // attempt that failed before any output: it cuts nothing short, and
+        // the client needs its code.
+        let next_seq = self.last_applied_seq.map_or(0, |last| last + 1);
+        let failed_before_output =
+            self.last_applied_seq.is_none() && chunk.done && chunk.error.is_some();
+        if chunk.seq > next_seq && !failed_before_output {
+            telemetry::record_generation_event(
+                GenerationEvent::Chunk,
+                GenerationEventReason::SequenceGap,
+                GenerationEventOutcome::Rejected,
+            );
+            return ChunkApplied::SeqGap;
+        }
         if let Some(last) = self.last_applied_seq {
-            // H6: a gap in the per-attempt ``seq`` means a required
-            // content chunk was dropped between worker and gateway.
-            // The worker's own H6 fix guarantees ``seq`` is only
-            // advanced after a successful enqueue, so a gap on the
-            // wire is a genuine transport failure (not a worker-side
-            // skip). The stream is no longer reconstructable —
-            // fail the pending request with ``transport_failure``;
-            // the caller (handle_chunk) drops the collector and
-            // surfaces the error to the client.
-            if chunk.seq > last + 1 {
-                telemetry::record_generation_event(
-                    GenerationEvent::Chunk,
-                    GenerationEventReason::SequenceGap,
-                    GenerationEventOutcome::Rejected,
-                );
-                return ChunkApplied::SeqGap;
-            }
             if !chunk.done && chunk.seq <= last {
                 telemetry::record_generation_event(
                     GenerationEvent::Chunk,
@@ -2534,24 +2552,91 @@ mod tests {
             StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
 
         assert_eq!(
-            collector.apply(_make_chunk("att-A", 1, "first", false)),
+            collector.apply(_make_chunk("att-A", 0, "first", false)),
             ChunkApplied::Delta
         );
-        // seq 2 is skipped; seq 3 must be rejected as a gap, not silently
+        // seq 1 is skipped; seq 2 must be rejected as a gap, not silently
         // accepted as a shortened stream.
         assert_eq!(
-            collector.apply(_make_chunk("att-A", 3, "skipped-ahead", false)),
+            collector.apply(_make_chunk("att-A", 2, "skipped-ahead", false)),
             ChunkApplied::SeqGap
         );
         // Watermark must not advance on a rejected gap chunk: a
-        // subsequent seq 2 (e.g. an out-of-order JetStream redelivery,
+        // subsequent seq 1 (e.g. an out-of-order JetStream redelivery,
         // hypothetical) would still be classed correctly relative to
         // the unchanged watermark. We assert the watermark by sending
-        // the in-order seq 2 next and checking it is accepted as Delta.
+        // the in-order seq 1 next and checking it is accepted as Delta.
         assert_eq!(
-            collector.apply(_make_chunk("att-A", 2, "in-order", false)),
+            collector.apply(_make_chunk("att-A", 1, "in-order", false)),
             ChunkApplied::Delta
         );
+    }
+
+    /// A generation whose first chunk was lost must fail like any other gap.
+    /// Before, the first chunk that did arrive set the start, and the request
+    /// succeeded without the beginning of its text.
+    #[test]
+    fn test_streaming_lost_first_chunk_rejected_as_stream_error() {
+        for (seq, done) in [(1, false), (1, true), (7, false)] {
+            let (tx, _rx) = oneshot::channel();
+            let mut collector =
+                StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
+            assert_eq!(
+                collector.apply(_make_chunk("att-A", seq, "tail", done)),
+                ChunkApplied::SeqGap,
+                "seq {seq}, done {done}"
+            );
+        }
+    }
+
+    /// A worker may give the error that ends an attempt without output any
+    /// number. Its code tells the client whether to retry.
+    #[test]
+    fn test_streaming_error_before_any_output_keeps_its_code() {
+        let (tx, _rx) = oneshot::channel();
+        let mut collector =
+            StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
+        let mut failed = _make_chunk("att-A", 1, "", true);
+        failed.finish_reason = Some("error".to_string());
+        failed.error = Some(ChunkError {
+            code: "worker_unavailable".to_string(),
+            message: "retry".to_string(),
+            param: None,
+            retry_after_s: None,
+            reason: None,
+        });
+        assert_eq!(collector.apply(failed), ChunkApplied::Terminal);
+        let error = collector.build_outcome().expect("terminal").error;
+        assert_eq!(error.expect("error").code, "worker_unavailable");
+    }
+
+    /// The replaced attempt can still be streaming when its first chunk was
+    /// what the gateway missed. Its later chunks must neither fail the new
+    /// attempt nor become its start.
+    #[test]
+    fn test_streaming_unseen_replaced_attempt_is_stale_after_republish() {
+        let (tx, _rx) = oneshot::channel();
+        let mut collector =
+            StreamCollector::new(tx, "test/model".to_string(), "default".to_string());
+        collector.bump_attempt_generation();
+
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 5, "old", false)),
+            ChunkApplied::Stale
+        );
+        assert_eq!(
+            collector.apply(_make_chunk("att-B", 0, "new", false)),
+            ChunkApplied::Delta
+        );
+        assert_eq!(
+            collector.apply(_make_chunk("att-A", 6, "old", true)),
+            ChunkApplied::Stale
+        );
+        assert_eq!(
+            collector.apply(_make_chunk("att-B", 1, "", true)),
+            ChunkApplied::Terminal
+        );
+        assert_eq!(collector.build_outcome().expect("terminal").text, "new");
     }
 
     /// The terminal chunk is exempt from the duplicate drop: the worker
