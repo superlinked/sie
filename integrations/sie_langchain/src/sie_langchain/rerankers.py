@@ -236,9 +236,6 @@ class SIEReranker(BaseDocumentCompressor):
         scored = [(score, document) for score, document in zip(scores, documents, strict=True) if score is not None]
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [
-            Document(
-                page_content=document.page_content,
-                metadata={**document.metadata, "relevance_score": score},
-            )
+            document.model_copy(update={"metadata": {**document.metadata, "relevance_score": score}})
             for score, document in scored
         ]
