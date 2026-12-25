@@ -5,7 +5,7 @@ description = "SIE integration for LanceDB"
 requires-python = ">=3.12"
 dependencies = [
     "sie-sdk>=0.1.0",
-    "lancedb>=0.17",
+    "lancedb>=0.27.0",
     "pylance>=0.20",
     "pyarrow>=14.0",
 ]

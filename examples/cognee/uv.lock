@@ -386,7 +386,7 @@ wheels = [
 
 [[package]]
 name = "cognee"
-version = "1.6.18"
+version = "1.6.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -444,9 +444,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/6c/881154c4a3467e879f83f217ffeddc1a32c748440be48651ff5faa3e4650/cognee-1.6.18.tar.gz", hash = "sha256:c3d38abdebac5443c88ca5e29610b8accefe5380b6c8f7a16bb4eabfb7e5a640", size = 42103149, upload-time = "2026-12-22T19:02:35.33Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/0d/1395e1cf056161f0b1c928576e92756f39fc939bc4604ca716e434c9abb2/cognee-1.6.19.tar.gz", hash = "sha256:8b1fa3cad99fe49b400ac06ad5c8df8933c4852d71dd5317edecb6a3307a308c", size = 42345398, upload-time = "2026-12-24T03:26:04.179Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7b/a8/461b7c93be109c27c30450e1879e76b0b18a9be8d503b08a710a10cb0ad0/cognee-1.6.18-py3-none-any.whl", hash = "sha256:7ba80a502c8e411cfcc32e1d93a70eec81b3ae20b169ad09af428834677a42e1", size = 25989091, upload-time = "2026-12-22T19:02:31.044Z" },
+    { url = "https://files.pythonhosted.org/packages/13/61/1ad816677150fc3e81e3d6f07e4147d212de2eb9fa21486ef8bc57aaa7d0/cognee-1.6.19-py3-none-any.whl", hash = "sha256:26d1974e2e7747ae9ce9557a0c1ccc0e9ca793aa5cca9579994b0ad0483119fc", size = 26077512, upload-time = "2026-12-24T03:26:01.044Z" },
 ]
 
 [[package]]
@@ -2428,7 +2428,7 @@ wheels = [
 
 [[package]]
 name = "sie-cognee"
-version = "0.13.0"
+version = "0.14.0"
 source = { editable = "../../integrations/sie_cognee" }
 dependencies = [
     { name = "cognee" },
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cognee", specifier = "==1.6.18" },
+    { name = "cognee", specifier = "==1.6.19" },
     { name = "litellm", specifier = ">=1.108.1,<2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
@@ -2468,7 +2468,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cognee", specifier = "==1.6.18" },
+    { name = "cognee", specifier = "==1.6.19" },
     { name = "pillow", specifier = ">=11,<14" },
     { name = "pypdfium2", specifier = ">=4.30,<6" },
     { name = "python-dotenv", specifier = ">=1,<2" },
@@ -2485,7 +2485,7 @@ dev = [
 
 [[package]]
 name = "sie-sdk"
-version = "0.13.0"
+version = "0.14.0"
 source = { editable = "../../packages/sie_sdk" }
 dependencies = [
     { name = "aiohttp" },
