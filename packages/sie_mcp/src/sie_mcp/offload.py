@@ -53,8 +53,8 @@ MIN_PII_SCORE = 0.3
 # longest span the default models predict (12 words), so an entity that
 # straddles a window edge is whole in at least one window; a detection that
 # touches an interior window edge (likely truncated) is dropped in favor of the
-# neighbor window's full span. A run of word characters longer than
-# EXTRACT_MAX_WORD_CHARS counts as several words, so text without breaks still
+# neighbor window's full span, except in redact_pii, which masks both. A run of
+# word characters longer than EXTRACT_MAX_WORD_CHARS counts as several words, so text without breaks still
 # gives bounded windows. Windows are sent EXTRACT_BATCH_WINDOWS per request, and
 # EXTRACT_MAX_CHARS bounds the fan-out so one call cannot spawn an unbounded
 # number of GLiNER requests.
@@ -266,6 +266,7 @@ async def _gliner_entities(
     model: str,
     gpu: str | None,
     threshold: float | None = None,
+    keep_clipped: bool = False,
 ) -> list[dict[str, Any]]:
     """Run GLiNER over ``content`` in word windows and merge offset-adjusted spans.
 
@@ -273,7 +274,8 @@ async def _gliner_entities(
     split into overlapping windows of at most ``EXTRACT_WINDOW_WORDS`` words, sent
     ``EXTRACT_BATCH_WINDOWS`` per request; each window's entities are shifted back
     to the original offsets and de-duplicated. A detection clipped at an interior
-    window edge is dropped (its overlapping neighbor holds the full span). Inputs
+    window edge is dropped (its overlapping neighbor holds the full span), or with
+    ``keep_clipped`` returned with ``clipped`` set, because the neighbor can miss it. Inputs
     over ``EXTRACT_MAX_CHARS`` are rejected rather than fanned into an unbounded
     number of GLiNER calls. ``threshold`` replaces the model's default minimum score.
     """
@@ -316,16 +318,17 @@ async def _gliner_entities(
             end = entity.get("end")
             # Drop detections clipped at an interior window edge; the overlapping
             # neighbor window holds the full, untruncated span.
-            if position != 0 and start == 0:
-                continue
-            if position != last and end == window_len:
+            clipped = (position != 0 and start == 0) or (position != last and end == window_len)
+            if clipped and not keep_clipped:
                 continue
             shifted = dict(entity)
+            if clipped:
+                shifted["clipped"] = True
             if start is not None:
                 shifted["start"] = int(start) + base
             if end is not None:
                 shifted["end"] = int(end) + base
-            key = (shifted.get("start"), shifted.get("end"), shifted.get("label"), shifted.get("text"))
+            key = (shifted.get("start"), shifted.get("end"), shifted.get("label"), shifted.get("text"), clipped)
             existing = merged.get(key)
             if existing is None or float(shifted.get("score", 0.0)) > float(existing.get("score", 0.0)):
                 merged[key] = shifted
@@ -413,7 +416,13 @@ async def redact_pii(
     resolved_labels = labels or DEFAULT_PII_LABELS
 
     entities = await _gliner_entities(
-        client, content=content, labels=resolved_labels, model=model, gpu=gpu, threshold=MIN_PII_SCORE
+        client,
+        content=content,
+        labels=resolved_labels,
+        model=model,
+        gpu=gpu,
+        threshold=MIN_PII_SCORE,
+        keep_clipped=True,
     )
     if any(entity.get("start") is None or entity.get("end") is None for entity in entities):
         raise OffloadError(f"model {model!r} gave no position for a detection, so the text cannot be redacted")
@@ -448,7 +457,15 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
         and entity.get("end") is not None
         and float(entity.get("score", 1.0)) >= MIN_PII_SCORE
     ]
-    spans.sort(key=lambda entity: (-float(entity.get("score", 0.0)), int(entity["start"])))
+    # A clipped detection may be a fragment, such as the house number of an address. It goes
+    # last, so that a whole detection over it gives the label and the value to find copies of.
+    spans.sort(
+        key=lambda entity: (
+            bool(entity.get("clipped")),
+            -float(entity.get("score", 0.0)),
+            int(entity["start"]),
+        )
+    )
 
     chosen: list[Mapping[str, Any]] = []
     masked = bytearray(len(text))
@@ -457,8 +474,8 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
             chosen.append(span)
 
     # Overlapping detections are masked as one range, so that no detected character stays
-    # in the text. ``rank`` is the place in ``spans`` of the highest-scoring one, which
-    # gives the range its label.
+    # in the text. ``rank`` is the place in ``spans`` of the first one there, which gives
+    # the range its label.
     ranges: list[tuple[int, int, int]] = []
     for rank, span in sorted(enumerate(spans), key=lambda item: int(item[1]["start"])):
         start, end = int(span["start"]), int(span["end"])

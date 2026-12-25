@@ -22,10 +22,14 @@ class _Detection(NamedTuple):
     value: str
     label: str
     score: float
+    window: int | None = None
 
 
 class _FakeSIE:
-    """Finds the first copy of each value in ``detections``. Fails the text windows in ``failed``."""
+    """Finds the first copy of each value in ``detections``, in every text window or in ``window`` only.
+
+    Fails the text windows in ``failed``.
+    """
 
     def __init__(self, detections: list[_Detection], *, failed: set[int], positions: bool) -> None:
         self.detections = detections
@@ -38,9 +42,9 @@ class _FakeSIE:
         for item in items:
             text = item["text"]
             entities = []
-            for value, label, score in self.detections:
+            for value, label, score, window in self.detections:
                 start = text.find(value)
-                if start != -1:
+                if start != -1 and window in (None, len(self.texts)):
                     entity: dict[str, Any] = {"text": value, "label": label, "score": score}
                     entities.append(entity | ({"start": start, "end": start + len(value)} if self.positions else {}))
             result: dict[str, Any] = {"entities": entities}
@@ -202,3 +206,67 @@ def test_redact_pii_masks_copies_of_a_detection_that_overlaps_another(monkeypatc
 
     assert result["structuredContent"]["redacted_text"] == "[PERSON_1]. [PERSON_2] signed for [PERSON_2]."
     assert result["structuredContent"]["metadata"]["span_count"] == 3
+
+
+_ADDRESS = "354 Main Street, Franklin, IL 61725"
+_LONG_ADDRESS = " ".join(f"Block{number}" for number in range(40))
+
+
+# The first window holds words 0 to 255 of the text, the second one starts at word 224.
+@pytest.mark.parametrize(
+    ("words_before", "address", "detections", "redacted"),
+    [
+        (253, _ADDRESS, [("354 Main Street", 0.9, 0)], "[ADDRESS_1], Franklin, IL 61725"),
+        (253, _ADDRESS, [("354 Main Street", 0.9, 0), ("Street, Franklin, IL 61725", 0.4, 1)], "[ADDRESS_1]"),
+        (220, _ADDRESS, [("Franklin, IL 61725", 0.9, 1)], "354 Main Street, [ADDRESS_1]"),
+        (220, _ADDRESS, [("354 Main Street, Franklin", 0.4, 0), ("Franklin, IL 61725", 0.9, 1)], "[ADDRESS_1]"),
+        (
+            220,
+            _LONG_ADDRESS,
+            [
+                (_LONG_ADDRESS.partition(" Block36")[0], 0.9, 0),
+                ("Block4 " + _LONG_ADDRESS.partition("Block4 ")[2], 0.4, 1),
+            ],
+            "[ADDRESS_1]",
+        ),
+    ],
+    ids=["end of the first", "end of the first and overlap", "start of the second", "start and overlap", "both"],
+)
+def test_redact_pii_masks_a_detection_at_the_edge_of_a_text_window(
+    monkeypatch: pytest.MonkeyPatch,
+    words_before: int,
+    address: str,
+    detections: list[tuple[str, float, int]],
+    redacted: str,
+) -> None:
+    before, after = "word " * words_before, " word" * 100
+
+    result, sie = _call(
+        monkeypatch,
+        "redact_pii",
+        before + address + after,
+        [_Detection(value, "address", score, window) for value, score, window in detections],
+    )
+
+    assert len(sie.texts) == 2
+    assert result["structuredContent"]["redacted_text"] == before + redacted + after
+
+
+def test_redact_pii_does_not_mask_copies_of_a_detection_cut_by_a_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    before, after = "word " * 255, " costs 354 EUR." + " word" * 100
+    detections = [_Detection("354", "id number", 0.9, 0), _Detection(_ADDRESS, "address", 0.4, 1)]
+
+    result, _ = _call(monkeypatch, "redact_pii", before + _ADDRESS + after, detections)
+
+    assert result["structuredContent"]["redacted_text"] == before + "[ADDRESS_1]" + after
+
+
+def test_extract_entities_leaves_out_a_detection_cut_by_a_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "word " * 255 + _ADDRESS + " word" * 100
+    detections = [_Detection("354", "id number", 0.9, 0), _Detection(_ADDRESS, "address", 0.4, 1)]
+
+    result, _ = _call(monkeypatch, "extract_entities", text, detections)
+
+    (entity,) = result["structuredContent"]["entities"]
+    assert entity["text"] == _ADDRESS
+    assert text[entity["start"] : entity["end"]] == _ADDRESS
