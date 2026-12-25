@@ -1987,6 +1987,8 @@ class ModelRegistry:
         If such a config names other weights, nothing of the built-in model is
         sure to fit them, so nothing is added. A stored profile whose parent the
         built-in model no longer has is left out: a worker would reject the model.
+        So is one that extends a profile left out here. A built-in profile of the
+        same name does not become its parent, because that changes its settings.
 
         Raises:
             ValueError: If the resulting config is malformed or unroutable.
@@ -2002,13 +2004,16 @@ class ModelRegistry:
                 return
             config = {**built_in, **stored} if stands_alone else completed_append(stored, built_in)
             profiles = dict(stored["profiles"])
-            while orphans := profiles.keys() & profiles_without_parent({**built_in["profiles"], **profiles}):
-                logger.error(
-                    "Did not restore profile(s) %s of %s: they extend a profile that no longer exists",
-                    sorted(orphans),
-                    stored["sie_id"],
-                )
-                profiles = {name: profile for name, profile in profiles.items() if name not in orphans}
+            parents = {**built_in["profiles"], **profiles}
+            while orphans := profiles.keys() & profiles_without_parent(parents):
+                for name in sorted(orphans):
+                    logger.error(
+                        "Did not restore profile %s of %s: its parent %s no longer exists or was not restored",
+                        name,
+                        stored["sie_id"],
+                        profiles[name]["extends"],
+                    )
+                    del profiles[name], parents[name]
             config["profiles"] = {**built_in["profiles"], **profiles}
             try:
                 self.replace_model_config(config)
