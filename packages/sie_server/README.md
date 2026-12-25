@@ -272,7 +272,11 @@ questions above that. When the checkpoint carries a scoring config with a
 one answers without `version`, and so does a batch whose inputs were all refused
 before reaching the model); for `inputs` the response has one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
-request with its server status. These models read text, not
+request with its server status.
+SGLang can score a text slightly differently in a batch than alone: on an L40S,
+scores moved by up to 0.093 with the batch. The
+[in-process adapter](#qwen35-label-token-decisions-in-process) does not depend on
+the batch size. These models read text, not
 message lists. Other decision models
 refuse `segment` and `inputs` and keep requiring `instructions`.
 
@@ -982,8 +986,8 @@ every item, rule and LoRA in a batch share forwards. A prompt longer than
 so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
 classification `labels` and segments are refused. The template needs some text
 between its two slots. A `version` in `decision_config.json` is returned by
-`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
-no version. Everything else, including LoRA slots and graphs, is as above.
+`/v1/decisions`, `/v1/systemone` and `extract`. Everything else, including LoRA
+slots and graphs, is as above.
 
 `QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
 not read `instructions`.
@@ -1754,6 +1758,7 @@ the eviction.
 | `SIE_MAX_BATCH_REQUESTS` | `64` | Maximum number of items per batched inference call. |
 | `SIE_MAX_BATCH_WAIT_MS` | `15.0` | Initial value for the adaptive first-request batch timeout. At runtime the PI batching controller steers it between `SIE_ADAPTIVE_BATCHING__MIN_WAIT_MS` and `SIE_ADAPTIVE_BATCHING__MAX_WAIT_MS`, so it is a starting point rather than a fixed wait. |
 | `SIE_MAX_CONCURRENT_REQUESTS` | `512` | Per-worker queue size; admission control returns `QUEUE_FULL` above this. |
+| `SIE_SWITCHINTERVAL_MS` | `0.5` | Python thread switch interval in milliseconds. A short interval lets the inference thread start the next batch while the previous one is still being answered. `0` keeps the interpreter's own default (5 ms); try it when an adapter does much CPU work on worker threads. |
 | `SIE_MAX_LORAS_PER_MODEL` | `10` | Maximum concurrent LoRA adapters per base model. A request loads or selects only the adapters its selected profile declares. `options.lora` or `options.lora_id` naming any other is rejected with HTTP 400: `INVALID_INPUT` from this server, and `INVALID_REQUEST` from the gateway (code `unknown_lora_adapter` where it answers in the OpenAI error envelope). |
 | `SIE_MAX_ITEM_TEXT_BYTES` | `2097152` (2 MiB) | Most bytes of UTF-8 one encode, score, or extract item may carry in its `text` and `metadata` together. A larger item is rejected with `INVALID_INPUT` (HTTP 400) before it is tokenized. Generation prompts are not items and are not affected. |
 
