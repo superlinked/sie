@@ -35,7 +35,6 @@ import {
   denseEmbedding,
   sparseEmbedding,
 } from "@superlinked/sie-sdk";
-import type { IEmbeddingFunction } from "chromadb";
 
 /**
  * Configuration options for SIEEmbeddingFunction.
@@ -73,7 +72,7 @@ export interface SIEEmbeddingFunctionOptions {
 /**
  * Embedding function using SIE for ChromaDB collections.
  *
- * This class implements ChromaDB's IEmbeddingFunction interface,
+ * This class implements ChromaDB's embedding function interface,
  * allowing SIE to generate embeddings for document storage and retrieval.
  *
  * @example
@@ -105,7 +104,7 @@ export interface SIEEmbeddingFunctionOptions {
  * });
  * ```
  */
-export class SIEEmbeddingFunction implements IEmbeddingFunction {
+export class SIEEmbeddingFunction {
   private readonly model: string;
   private _client: SIEClient | undefined;
   private readonly baseUrl: string;
