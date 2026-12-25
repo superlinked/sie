@@ -234,12 +234,11 @@ export interface SIESparseEmbeddingFunctionOptions {
 /**
  * Sparse embedding function for LlamaIndex hybrid search.
  *
- * Compatible with LlamaIndex vector stores that support hybrid search,
- * such as QdrantVectorStore with enableHybrid: true.
+ * The vector stores of LlamaIndex.TS take no sparse embedding function, so pass
+ * the vectors to the vector database yourself.
  *
  * @example
  * ```typescript
- * import { QdrantVectorStore } from "llamaindex";
  * import { SIESparseEmbeddingFunction } from "@superlinked/sie-llamaindex";
  *
  * const sparseEmbedFn = new SIESparseEmbeddingFunction({
@@ -247,11 +246,11 @@ export interface SIESparseEmbeddingFunctionOptions {
  *   modelName: "BAAI/bge-m3",
  * });
  *
- * const vectorStore = new QdrantVectorStore({
- *   client: qdrantClient,
- *   collectionName: "hybrid_docs",
- *   enableHybrid: true,
- *   sparseEmbeddingFunction: sparseEmbedFn,
+ * const [indices, values] = await sparseEmbedFn.encodeQueries([query]);
+ * const { points } = await qdrantClient.query("hybrid_docs", {
+ *   query: { indices: indices[0], values: values[0] },
+ *   using: "sparse",
+ *   limit: 10,
  * });
  * ```
  */

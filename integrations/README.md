@@ -202,7 +202,7 @@ sparse_encoder = SIESparseEncoder(model="BAAI/bge-m3")
 
 # LlamaIndex
 from sie_llamaindex import SIESparseEmbeddingFunction
-sparse_fn = SIESparseEmbeddingFunction(model="BAAI/bge-m3")
+sparse_fn = SIESparseEmbeddingFunction(model_name="BAAI/bge-m3")
 
 # Haystack
 from sie_haystack import SIESparseTextEmbedder
