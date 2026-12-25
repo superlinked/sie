@@ -28,7 +28,6 @@ def _find_links(tmp_path: Path, bundle: str, resolved: str) -> list[str]:
     stub.write_text(MISE)
     stub.chmod(0o755)
     capture = tmp_path / "arguments.txt"
-    capture.touch()
     subprocess.run(  # noqa: S603
         ["/bin/bash", "tools/mise_tasks/serve.bash", "-b", bundle],
         cwd=ROOT,
