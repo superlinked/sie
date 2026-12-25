@@ -9,6 +9,7 @@ import contextlib
 import math
 import numbers
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from haystack import Document, component
@@ -94,12 +95,12 @@ class SIERanker:
             options: Model-specific options. Passed to SDK as default.
             timeout_s: Request timeout in seconds.
         """
-        self._base_url = base_url
-        self._model = model
-        self._top_k = top_k
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
+        self.base_url = base_url
+        self.model = model
+        self.top_k = top_k
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
         self._client: Any = None
 
     @property
@@ -109,10 +110,10 @@ class SIERanker:
             from sie_sdk import SIEClient
 
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -147,7 +148,7 @@ class SIERanker:
         doc_items = [Item(text=doc.content or "", id=str(idx)) for idx, doc in enumerate(documents)]
 
         # Score documents
-        results = self.client.score(self._model, query_item, doc_items)
+        results = self.client.score(self.model, query_item, doc_items)
 
         # ``results`` is a ScoreResult envelope; ranked entries are under
         # ``results["scores"]`` (each a ScoreEntry whose ``item_id`` echoes the
@@ -163,13 +164,7 @@ class SIERanker:
         scored_docs = []
         for idx, doc in enumerate(documents):
             score = score_by_index[idx]
-            # Store score in document metadata
-            doc_with_score = Document(
-                id=doc.id,
-                content=doc.content,
-                meta={**doc.meta, "score": score},
-                embedding=doc.embedding,
-            )
+            doc_with_score = replace(doc, meta={**doc.meta, "score": score}, score=score)
             scored_docs.append((score, doc_with_score))
 
         # Sort by score descending. A document the reply left unscored ranks
@@ -178,7 +173,7 @@ class SIERanker:
         scored_docs.sort(key=lambda x: (x[0] is not None, x[0] or 0.0), reverse=True)
 
         # Apply top_k
-        effective_top_k = top_k if top_k is not None else self._top_k
+        effective_top_k = top_k if top_k is not None else self.top_k
         ranked_docs = [doc for _, doc in scored_docs]
         if effective_top_k is not None:
             ranked_docs = ranked_docs[:effective_top_k]

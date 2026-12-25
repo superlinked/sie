@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from haystack import Document
+from haystack import Document, Pipeline, component
+from haystack.dataclasses import SparseEmbedding
 from sie_haystack import (
     SIEDocumentEmbedder,
     SIEImageEmbedder,
@@ -142,11 +143,38 @@ class TestSIESparseTextEmbedder:
 
         result = embedder.run(text="Hello world")
 
-        assert "sparse_embedding" in result
-        assert isinstance(result["sparse_embedding"], dict)
-        assert "indices" in result["sparse_embedding"]
-        assert "values" in result["sparse_embedding"]
-        assert len(result["sparse_embedding"]["indices"]) == len(result["sparse_embedding"]["values"])
+        embedding = result["sparse_embedding"]
+        assert isinstance(embedding, SparseEmbedding)
+        assert len(embedding.indices) == len(embedding.values) > 0
+
+    def test_sparse_embedding_still_reads_like_a_dict(self, mock_sie_client: object) -> None:
+        embedder = SIESparseTextEmbedder(model="test-model")
+        embedder._client = mock_sie_client
+
+        embedding = embedder.run(text="Hello world")["sparse_embedding"]
+
+        assert embedding["indices"] == embedding.indices
+        assert SparseEmbedding(**embedding).to_dict() == embedding.to_dict()
+
+    def test_connects_to_a_hybrid_retriever(self, mock_sie_client: object) -> None:
+        """Hybrid retrievers declare ``query_sparse_embedding: SparseEmbedding``."""
+
+        @component
+        class HybridRetriever:
+            @component.output_types(received=SparseEmbedding)
+            def run(self, query_sparse_embedding: SparseEmbedding) -> dict[str, SparseEmbedding]:
+                return {"received": query_sparse_embedding}
+
+        embedder = SIESparseTextEmbedder(model="test-model")
+        embedder._client = mock_sie_client
+        pipeline = Pipeline()
+        pipeline.add_component("embedder", embedder)
+        pipeline.add_component("retriever", HybridRetriever())
+        pipeline.connect("embedder.sparse_embedding", "retriever.query_sparse_embedding")
+
+        result = pipeline.run({"embedder": {"text": "Hello world"}})
+
+        assert result["retriever"]["received"].indices
 
     def test_run_uses_sparse_output_type(self, mock_sie_client: object) -> None:
         """Test that sparse embedder requests sparse output."""
@@ -202,11 +230,10 @@ class TestSIESparseDocumentEmbedder:
         assert "documents" in result
         assert len(result["documents"]) == len(haystack_documents)
         for doc in result["documents"]:
-            sparse = doc.meta.get("_sparse_embedding")
-            assert sparse is not None
-            assert "indices" in sparse
-            assert "values" in sparse
-            assert len(sparse["indices"]) == len(sparse["values"])
+            sparse = doc.sparse_embedding
+            assert isinstance(sparse, SparseEmbedding)
+            assert len(sparse.indices) == len(sparse.values) > 0
+            assert doc.meta["_sparse_embedding"] == sparse.to_dict()
 
     def test_run_empty_list(self, mock_sie_client: object) -> None:
         """Test that run handles empty document list."""

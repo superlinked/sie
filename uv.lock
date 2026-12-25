@@ -5774,7 +5774,7 @@ dev = [
 requires-dist = [
     { name = "chroma-haystack", marker = "extra == 'dev'", specifier = ">=2.0.0" },
     { name = "chromadb", marker = "extra == 'dev'", specifier = ">=1.5.9" },
-    { name = "haystack-ai", specifier = ">=2.0.0" },
+    { name = "haystack-ai", specifier = ">=2.0.1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "sie-sdk", editable = "packages/sie_sdk" },

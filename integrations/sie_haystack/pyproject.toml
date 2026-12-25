@@ -17,7 +17,7 @@ classifiers = [
 
 dependencies = [
     "sie-sdk>=0.1.0",
-    "haystack-ai>=2.0.0",
+    "haystack-ai>=2.0.1",
 ]
 
 [project.optional-dependencies]
