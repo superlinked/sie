@@ -132,7 +132,7 @@ You get back `{ "content": "<string>" }` (a JSON string for the json modes). A
 subset: **no `$ref`** (so no recursion), **no conditionals** (`if`/`then`/`else`), nesting
 **depth ≤ 16**. The schema must also stay within the gateway safety caps (≤ 16 384 nodes,
 ≤ 64 KiB serialized; `regex` ≤ 4 KiB). Out-of-subset or over-cap schemas are rejected up
-front with a clear error. The default model is Outlines-backed, so **EBNF/`grammar` is not
+front with a clear error. The default model does not advertise EBNF, so **`grammar` is not
 available** on it — use `json_schema` or `regex` instead; an EBNF request is rejected with a
 clear error.
 

@@ -474,8 +474,8 @@ def build_server(config: MCPConfig) -> FastMCP:
         - ``{"type": "json_schema", "json_schema": {"name": ..., "schema": <schema>, "strict": true}}``
         - ``{"type": "json_object"}``
         - ``{"type": "regex", "regex": "<pattern>"}``
-        - ``{"type": "grammar", "grammar": "<ebnf>", "syntax": "ebnf"}`` — xgrammar-backed
-          models only; rejected up front for the Outlines-backed default model.
+        - ``{"type": "grammar", "grammar": "<ebnf>", "syntax": "ebnf"}`` — only for
+          models that advertise EBNF; rejected up front for the default model.
 
         A ``json_schema`` is validated against the Outlines subset before the
         call and the returned JSON is validated against it afterwards. Returns

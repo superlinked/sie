@@ -37,10 +37,10 @@ deps:
   # Grammar backend deps — pinned to exactly what SGLang 0.5.10 imports
   # internally to prevent silent pip resolution drift.
   #
-  # XGrammar is SGLang 0.5.10's other supported grammar backend; it pins
+  # XGrammar is the grammar backend of the profiles that set it; SGLang pins
   # ``xgrammar==0.1.32`` exactly. That release also brought the
   # structured-output VRAM-leak fix (PR #20697) and grammar-error
-  # propagation (PR #20467). Kept available as the fallback backend.
+  # propagation (PR #20467).
   xgrammar:
     version: '==0.1.32'
     marker: sys_platform == 'linux'
@@ -61,9 +61,9 @@ deps:
     version: '==0.1.11'
     marker: sys_platform == 'linux'
   #
-  # llguidance is the third grammar backend (regex / json_schema / ebnf).
-  # Pinned to SGLang 0.5.10's compatible range. Kept available as the
-  # fallback if a future model regresses on xgrammar.
+  # llguidance enforces JSON schemas on the XGrammar backend
+  # (``adapters/sglang/_compat/sie_llguidance_json.py``). Pinned to SGLang
+  # 0.5.10's compatible range.
   llguidance:
     version: '>=0.7.11,<0.8.0'
     marker: sys_platform == 'linux'

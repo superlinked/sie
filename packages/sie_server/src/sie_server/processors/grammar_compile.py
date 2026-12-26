@@ -38,7 +38,7 @@ The FSM build (``RegexGuide.from_regex``) reads ``tokenizer.vocabulary``
 directly. A raw transformers tokenizer has no such attribute; under
 ``transformers>=5`` the fast tokenizer is a ``TokenizersBackend`` and the
 unadapted access fails with ``'TokenizersBackend' object has no attribute
-'vocabulary'`` — the historical reason Qwen3.5 was pinned to XGrammar.
+'vocabulary'``.
 :func:`_adapt_tokenizer` wraps the raw tokenizer in Outlines'
 ``TransformerTokenizer`` (which fills ``.vocabulary`` from ``get_vocab()``,
 still present in transformers v5) before handing it to the factories —
