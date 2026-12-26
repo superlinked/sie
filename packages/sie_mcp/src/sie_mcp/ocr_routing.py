@@ -24,6 +24,8 @@ import pypdfium2 as pdfium
 from PIL import Image
 from sie_sdk import RequestError, SIEError
 
+from sie_mcp.docling_pages import page_starts
+
 logger = logging.getLogger(__name__)
 
 EngineName = Literal["auto", "docling", "vl-ocr"]
@@ -263,19 +265,23 @@ class DoclingTextItem:
     """One text item of a Docling document and the page it starts on.
 
     ``page`` is ``None`` for an item without provenance, as in formats that have no
-    pages (DOCX, HTML).
+    pages (DOCX, HTML). ``page_spans`` are the ``{page, start, end}`` offsets in ``text``
+    of the part on each page, as ``offload.assign_pages`` takes them; the ``page`` of a
+    part is ``None`` where it is not certain.
     """
 
     text: str
     label: str
     page: int | None
+    page_spans: tuple[dict[str, int | None], ...] = ()
 
 
 def docling_text_items(document: Any) -> list[DoclingTextItem]:
     """Read each text item, in document order, from a Docling ``export_to_dict()`` document.
 
     This is the ``document`` the Docling path returns in ``RouteResult``. An item that
-    continues across a page break has one provenance entry per page and gets the first.
+    continues across a page break has one provenance entry per page: its ``page`` is the
+    first, and its ``page_spans`` tell which page an offset in its text is on.
     """
     texts = document.get("texts") if isinstance(document, dict) else None
     if not isinstance(texts, list):
@@ -284,14 +290,20 @@ def docling_text_items(document: Any) -> list[DoclingTextItem]:
     for item in texts:
         if not isinstance(item, dict) or not isinstance(item.get("text"), str):
             continue
-        prov = item.get("prov")
-        pages = [
-            entry["page_no"]
-            for entry in (prov if isinstance(prov, list) else [])
-            if isinstance(entry, dict) and type(entry.get("page_no")) is int
-        ]
+        text = item["text"]
+        starts = page_starts(text, item.get("prov"))
+        ends = [start for start, _ in starts[1:]] + [len(text)]
         items.append(
-            DoclingTextItem(text=item["text"], label=str(item.get("label", "")), page=pages[0] if pages else None)
+            DoclingTextItem(
+                text=text,
+                label=str(item.get("label", "")),
+                page=starts[0][1],
+                page_spans=tuple(
+                    {"page": page, "start": start, "end": end} for (start, page), end in zip(starts, ends, strict=True)
+                )
+                if starts[0][1] is not None
+                else (),
+            )
         )
     return items
 

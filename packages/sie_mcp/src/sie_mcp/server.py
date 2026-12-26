@@ -58,6 +58,14 @@ def _page_spans(input_metadata: dict[str, Any]) -> Any:
     return input_metadata.get("document_metadata", {}).get("page_spans")
 
 
+def _with_input_metadata(metadata: dict[str, Any], input_metadata: dict[str, Any]) -> dict[str, Any]:
+    """Add the input's metadata, without ``page_spans``: those are offsets into markdown that the answer leaves out."""
+    merged = {**input_metadata, **metadata}
+    if "document_metadata" in merged:
+        merged["document_metadata"] = {k: v for k, v in merged["document_metadata"].items() if k != "page_spans"}
+    return merged
+
+
 async def _resolve_text_input(
     client: Any,
     config: MCPConfig,
@@ -292,7 +300,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             gpu=config.generate_gpu,
             max_output_tokens=max_output_tokens or offload.SUMMARY_REDUCE_MAX_TOKENS,
         )
-        result["metadata"] = {**input_metadata, **result["metadata"]}
+        result["metadata"] = _with_input_metadata(result["metadata"], input_metadata)
         return result
 
     @server.tool()
@@ -310,7 +318,8 @@ def build_server(config: MCPConfig) -> FastMCP:
 
         Provide labels such as ``["person", "organization", "date", "amount"]`` and
         exactly one of ``content``, ``content_base64``, or ``document_base64``. Document
-        inputs are converted to markdown first.
+        inputs are converted to markdown first. The ``page`` of an entity is the page,
+        slide or sheet it starts on, and is left out when it is not known for certain.
         """
         lifespan_ctx = ctx.request_context.lifespan_context
         client = lifespan_ctx["client"]
@@ -332,7 +341,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             gpu=config.extract_gpu,
             page_spans=_page_spans(input_metadata),
         )
-        result["metadata"] = {**input_metadata, **result["metadata"]}
+        result["metadata"] = _with_input_metadata(result["metadata"], input_metadata)
         return result
 
     @server.tool()
@@ -371,7 +380,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             model=model or config.pii_model,
             gpu=config.extract_gpu,
         )
-        result["metadata"] = {**input_metadata, **result["metadata"]}
+        result["metadata"] = _with_input_metadata(result["metadata"], input_metadata)
         return result
 
     @server.tool()
