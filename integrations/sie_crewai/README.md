@@ -59,7 +59,7 @@ from sie_crewai import SIERerankerTool
 
 reranker = SIERerankerTool(
     base_url=os.environ.get("SIE_BASE_URL", "http://localhost:8080"),
-    model="BAAI/bge-reranker-v2-m3",
+    model="jinaai/jina-reranker-v2-base-multilingual",
 )
 
 agent = Agent(

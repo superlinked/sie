@@ -54,7 +54,7 @@ from sie_dspy import SIEReranker
 # Create reranker module
 reranker = SIEReranker(
     base_url="http://localhost:8080",
-    model="BAAI/bge-reranker-v2-m3",
+    model="jinaai/jina-reranker-v2-base-multilingual",
 )
 
 # Rerank passages
@@ -124,7 +124,7 @@ class RAGWithReranking(dspy.Module):
 dspy.configure(lm=dspy.LM("openai/gpt-4o-mini"))
 
 embedder = SIEEmbedder(base_url="http://localhost:8080", model="BAAI/bge-m3")
-reranker = SIEReranker(base_url="http://localhost:8080", model="BAAI/bge-reranker-v2-m3")
+reranker = SIEReranker(base_url="http://localhost:8080")
 
 rag = RAGWithReranking(
     corpus=["...your documents..."],
