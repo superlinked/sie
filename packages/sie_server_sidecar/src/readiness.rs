@@ -31,6 +31,8 @@
 //!   `IpcClient::ping`.
 //! * [`crate::runtime_state::spawn_probe_server`] — reads via
 //!   [`Readiness::snapshot`] on every `GET /readyz`.
+//! * `crate::run_pull_loop` — waits for the first successful ping
+//!   ([`Readiness::handshake`]) before it takes work.
 //! * The `run()` shutdown path — calls [`Readiness::mark_draining`]
 //!   the moment the pull loop exits (which is itself driven by the
 //!   `Shutdown` signal).
@@ -60,6 +62,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+
+use tokio::sync::watch;
 
 /// Multiplier applied to `ping_interval_ms` to compute the staleness
 /// threshold. Operators tune via `SIE_WORKER_READYZ_STALE_MULT`.
@@ -98,6 +102,8 @@ pub struct Readiness {
     /// new traffic before the in-flight drain even starts to run
     /// down.
     draining: AtomicBool,
+    /// `true` from the first successful `Ping` on.
+    handshaked: watch::Sender<bool>,
     /// `now - last_ping <= freshness_ms` ⇒ heartbeat fresh.
     ///
     /// Captured once at construction; the spec describes it as
@@ -131,6 +137,7 @@ impl Readiness {
             origin: Instant::now(),
             last_ping_nanos: AtomicU64::new(HANDSHAKE_PENDING),
             draining: AtomicBool::new(false),
+            handshaked: watch::Sender::new(false),
             freshness_ms,
         }
     }
@@ -163,8 +170,18 @@ impl Readiness {
         // sentinel stays unambiguous.
         let stamp = if nanos == HANDSHAKE_PENDING { 1 } else { nanos };
         let previous = self.last_ping_nanos.swap(stamp, Ordering::Relaxed);
+        if previous == HANDSHAKE_PENDING {
+            self.handshaked.send_replace(true);
+        }
         let age_nanos = (self.origin.elapsed().as_nanos() as u64).saturating_sub(previous);
         previous == HANDSHAKE_PENDING || age_nanos / 1_000_000 > self.freshness_ms
+    }
+
+    /// Wait for the first successful ping. Returns at once after it, also while
+    /// the heartbeat is stale.
+    pub async fn handshake(&self) {
+        // `self` holds the sender, so the channel cannot close.
+        let _ = self.handshaked.subscribe().wait_for(|done| *done).await;
     }
 
     /// Called when the worker observes its shutdown signal. Once
@@ -283,6 +300,19 @@ mod tests {
         // Age must be small but non-negative; can't assert exactly
         // 0 because of clock granularity on slow runners.
         assert!(snap.heartbeat_age_ms.unwrap() < 1_000);
+    }
+
+    #[tokio::test]
+    async fn the_handshake_ends_the_wait_of_early_and_late_callers() {
+        use futures_util::FutureExt;
+        let r = Readiness::new(100, 1);
+        let mut early = Box::pin(r.handshake());
+        assert!(early.as_mut().now_or_never().is_none(), "no ping yet");
+        r.record_ping_success();
+        early.await;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!r.snapshot().is_ready(), "the heartbeat is stale");
+        r.handshake().await;
     }
 
     #[test]
