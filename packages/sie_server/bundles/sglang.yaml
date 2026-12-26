@@ -52,17 +52,10 @@ deps:
   # was a bug in the previous bundle revision (it does not give us any
   # grammar functionality on its own).
   #
-  # Outlines IS the active grammar backend for Qwen3.5 (partner
-  # requirement). Earlier revisions said "do not switch Qwen3.5 to
-  # outlines" because the worker-side ``compile_outlines`` preflight
-  # crashed with ``'TokenizersBackend' object has no attribute
-  # 'vocabulary'``: it passed the raw transformers==5.3.0 tokenizer
-  # (now a ``TokenizersBackend``) to Outlines' processor factories, which
-  # require an Outlines ``Tokenizer`` adapter exposing ``.vocabulary``.
-  # ``compile_outlines`` now wraps the tokenizer in Outlines'
-  # ``TransformerTokenizer`` first (the same wrap SGLang's
-  # ``OutlinesGrammarBackend`` does internally), so the mismatch is gone
-  # for json_schema/regex; ebnf is forwarded straight to SGLang. See
+  # Outlines is the adapter's default grammar backend. ``compile_outlines``
+  # wraps the tokenizer in Outlines' ``TransformerTokenizer`` (the same wrap
+  # SGLang's ``OutlinesGrammarBackend`` does internally), because Outlines'
+  # processor factories need a tokenizer that exposes ``.vocabulary``. See
   # ``processors/grammar_compile.py`` ("Tokenizer adapter").
   outlines:
     version: '==0.1.11'
