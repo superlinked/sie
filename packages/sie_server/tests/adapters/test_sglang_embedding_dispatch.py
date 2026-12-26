@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -22,6 +23,7 @@ from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 
 _MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+_REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
 def test_one_batch_at_a_time_unless_a_profile_asks() -> None:
@@ -83,12 +85,19 @@ def test_concurrent_batches_are_all_metered() -> None:
     assert all(found is not None for found in counts)
 
 
-def test_a_downloaded_tokenizer_loads_without_asking_the_hub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    revision = "0123456789abcdef0123456789abcdef01234567"
-    snapshot = tmp_path / "models--org--model" / "snapshots" / revision
+def _tokenizer() -> PreTrainedTokenizerFast:
     vocabulary = Tokenizer(WordLevel({"[UNK]": 0, "a": 1, "b": 2, "</s>": 3}, unk_token="[UNK]"))  # noqa: S106
     vocabulary.pre_tokenizer = Whitespace()
-    PreTrainedTokenizerFast(tokenizer_object=vocabulary, eos_token="</s>").save_pretrained(snapshot)  # noqa: S106
+    return PreTrainedTokenizerFast(tokenizer_object=vocabulary, eos_token="</s>")  # noqa: S106
+
+
+def _snapshot(cache: Path) -> Path:
+    return cache / "models--org--model" / "snapshots" / _REVISION
+
+
+def test_a_downloaded_tokenizer_loads_without_asking_the_hub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path)
+    _tokenizer().save_pretrained(snapshot)
     (snapshot / "config.json").write_text('{"model_type": "mistral"}')
     monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path))
     asked: list[Any] = []
@@ -98,7 +107,7 @@ def test_a_downloaded_tokenizer_loads_without_asking_the_hub(monkeypatch: pytest
         raise ConnectionRefusedError
 
     monkeypatch.setattr(socket.socket, "connect", refuse)
-    adapter = SGLangEmbeddingAdapter("org/model", revision=revision)
+    adapter = SGLangEmbeddingAdapter("org/model", revision=_REVISION)
     output = EncodeOutput(dense=None, batch_size=1)
 
     adapter._stamp_input_token_counts(output, ["a b"], [0], 1)
@@ -118,15 +127,13 @@ def test_a_tokenizer_without_a_vocabulary_counts_nothing(monkeypatch: pytest.Mon
     assert output.extra == {}
 
 
-@pytest.mark.parametrize("missing", ["tokenizer.json", "tokenizer_config.json"])
+@pytest.mark.parametrize("found", [(), ("config.json", "tokenizer.json"), ("config.json", "tokenizer_config.json")])
 def test_an_incomplete_download_loads_by_the_hub_id(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, found: tuple[str, ...]
 ) -> None:
-    revision = "0123456789abcdef0123456789abcdef01234567"
-    snapshot = tmp_path / "models--org--model" / "snapshots" / revision
-    snapshot.mkdir(parents=True)
-    for name in {"config.json", "tokenizer.json", "tokenizer_config.json"} - {missing}:
-        (snapshot / name).write_text("{}")
+    for name in found:
+        _snapshot(tmp_path).mkdir(parents=True, exist_ok=True)
+        (_snapshot(tmp_path) / name).write_text("{}")
     monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path))
     loaded: list[tuple[str, str | None]] = []
 
@@ -136,6 +143,62 @@ def test_an_incomplete_download_loads_by_the_hub_id(
 
     monkeypatch.setattr(embedding, "load_tokenizer", load)
 
-    SGLangEmbeddingAdapter("org/model", revision=revision)._load_served_tokenizer()
+    SGLangEmbeddingAdapter("org/model", revision=_REVISION)._load_served_tokenizer()
 
-    assert loaded == [("org/model", revision)]
+    assert loaded == [("org/model", _REVISION)]
+
+
+@pytest.mark.parametrize("fault", ["its remote code is missing", "it has no vocabulary"])
+def test_a_downloaded_tokenizer_that_does_not_load_is_loaded_by_the_hub_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, fault: str
+) -> None:
+    snapshot = _snapshot(tmp_path)
+    if fault == "it has no vocabulary":
+        PreTrainedTokenizerFast(tokenizer_object=Tokenizer(BPE())).save_pretrained(snapshot)
+    else:
+        _tokenizer().save_pretrained(snapshot)
+        config = json.loads((snapshot / "tokenizer_config.json").read_text())
+        config["tokenizer_class"] = "RemoteTokenizer"
+        config["auto_map"] = {"AutoTokenizer": [None, "tokenization_remote.RemoteTokenizer"]}
+        (snapshot / "tokenizer_config.json").write_text(json.dumps(config))
+    (snapshot / "config.json").write_text('{"model_type": "mistral"}')
+    monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path))
+    load_from_files = embedding.load_tokenizer
+    loaded: list[tuple[str, str | None]] = []
+
+    def load(source: Any, *, revision: str | None, **options: Any) -> Any:
+        loaded.append((str(source), revision))
+        return _tokenizer() if source == "org/model" else load_from_files(source, revision=revision, **options)
+
+    monkeypatch.setattr(embedding, "load_tokenizer", load)
+    adapter = SGLangEmbeddingAdapter("org/model", revision=_REVISION, trust_remote_code=True)
+    output = EncodeOutput(dense=None, batch_size=1)
+
+    adapter._stamp_input_token_counts(output, ["a b"], [0], 1)
+
+    assert output.extra["input_token_counts"] == [2]
+    assert loaded == [(str(snapshot), _REVISION), ("org/model", _REVISION)]
+    assert "could not load the downloaded tokenizer of org/model" in caplog.text
+
+
+def test_a_model_without_a_pinned_revision_loads_by_the_hub_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _tokenizer().save_pretrained(_snapshot(tmp_path))
+    refs = tmp_path / "models--org--model" / "refs"
+    refs.mkdir()
+    (refs / "main").write_text(_REVISION)
+    monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path))
+    load = MagicMock()
+    monkeypatch.setattr(embedding, "load_tokenizer", load)
+
+    SGLangEmbeddingAdapter("org/model")._load_served_tokenizer()
+
+    assert [call.args for call in load.call_args_list] == [("org/model",)]
+
+
+def test_a_model_in_a_local_folder_loads_its_own_tokenizer(tmp_path: Path) -> None:
+    _tokenizer().save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text('{"model_type": "mistral"}')
+
+    tokenizer = SGLangEmbeddingAdapter(str(tmp_path), revision=_REVISION)._load_served_tokenizer()
+
+    assert tokenizer.eos_token == "</s>"  # noqa: S105

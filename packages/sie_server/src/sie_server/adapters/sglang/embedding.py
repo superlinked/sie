@@ -720,33 +720,50 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
     def _load_served_tokenizer(self) -> Any:
         """Load the served model's tokenizer, from the downloaded files when they are there.
 
-        For a Hub id, transformers looks up ``refs/main``, which a download by
-        commit SHA never writes, and asks the Hub for each optional file the
-        repository does not have. A Hub that does not answer then costs the
-        token counts although every file is on disk.
+        For a Hub id, transformers asks the Hub for each optional file the
+        repository does not have. Without a revision it also looks up
+        ``refs/main``, which a download by commit SHA never writes. A Hub that
+        does not answer then costs the token counts although every file is on
+        disk. The Hub id is the second try, because a snapshot can lack a file
+        that only its tokenizer needs.
 
         Raises:
             ValueError: If the tokenizer has no vocabulary. transformers 5 builds
                 one from a snapshot whose download stopped before the vocabulary,
                 and it counts no tokens in any text.
         """
-        source = Path(self._model_name_or_path)
-        if self._revision is not None and not source.is_dir():
-            with contextlib.suppress(LocalEntryNotFoundError):
-                source = Path(
-                    snapshot_download(
-                        self._model_name_or_path,
-                        revision=self._revision,
-                        cache_dir=get_cache_config().local_cache,
-                        local_files_only=True,
-                    )
+        snapshot = self._tokenizer_snapshot()
+        if snapshot is not None:
+            try:
+                return self._load_tokenizer_with_vocabulary(snapshot)
+            except Exception:  # noqa: BLE001 — the Hub may have the file that the snapshot lacks
+                logger.warning(
+                    "could not load the downloaded tokenizer of %s; loading it by its Hub id",
+                    self._model_name_or_path,
+                    exc_info=True,
                 )
-        is_complete = all((source / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
-        tokenizer = load_tokenizer(
-            source if is_complete else self._model_name_or_path,
-            trust_remote_code=self._trust_remote_code,
-            revision=self._revision,
-        )
+        return self._load_tokenizer_with_vocabulary(self._model_name_or_path)
+
+    def _tokenizer_snapshot(self) -> Path | None:
+        """Return the downloaded snapshot of a pinned Hub model when it holds the tokenizer files."""
+        if self._revision is None or Path(self._model_name_or_path).is_dir():
+            return None
+        try:
+            snapshot = Path(
+                snapshot_download(
+                    self._model_name_or_path,
+                    revision=self._revision,
+                    cache_dir=get_cache_config().local_cache,
+                    local_files_only=True,
+                )
+            )
+        except LocalEntryNotFoundError:
+            return None
+        is_complete = all((snapshot / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
+        return snapshot if is_complete else None
+
+    def _load_tokenizer_with_vocabulary(self, source: str | Path) -> Any:
+        tokenizer = load_tokenizer(source, trust_remote_code=self._trust_remote_code, revision=self._revision)
         if not tokenizer("a", add_special_tokens=False)["input_ids"]:
             msg = f"the tokenizer of {self._model_name_or_path} has no vocabulary"
             raise ValueError(msg)
