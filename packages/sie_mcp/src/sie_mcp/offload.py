@@ -390,12 +390,18 @@ def assign_pages(entities: Iterable[dict[str, Any]], page_spans: Sequence[Mappin
         entity["page"] = int(page_spans[index]["page"])
 
 
+def _table_cell(value: Any) -> str:
+    """Keep ``value`` in one markdown cell: a line break or a bare ``|`` would end it."""
+    # Backslashes right before a ``|`` are doubled, or they would escape the escape.
+    return re.sub(r"(?<!\\)(\\*)\|", r"\1\1\\|", " ".join(str(value).split()))
+
+
 def entities_table(entities: Sequence[Mapping[str, Any]], labels: list[str]) -> str:
     """Render extracted entities as a markdown table."""
     lines = ["| Entity | Label | Score |", "| --- | --- | --- |"]
     for entity in entities:
-        text = str(entity.get("text", ""))
-        label = str(entity.get("label", ""))
+        text = _table_cell(entity.get("text", ""))
+        label = _table_cell(entity.get("label", ""))
         score = float(entity.get("score", 0.0))
         lines.append(f"| {text} | {label} | {score:.2f} |")
     header = f"# Extracted entities ({', '.join(labels)})\n"

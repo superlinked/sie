@@ -151,6 +151,22 @@ async def test_extract_entities_returns_entities_and_markdown_table() -> None:
     assert client.extract_calls[0]["options"] is None  # the model's own threshold
 
 
+def test_entities_table_keeps_each_entity_on_one_row() -> None:
+    entities = [
+        {"text": "12 Main Street\nSpringfield", "label": "address", "score": 0.9},
+        {"text": "R|D Labs", "label": "organization", "score": 0.8},
+        {"text": r"C:\R\|D", "label": "path", "score": 0.7},
+    ]
+
+    rows = offload.entities_table(entities, ["address", "organization", "path"]).splitlines()[4:]
+
+    assert rows == [
+        "| 12 Main Street Springfield | address | 0.90 |",
+        r"| R\|D Labs | organization | 0.80 |",
+        r"| C:\R\\\|D | path | 0.70 |",
+    ]
+
+
 async def test_redact_pii_returns_redacted_text_without_original_map() -> None:
     client = _FakeOffloadClient()
 
