@@ -1542,11 +1542,14 @@ def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoa
     )
 
 
-def _certificate_refused(error: BaseException) -> bool:
-    cause: BaseException | None = error
-    while cause is not None and not isinstance(cause, ssl.SSLCertVerificationError):
-        cause = cause.__cause__ or cause.__context__
-    return cause is not None
+def _certificate_refused(error: SIEConnectionError) -> bool:
+    cause = error.__cause__
+    if isinstance(cause, httpx.ConnectError):
+        # It stands for the first OSError below it. A context below that one, or below
+        # another error, can come from an earlier call that the caller is handling.
+        while cause is not None and not isinstance(cause, OSError):
+            cause = cause.__cause__ or cause.__context__
+    return isinstance(cause, ssl.SSLCertVerificationError)
 
 
 def is_transient_poll_error(error: SIEError) -> bool:

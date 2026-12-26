@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
+from unittest.mock import MagicMock
 
 import aiohttp
 import httpx
@@ -471,13 +472,40 @@ def test_a_passing_failure_does_not_end_the_wait_for_a_job(
     assert slept == [7.0 if failure == "rate_limited" else 2.0, 2.0]
 
 
-@pytest.mark.parametrize("connect_error", [httpx.ConnectError("refused"), aiohttp.ClientConnectionError("refused")])
-def test_a_certificate_that_is_not_trusted_ends_a_wait(connect_error: Exception) -> None:
+def _refused_certificate(client: str) -> SIEConnectionError:
+    """The error of a gateway whose certificate is not trusted, with the chain that the client's library gives it."""
+    refused = ssl.SSLCertVerificationError("self-signed certificate")
     error = SIEConnectionError("no connection")
-    error.__cause__ = connect_error
-    assert is_transient_poll_error(error)
-    connect_error.__cause__ = ssl.SSLCertVerificationError("self-signed certificate")
-    assert not is_transient_poll_error(error)
+    if client == "async":
+        error.__cause__ = aiohttp.ClientConnectorCertificateError(MagicMock(), refused)
+    else:
+        below = Exception("httpcore's error, which names the reason only as its context")
+        below.__context__ = refused
+        error.__cause__ = httpx.ConnectError("refused")
+        error.__cause__.__cause__ = below
+    return error
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+def test_a_certificate_that_is_not_trusted_ends_a_wait(client: str) -> None:
+    assert not is_transient_poll_error(_refused_certificate(client))
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("fault", ["closed", "refused"])
+def test_a_certificate_error_that_the_caller_is_handling_does_not_end_a_wait(
+    server: _ScriptedServer, client: str, fault: str
+) -> None:
+    server.script = [_CLOSE]
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        url = server.url if fault == "closed" else f"http://127.0.0.1:{unused.getsockname()[1]}"
+        try:
+            raise _refused_certificate(client)
+        except SIEConnectionError:
+            with pytest.raises(SIEConnectionError) as error:
+                _run(client, url, lambda c: c.jobs.get("job-1"))
+    assert is_transient_poll_error(error.value)
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
