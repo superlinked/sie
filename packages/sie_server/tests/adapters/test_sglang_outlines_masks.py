@@ -1,4 +1,4 @@
-"""The SGLang child reuses each Outlines state's mask, and every reused mask equals the engine's own."""
+"""The SGLang child reuses Outlines masks and grammar builds without changing what a request gets."""
 
 from __future__ import annotations
 
@@ -6,8 +6,11 @@ import importlib.util
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -40,8 +43,37 @@ def _engine_module() -> ModuleType:
             row.fill_(1)
             row.scatter_(0, tokens, torch.zeros_like(tokens, dtype=torch.bool))
 
+        def copy(self) -> OutlinesGrammar:
+            return OutlinesGrammar(self.guide)
+
+        def maybe_init_reasoning(self, reasoning: bool) -> None:
+            self.reasoning = reasoning
+
+    class BaseGrammarBackend:
+        def __init__(self) -> None:
+            self.executor = ThreadPoolExecutor()
+            self.cache: dict[tuple[str, str], OutlinesGrammar] = {}
+            self.release = threading.Event()
+            self.builds = 0
+
+        def _init_value_dispatch(self, key: tuple[str, str], require_reasoning: bool) -> OutlinesGrammar:
+            self.builds += 1
+            assert self.release.wait(5)
+            if key[1] == "broken":
+                raise ValueError(key[1])
+            return OutlinesGrammar(_Guide({0: [1]}))
+
+        def get_cached_or_future_value(self, key: tuple[str, str], require_reasoning: bool) -> tuple[object, bool]:
+            value = self.cache.get(key)
+            if value:
+                copied = value.copy()
+                copied.maybe_init_reasoning(require_reasoning)
+                return copied, True
+            return self.executor.submit(self._init_value_dispatch, key, require_reasoning), False
+
     module = ModuleType("outlines_backend")
     module.OutlinesGrammar = OutlinesGrammar  # type: ignore[attr-defined]
+    module.BaseGrammarBackend = BaseGrammarBackend  # type: ignore[attr-defined]
     return module
 
 
@@ -106,6 +138,64 @@ def test_the_least_recently_used_mask_is_dropped_at_the_limit(
     assert guide.reads == 4
 
 
+def _backend(compat: ModuleType) -> Any:
+    module = _engine_module()
+    compat._patch_outlines_module(module)
+    return module.BaseGrammarBackend()
+
+
+def test_requests_that_wait_for_one_schema_share_its_build(compat: ModuleType) -> None:
+    backend = _backend(compat)
+    key = ("json", "{}")
+    answers = [backend.get_cached_or_future_value(key, reasoning) for reasoning in (False, True, False)]
+    assert [hit for _, hit in answers] == [False, False, False]
+    backend.release.set()
+    grammars = [future.result(5) for future, _ in answers]
+    assert backend.builds == 1
+    assert len({id(grammar) for grammar in grammars}) == 3
+    assert len({id(grammar.guide) for grammar in grammars}) == 1
+    assert [grammar.reasoning for grammar in grammars] == [False, True, False]
+
+    backend.cache[key] = grammars[0].copy()
+    cached, hit = backend.get_cached_or_future_value(key, True)
+    assert hit
+    assert cached.guide is grammars[0].guide
+    assert backend.builds == 1
+
+
+def test_different_schemas_are_built_separately(compat: ModuleType) -> None:
+    backend = _backend(compat)
+    backend.release.set()
+    futures = [backend.get_cached_or_future_value(("json", schema), False)[0] for schema in ("a", "b")]
+    one, other = (future.result(5) for future in futures)
+    assert backend.builds == 2
+    assert one.guide is not other.guide
+
+
+def test_a_cancelled_request_does_not_cancel_the_build_of_another(compat: ModuleType) -> None:
+    backend = _backend(compat)
+    first, second = (backend.get_cached_or_future_value(("json", "{}"), False)[0] for _ in range(2))
+    assert first.cancel()
+    backend.release.set()
+    assert second.result(5).guide is not None
+    assert backend.builds == 1
+
+
+def test_a_failed_build_reaches_every_request_and_can_be_tried_again(compat: ModuleType) -> None:
+    backend = _backend(compat)
+    futures: list[Future[object]] = [backend.get_cached_or_future_value(("json", "broken"), False)[0] for _ in range(2)]
+    backend.release.set()
+    for future in futures:
+        with pytest.raises(ValueError, match="broken"):
+            future.result(5)
+    backend.executor.shutdown(wait=True)
+    backend.executor = ThreadPoolExecutor()
+    again, _ = backend.get_cached_or_future_value(("json", "broken"), False)
+    with pytest.raises(ValueError, match="broken"):
+        again.result(5)
+    assert backend.builds == 2
+
+
 def test_an_engine_without_the_grammar_class_is_refused(compat: ModuleType) -> None:
     with pytest.raises(RuntimeError, match="does not expose OutlinesGrammar"):
         compat._patch_outlines_module(ModuleType("outlines_backend"))
@@ -119,6 +209,7 @@ def test_child_sitecustomize_installs_the_hook(tmp_path: Path, enabled: bool) ->
         (directory / "__init__.py").write_text("")
     (package / "outlines_backend.py").write_text(
         "class OutlinesGrammar:\n    def fill_vocab_mask(self, vocab_mask, idx):\n        pass\n"
+        "class BaseGrammarBackend:\n    def get_cached_or_future_value(self, key, require_reasoning):\n        pass\n"
     )
     env = {key: value for key, value in os.environ.items() if not key.startswith("SIE_SGLANG_")}
     env["PYTHONPATH"] = os.pathsep.join((str(_COMPAT_DIR), str(tmp_path)))

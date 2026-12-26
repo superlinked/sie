@@ -412,3 +412,42 @@ async fn one_undecodable_audio_item_refuses_the_extract_and_is_named() {
         }})
     );
 }
+
+/// A worker can deliver an item with its error inside. The answer carries that
+/// error within the length limits, in both formats.
+#[tokio::test]
+async fn a_delivered_extract_error_is_answered_within_the_length_limits() {
+    for format in ["application/json", "application/msgpack"] {
+        let gateway = TestGateway::new(&[LOCAL_DECISION_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/decide"])
+            .await;
+        gateway.dispatcher.return_extract_results(vec![
+            json!({"data": {"label": "a"}}),
+            json!({"error": {"code": "C".repeat(65), "message": "m".repeat(5000)}}),
+        ]);
+        let request = Request::post("/v1/extract/acme/decide")
+            .header("content-type", "application/json")
+            .header("accept", format)
+            .body(Body::from(
+                json!({"items": [{"text": "a"}, {"text": "b"}]}).to_string(),
+            ))
+            .expect("request");
+        let response = proxy_request(State(Arc::clone(&gateway.state)), request, "extract")
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK, "{format}");
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+        let body: serde_json::Value = if format == "application/json" {
+            serde_json::from_slice(&bytes).expect("json")
+        } else {
+            rmp_serde::from_slice(&bytes).expect("msgpack")
+        };
+        assert_eq!(body["items"][0]["data"], json!({"label": "a"}), "{format}");
+        assert_eq!(
+            body["items"][1]["error"],
+            json!({"code": "C".repeat(64), "message": "m".repeat(1024)}),
+            "{format}"
+        );
+    }
+}

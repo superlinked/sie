@@ -8,6 +8,23 @@ import pytest
 from sie_llamaindex import SIEEmbedding, SIEMultiModalEmbedding, SIESparseEmbeddingFunction
 
 
+@pytest.mark.parametrize("cls", [SIEEmbedding, SIEMultiModalEmbedding])
+class TestUnknownArguments:
+    """The base class drops unknown arguments, so ``model=`` would silently select the default model."""
+
+    def test_unknown_argument_is_refused(self, cls: type[SIEEmbedding | SIEMultiModalEmbedding]) -> None:
+        with pytest.raises(TypeError, match=f"{cls.__name__} got unexpected arguments: api_key, model$"):
+            cls(model="my/model", api_key="key")
+
+    def test_base_class_arguments_and_saved_settings_still_load(
+        self, cls: type[SIEEmbedding | SIEMultiModalEmbedding]
+    ) -> None:
+        embedding = cls(model_name="my/model", num_workers=2)
+
+        assert embedding.num_workers == 2
+        assert cls.from_dict(embedding.to_dict()).model_name == "my/model"
+
+
 class TestSIEEmbedding:
     """Tests for SIEEmbedding class."""
 
