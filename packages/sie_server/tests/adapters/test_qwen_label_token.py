@@ -556,6 +556,111 @@ def test_a_second_fetch_replaces_the_directory_a_load_accepts(cuda_free, checkpo
     assert str(sources["a"]) in adapter._lora_slots
 
 
+def test_an_attach_uses_the_files_fetch_read_not_what_the_directory_holds_now(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    # The registry fetches, evicts to make room, then attaches; an operator overwriting the directory in
+    # between must not fail this attach (the eviction already happened) or change what attaches.
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    source = adapter.fetch_lora("a")
+    (sources["a"] / "head.pt").write_bytes(b"overwritten after the fetch")
+
+    def refuse(directory):
+        raise AssertionError("the attach re-read the adapter weights")
+
+    monkeypatch.setattr(engine.m, "read_lora", refuse)
+    adapter.load_lora("a", source=source)
+
+    slot = adapter._lora_slots[str(sources["a"])]
+    assert engine.m.placed[slot] == "a"
+    assert engine.m.heads[slot] is None
+
+
+def test_an_attach_uses_the_staged_label_head_not_the_overwritten_one(cuda_free, checkpoint, tmp_path, monkeypatch):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    # Give the adapter its own head files so fetch stages a reordered label head.
+    order = list(reversed(adapter._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    torch.save({"weight": weight}, sources["a"] / "head.pt")
+    (sources["a"] / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+    source = adapter.fetch_lora("a")
+    staged_head = adapter._lora_staged[str(sources["a"])].head
+    assert staged_head is not None
+    # Overwrite the head after the fetch; the attach must keep the staged rows.
+    torch.save({"weight": weight + 1}, sources["a"] / "head.pt")
+
+    def refuse(directory):
+        raise AssertionError("the attach re-read the adapter weights")
+
+    monkeypatch.setattr(engine.m, "read_lora", refuse)
+    adapter.load_lora("a", source=source)
+
+    slot = adapter._lora_slots[str(sources["a"])]
+    assert engine.m.placed[slot] == "a"
+    assert torch.equal(engine.m.heads[slot], staged_head)
+
+
+def test_discarding_a_fetched_source_forgets_it(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    source = adapter.fetch_lora("a")
+    adapter.discard_lora_source("a")
+
+    assert "a" not in adapter._lora_staged
+    assert str(sources["a"]) not in adapter._lora_staged
+    with pytest.raises(ValueError, match="fetched"):
+        adapter.load_lora("a", source=source)
+    assert adapter._lora_slots == {}
+
+
+def test_a_preload_attach_reads_its_config_and_head_from_one_directory_read(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    # The preload fetch only validates the config before the engine exists. If the directory is replaced
+    # before the base model finishes loading, attach must re-read config and head from the same read.
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    probe, _, _ = loaded(checkpoint, probe_dir)
+    order = list(reversed(probe._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    source = tmp_path / "preload"
+    source.mkdir()
+    with_weights(source)
+    original_engine = fast.Engine
+
+    def engine_after_directory_change(model):
+        torch.save({"weight": weight}, source / "head.pt")
+        (source / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+        return original_engine(model)
+
+    monkeypatch.setattr(fast, "Engine", engine_after_directory_change)
+    preloaded = QwenLabelTokenAdapter(
+        str(checkpoint),
+        prompt_template=TEMPLATE,
+        linear="fp8_triton",
+        lora_paths={"a": str(source)},
+        preload_loras=["a"],
+        labels=LABELS,
+        none_label=" NONE",
+    )
+    preloaded.load("cuda:0")
+
+    slot = preloaded._lora_slots[str(source)]
+    assert torch.equal(preloaded._engine.m.heads[slot], weight.flip(0))
+
+
+def test_unloading_the_model_forgets_staged_lora_sources(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    with_head(adapter, sources["a"])
+    adapter.fetch_lora("a")
+    assert str(sources["a"]) in adapter._lora_staged
+    assert adapter._lora_staged[str(sources["a"])].head is not None
+
+    adapter.unload()
+
+    assert adapter._lora_staged == {}
+    assert adapter._lora_fetched == {}
+
+
 @pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, "A" * 40, 7])
 def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(checkpoint, tmp_path, pin):
     with pytest.raises(ValueError, match="40-hex"):
