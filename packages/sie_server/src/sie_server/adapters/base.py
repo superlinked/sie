@@ -2,6 +2,7 @@
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -132,6 +133,19 @@ class ModelAdapter(ABC):
                 fallback_kwargs_overrides = {"attn_implementation": "sdpa"}
         """
         return cls(**kwargs)
+
+    @classmethod
+    def reject_unservable_device(cls, device: str, loadtime: Mapping[str, Any], *, model_name: str) -> None:
+        """Raise if this adapter can never serve the model on ``device``.
+
+        The registry calls this before it downloads any weights. The default
+        accepts every device.
+
+        Args:
+            device: Target device (e.g., "cuda:0", "mps", "cpu").
+            loadtime: Load-time options of the model's profile.
+            model_name: Model name for the error message.
+        """
 
     @property
     @abstractmethod
