@@ -53,7 +53,7 @@ profiles:
         max_forward_tokens: 2048
         # The calibration comes with the adapter, in its decision_config.json, so this profile sets none.
         lora_paths:
-          policy-vector-v3: {id: superlinked/policy-vector-v3, revision: "0000000000000000000000000000000000000000"}
+          policy-vector-v3: {id: superlinked/policy-vector-v3, revision: "64f43c88221cf5e53327f1dedf96de6a97ed8cd9"}
         preload_loras: [policy-vector-v3]
         max_loaded_loras: 1
         lora_rank: 8
