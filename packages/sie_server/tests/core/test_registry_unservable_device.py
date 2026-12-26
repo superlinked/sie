@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -87,3 +88,15 @@ def test_an_mlx_copy_does_not_open_the_ocr_profile() -> None:
 
 def test_other_adapters_accept_every_device() -> None:
     SentenceTransformerDenseAdapter.reject_unservable_device("mps", {}, model_name="org/embed")
+
+
+def test_a_custom_adapter_file_does_not_run_before_the_download(tmp_path: Path) -> None:
+    (tmp_path / "adapter.py").write_text("raise RuntimeError('the file ran')")
+    config = _config({})
+    config.profiles["default"].adapter_path = "adapter.py:CustomAdapter"
+    registry = ModelRegistry()
+    registry.add_config(config, tmp_path)
+    registry._loader.ensure_weights_cached = MagicMock(side_effect=_ReachedDownloadError)  # type: ignore[method-assign]
+
+    with pytest.raises(_ReachedDownloadError):
+        registry.load("org/generator", "mps")
