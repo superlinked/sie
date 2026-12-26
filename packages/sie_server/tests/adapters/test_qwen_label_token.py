@@ -893,6 +893,20 @@ def test_weights_are_read_from_disk_in_parts_before_they_are_copied_to_the_devic
     assert max(tensor.nbytes for tensor in copied) <= limit
 
 
+def test_a_layer_is_built_before_the_next_layer_is_copied_to_the_device(tmp_path, monkeypatch):
+    save_backbone(tmp_path / "causal", "model.", backbone_tensors())
+    events = []
+    copy, build = fast.to_device, fast.Linear.__init__
+    monkeypatch.setattr(fast, "to_device", lambda tensor, device: events.append("copy") or copy(tensor, device))
+    monkeypatch.setattr(fast.Linear, "__init__", lambda *args: events.append("build") or build(*args))
+
+    fast.Model(tmp_path / "causal", [1, 2], "cpu", "bf16")
+
+    # The embedding, the final norm and one layer's projections, not the whole checkpoint.
+    assert events.index("build") < events.count("copy") / 2
+    assert "copy" in events[events.index("build") :]
+
+
 def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
     bucket = fast.Bucket(128, 128 // 3 + 8, 64, torch.device("cpu"), prefix=20)
 

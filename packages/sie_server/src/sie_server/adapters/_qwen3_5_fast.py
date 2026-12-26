@@ -136,7 +136,8 @@ class Linear:
 class Model:
     """Language-model weights of a Qwen3.5 checkpoint, projections fused per block, label rows of the LM head.
 
-    With ``label_ids`` None, ``head`` is the whole LM head in bf16.
+    With ``label_ids`` None, ``head`` is the whole LM head in bf16. Each layer goes to the device and is quantized
+    before the next one is read, so an FP8 load needs little more device memory than the FP8 model.
     """
 
     def __init__(self, directory: Path, label_ids: Sequence[int] | None, device: str, linear: str) -> None:
@@ -156,8 +157,13 @@ class Model:
         self.inv_freq = 1.0 / (
             theta ** (torch.arange(0, self.rotary, 2, device=device, dtype=torch.float32) / self.rotary)
         )
+        # File mappings; ``take`` copies one to the device when its layer is built.
         weights: dict[str, torch.Tensor] = {}
         head = None
+
+        def take(name: str) -> torch.Tensor:
+            return to_device(weights.pop(name), device)
+
         for file in sorted(directory.glob("*.safetensors")):
             with safe_open(str(file), "pt") as handle:
                 for key in handle.keys():  # noqa: SIM118 - safe_open handles are not mappings
@@ -165,22 +171,21 @@ class Model:
                     if name is not None:
                         if name in weights:
                             raise ValueError(f"The checkpoint holds the backbone tensor {name} twice")
-                        weights[name] = to_device(handle.get_tensor(key), device)
+                        weights[name] = handle.get_tensor(key)
                     elif key == "lm_head.weight":
                         weight = handle.get_tensor(key)
                         head = to_device(weight, device) if label_ids is None else weight[list(label_ids)]
+        self.embed = take("embed_tokens.weight")
         if head is None:
-            embed = weights["embed_tokens.weight"]
-            head = embed if label_ids is None else embed[list(label_ids)]
+            head = self.embed if label_ids is None else self.embed[list(label_ids)]
         self.head = head if label_ids is None else head.to(device, torch.float32).contiguous()
-        self.embed = weights.pop("embed_tokens.weight")
-        self.final_norm = 1.0 + weights.pop("norm.weight").float()
+        self.final_norm = 1.0 + take("norm.weight").float()
         self.layers: list[dict[str, Any]] = []
         for index, kind in enumerate(self.types):
             p = f"layers.{index}."
             layer: dict[str, Any] = {
-                "in_norm": 1.0 + weights.pop(p + "input_layernorm.weight").float(),
-                "post_norm": 1.0 + weights.pop(p + "post_attention_layernorm.weight").float(),
+                "in_norm": 1.0 + take(p + "input_layernorm.weight").float(),
+                "post_norm": 1.0 + take(p + "post_attention_layernorm.weight").float(),
             }
             block = "linear_attn." if kind == "linear_attention" else "self_attn."
             groups = [
@@ -188,20 +193,22 @@ class Model:
             ]
             groups += [(name, ["mlp." + m for m in members]) for name, members in _MLP]
             for name, members in groups:
-                mats = [weights.pop(p + m + ".weight") for m in members]
+                mats = [take(p + m + ".weight") for m in members]
                 layer[name + "_sizes"] = [m.shape[0] for m in mats]
                 layer[name + "_keys"] = list(members)
                 layer[name] = Linear(torch.cat(mats, 0), linear)
                 del mats
             if kind == "linear_attention":
-                layer["conv"] = weights.pop(p + "linear_attn.conv1d.weight").squeeze(1).contiguous()
-                layer["conv_bias"] = weights.pop(p + "linear_attn.conv1d.bias", None)
-                layer["A_log"] = weights.pop(p + "linear_attn.A_log").float()
-                layer["dt_bias"] = weights.pop(p + "linear_attn.dt_bias").float()
-                layer["gnorm"] = weights.pop(p + "linear_attn.norm.weight")
+                layer["conv"] = take(p + "linear_attn.conv1d.weight").squeeze(1).contiguous()
+                layer["conv_bias"] = (
+                    take(p + "linear_attn.conv1d.bias") if p + "linear_attn.conv1d.bias" in weights else None
+                )
+                layer["A_log"] = take(p + "linear_attn.A_log").float()
+                layer["dt_bias"] = take(p + "linear_attn.dt_bias").float()
+                layer["gnorm"] = take(p + "linear_attn.norm.weight")
             else:
-                layer["q_norm"] = 1.0 + weights.pop(p + "self_attn.q_norm.weight").float()
-                layer["k_norm"] = 1.0 + weights.pop(p + "self_attn.k_norm.weight").float()
+                layer["q_norm"] = 1.0 + take(p + "self_attn.q_norm.weight").float()
+                layer["k_norm"] = 1.0 + take(p + "self_attn.k_norm.weight").float()
             self.layers.append(layer)
             if str(device).startswith("cuda"):
                 torch.cuda.empty_cache()
