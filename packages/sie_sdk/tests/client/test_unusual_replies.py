@@ -579,6 +579,21 @@ def test_a_failure_ends_the_wait_for_a_job_when_no_time_is_left_for_another_poll
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
+def test_no_poll_for_a_job_follows_a_sleep_that_took_too_long(
+    server: _ScriptedServer, slept: list[float], monkeypatch: pytest.MonkeyPatch, client: str
+) -> None:
+    clock = _SleepLog(time, slept)
+    monkeypatch.setattr(clock, "monotonic", lambda: time.monotonic() + 60.0 * len(slept), raising=False)
+    monkeypatch.setattr(sync_module, "time", clock)
+    monkeypatch.setattr(async_module, "time", clock)
+    server.script = [_http(503), _json(_JOB)]
+    with pytest.raises(ServerError) as error:
+        _run(client, server.url, lambda c: c.jobs.wait("job-1", timeout_s=30.0, poll_s=1.0))
+    assert error.value.status_code == 503
+    assert (len(server.requests), slept) == (1, [1.0])
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
 def test_repeated_failures_end_the_wait_for_a_job_when_the_time_is_over(server: _ScriptedServer, client: str) -> None:
     server.script = [_http(503)]
     started = time.monotonic()

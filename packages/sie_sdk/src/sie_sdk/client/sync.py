@@ -4442,6 +4442,8 @@ class _SyncJobs(_SyncNamespace):
                 if delay is None:
                     raise
                 time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
                 continue
             state = job.get("state")
             if state in TERMINAL_JOB_STATES:
