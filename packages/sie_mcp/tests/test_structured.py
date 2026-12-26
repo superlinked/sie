@@ -263,7 +263,7 @@ async def test_generate_validates_json_schema_subset() -> None:
     assert client.calls == []
 
 
-async def test_generate_rejects_ebnf_on_outlines_model() -> None:
+async def test_generate_rejects_ebnf_on_the_default_model() -> None:
     client = _FakeChatClient("x")
     rf = {"type": "grammar", "grammar": 'root ::= "yes" | "no"', "syntax": "ebnf"}
     with pytest.raises(StructuredOutputError, match="EBNF"):
@@ -271,8 +271,7 @@ async def test_generate_rejects_ebnf_on_outlines_model() -> None:
     assert client.calls == []
 
 
-async def test_generate_rejects_ebnf_on_instruct_4b_outlines_model() -> None:
-    # The other 4B generation profile on the test cluster is Outlines-backed too.
+async def test_generate_rejects_ebnf_on_instruct_4b() -> None:
     client = _FakeChatClient("x")
     rf = {"type": "grammar", "grammar": 'root ::= "yes" | "no"', "syntax": "ebnf"}
     with pytest.raises(StructuredOutputError, match="EBNF"):
@@ -282,11 +281,10 @@ async def test_generate_rejects_ebnf_on_instruct_4b_outlines_model() -> None:
     assert client.calls == []
 
 
-async def test_generate_allows_grammar_on_non_outlines_model() -> None:
+async def test_generate_allows_grammar_on_other_models() -> None:
     client = _FakeChatClient("yes")
     rf = {"type": "grammar", "grammar": 'root ::= "yes"', "syntax": "ebnf"}
-    # An xgrammar-backed model is not in the Outlines set → passes through.
-    content = await structured.generate_structured(client, prompt="p", response_format=rf, model="some/xgrammar-model")
+    content = await structured.generate_structured(client, prompt="p", response_format=rf, model="some/other-model")
     assert content == "yes"
     assert client.calls[0]["response_format"] is rf
 
@@ -327,11 +325,11 @@ async def test_generate_rejects_oversized_regex() -> None:
     assert client.calls == []  # never reached the cluster
 
 
-async def test_generate_rejects_oversized_ebnf_on_non_outlines_model() -> None:
+async def test_generate_rejects_oversized_ebnf_on_other_models() -> None:
     client = _FakeChatClient("x")
     rf = {"type": "grammar", "grammar": "a" * (structured._MAX_EBNF_LEN + 1), "syntax": "ebnf"}
     with pytest.raises(StructuredOutputError, match="EBNF"):
-        await structured.generate_structured(client, prompt="p", response_format=rf, model="some/xgrammar-model")
+        await structured.generate_structured(client, prompt="p", response_format=rf, model="some/other-model")
     assert client.calls == []
 
 

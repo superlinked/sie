@@ -15,15 +15,10 @@ configured on-wire format (:data:`ToolCallFormat`), optionally pinned to
 a single function name. Regex (rather than EBNF) keeps the constraint
 small and predictable; both are supported by the xgrammar backend.
 
-GPU-VERIFY: the patterns here are correct by construction and unit-tested
-for shape, but have NOT been run end-to-end against xgrammar + Qwen3.5 on
-GPU. One verification pass should confirm the backend accepts the pattern and the model
-terminates cleanly before relying on forced ``tool_choice`` in
-production. The failure mode if a pattern is rejected is a clean
-``grammar_compile_failed`` terminal chunk, not a crash. The ``gemma4``
-pattern has had that pass with xgrammar and Gemma 4 E2B: forced and named
-calls parse and stop cleanly, including when the model does not want the call
-(see :func:`_gemma4_force_regex`).
+The patterns are unit-tested for shape. Two have also run on a GPU with
+xgrammar: forced and named calls parsed with Qwen3.5-4B on its ``no-spec``
+profile, and with Gemma 4 E2B they also stopped cleanly when the model did not
+want the call (see :func:`_gemma4_force_regex`).
 """
 
 from __future__ import annotations

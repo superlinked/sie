@@ -6,10 +6,10 @@ SIE-native ``generate()`` / ``extract()`` primitives — ``extract.output_schema
 is a declared-but-stub param on every adapter, so grounded JSON comes from a
 generative model constrained to the schema and fed the document content.
 
-The cluster (gateway + Outlines backend) is the final authority on grammar
+The cluster (gateway + grammar backend) is the final authority on grammar
 validity; this module pre-validates the JSON-Schema subset (keywords, depth,
 node count, and serialized size — mirroring the gateway safety caps) and
-rejects EBNF-on-Outlines up front so callers get a clear, fast error instead
+rejects EBNF up front for models without it, so callers get a clear, fast error instead
 of a ``grammar_capability`` / ``unsupported_field`` round-trip.
 
 It also *post-validates* the cluster's response against the requested schema.
@@ -80,12 +80,9 @@ _MAX_GRAMMAR_BYTES = 64 * 1024
 _MAX_REGEX_LEN = 4 * 1024
 _MAX_EBNF_LEN = 8 * 1024
 
-# Models whose generation profile is Outlines-backed and therefore advertise
-# only ``json_schema`` + ``regex`` (EBNF/grammar is an upstream SGLang/Outlines
-# limitation). An EBNF request to one of these is rejected up front. Both 4B
-# generation profiles served on the test cluster (``grammar_backend: outlines``)
-# seed the set.
-_OUTLINES_BACKED_MODELS = frozenset(
+# Models that advertise only the ``json_schema`` and ``regex`` grammars. An EBNF
+# request to one of these is rejected up front.
+_MODELS_WITHOUT_EBNF = frozenset(
     {
         "Qwen/Qwen3.5-4B",
         "Qwen/Qwen3-4B-Instruct-2507",
@@ -115,8 +112,8 @@ class ChatClient(Protocol):
         """Run an OpenAI-compatible chat completion against the SIE cluster."""
 
 
-def _is_outlines_backed(model: str) -> bool:
-    return model in _OUTLINES_BACKED_MODELS
+def _lacks_ebnf(model: str) -> bool:
+    return model in _MODELS_WITHOUT_EBNF
 
 
 def _schema_child_context(parent: str, key: str) -> str:
@@ -347,15 +344,15 @@ def _validate_response_format(response_format: Any, *, model: str) -> dict[str, 
             msg = f"response_format.regex length {byte_len} bytes exceeds limit ({_MAX_REGEX_LEN})"
             raise StructuredOutputError(msg)
     elif rf_type == "grammar":
-        if _is_outlines_backed(model):
+        if _lacks_ebnf(model):
             msg = (
-                f"Model '{model}' is Outlines-backed and does not support EBNF/grammar "
+                f"Model '{model}' does not support EBNF/grammar "
                 "constrained output — only 'json_schema' and 'regex'. Use response_format "
-                "{'type': 'json_schema', ...} or {'type': 'regex', ...}, or target an "
-                "xgrammar-backed model for EBNF."
+                "{'type': 'json_schema', ...} or {'type': 'regex', ...}, or target a "
+                "model that advertises EBNF."
             )
             raise StructuredOutputError(msg)
-        # Non-Outlines (xgrammar-backed) model: EBNF passes through, but mirror
+        # Any other model: EBNF passes through, but mirror
         # the gateway ``MAX_EBNF_LEN`` source cap (UTF-8 byte length).
         ebnf = response_format.get("grammar")
         if isinstance(ebnf, str) and len(ebnf.encode("utf-8")) > _MAX_EBNF_LEN:
@@ -378,7 +375,7 @@ async def generate_structured(
 
     Pre-validates the request: a ``json_schema`` is checked against the Outlines
     subset, and an EBNF ``grammar`` request is rejected up front for
-    Outlines-backed models. Passes ``response_format`` through unchanged and
+    models without it. Passes ``response_format`` through unchanged and
     returns the constrained content string (a JSON string for the json modes).
     A ``json_schema`` response is post-validated against the schema (defense in
     depth) before it is returned. ``gpu`` pins the machine profile;

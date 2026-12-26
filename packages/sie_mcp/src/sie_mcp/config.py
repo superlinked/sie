@@ -58,8 +58,8 @@ _DEFAULT_IMAGE_LABELS: tuple[str, ...] = (
 )
 # claude.ai's documented OAuth callback for remote-MCP custom connectors.
 _DEFAULT_OAUTH_REDIRECT_URIS = ("https://claude.ai/api/mcp/auth_callback",)
-# Production generation profile for the structured-output tools (Outlines-backed
-# → json_schema + regex; EBNF is rejected up front by sie_mcp.structured).
+# Production generation profile for the structured-output tools (json_schema
+# + regex; EBNF is rejected up front by sie_mcp.structured).
 _DEFAULT_GENERATE_MODEL = "Qwen/Qwen3.5-4B"
 # Default output-token ceiling for the structured tools. The gateway's chat
 # default is 1024, which truncates larger extraction/generation JSON; structured
