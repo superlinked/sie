@@ -689,8 +689,8 @@ class SIEAsyncClient:
         Tracked per asyncio context, the async counterpart of the sync
         client's per-thread value: a call run as a separate task (for example
         through ``asyncio.gather``) records its count in that task only. A
-        ``GET`` that aiohttp itself sends again after a lost connection is not
-        counted.
+        ``GET`` or ``DELETE`` that aiohttp itself sends again after a lost
+        connection is not counted.
         """
         counts = _LAST_RETRY_COUNTS.get()
         return counts.get(self, 0) if counts else 0
