@@ -12,6 +12,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from ipaddress import ip_address
 from typing import Any
 
 import yaml
@@ -771,6 +772,30 @@ def warn_if_read_token_is_admin_token() -> None:
             "SIE_CONFIG_READ_TOKEN equals SIE_ADMIN_TOKEN, so every holder of the read token can write configs; "
             "give the read token its own value"
         )
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Whether a bind address is reachable only from this machine."""
+    candidate = host.strip().strip("[]")
+    if candidate.lower() == "localhost":
+        return True
+    try:
+        return ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def warn_if_open_to_other_machines(host: str) -> None:
+    """Log a startup warning when other machines can reach the service and it asks for no token."""
+    if _is_loopback_host(host) or any(var in os.environ for var in (*_READ_TOKEN_VARS, "SIE_ADMIN_TOKEN")):
+        return
+    if any(os.environ.get(var, "").strip().lower() in _PROD_ENVS for var in _ENV_SIGNAL_VARS):
+        return  # Every request is refused, see _refuse_open_in_prod.
+    logger.warning(
+        "No token is set and sie-config listens on %s, where other machines can reach it and use it without "
+        "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine.",
+        host,
+    )
 
 
 def _configured_read_tokens() -> list[str]:

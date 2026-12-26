@@ -381,9 +381,11 @@ export async function cascadeDecisions(
   if (onSecondError !== "throw" && onSecondError !== "first") {
     throw new RangeError('onSecondError must be "throw" or "first"');
   }
-  const questions = Object.entries(request.questions);
+  // Copies, because the caller can change both between the calls.
+  const asked = { ...request.questions };
+  const inputs = [...request.inputs];
+  const questions = Object.entries(asked);
   checkQuestions(questions);
-  const { inputs } = request;
   const results = inputs.map(() => new Map<string, CascadeAnswer>());
   const open = new Map<number, string[]>();
   const first = newStage();
@@ -391,7 +393,7 @@ export async function cascadeDecisions(
 
   const route = (index: number, name: string, result: CascadeAnswer, uncertain: boolean) => {
     results[index]?.set(name, result);
-    if (!uncertain || !request.questions[name]?.instructions) return;
+    if (!uncertain || !asked[name]?.instructions) return;
     open.set(index, [...(open.get(index) ?? []), name]);
   };
 
@@ -434,8 +436,8 @@ export async function cascadeDecisions(
   second.inputs = open.size;
   // Each question with `combine` is asked alone, the others of an input together.
   const looks = [...open].flatMap(([index, names]): Array<[number, string[]]> => {
-    const together = names.filter((name) => !request.questions[name]?.combine);
-    const alone = names.filter((name) => request.questions[name]?.combine);
+    const together = names.filter((name) => !asked[name]?.combine);
+    const alone = names.filter((name) => asked[name]?.combine);
     const groups = [...(together.length > 0 ? [together] : []), ...alone.map((name) => [name])];
     return groups.map((group) => [index, group]);
   });
@@ -452,7 +454,7 @@ export async function cascadeDecisions(
             (name): PredicateQuestion => ({
               type: "predicate",
               name,
-              instructions: request.questions[name]?.instructions,
+              instructions: asked[name]?.instructions,
             }),
           ),
           ...(request.secondLoraAdapter !== undefined && {
@@ -487,7 +489,7 @@ export async function cascadeDecisions(
       const answer = reply?.answers[position];
       const judged = {
         ...(firstProbability !== undefined && { firstProbability }),
-        ...verdict(request.questions[name]?.combine, before.answer, answer),
+        ...verdict(asked[name]?.combine, before.answer, answer),
       };
       if (answer !== undefined) {
         results[index]?.set(name, { stage: "second", answer, ...judged });

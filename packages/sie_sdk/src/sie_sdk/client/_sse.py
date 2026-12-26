@@ -2,8 +2,8 @@
 
 The parsers consume an iterator of already-decoded text *lines* (newline
 stripped) so they work for both transports the SDK uses: the sync client
-feeds httpx's ``Response.iter_lines``; the async client feeds an adapter over
-aiohttp's byte ``StreamReader``. The only job here is to pull the ``data:``
+feeds :func:`iter_text_lines` over httpx's bytes; the async client feeds an
+adapter over aiohttp's byte ``StreamReader``. The only job here is to pull the ``data:``
 payload out of each line and honour the ``[DONE]`` terminator.
 
 Scope mirrors the gateway (``packages/sie_gateway/src/handlers/sse.rs``):
@@ -81,20 +81,44 @@ class SSECompletion:
         raise SIEConnectionError(msg)
 
 
+def iter_text_lines(chunks: Iterable[bytes]) -> Iterator[str]:
+    """Decode a streamed body into lines that end only at CR, LF or CRLF.
+
+    httpx's ``iter_lines`` splits like ``str.splitlines``, which also ends a
+    line at characters a JSON string may hold raw, such as U+2028. A CRLF cut
+    in two by the transport gives an extra empty line, which the parser skips.
+    """
+    line: list[bytes] = []
+    for chunk in chunks:
+        for piece in chunk.splitlines(keepends=True):
+            line.append(piece)
+            if piece.endswith((b"\n", b"\r")):
+                yield decode_line(b"".join(line))
+                line.clear()
+    if line:
+        yield decode_line(b"".join(line))
+
+
+def decode_line(line: bytes) -> str:
+    """The text of one line without its line end."""
+    return line.decode("utf-8", errors="replace").rstrip("\r\n")
+
+
 def _extract_data_payload(line: str) -> str | None:
     """Return the ``data:`` payload of one SSE line, or ``None`` to skip.
 
-    Blank lines (event separators) and ``:`` keep-alive comments yield
-    ``None``. Per the SSE spec a single leading space after the colon is
-    stripped.
+    Blank lines (event separators), ``:`` keep-alive comments and a
+    ``data:`` line without a value yield ``None``. A byte order mark, which
+    may open the stream, is dropped. Per the SSE spec a single leading space
+    after the colon is stripped.
     """
+    line = line.removeprefix("\ufeff")
     if not line or line.startswith(":"):
         return None
     if not line.startswith("data:"):
         return None
     value = line[len("data:") :]
-    value = value.removeprefix(" ")
-    return value
+    return value.removeprefix(" ") or None
 
 
 def iter_sse_payloads(lines: Iterable[str], *, completion: SSECompletion | None = None) -> Iterator[str]:

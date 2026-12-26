@@ -23,6 +23,18 @@ class TestToJpegBytes:
         # Verify it's valid JPEG (starts with FFD8)
         assert result[:2] == b"\xff\xd8"
 
+    @pytest.mark.parametrize("mode", ["I", "I;16", "I;16B", "F"])
+    def test_pil_image_deeper_than_8_bits_is_refused(self, mode: str, tmp_path: Path) -> None:
+        """The RGB conversion would clip its pixels, as those of an array of the same depth."""
+        img = Image.new(mode, (8, 8))
+        with pytest.raises(ValueError, match=f"uint8 image, got mode {mode}"):
+            to_jpeg_bytes(img)
+
+        path = tmp_path / "deep.tiff"
+        img.save(path)
+        with pytest.raises(ValueError, match="uint8 image, got mode"):
+            to_jpeg_bytes(path)
+
     def test_pil_image_rgba(self) -> None:
         """Convert RGBA PIL image to JPEG bytes (alpha removed)."""
         img = Image.new("RGBA", (100, 100), color=(255, 0, 0, 128))

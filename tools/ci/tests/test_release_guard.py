@@ -438,10 +438,17 @@ def test_archive_recovery_keeps_single_architecture_names_of_an_older_release(mo
     assert "docker-server-cpu-default-0.7.4" in images
 
 
-@pytest.mark.parametrize("family", ["python", "npm", "helm", "audio", "native"])
+@pytest.mark.parametrize("family", ["python", "npm", "helm", "audio", "native", "sbom"])
 def test_non_docker_recovery_does_not_read_the_docker_matrix(monkeypatch, family):
     monkeypatch.setattr(recovery, "command", lambda *_args: pytest.fail("must not read Docker matrix"))
     assert len(recovery.artifact_names(family, "0.7.4")) == 1
+
+
+def test_recovery_of_an_older_release_does_not_ask_for_an_sbom(monkeypatch):
+    monkeypatch.setattr(recovery, "command", lambda *_args: "")
+    assert recovery.families_at(SHA) == ("python", "npm", "docker", "helm", "audio", "native")
+    monkeypatch.setattr(recovery, "command", lambda *_args: ".github/workflows/publish-sbom.yml")
+    assert recovery.families_at(SHA) == recovery.FAMILIES
 
 
 @pytest.mark.parametrize("source_sha", [None, "", "HEAD", "main", "a" * 39, "A" * 40, "--all"])

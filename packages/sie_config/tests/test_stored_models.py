@@ -281,6 +281,23 @@ def test_a_model_with_only_a_profile_whose_parent_a_release_removes_is_the_built
         assert _exported(client, root) == _BUILT_IN
 
 
+@pytest.mark.parametrize("grandchild", [{}, {"shorter": {"extends": "short"}}], ids=["child", "grandchild"])
+def test_a_stored_profile_does_not_move_to_a_built_in_parent_with_the_name_of_its_stored_one(
+    root: Path, caplog: pytest.LogCaptureFixture, grandchild: dict[str, Any]
+) -> None:
+    shipped = {**_BUILT_IN, "profiles": {**_BUILT_IN["profiles"], **_OWN}}
+    _write(root / "models/acme__encoder.yaml", shipped)
+    orphan = {"default": {"extends": "long-context", "max_batch_tokens": 2048}}
+    kept = {"mine": {"extends": "own", "max_batch_tokens": 512}}
+    stored = {"sie_id": _MODEL, "profiles": {**orphan, **_ADDED, **grandchild, **kept}}
+    _write(root / "store/models/acme__encoder.yaml", stored)
+    with _started() as client:
+        assert _exported(client, root) == {**shipped, "profiles": {**shipped["profiles"], **kept}}
+    left_out = [("default", _MODEL, "long-context"), ("short", _MODEL, "default")]
+    left_out += [(name, _MODEL, profile["extends"]) for name, profile in grandchild.items()]
+    assert [record.args for record in caplog.records if record.levelname == "ERROR"] == left_out
+
+
 def test_a_profile_left_out_for_its_parent_can_be_added_again(root: Path) -> None:
     orphan = {"mine": {"extends": "long-context", "max_batch_tokens": 1024}}
     _write(root / "store/models/acme__encoder.yaml", {"sie_id": _MODEL, "profiles": {**orphan, **_ADDED}})

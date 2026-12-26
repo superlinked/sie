@@ -333,6 +333,10 @@ _DEFINITION_KEYWORDS = ("$defs", "definitions")
 _XGRAMMAR_CACHE_SKIPPED_KEYS = frozenset(
     {"description", "title", "default", "examples", "$comment", "deprecated", "readOnly", "writeOnly", "$schema"}
 )
+# XGrammar cannot write an escape such as ``\\"`` in a JSON string that has one
+# of these limits (mlc-ai/xgrammar#800), so the grammar leaves them to the
+# end-of-turn validation.
+_TEXT_LIMITS = frozenset({"minLength", "maxLength"})
 _DEFINITION_REF_PREFIXES = ("#/$defs/", "#/definitions/")
 # Parameter names the XML parser reads back intact (see ``_XML_PARAM_OPEN_RE``).
 _XML_PARAMETER_NAME = re.compile(r"[^<>\s](?:[^<>\n]*[^<>\s])?")
@@ -594,7 +598,7 @@ def _hermes_json_tool_tag(function: dict[str, Any], *, strict: bool, path: str) 
         _check_constrainable(schema, path)
         # Strict arguments never carry undeclared keys, as with Qwen XML; an
         # open object would let the backend generate them.
-        schema = {**schema, "additionalProperties": False}
+        schema = {**without_schema_keywords(schema, _TEXT_LIMITS), "additionalProperties": False}
     else:
         # XGrammar treats an object without ``additionalProperties`` as closed.
         schema = {"type": "object", "additionalProperties": True}
@@ -791,7 +795,7 @@ def _qwen_xml_value_format(schema: Any, root: dict[str, Any], path: str) -> dict
                 value_schema[keyword] = root[keyword]
             else:
                 value_schema.pop(keyword, None)
-    return {"type": "json_schema", "json_schema": value_schema}
+    return {"type": "json_schema", "json_schema": without_schema_keywords(value_schema, _TEXT_LIMITS)}
 
 
 def _is_scalar_or_null(

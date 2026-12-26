@@ -1,6 +1,6 @@
 [project]
 name = "sie-haystack"
-version = "0.13.0"
+version = "0.14.1"
 description = "SIE integration for Haystack"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -17,7 +17,7 @@ classifiers = [
 
 dependencies = [
     "sie-sdk>=0.1.0",
-    "haystack-ai>=2.0.0",
+    "haystack-ai>=2.0.1",
 ]
 
 [project.optional-dependencies]
