@@ -1473,8 +1473,9 @@ class TestMalformedVideoIsolation:
         # The broken-OpenCV-wheel shape: EVERY video request fails, so both
         # halves of every split fail and unbounded bisection would degenerate
         # to ~2R re-encode passes on the single-threaded inference executor.
-        # The batch's isolation budget caps that; every request still gets the
-        # typed INVALID_INPUT it was always going to get.
+        # The batch's isolation budget caps that. A request that was run on its
+        # own gets the typed INVALID_INPUT; one that was not gets an inference
+        # error, because nothing says that its own input is wrong.
         ex = QueueExecutor(_encode_registry(_FakeVideoEncodeAdapter()))
         specs: list[tuple[str, dict[str, Any]]] = [(f"req-{i}", {"video": _vid()}) for i in range(32)]
         run_encode = self._run_encode_failing_on_video()
@@ -1482,11 +1483,26 @@ class TestMalformedVideoIsolation:
             outcome = await ex.process_encode_batch(self._request(specs))
 
         assert len(outcome.outcomes) == 32
-        assert all(o.error_code == ErrorCode.INVALID_INPUT.value for o in outcome.outcomes)
+        assert {o.error_code for o in outcome.outcomes} == {ErrorCode.INVALID_INPUT.value, "inference_error"}
         assert all(o.units is None for o in outcome.outcomes)
         # Unbounded bisection would be ~2*32 = 64 passes; the budget holds it
         # to the cap plus the one initial pass per split branch.
         assert run_encode.await_count <= _MAX_ENCODE_ISOLATION_PASSES + 2, run_encode.await_count
+
+    @pytest.mark.asyncio
+    async def test_a_valid_request_is_never_reported_as_invalid(self) -> None:
+        # Enough bad requests, spread out, to spend the budget before each is found.
+        ex = QueueExecutor(_encode_registry(_FakeVideoEncodeAdapter()))
+        specs: list[tuple[str, dict[str, Any]]] = [
+            (f"bad-{i}", {"video": _vid()}) if i % 13 == 0 else (f"good-{i}", {"text": f"doc {i}"}) for i in range(64)
+        ]
+        run_encode = self._run_encode_failing_on_video()
+        with patch.object(EncodePipeline, "run_encode", new=run_encode):
+            outcome = await ex.process_encode_batch(self._request(specs))
+
+        good = [o for o in outcome.outcomes if o.work_item_id.startswith("good")]
+        assert "inference_error" in {o.error_code for o in good}
+        assert ErrorCode.INVALID_INPUT.value not in {o.error_code for o in good}
 
 
 class TestEncodeSeamVideoFrames:

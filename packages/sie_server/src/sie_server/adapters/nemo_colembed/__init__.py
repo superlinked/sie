@@ -415,6 +415,9 @@ class NemoColEmbedAdapter(BaseAdapter):
         if is_query:
             return self._encode_texts(items, is_query=is_query)
 
+        if any(not item.images for item in items):
+            raise InvalidInputError(_ERR_NO_INPUT)
+
         # Use preprocessed inputs if available (conformant path)
         # Only use if prepared_items have NemoColEmbedPayload (not dummy ImagePayload)
         if prepared_items is not None and len(prepared_items) > 0:

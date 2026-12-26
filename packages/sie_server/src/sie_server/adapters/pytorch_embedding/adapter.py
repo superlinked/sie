@@ -587,7 +587,7 @@ def _require_text_only(item: Item) -> str:
     ]
     if media:
         msg = f"PyTorchEmbeddingAdapter encodes text only; the item also carries {', '.join(media)}"
-        raise ValueError(msg)
+        raise InvalidInputError(msg)
     if item.text is None:
         raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="PyTorchEmbeddingAdapter"))
     return item.text

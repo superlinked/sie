@@ -1059,6 +1059,12 @@ class TestNemoColEmbedPreprocessor:
         assert payload.num_tiles > 0
         assert payload.original_size == (640, 480)
 
+        # The worker waits for one result per item, so an item without an image keeps its place.
+        mixed = preprocessor.prepare([Item(text="no image"), *items], config=mock_config)
+        assert [prepared.original_index for prepared in mixed.items] == [0, 1]
+        assert mixed.items[0].payload.pixel_values is None
+        assert mixed.items[1].payload.pixel_values is not None
+
     def test_collate_concatenates_variable_tiles(self, mock_tokenizer, mock_model_config):
         """Collate concatenates pixel values from items with different tile counts."""
         from sie_server.core.prepared import NemoColEmbedPayload, PreparedItem

@@ -308,7 +308,7 @@ class Qwen3VLEmbeddingAdapter(BaseAdapter):
                 f"(images={len(item.images or [])}, video={'yes' if has_video else 'no'}) "
                 "but all failed to load"
             )
-            raise InvalidInputError(msg)
+            raise ValueError(msg)
 
         conversation = _build_conversation(
             text=item.text,
