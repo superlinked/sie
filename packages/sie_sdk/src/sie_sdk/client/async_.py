@@ -348,6 +348,9 @@ def _failure_summary(error: BaseException) -> str:
 
 _LEASE_RENEWAL_MAX_RETRIES = 5
 
+# Slow enough for a poor connection, and it ends an upload to a server that no longer reads.
+_UPLOAD_MIN_BYTES_PER_S = 64 * 1024
+
 # An idle connection is given up before the server closes it: uvicorn does so
 # after 5 s, common proxies after 60 s or more. A request that is sent while the
 # server closes its connection is lost, and a generation is not sent again.
@@ -740,9 +743,14 @@ class SIEAsyncClient:
             sock_read=read,
         )
 
-    def _file_timeout(self, read_s: float) -> aiohttp.ClientTimeout:
-        """Timeouts for a file body: one for each read, as in the sync client, and none for the whole."""
-        return aiohttp.ClientTimeout(total=None, connect=read_s, sock_connect=self._connect_timeout, sock_read=read_s)
+    def _file_timeout(self, read_s: float, *, upload_bytes: int = 0) -> aiohttp.ClientTimeout:
+        """Timeouts for a file body: one for each read, as in the sync client.
+
+        aiohttp has none for a write, so an upload also gets one for the whole,
+        in which it must reach ``_UPLOAD_MIN_BYTES_PER_S``.
+        """
+        total = read_s + upload_bytes / _UPLOAD_MIN_BYTES_PER_S if upload_bytes else None
+        return aiohttp.ClientTimeout(total=total, connect=read_s, sock_connect=self._connect_timeout, sock_read=read_s)
 
     # ------------------------------------------------------------------
     # Low-level HTTP helpers (thin wrappers around aiohttp)
@@ -4171,7 +4179,7 @@ class _AsyncFiles(_AsyncNamespace):
                 f"/v1/files?{query}",
                 data=content,
                 headers={"Accept": JSON_CONTENT_TYPE, "Content-Type": "application/jsonl"},
-                client_timeout=self._c._file_timeout(max(self._c._timeout, 120.0)),
+                client_timeout=self._c._file_timeout(max(self._c._timeout, 120.0), upload_bytes=len(content)),
             )
         except _TIMEOUT_ERRORS as e:
             msg = transport_failure_message(

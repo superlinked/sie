@@ -12,12 +12,15 @@ import json
 import logging
 import socket
 import socketserver
+import ssl
 import struct
 import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import aiohttp
+import httpx
 import msgpack
 import numpy as np
 import pytest
@@ -34,6 +37,7 @@ from sie_sdk import (
 )
 from sie_sdk.client import async_ as async_module
 from sie_sdk.client import sync as sync_module
+from sie_sdk.client._shared import is_transient_poll_error
 
 # Actions a script can hold instead of a reply: close the connection without an
 # answer, or reset it.
@@ -452,6 +456,7 @@ _PASSING = {
     "rate_limited": [_json({"error": {"code": "RATE_LIMIT", "message": "slow down"}}, 429, {"Retry-After": "7"})],
     "bad_gateway": [_http(502)],
     "unavailable": [_http(503)],
+    "provisioning": [_json({"error": {"code": "PROVISIONING", "message": "starting"}}, 503)],
     "gateway_timeout": [_http(504)],
 }
 
@@ -464,6 +469,15 @@ def test_a_passing_failure_does_not_end_the_wait_for_a_job(
     server.script = [*_PASSING[failure], _json({**_JOB, "state": "running"}), _json(_JOB)]
     assert _run(client, server.url, lambda c: c.jobs.wait("job-1", poll_s=2.0))["state"] == "succeeded"
     assert slept == [7.0 if failure == "rate_limited" else 2.0, 2.0]
+
+
+@pytest.mark.parametrize("connect_error", [httpx.ConnectError("refused"), aiohttp.ClientConnectionError("refused")])
+def test_a_certificate_that_is_not_trusted_ends_a_wait(connect_error: Exception) -> None:
+    error = SIEConnectionError("no connection")
+    error.__cause__ = connect_error
+    assert is_transient_poll_error(error)
+    connect_error.__cause__ = ssl.SSLCertVerificationError("self-signed certificate")
+    assert not is_transient_poll_error(error)
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
@@ -587,9 +601,7 @@ def test_a_stalled_file_body_still_fails(server: _ScriptedServer, client: str) -
         _run(client, server.url, lambda c: c.files.content("file-1"), timeout_s=0.3)
 
 
-async def test_an_async_upload_has_no_limit_for_the_whole(
-    server: _ScriptedServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_an_async_upload_has_time_for_its_size(server: _ScriptedServer, monkeypatch: pytest.MonkeyPatch) -> None:
     server.script = [_json({"id": "file-1"})]
     async with SIEAsyncClient(server.url, read_timeout_s=10.0, connect_timeout_s=3.0) as client:
         used: list[Any] = []
@@ -600,8 +612,8 @@ async def test_an_async_upload_has_no_limit_for_the_whole(
             return await post(url, **kwargs)
 
         monkeypatch.setattr(client, "_post", spy)
-        assert (await client.files.upload(b"{}"))["id"] == "file-1"
-    assert (used[0].total, used[0].sock_connect, used[0].sock_read) == (None, 3.0, 120.0)
+        assert (await client.files.upload(b"\n" * 1024 * 1024))["id"] == "file-1"
+    assert (used[0].total, used[0].sock_connect, used[0].sock_read) == (120.0 + 16.0, 3.0, 120.0)
 
 
 # ---------------------------------------------------------------------------

@@ -1542,13 +1542,23 @@ def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoa
     )
 
 
+def _certificate_refused(error: BaseException) -> bool:
+    cause: BaseException | None = error
+    while cause is not None and not isinstance(cause, ssl.SSLCertVerificationError):
+        cause = cause.__cause__ or cause.__context__
+    return cause is not None
+
+
 def is_transient_poll_error(error: SIEError) -> bool:
     """Whether a repeated read can still succeed after ``error``.
 
     A lost connection and a 429, 502, 503 or 504 reply say nothing about what
-    was read. Every other error is final.
+    was read. Every other error is final, and so is a certificate that is not
+    trusted. ``ProvisioningError`` stands for a 503 and holds no status.
     """
-    return isinstance(error, SIEConnectionError) or getattr(error, "status_code", None) in _TRANSIENT_POLL_STATUSES
+    if isinstance(error, SIEConnectionError):
+        return not _certificate_refused(error)
+    return isinstance(error, ProvisioningError) or getattr(error, "status_code", None) in _TRANSIENT_POLL_STATUSES
 
 
 def poll_retry_delay(error: SIEError, *, poll_s: float, remaining: float) -> float | None:
