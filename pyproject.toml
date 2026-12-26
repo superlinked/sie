@@ -42,6 +42,10 @@ override-dependencies = [
     # moves to a docling release that admits pillow 13.
     "pillow>=13,<14",
     "opencv-python; sys_platform == 'never'",
+    # sie-crewai needs crewai 0.201 or newer. No such release fits next to sie-cognee,
+    # sie-chroma and sie-server[top] in one environment, so the shared lock keeps an older
+    # one. tools/mise_tasks/test-integrations.bash runs the sie-crewai suite on 0.201.0.
+    "crewai==0.95.0",
 ]
 
 [[tool.uv.index]]

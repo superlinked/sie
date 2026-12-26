@@ -20,6 +20,7 @@ use super::response::chat_completion_to_message;
 use super::stream::{stream_body, FrameParser, StreamMachine};
 use super::{messages_dispatch_inputs, proxy_messages};
 use crate::handlers::proxy::{chat_completions_dispatch_inputs, proxy_chat};
+use crate::handlers::sse::StreamConversion;
 use crate::handlers::test_support::{
     add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
     TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
@@ -325,7 +326,12 @@ async fn stream_vectors_survive_the_sse_body_split_at_any_byte() {
             case["message_id"].as_str().unwrap().to_string(),
             case["model"].as_str().unwrap().to_string(),
         );
-        let body = stream_body(inner, machine, Duration::from_secs(60));
+        let body = stream_body(
+            inner,
+            machine,
+            StreamConversion::default(),
+            Duration::from_secs(60),
+        );
         let collected = to_bytes(body, usize::MAX).await.unwrap();
         assert_eq!(
             &Value::Array(parse_events(&collected)),
@@ -748,6 +754,7 @@ async fn a_silent_stream_sends_pings_until_output_arrives() {
     let body = stream_body(
         inner,
         StreamMachine::new("msg_p".to_string(), "m".to_string()),
+        StreamConversion::default(),
         Duration::from_millis(20),
     );
     tokio::spawn(async move {
@@ -791,6 +798,7 @@ impl Drop for DropFlag {
 
 #[tokio::test]
 async fn an_error_event_ends_the_body_and_drops_the_chat_body() {
+    let conversion = StreamConversion::default();
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let malformed = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
@@ -805,6 +813,7 @@ async fn an_error_event_ends_the_body_and_drops_the_chat_body() {
     let body = stream_body(
         Body::from_stream(inner_stream.boxed()),
         StreamMachine::new("msg_e".to_string(), "m".to_string()),
+        conversion.clone(),
         Duration::from_secs(60),
     );
     let collected = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, usize::MAX))
@@ -815,11 +824,13 @@ async fn an_error_event_ends_the_body_and_drops_the_chat_body() {
         event_names(&parse_events(&collected)),
         ["message_start", "error"]
     );
+    assert!(conversion.failed());
     assert!(dropped.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn dropping_the_messages_body_drops_the_chat_body() {
+    let conversion = StreamConversion::default();
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let inner_stream =
@@ -830,6 +841,7 @@ async fn dropping_the_messages_body_drops_the_chat_body() {
     let body = stream_body(
         Body::from_stream(inner_stream.boxed()),
         StreamMachine::new("msg_d".to_string(), "m".to_string()),
+        conversion.clone(),
         Duration::from_secs(60),
     );
     let mut data = body.into_data_stream();
@@ -837,6 +849,7 @@ async fn dropping_the_messages_body_drops_the_chat_body() {
     assert!(String::from_utf8_lossy(&first).starts_with("event: message_start"));
     assert!(!dropped.load(Ordering::SeqCst));
     drop(data);
+    assert!(!conversion.failed());
     assert!(dropped.load(Ordering::SeqCst));
 }
 
@@ -883,6 +896,33 @@ async fn a_buffered_message_is_served_by_the_chat_route() {
     assert_eq!(dispatched.len(), 1);
     assert_eq!(dispatched[0].endpoint, "generate");
     assert_eq!(dispatched[0].model, "acme/chat");
+}
+
+/// The driver of the chat stream sees only that its body was dropped.
+#[tokio::test]
+async fn a_chunk_that_cannot_be_converted_ends_the_generation_as_a_server_failure() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.dispatcher.stream_nameless_call();
+    let response = proxy_messages(
+        State(Arc::clone(&gateway.state)),
+        messages_request(json!({
+            "model": "acme/chat",
+            "max_tokens": 16,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut read = String::new();
+    while !read.contains("event: error") {
+        let bytes = body.next().await.expect("a failure event").unwrap();
+        read.push_str(&String::from_utf8_lossy(&bytes));
+    }
+
+    // The client still holds the answer open.
+    assert_eq!(gateway.dispatcher.stream_ends(2).await, ["drop", "cancel"]);
 }
 
 #[tokio::test]

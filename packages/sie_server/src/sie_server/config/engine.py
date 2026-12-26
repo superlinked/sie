@@ -340,8 +340,14 @@ class EngineConfig(BaseSettings):
     # Disk cache
     disk_cache_enabled: Annotated[
         bool,
-        Field(description="Enable LRU disk cache management"),
-    ] = True
+        Field(
+            description=(
+                "Delete the least recently used models from the Hugging Face cache before a model load "
+                "when its disk is over disk_pressure_threshold_percent. It deletes models of other "
+                "programs too, so it is only for a cache that this server owns. The images set it."
+            ),
+        ),
+    ] = False
     disk_pressure_threshold_percent: Annotated[
         int,
         Field(
