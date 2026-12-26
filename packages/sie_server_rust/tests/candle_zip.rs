@@ -92,11 +92,19 @@ fn set_utf8_flag(path: &Path, enabled: bool) -> Result<()> {
 #[test]
 fn opening_an_archive_does_not_read_the_tensor_data() -> Result<()> {
     const DATA_BYTES: usize = 4 << 20;
+    const END_RECORD_BYTES: usize = 22;
+    // PyTorch writes zip64 records between the directory and the end record.
+    const ZIP64_RECORDS_BYTES: usize = 76;
     let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    archive.start_file("archive/data/0", zip::write::SimpleFileOptions::default())?;
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    archive.start_file("archive/data/0", stored)?;
     archive.write_all(&vec![0; DATA_BYTES])?;
+    let mut bytes = archive.finish()?.into_inner();
+    let end_record = bytes.len() - END_RECORD_BYTES;
+    bytes.splice(end_record..end_record, [0; ZIP64_RECORDS_BYTES]);
     let mut reader = CountingReader {
-        inner: archive.finish()?,
+        inner: std::io::Cursor::new(bytes),
         bytes_read: 0,
     };
     assert_eq!(zip::ZipArchive::new(&mut reader)?.len(), 1);
