@@ -10,6 +10,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from huggingface_hub import scan_cache_dir as real_scan_cache_dir
+from sie_server.config.engine import EngineConfig
+from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
 from sie_server.core.disk_cache import (
     CachedModelInfo,
     DiskCacheConfig,
@@ -17,6 +19,7 @@ from sie_server.core.disk_cache import (
     ModelDiskCacheManager,
     _format_bytes,
 )
+from sie_server.core.registry import ModelRegistry
 
 
 def create_hf_cache_model(
@@ -701,3 +704,47 @@ class TestModelDiskCacheManagerErrorHandling:
 
             freed = manager.evict_model(model)
             assert freed == 0
+
+
+class TestEvictionIsOptIn:
+    """The Hugging Face cache is shared, so only a server that owns it may delete from it."""
+
+    @pytest.fixture
+    def other_model(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """A model that another program downloaded, in a cache on a full disk."""
+        cache_dir = tmp_path / "hub"
+        monkeypatch.setenv("HF_HOME", str(tmp_path))
+        monkeypatch.delenv("SIE_LOCAL_CACHE", raising=False)
+        monkeypatch.delenv("SIE_DISK_CACHE_ENABLED", raising=False)
+        monkeypatch.setattr(shutil, "disk_usage", lambda _path: MagicMock(used=99, total=100))
+        return create_hf_cache_model(cache_dir, "other/model")
+
+    @staticmethod
+    def _load_weights(engine_config: EngineConfig | None) -> None:
+        config = ModelConfig(
+            sie_id="org/model",
+            hf_id="org/model",
+            tasks=Tasks(encode=EncodeTask(dense=EmbeddingDim(dim=3))),
+            profiles={
+                "default": ProfileConfig(
+                    adapter_path="sie_server.adapters.sentence_transformer:SentenceTransformerDenseAdapter",
+                    max_batch_tokens=8192,
+                )
+            },
+        )
+        registry = ModelRegistry(engine_config=engine_config)
+        with patch("sie_sdk.cache.ensure_model_cached", return_value=Path("/cached")):
+            registry._loader.ensure_weights_cached(config)
+
+    def test_default_server_keeps_models_of_other_programs(self, other_model: Path) -> None:
+        self._load_weights(EngineConfig())
+        assert other_model.exists()
+
+    def test_registry_without_engine_config_keeps_them_too(self, other_model: Path) -> None:
+        self._load_weights(None)
+        assert other_model.exists()
+
+    def test_opted_in_server_evicts_under_pressure(self, other_model: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SIE_DISK_CACHE_ENABLED", "true")
+        self._load_weights(EngineConfig())
+        assert not other_model.exists()

@@ -23,6 +23,7 @@ import torch
 import yaml
 from huggingface_hub import constants
 from packaging.requirements import Requirement
+from PIL import Image
 from sentence_transformers import CrossEncoder, SentenceTransformer, SparseEncoder
 from sentence_transformers.base.modules import Dense, Module, Router
 from sentence_transformers.sentence_transformer.modules import Pooling, WordEmbeddings
@@ -57,6 +58,7 @@ def test_offline_policy_propagates_without_changing_online_or_trust_options(
     seen = []
 
     def construct(model, path, *, trust_remote_code, **kwargs):
+        torch.nn.Module.__init__(model)
         seen.append((path, trust_remote_code, kwargs))
 
     monkeypatch.setattr(constants, "HF_HUB_OFFLINE", offline)
@@ -243,6 +245,7 @@ def test_nested_none_is_denying_and_caller_mapping_unchanged(tmp_path, monkeypat
     seen = []
 
     def construct(model, path, *, trust_remote_code, **kwargs):
+        torch.nn.Module.__init__(model)
         seen.append((trust_remote_code, kwargs[nested]))
         assert kwargs[nested] is not original
 
@@ -269,6 +272,17 @@ def _bert_checkpoint(path: Path, model_class: type, hf_class: type) -> None:
         num_labels=1,
     )
     hf_class(config).save_pretrained(path)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_a_loaded_checkpoint_reads_strings_as_text(tmp_path, allowed):
+    _bert_checkpoint(tmp_path, SentenceTransformer, BertModel)
+    model = trust.load_sentence_transformer(
+        SentenceTransformer, str(tmp_path), trust_remote_code=allowed, device="cpu", local_files_only=True
+    )
+    assert model[0].input_formatter.supported_modalities == ["text"]
+    assert model[0].input_formatter.parse_inputs(["hello"])[0] == "text"
+    assert model[0].input_formatter.parse_inputs([Image.new("RGB", (1, 1))])[0] == "image"
 
 
 def _auto_marker(path: Path, kind: str, model_class: type) -> Path:

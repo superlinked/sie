@@ -7,7 +7,7 @@ inputs:
   name:
     description: One artifact whose files are listed in its provenance.json
   pattern:
-    description: Image evidence artifacts, in place of name
+    description: Image evidence or image SBOM artifacts, in place of name
   path:
     description: Destination directory
     required: true
@@ -34,13 +34,18 @@ runs:
       continue-on-error: true
       shell: bash
       env:
-        EVIDENCE: ${{ inputs.pattern }}
+        PATTERN: ${{ inputs.pattern }}
         DIRECTORY: ${{ inputs.path }}
         KIND: ${{ inputs.kind }}
         VERSION: ${{ inputs.version }}
         SHA: ${{ inputs.sha }}
       run: |
-        if [[ -n "$EVIDENCE" ]]; then
+        if [[ -n "$PATTERN" && "$KIND" == sbom-image ]]; then
+          images="$(mktemp)"
+          python3 tools/mise_tasks/docker_task.py expected --registry ghcr.io/superlinked --version "$VERSION" > "$images"
+          python3 tools/ci/sbom.py check-images --images "$images" --input "$DIRECTORY" --version "$VERSION" \
+            --source-revision "$SHA" --run-id "$GITHUB_RUN_ID"
+        elif [[ -n "$PATTERN" ]]; then
           python3 tools/mise_tasks/docker_task.py evidence --registry ghcr.io/superlinked --version "$VERSION" \
             --source-revision "$SHA" --run-id "$GITHUB_RUN_ID" --evidence-dir "$DIRECTORY"
         else

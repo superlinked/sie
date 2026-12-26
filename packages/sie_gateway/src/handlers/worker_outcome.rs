@@ -9,12 +9,15 @@
 //! native generate route keeps its own body ([`worker_error_native_type`]).
 //! The unary routes classify a batch whose failed items share one code
 //! ([`unary_retryable_error_code`], [`unary_terminal_client_error`],
-//! [`unary_client_error_code`]).
+//! [`unary_client_error_code`]). They cut the text of each item's error
+//! ([`shorten_item_errors`]).
 
 use axum::http::StatusCode;
+use serde::Deserialize;
 
 use super::retry_after::RetryAfter;
 use crate::http_error::{code as err_code, openai_code as oai_code, openai_type as oai_type};
+use crate::queue::publisher::WorkResult;
 use crate::queue::streaming::{MODEL_LOAD_FAILED_ERROR_CODE, WORKER_OUTPUT_CAP_PARAM};
 
 pub(super) const MODEL_LOADING_RETRY_AFTER: &str = RetryAfter::DEFAULT.model_loading;
@@ -55,6 +58,10 @@ pub(super) const PAYLOAD_TOO_LARGE_ERROR_CODE: &str = err_code::PAYLOAD_TOO_LARG
 /// A worker refused an item's input. [`worker_error_http_status`] has no row
 /// for it, so each route that answers it names its own status.
 pub(super) const INVALID_INPUT_ERROR_CODE: &str = "INVALID_INPUT";
+/// The longest code and message of one item's error in a unary response, in
+/// characters.
+const MAX_ITEM_ERROR_CODE_CHARS: usize = 64;
+const MAX_ITEM_ERROR_MESSAGE_CHARS: usize = 1024;
 
 /// HTTP status mapping for a worker-emitted terminal error code.
 ///
@@ -253,5 +260,150 @@ pub(crate) fn map_chat_finish_reason(sie: &str) -> &'static str {
         // reason on the success body; non-success outcomes never reach
         // this branch.
         _ => "stop",
+    }
+}
+
+/// Cuts the code and the message of every item's error to its limit. A failed
+/// item carries them beside its result. An extract item that was delivered with
+/// an error carries them inside it, and only such a result is encoded again.
+pub(super) fn shorten_item_errors(results: &mut [WorkResult]) {
+    for result in results {
+        for (text, limit) in [
+            (&mut result.error_code, MAX_ITEM_ERROR_CODE_CHARS),
+            (&mut result.error, MAX_ITEM_ERROR_MESSAGE_CHARS),
+        ] {
+            if let Some(text) = text {
+                text.truncate(within(text, limit).len());
+            }
+        }
+        if let Some(shortened) = shortened_delivered_error(&result.result_msgpack) {
+            result.result_msgpack = shortened;
+        }
+    }
+}
+
+/// The start of `text`, at most `limit` characters.
+fn within(text: &str, limit: usize) -> &str {
+    text.char_indices()
+        .nth(limit)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+/// The result `payload` with its item error cut to the limits, or `None` when it
+/// has no error or one within them.
+fn shortened_delivered_error(payload: &[u8]) -> Option<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        #[serde(borrow)]
+        error: Option<ItemError<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct ItemError<'a> {
+        code: Option<&'a str>,
+        message: Option<&'a str>,
+    }
+    let error = rmp_serde::from_slice::<Item>(payload).ok()?.error?;
+    let cut = [
+        ("code", error.code, MAX_ITEM_ERROR_CODE_CHARS),
+        ("message", error.message, MAX_ITEM_ERROR_MESSAGE_CHARS),
+    ]
+    .map(|(key, text, limit)| (key, text.map(|text| (text, within(text, limit)))));
+    if cut
+        .iter()
+        .all(|(_, text)| text.is_none_or(|(text, within)| text.len() == within.len()))
+    {
+        return None;
+    }
+    let mut item: rmpv::Value = rmp_serde::from_slice(payload).ok()?;
+    let rmpv::Value::Map(fields) = &mut item else {
+        return None;
+    };
+    let (_, error) = fields
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some("error"))?;
+    let rmpv::Value::Map(error) = error else {
+        return None;
+    };
+    for (key, value) in error {
+        let text = cut.iter().find(|(name, _)| key.as_str() == Some(*name));
+        if let Some((_, Some((_, within)))) = text {
+            *value = (*within).into();
+        }
+    }
+    let mut shortened = Vec::new();
+    rmpv::encode::write_value(&mut shortened, &item).ok()?;
+    Some(shortened)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn delivered(item: serde_json::Value) -> WorkResult {
+        WorkResult {
+            success: true,
+            result_msgpack: rmp_serde::to_vec_named(&item).expect("encode"),
+            ..WorkResult::default()
+        }
+    }
+
+    #[test]
+    fn a_long_item_error_is_cut_in_a_delivered_and_in_a_failed_item() {
+        // Two bytes each, so a cut by bytes would be off or would not be text.
+        let (code, message) = ("é".repeat(65), "é".repeat(1025));
+        let mut results = [
+            delivered(json!({
+                "id": "item-0",
+                "entities": [],
+                "error": {"code": code, "message": message, "other": 1},
+                "data": {"error": {"message": message}},
+            })),
+            WorkResult {
+                error_code: Some(code.clone()),
+                error: Some(message.clone()),
+                ..WorkResult::default()
+            },
+        ];
+        shorten_item_errors(&mut results);
+
+        let (short_code, short_message) = ("é".repeat(64), "é".repeat(1024));
+        let item: serde_json::Value =
+            rmp_serde::from_slice(&results[0].result_msgpack).expect("decode");
+        assert_eq!(
+            item,
+            json!({
+                "id": "item-0",
+                "entities": [],
+                "error": {"code": short_code, "message": short_message, "other": 1},
+                "data": {"error": {"message": message}},
+            })
+        );
+        assert_eq!(results[1].error_code, Some(short_code));
+        assert_eq!(results[1].error, Some(short_message));
+    }
+
+    #[test]
+    fn every_other_result_keeps_its_bytes() {
+        for item in [
+            json!({"id": "a", "entities": [{"text": "x".repeat(5000)}]}),
+            json!({"id": "a", "error": null}),
+            json!({"id": "a", "error": "x".repeat(5000)}),
+            json!({"id": "a", "error": {"code": "INFERENCE_ERROR", "message": "x".repeat(1024)}}),
+            json!([{"score": 0.5}]),
+        ] {
+            let mut results = [delivered(item)];
+            let before = results[0].result_msgpack.clone();
+            shorten_item_errors(&mut results);
+            assert_eq!(results[0].result_msgpack, before);
+        }
+        let mut undecodable = [WorkResult {
+            success: true,
+            result_msgpack: vec![0xc1],
+            ..WorkResult::default()
+        }];
+        shorten_item_errors(&mut undecodable);
+        assert_eq!(undecodable[0].result_msgpack, [0xc1]);
     }
 }

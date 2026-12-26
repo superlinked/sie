@@ -1,5 +1,99 @@
 # Changelog
 
+## [0.14.1](https://github.com/superlinked/sie/compare/v0.14.0...v0.14.1) (2026-12-25)
+
+
+### Features
+
+* **examples:** move from Perspective API to GLiGuard ([#1449](https://github.com/superlinked/sie/issues/1449)) ([c5fb298](https://github.com/superlinked/sie/commit/c5fb2982e5ce28148f2afea3def618ae315f8393))
+
+
+### Bug Fixes
+
+* **config:** leave out a stored profile whose stored parent was left out ([#1457](https://github.com/superlinked/sie/issues/1457)) ([183711a](https://github.com/superlinked/sie/commit/183711a38d45b8819323d5ba08e673f61a153695)), closes [#1436](https://github.com/superlinked/sie/issues/1436)
+* **docling:** do not return a document read in part as a complete one ([#1466](https://github.com/superlinked/sie/issues/1466)) ([39b96e0](https://github.com/superlinked/sie/commit/39b96e070311cbbca6874364fa5f473a4316b997))
+* **gateway:** limit the length of an item's error code and message ([#1456](https://github.com/superlinked/sie/issues/1456)) ([6f66236](https://github.com/superlinked/sie/commit/6f66236a4df0d5406e6aa1875b4ee596753e4df4))
+* **gateway:** report a failed stream conversion as a server failure ([#1458](https://github.com/superlinked/sie/issues/1458)) ([dc5e306](https://github.com/superlinked/sie/commit/dc5e306859eeb6886427f861915ec95dc2e96eec))
+* **mcp:** report text that could not be read or processed ([#1486](https://github.com/superlinked/sie/issues/1486)) ([46811d8](https://github.com/superlinked/sie/commit/46811d86cb2c5c48d619dbef5c97aa974a6fefad))
+* **server:** keep a native server from deleting models of other programs ([#1447](https://github.com/superlinked/sie/issues/1447)) ([bd1ecf4](https://github.com/superlinked/sie/commit/bd1ecf4e4f0757139fd0ccadb5e3cbdc3281e238))
+* **server:** keep gliner below 0.2.30 so that GLiFormer models load ([#1478](https://github.com/superlinked/sie/issues/1478)) ([c65b882](https://github.com/superlinked/sie/commit/c65b882aa3fa0f00be0c17b9eb2944e7eead655d))
+* **server:** let the default bundle's resolved requirements install ([#1448](https://github.com/superlinked/sie/issues/1448)) ([68aa95b](https://github.com/superlinked/sie/commit/68aa95bb7b4dc8a132c5ea4b9fbde8a37715bfcf))
+* **server:** load jina-reranker-v2-base-multilingual on Apple Silicon ([#1480](https://github.com/superlinked/sie/issues/1480)) ([d614733](https://github.com/superlinked/sie/commit/d6147337e81ed7e02b112d5a710ce6ac31f61a70))
+* show worker values as text, keep schema references inside the schema, encode texts as text ([#1485](https://github.com/superlinked/sie/issues/1485)) ([6618a72](https://github.com/superlinked/sie/commit/6618a7262c35450e04de1e6d5fad0197935071e2))
+* **sie-crewai:** require CrewAI 0.201 and name the model as it reads it ([#1487](https://github.com/superlinked/sie/issues/1487)) ([0a1fdd5](https://github.com/superlinked/sie/commit/0a1fdd50dd1847869ae413ca98bfd327ac3a9aff))
+* **tools:** find the FlashInfer wheels of every GPU generation in mise run serve ([#1453](https://github.com/superlinked/sie/issues/1453)) ([3878741](https://github.com/superlinked/sie/commit/3878741c6a56756ffd72d3fe7eb2cbf9315e0dcb))
+
+
+### Performance Improvements
+
+* **docling:** skip cuDNN autotuning in docling's convolutions ([#1467](https://github.com/superlinked/sie/issues/1467)) ([952745a](https://github.com/superlinked/sie/commit/952745a15799217568465c6163384f6f681c8c01))
+
+## [0.14.0](https://github.com/superlinked/sie/compare/v0.13.0...v0.14.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **helm:** gateway clients need the token from the Secret <fullname>-gateway-token. Set gateway.auth.mode=none and gateway.auth.generateToken=false, workers.auth.enabled=false, workers.networkPolicy.enabled=false and telemetry.enabled=true to restore the old defaults. The render fails until mcpEdge.clusterApiKey and placementApplier.clientToken name a gateway token, and while gateway or worker extraEnv sets a variable the chart now owns. See "Upgrading from 0.13.0 or earlier" in the chart README.
+* **sie_gateway:** set SIE_AUTH_MODE=token with SIE_AUTH_TOKEN, or SIE_AUTH_MODE=none to keep the gateway open. Repeated Authorization headers that carry different tokens are refused with 401.
+* **sie_server:** sie-server requires a token when it listens beyond loopback; set SIE_AUTH_MODE=none to serve without one. On loopback without authentication, a Host or Origin that does not name this machine gets 400; list the name in SIE_ALLOWED_HOSTS or turn on token authentication.
+* sie-server and sie-server-rust listen on 127.0.0.1 by default; set SIE_SERVER_HOST=0.0.0.0 to serve other machines. Telemetry is off by default; set SIE_TELEMETRY_ENABLED=1 to send it.
+* **gateway:** a binary that embeds the sie-gateway crate can no longer import from its internal modules. Import the item from `sie_gateway::composition` instead.
+* **server:** refuse label-token configuration that cannot work as declared ([#1390](https://github.com/superlinked/sie/issues/1390))
+
+### Features
+
+* **docker:** publish the CPU server images for linux/arm64 as well as linux/amd64 ([#1233](https://github.com/superlinked/sie/issues/1233)) ([affe45a](https://github.com/superlinked/sie/commit/affe45a125ded4ed95e5ea71a9231246c60555f5))
+* **examples:** tune a classifier on your labels and serve it ([#1418](https://github.com/superlinked/sie/issues/1418)) ([78fa261](https://github.com/superlinked/sie/commit/78fa2612a30b6e74845b8196a7e933bcc6645d11))
+* **gateway:** answer decisions for a sealed model whose policy names its adapter ([#1423](https://github.com/superlinked/sie/issues/1423)) ([bdbb7e1](https://github.com/superlinked/sie/commit/bdbb7e1bd8a8acc49fb7ea555ed1ea2dc9a95dbc))
+* **gateway:** constructors for the types a composition builds ([#1393](https://github.com/superlinked/sie/issues/1393)) ([6f3d0dd](https://github.com/superlinked/sie/commit/6f3d0dd47c944318916bfc5dbde303ebc2fd102e))
+* **gateway:** export the work-item encoder for compositions ([#1381](https://github.com/superlinked/sie/issues/1381)) ([9007325](https://github.com/superlinked/sie/commit/9007325936692eb5a4e4fd69aae09fe65d21418d))
+* **gateway:** one supported import path for compositions ([#1380](https://github.com/superlinked/sie/issues/1380)) ([22521f0](https://github.com/superlinked/sie/commit/22521f0e80a5df82644373ccc71109502ac55a14))
+* **helm:** require gateway and worker tokens and limit worker ingress by default ([#1410](https://github.com/superlinked/sie/issues/1410)) ([e8343eb](https://github.com/superlinked/sie/commit/e8343eba7fcbfbd01c67b5247fcbf61cb3cf1835))
+* **models:** add a fast profile with a larger KV pool to LightOnOCR-2-1B ([#1432](https://github.com/superlinked/sie/issues/1432)) ([8782a3d](https://github.com/superlinked/sie/commit/8782a3d9d975b60c5d231b66a6696a64c0a4dc26))
+* **models:** give every model config its licence ([#1420](https://github.com/superlinked/sie/issues/1420)) ([6e2a28a](https://github.com/superlinked/sie/commit/6e2a28ac8d4685d202f3a0acb61d4f9a9f2fbb97))
+* **sdk:** add a helper for two-stage decisions ([#1395](https://github.com/superlinked/sie/issues/1395)) ([9c80306](https://github.com/superlinked/sie/commit/9c80306f3317545540773dcc83db307219499934))
+* **sdk:** add decisions method for /v1/decisions ([#1392](https://github.com/superlinked/sie/issues/1392)) ([b97e037](https://github.com/superlinked/sie/commit/b97e0372cca3172fcf68e64063aaad5fd4421f1e))
+* **server,gateway:** report encode inputs cut to the model window ([#1062](https://github.com/superlinked/sie/issues/1062)) ([95482fc](https://github.com/superlinked/sie/commit/95482fc65fcf37d477d5ae31f54c0af04eed2bf3))
+* **server:** serve Cloudflare/clef-flash typed decisions ([#1428](https://github.com/superlinked/sie/issues/1428)) ([f7fe2b4](https://github.com/superlinked/sie/commit/f7fe2b43d740d7806161e3b1eab58205b9e860c9))
+* **server:** serve label-token models that read the rule from the prompt ([#1394](https://github.com/superlinked/sie/issues/1394)) ([ceeda21](https://github.com/superlinked/sie/commit/ceeda21946a85ac813bbbcd4f88e15c5554b7731))
+* **server:** set softmax or sigmoid scoring per label-token adapter ([#1391](https://github.com/superlinked/sie/issues/1391)) ([94cd0c4](https://github.com/superlinked/sie/commit/94cd0c439c84c4ad65d01d172271ac885def345d))
+* **sie_gateway:** require an explicit auth mode beyond loopback ([#1408](https://github.com/superlinked/sie/issues/1408)) ([6148933](https://github.com/superlinked/sie/commit/6148933fe3b49e3e315da7fc8af0d9995819ee9d))
+* **sie_server:** require a token beyond loopback and check Host and Origin ([e2b1734](https://github.com/superlinked/sie/commit/e2b17349c99bc440b8ff1221fdb5916c0ba22687))
+* turn telemetry off and bind loopback by default ([#1406](https://github.com/superlinked/sie/issues/1406)) ([242eb04](https://github.com/superlinked/sie/commit/242eb044b0271712969c05c64c1b9645776e97ec))
+
+
+### Bug Fixes
+
+* **config:** prevent generation aliases from switching LoRA sources on model replacement ([#1225](https://github.com/superlinked/sie/issues/1225)) ([7d9b78d](https://github.com/superlinked/sie/commit/7d9b78d9ae2f412782eff060f3062f534a7d46b3))
+* **config:** send the whole model when the store holds only an added profile ([#1433](https://github.com/superlinked/sie/issues/1433)) ([f3cf4fa](https://github.com/superlinked/sie/commit/f3cf4fa1547215333fbd55aeb1b7974c5bef6b6d))
+* **deps:** upgrade shipped packages with open critical and high advisories ([#1417](https://github.com/superlinked/sie/issues/1417)) ([cdeacab](https://github.com/superlinked/sie/commit/cdeacab10f3a059e56f2412412c1c5b7fa4a1a18))
+* **gateway:** keep chat requests with a selected LoRA off remote fallback ([#1373](https://github.com/superlinked/sie/issues/1373)) ([f9f6b31](https://github.com/superlinked/sie/commit/f9f6b316a55c5dfefa8b44950eb2e8e68aded37b)), closes [#1143](https://github.com/superlinked/sie/issues/1143)
+* **gateway:** return the weights version for decision questions with instructions ([#1398](https://github.com/superlinked/sie/issues/1398)) ([cc52fef](https://github.com/superlinked/sie/commit/cc52fef7a08a4f3e44f512f88d0aef8c6347be29))
+* **helm:** keep sie.config.export.nonfinite in the collector pipelines ([#1370](https://github.com/superlinked/sie/issues/1370)) ([cef8edc](https://github.com/superlinked/sie/commit/cef8edc03f11d794840588631297cd6ed910200e))
+* **helm:** warn in the install notes when access controls are off ([#1413](https://github.com/superlinked/sie/issues/1413)) ([173146c](https://github.com/superlinked/sie/commit/173146cc1a3fd949c568b7642a2e87ad65abde75))
+* **release:** build the CPU sglang image for amd64 only ([#1419](https://github.com/superlinked/sie/issues/1419)) ([feb953f](https://github.com/superlinked/sie/commit/feb953fab3e74c9a2ddd72fe28f41f24c02e28f3))
+* **sdk:** retry a job or batch submit the gateway refuses as busy ([#1396](https://github.com/superlinked/sie/issues/1396)) ([0a09951](https://github.com/superlinked/sie/commit/0a09951606fa40eb6dbb2ad2122f3dc453473d60))
+* **server,examples:** complete the upgrade path to the 0.14.0 token default ([#1426](https://github.com/superlinked/sie/issues/1426)) ([4679d00](https://github.com/superlinked/sie/commit/4679d001c6e7c79ea27cbe98b75d236d7e97f928))
+* **server:** find NumPy's BLAS at import so a snapshot cannot deadlock a model load ([#1411](https://github.com/superlinked/sie/issues/1411)) ([f22016a](https://github.com/superlinked/sie/commit/f22016afeed8c302283c033c32cb3e2c53bf4802))
+* **server:** match the gateway refusal for invalid X-SIE-Remote headers ([#1372](https://github.com/superlinked/sie/issues/1372)) ([1b65acb](https://github.com/superlinked/sie/commit/1b65acb50a239fad2ab864a748be87f18b8e5fd2)), closes [#1143](https://github.com/superlinked/sie/issues/1143)
+* **server:** refuse a LoRA that is proven broken instead of answering LORA_LOADING ([#1383](https://github.com/superlinked/sie/issues/1383)) ([0e7a15b](https://github.com/superlinked/sie/commit/0e7a15bc6730ae625ac803495363782337e0e3de))
+* **server:** refuse label-token configuration that cannot work as declared ([#1390](https://github.com/superlinked/sie/issues/1390)) ([9e09a68](https://github.com/superlinked/sie/commit/9e09a68516d2f15c7166c06bae136b914410e918))
+* **server:** refuse unknown adapter_config.json fields in the cross-encoder LoRA runtime ([#1378](https://github.com/superlinked/sie/issues/1378)) ([7a5617e](https://github.com/superlinked/sie/commit/7a5617ee6655c794a96fd01426e5e24c0132a23e))
+* **server:** report the offending LoRA selector in Decisions errors ([#1374](https://github.com/superlinked/sie/issues/1374)) ([44d68c7](https://github.com/superlinked/sie/commit/44d68c74d5e3653596b080073cea0f4a2c7153d5)), closes [#1143](https://github.com/superlinked/sie/issues/1143)
+* **server:** serve label-token models behind a long shared prefix ([#1431](https://github.com/superlinked/sie/issues/1431)) ([df71286](https://github.com/superlinked/sie/commit/df7128672f45df2f2aad373eee0fb6aea97a15b6))
+* **sie_server:** accept only ASCII digits in a Host or Origin port ([#1412](https://github.com/superlinked/sie/issues/1412)) ([d2d1800](https://github.com/superlinked/sie/commit/d2d1800de6437ad66139ea5032cfd23970f01bf9))
+* **sie-ts-chroma:** encode Chroma query texts with isQuery ([#1375](https://github.com/superlinked/sie/issues/1375)) ([ff13deb](https://github.com/superlinked/sie/commit/ff13deb06f507950f34b069642c3f4ec4effbdd0))
+
+
+### Performance Improvements
+
+* **sglang:** reuse the token mask of each Outlines grammar state ([#1427](https://github.com/superlinked/sie/issues/1427)) ([b9759ff](https://github.com/superlinked/sie/commit/b9759ff2badbf8a456ee5195d50db4b1b15e6006))
+
+
+### Code Refactoring
+
+* **gateway:** expose only the composition module and run() ([#1399](https://github.com/superlinked/sie/issues/1399)) ([5d6bed9](https://github.com/superlinked/sie/commit/5d6bed96bb2c347b211e8a5b64764a13f9a2c03f))
+
 ## [0.13.0](https://github.com/superlinked/sie/compare/v0.12.0...v0.13.0) (2026-12-16)
 
 

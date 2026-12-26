@@ -21,6 +21,7 @@ from huggingface_hub import snapshot_download
 from sentence_transformers import SparseEncoder
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._sentence_transformer_input import text_input
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
@@ -190,7 +191,7 @@ class SparseEncoderVisionAdapter(BaseAdapter):
 
         validate_output_types(output_types, {"sparse"}, type(self).__name__)
 
-        inputs = [self._extract_input(item, item_index=i) for i, item in enumerate(items)]
+        inputs = [self._extract_input(item, item_index=i, is_query=is_query) for i, item in enumerate(items)]
 
         with torch.inference_mode():
             # SparseEncoder has separate methods for query vs document
@@ -231,12 +232,12 @@ class SparseEncoderVisionAdapter(BaseAdapter):
             is_query=is_query,
         )
 
-    def _extract_input(self, item: Item, *, item_index: int | None = None) -> Any:
+    def _extract_input(self, item: Item, *, item_index: int | None = None, is_query: bool = False) -> Any:
         """Return the SparseEncoder input for an item: PIL image or text."""
         if item.images:
             # decode_image raises InvalidMediaError (-> 400 INVALID_INPUT) on
             # non-bytes or undecodable payloads, and converts to RGB.
             return decode_image(item.images[0], item_index=item_index, image_index=0)
         if item.text is not None:
-            return item.text
+            return text_input(self._model, item.text, task="query" if is_query else "document")
         raise InvalidInputError(ERR_REQUIRES_TEXT_OR_IMAGE)

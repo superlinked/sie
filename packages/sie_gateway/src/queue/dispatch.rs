@@ -287,6 +287,9 @@ pub trait WorkDispatcher: Send + Sync {
         String,
     >;
 
+    /// Cancel a request. The cancel of a stream that is still registered is its
+    /// client's; [`Self::drop_pending_stream`] comes first when the gateway
+    /// failed the stream.
     async fn publish_cancel(&self, request_id: &str);
 
     /// Remove request-local collector state after a late durability failure.
