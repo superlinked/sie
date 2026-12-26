@@ -279,6 +279,13 @@ def test_the_second_stage_can_have_its_own_client_and_options(kind: Any) -> None
         "provision_timeout_s": 60,
         "gpu": "l4",
     }
+    ask = client.decisions
+
+    def change_and_ask(*args: Any, **kwargs: Any) -> Any:
+        options["second_options"].clear()  # The caller can change its own options between the calls.
+        return ask(*args, **kwargs)
+
+    client.decisions = change_and_ask
     if kind is Client:
         outcome = cascade_decisions(client, [{"input": "text"}], **options)
     else:
@@ -304,6 +311,29 @@ UNREADABLE = {"code": "INVALID_RESPONSE", "message": "unreadable decisions respo
             UNREADABLE,
         ),
         ({"answers": [{"type": "refusal"}], "usage": {"input_tokens": None}}, RequestError, UNREADABLE),
+        ({"answers": [None], "usage": {"input_tokens": 1}}, RequestError, UNREADABLE),
+        (
+            {"answers": [{"type": "predicate", "probability": "0.9"}], "usage": {"input_tokens": 1}},
+            RequestError,
+            UNREADABLE,
+        ),
+        (
+            {"answers": [{"type": "predicate", "probability": float("nan")}], "usage": {"input_tokens": 1}},
+            RequestError,
+            UNREADABLE,
+        ),
+        (
+            {"answers": [{"type": "predicate", "probability": True}], "usage": {"input_tokens": 1}},
+            RequestError,
+            UNREADABLE,
+        ),
+        (
+            {"answers": [{"type": "refusal"}, {"type": "refusal"}], "usage": {"input_tokens": 1}},
+            RequestError,
+            UNREADABLE,
+        ),
+        ({"answers": [{"type": "refusal"}], "usage": 5}, RequestError, UNREADABLE),
+        (RequestError("no", 7, 400), RequestError, {"code": "RequestError", "message": "no"}),
     ],
 )
 def test_an_unreadable_second_reply_is_kept_or_raised(

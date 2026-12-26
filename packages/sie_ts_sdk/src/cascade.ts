@@ -15,7 +15,7 @@ import type {
   DecisionResult,
   PredicateQuestion,
 } from "./decisions.js";
-import { RequestError, SIEError } from "./errors.js";
+import { RequestError } from "./errors.js";
 
 // Limits of one /v1/decisions request.
 const MAX_INPUTS = 512;
@@ -138,7 +138,7 @@ export interface CascadeOptions extends DecisionOptions {
   maxConcurrency?: number;
   /**
    * The client of the second stage, for a second model on another server or
-   * with time limits of its own (`timeout` and `provisionTimeout`).
+   * with time limits of its own (`timeoutMs` and `provisionTimeout`).
    */
   secondClient?: Pick<SIEClient, "decisions">;
   /** Options of the second-stage calls, over the ones for both stages. */
@@ -201,7 +201,7 @@ export function fitSecondLook(
     throw new RangeError("every probability must be a number from 0 to 1");
   }
   // 0.29 * 100 is a little less than 29 in floating point.
-  const read = Math.floor(readShare * first.length + 1e-9);
+  const read = Math.min(Math.floor(readShare * first.length + 1e-9), first.length - 1);
   const flag = Math.floor(flagShare * first.length + 1e-9);
   if (flag < 1) {
     throw new RangeError(`flagShare=${flagShare} of ${first.length} inputs is less than one input`);
@@ -317,8 +317,19 @@ function count(
 
 /** Whether an answer has its type, and a predicate its probability. */
 function isReadable(answer: DecisionAnswer | undefined): boolean {
-  if (answer?.type === undefined) return false;
+  if (typeof answer?.type !== "string") return false;
   return answer.type !== "predicate" || typeof answer.probability === "number";
+}
+
+/** Throws `RequestError` unless the second model answered each question once. */
+function checkSecondReply({ answers, usage }: DecisionResult, names: string[]): void {
+  const missing = names.find((_, position) => !isReadable(answers?.[position]));
+  let problem: string | undefined;
+  if (missing !== undefined) problem = `no answer to "${missing}"`;
+  else if (answers.length !== names.length) problem = "more answers than questions";
+  else if (typeof usage?.input_tokens !== "number") problem = "no usage";
+  if (problem === undefined) return;
+  throw new RequestError(`unreadable decisions response: ${problem}`, "INVALID_RESPONSE", 200);
 }
 
 function isUncertain(answer: DecisionAnswer, band: CascadeQuestion["band"]): boolean {
@@ -383,6 +394,7 @@ export async function cascadeDecisions(
   // Copies, because the caller can change both between the calls.
   const asked = { ...request.questions };
   const inputs = [...request.inputs];
+  const secondCallOptions = { ...callOptions, ...secondOptions };
   const questions = Object.entries(asked);
   checkQuestions(questions);
   const results = inputs.map(() => new Map<string, CascadeAnswer>());
@@ -460,17 +472,22 @@ export async function cascadeDecisions(
             lora_adapter: request.secondLoraAdapter,
           }),
         },
-        { ...callOptions, ...secondOptions },
+        secondCallOptions,
       );
-      const { answers, usage } = reply;
-      const missing = names.find((_, position) => !isReadable(answers?.[position]));
-      if (missing !== undefined || typeof usage?.input_tokens !== "number") {
-        const what = missing === undefined ? "no usage" : `no answer to "${missing}"`;
-        throw new RequestError(`unreadable decisions response: ${what}`, "INVALID_RESPONSE", 200);
-      }
+      checkSecondReply(reply, names);
     } catch (caught) {
       const tooLong = caught instanceof RequestError && caught.code === TOO_LONG;
-      if (!(caught instanceof SIEError) || (onSecondError === "throw" && !tooLong)) throw caught;
+      if (onSecondError === "throw" && !tooLong) throw caught;
+      // A mistake in the call, or its end by the caller. Not "no SIEError": the other build of this
+      // package has a class of its own.
+      if (
+        !(caught instanceof Error) ||
+        caught instanceof TypeError ||
+        caught instanceof RangeError ||
+        caught.name === "AbortError"
+      ) {
+        throw caught;
+      }
       const { code } = caught as { code?: unknown };
       error = { code: typeof code === "string" ? code : caught.name, message: caught.message };
       reply = undefined;

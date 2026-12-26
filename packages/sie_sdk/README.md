@@ -296,6 +296,7 @@ Collect one question at a time, because a model can score a question differently
 beside others, and a question with `combine` is asked alone:
 
 ```python
+from sie_sdk import SIEClient
 from sie_sdk.cascade import cascade_decisions, fit_second_look
 
 models = {"first_model": "acme/policy-classifier", "second_model": "acme/rule-reader"}
@@ -327,19 +328,20 @@ for result in outcome["results"]:
 ```
 
 The second model reads the inputs with the highest first scores, about
-`read_share` of all, and those that the first model could not read. An input
-below that is never flagged. About `flag_share` of all inputs are flagged: leave
-the inputs that break the policy out of `earlier_inputs`, and it is the
-false-alarm rate. `look` is plain data that you can keep as JSON. Fit it again
-when a model's weights or the kind of inputs change.
+`read_share` of all, and those that are too long for the first model or that it
+declines. An input below that is never flagged. About `flag_share` of all inputs
+are flagged: leave the inputs that break the policy out of `earlier_inputs`, and
+it is the false-alarm rate. `look` is plain data that you can keep as JSON. Fit
+it again when a model's weights or the kind of inputs change.
 
 With `on_second_error="first"` the first model's result stands when the second
 model fails, is down or finds the input too long. `second_error` then holds the
 reason, and with `combine` the first model's own limit decides `flagged`. Give
 the second stage short time limits: by default a call waits up to 900 seconds for
-a model that is not there. `provision_timeout_s` limits the waits and retries,
-and the `timeout_s` of `second_client` limits one attempt. That client can also
-point to another server.
+a model that is not there. `provision_timeout_s` limits the waits and retries. The
+`timeout_s` of `second_client` limits how long an attempt waits for the headers
+and then for the body, so a call normally ends within about `provision_timeout_s`
+plus twice `timeout_s`. That client can also point to another server.
 
 ## Generation prompts and guard verdicts
 
