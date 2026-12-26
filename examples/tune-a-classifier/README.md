@@ -84,8 +84,8 @@ worth depends on your data. On the sample it was about as good as 500 more label
 [What it brought](#what-it-brought). **It brings nothing for a rule that Clef Flash
 itself gets wrong.** Step 2 checks that on your own labels, before you pay for the rest.
 
-You need SIE server 0.14.0, a GPU with 24 GB, and 60 GB of free disk. Clef Flash and the
-training use the GPU one after the other.
+You need SIE server 0.14.0 or newer, a GPU with 24 GB, and 60 GB of free disk. Clef
+Flash and the training use the GPU one after the other.
 
 ### 1. Your rows
 
@@ -123,7 +123,7 @@ export SIE_API_KEY=$(openssl rand -hex 24)
 docker run -d --name clef-flash --gpus all -p 127.0.0.1:8080:8080 \
   -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v clef-weights:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:v0.14.0-cuda12-transformers5
+  ghcr.io/superlinked/sie-server:v0.14.1-cuda12-transformers5
 uv run --frozen ask_clef.py check
 ```
 
@@ -272,7 +272,7 @@ Without a GPU, use `v0.13.0-cpu-default` and leave out `--gpus all`. Add
 `--platform linux/amd64` on an Arm machine.
 
 `RUN` is your newest run. Its model needs server 0.13.0 or newer; only Clef Flash
-needs 0.14.0.
+needs 0.14.0 or newer.
 
 `serve.py` waits for the model to load, sends the test rows, and compares the
 answers with the training run's. With server 0.13.0 run from source on the L4 and
