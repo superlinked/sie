@@ -149,11 +149,13 @@ class UvLock:
     and ``optional_dependencies`` are the edges of the lock entries that the
     constraint installs, keyed by normalized name. A shared public version is
     emitted as ``2.9.1.*`` and takes edges from the public ``2.9.1`` entry
-    only, not from a local build such as ``2.9.1+cu129``.
+    only, not from a local build such as ``2.9.1+cu129``. ``overridden`` names
+    the packages whose locked version ignores what other packages require.
     """
 
     versions: Mapping[str, str]
     ambiguous: frozenset[str]
+    overridden: frozenset[str]
     dependencies: Mapping[str, tuple[LockEdge, ...]]
     optional_dependencies: Mapping[str, Mapping[str, tuple[LockEdge, ...]]]
     names: Mapping[str, str]
@@ -213,6 +215,9 @@ def parse_uv_lock(source: str | Path) -> UvLock:
     return UvLock(
         versions=versions,
         ambiguous=frozenset(ambiguous),
+        overridden=frozenset(
+            _normalize_package_name(override["name"]) for override in data.get("manifest", {}).get("overrides", [])
+        ),
         dependencies=dependencies,
         optional_dependencies=optional_dependencies,
         names=names,
@@ -274,6 +279,9 @@ def lock_constraint_lines(requirements: Sequence[str], lock: UvLock) -> list[str
     requirement itself stays pinned. A package with two public versions is
     skipped with a comment instead of aborting. Its combined outgoing edges
     cannot establish trusted pins, but still exclude pins on untrusted paths.
+    A package that ``uv.lock`` overrides is skipped with a comment too: an
+    install from this file has no overrides, so the pin could contradict what
+    another package requires.
     """
     grouped = _requirement_groups(requirements)
     constrained: list[tuple[str, frozenset[str]]] = []
@@ -312,6 +320,9 @@ def lock_constraint_lines(requirements: Sequence[str], lock: UvLock) -> list[str
         display = lock.names.get(name, name)
         if name in lock.ambiguous:
             skips.append(f"# {display} skipped: uv.lock has multiple public versions")
+            continue
+        if name in lock.overridden:
+            skips.append(f"# {display} skipped: uv.lock overrides what other packages require of it")
             continue
         version = lock.versions.get(name)
         if version is None:

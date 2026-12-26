@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
-FAMILIES = ("python", "npm", "docker", "audio", "helm", "native")
+FAMILIES = ("python", "npm", "docker", "audio", "helm", "native", "sbom")
 
 
 def workflow() -> dict:
@@ -71,7 +71,7 @@ def test_candidate_uses_every_pure_builder_at_one_source_without_publication():
     for family in FAMILIES:
         job = jobs[family]
         assert job["uses"] == f"./.github/workflows/release-{family}.yml"
-        assert job["needs"] == (["prepare", "docker"] if family == "native" else "prepare")
+        assert job["needs"] == (["prepare", "docker"] if family in {"native", "sbom"} else "prepare")
         expected: dict[str, str | bool] = {
             "version": "${{ needs.prepare.outputs.version }}",
             "tag_name": "${{ needs.prepare.outputs.tag_name }}",

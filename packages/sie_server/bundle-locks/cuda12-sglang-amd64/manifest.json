@@ -13,10 +13,10 @@
   ],
   "inputs": {
     "requirements_sha256": "f9474ed3192929caef755606cd3abca88363375c69f630e582ccc52bd745795e",
-    "root_versions_sha256": "9319ab00719bfca4032c8b98bf6ef9ce5bc23d0a7828c0e10dca315d0c956b61"
+    "root_versions_sha256": "d44bb4c2b733b9856f69fb9f819985bf52a7e195be6a01dd659a872a6ab873ab"
   },
   "lock_sha256": "5066ee08ead368bbac5d712450ff9bd9597bbeb719a78a9eb6013c54acf9a53e",
-  "policy_sha256": "3e0c8b1f62ab7d15f3f7ce777251e8b904b93b14f9bb679a8588ac4e8e00c6ce",
+  "policy_sha256": "aed9d8aae983b7670ae0fc1565299d0ad7fd100ba1bc1fd97ff65b02d7355e6b",
   "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "4042e4637edf1c70def38d3f0ccccb56d13aa9f64e6d7a7e3efeec6dc32c5727",

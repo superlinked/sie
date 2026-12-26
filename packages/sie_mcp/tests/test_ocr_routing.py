@@ -21,11 +21,13 @@ class _RoutingFakeClient:
         self,
         *,
         docling: Any = None,
+        docling_error: dict[str, str] | None = None,
         vl_pages: list[list[dict[str, Any]]] | None = None,
         vl_error: Exception | None = None,
         vl_page_errors: dict[int, Any] | None = None,
     ) -> None:
         self._docling = docling
+        self._docling_error = docling_error
         self._vl_pages = vl_pages or []
         self._vl_error = vl_error
         self._vl_page_errors = vl_page_errors or {}
@@ -40,6 +42,8 @@ class _RoutingFakeClient:
                 {"error": self._vl_page_errors[i]} if i in self._vl_page_errors else {"entities": self._vl_pages[i]}
                 for i in range(len(items))
             ]
+        if self._docling_error is not None:
+            return {"data": {}, "error": self._docling_error}
         return {"data": self._docling}
 
 
@@ -434,6 +438,37 @@ async def test_auto_propagates_docling_error_when_not_renderable() -> None:
 
     with pytest.raises(DocsToMarkdownError):
         await _route(client, data=b"PK\x03\x04docx", fmt="docx", engine="auto")
+
+
+async def test_a_failed_docling_item_is_an_error_not_empty_markdown() -> None:
+    error = {"code": "INPUT_TOO_LONG", "message": "Only 40 of 60 pages were read"}
+    client = _RoutingFakeClient(docling_error=error)
+
+    with pytest.raises(DocsToMarkdownError, match="Only 40 of 60 pages were read"):
+        await _route(client, engine="docling")
+
+
+async def test_auto_falls_back_when_the_docling_item_failed() -> None:
+    error = {"code": "INPUT_TOO_LONG", "message": "Only 1 of 2 pages were read"}
+    client = _RoutingFakeClient(docling_error=error, vl_pages=[_page("A"), _page("B")])
+
+    result = await _route(client, engine="auto", render=_fake_render(2))
+
+    assert result.engine == "vl-ocr"
+    assert result.markdown == "A\n\nB"
+
+
+@pytest.mark.parametrize("limit", ["_MAX_VLOCR_PAGES", "_MAX_TOTAL_PIXELS"])
+async def test_auto_does_not_send_the_caller_back_to_the_docling_engine_that_failed(
+    limit: str, make_pdf: Callable[[int], bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ocr_routing, limit, 1)
+    error = {"code": "INPUT_TOO_LONG", "message": "Only 1 of 2 pages were read"}
+    client = _RoutingFakeClient(docling_error=error)
+
+    with pytest.raises(DocsToMarkdownError, match=r"Only 1 of 2 pages were read.*Split the document\.$") as excinfo:
+        await _route(client, data=make_pdf(2), engine="auto", render=ocr_routing.render_to_images)
+    assert "engine='docling'" not in str(excinfo.value)
 
 
 # --- route_to_markdown: ocr flag is engine-scoped ---------------------------
