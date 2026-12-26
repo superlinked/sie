@@ -52,6 +52,7 @@ from sie_server.core.worker.handlers.extract import ExtractHandler
 from sie_server.core.worker.handlers.score import ScoreHandler
 from sie_server.core.worker.types import LoraLoadFailedError, WorkerResult
 from sie_server.ipc_types import (
+    BatchOutcome,
     EncodeBatchItem,
     ExtractBatchItem,
     PreparedAudioPcm16,
@@ -62,6 +63,7 @@ from sie_server.ipc_types import (
     UnitCounts,
 )
 from sie_server.queue_executor import (
+    _ERR_NOT_ISOLATED,
     _MAX_ENCODE_ISOLATION_PASSES,
     QueueExecutor,
     _encode_units,
@@ -1385,6 +1387,30 @@ class TestMalformedVideoIsolation:
 
         return AsyncMock(side_effect=fake_run_encode)
 
+    @staticmethod
+    def _assert_answers_match_the_runs(
+        specs: list[tuple[str, dict[str, Any]]], outcome: BatchOutcome, run_encode: AsyncMock
+    ) -> None:
+        """Compare every answer with what the recorded runs say about its request.
+
+        A request in a run that succeeded has no error, one that failed alone has INVALID_INPUT,
+        and any other has the inference error for a request that was not isolated. Every request
+        in ``specs`` needs a different id and one item, with that id as its text or video data.
+        """
+        codes: dict[str, str | None] = {request_id: "inference_error" for request_id, _item in specs}
+        for call in run_encode.await_args_list:
+            items = call.kwargs["items"]
+            if all(item.video is None for item in items):
+                codes.update({item.text: None for item in items})
+            elif len(items) == 1:
+                codes[items[0].video["data"].decode()] = ErrorCode.INVALID_INPUT.value
+
+        assert len(outcome.outcomes) == len(specs)
+        assert {o.work_item_id: (o.request_id, o.error_code) for o in outcome.outcomes} == {
+            f"{request_id}.0": (request_id, code) for request_id, code in codes.items()
+        }
+        assert {o.error for o in outcome.outcomes if o.error_code == "inference_error"} == {_ERR_NOT_ISOLATED}
+
     @pytest.mark.asyncio
     async def test_only_the_offending_request_fails(self) -> None:
         ex = QueueExecutor(_encode_registry(_FakeVideoEncodeAdapter()))
@@ -1477,13 +1503,16 @@ class TestMalformedVideoIsolation:
         # own gets the typed INVALID_INPUT; one that was not gets an inference
         # error, because nothing says that its own input is wrong.
         ex = QueueExecutor(_encode_registry(_FakeVideoEncodeAdapter()))
-        specs: list[tuple[str, dict[str, Any]]] = [(f"req-{i}", {"video": _vid()}) for i in range(32)]
+        specs: list[tuple[str, dict[str, Any]]] = [
+            (f"req-{i}", {"video": {"data": f"req-{i}".encode()}}) for i in range(32)
+        ]
         run_encode = self._run_encode_failing_on_video()
         with patch.object(EncodePipeline, "run_encode", new=run_encode):
             outcome = await ex.process_encode_batch(self._request(specs))
 
         assert len(outcome.outcomes) == 32
         assert {o.error_code for o in outcome.outcomes} == {ErrorCode.INVALID_INPUT.value, "inference_error"}
+        self._assert_answers_match_the_runs(specs, outcome, run_encode)
         assert all(o.units is None for o in outcome.outcomes)
         # Unbounded bisection would be ~2*32 = 64 passes; the budget holds it
         # to the cap plus the one initial pass per split branch.
@@ -1494,7 +1523,10 @@ class TestMalformedVideoIsolation:
         # Enough bad requests, spread out, to spend the budget before each is found.
         ex = QueueExecutor(_encode_registry(_FakeVideoEncodeAdapter()))
         specs: list[tuple[str, dict[str, Any]]] = [
-            (f"bad-{i}", {"video": _vid()}) if i % 13 == 0 else (f"good-{i}", {"text": f"doc {i}"}) for i in range(64)
+            (f"bad-{i}", {"video": {"data": f"bad-{i}".encode()}})
+            if i % 13 == 0
+            else (f"good-{i}", {"text": f"good-{i}"})
+            for i in range(64)
         ]
         run_encode = self._run_encode_failing_on_video()
         with patch.object(EncodePipeline, "run_encode", new=run_encode):
@@ -1503,6 +1535,7 @@ class TestMalformedVideoIsolation:
         good = [o for o in outcome.outcomes if o.work_item_id.startswith("good")]
         assert "inference_error" in {o.error_code for o in good}
         assert ErrorCode.INVALID_INPUT.value not in {o.error_code for o in good}
+        self._assert_answers_match_the_runs(specs, outcome, run_encode)
 
 
 class TestEncodeSeamVideoFrames:
