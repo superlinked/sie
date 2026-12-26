@@ -612,6 +612,55 @@ def test_discarding_a_fetched_source_forgets_it(cuda_free, checkpoint, tmp_path)
     assert adapter._lora_slots == {}
 
 
+def test_a_preload_attach_reads_its_config_and_head_from_one_directory_read(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    # The preload fetch only validates the config before the engine exists. If the directory is replaced
+    # before the base model finishes loading, attach must re-read config and head from the same read.
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    probe, _, _ = loaded(checkpoint, probe_dir)
+    order = list(reversed(probe._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    source = tmp_path / "preload"
+    source.mkdir()
+    with_weights(source)
+    original_engine = fast.Engine
+
+    def engine_after_directory_change(model):
+        torch.save({"weight": weight}, source / "head.pt")
+        (source / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+        return original_engine(model)
+
+    monkeypatch.setattr(fast, "Engine", engine_after_directory_change)
+    preloaded = QwenLabelTokenAdapter(
+        str(checkpoint),
+        prompt_template=TEMPLATE,
+        linear="fp8_triton",
+        lora_paths={"a": str(source)},
+        preload_loras=["a"],
+        labels=LABELS,
+        none_label=" NONE",
+    )
+    preloaded.load("cuda:0")
+
+    slot = preloaded._lora_slots[str(source)]
+    assert torch.equal(preloaded._engine.m.heads[slot], weight.flip(0))
+
+
+def test_unloading_the_model_forgets_staged_lora_sources(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    with_head(adapter, sources["a"])
+    adapter.fetch_lora("a")
+    assert str(sources["a"]) in adapter._lora_staged
+    assert adapter._lora_staged[str(sources["a"])].head is not None
+
+    adapter.unload()
+
+    assert adapter._lora_staged == {}
+    assert adapter._lora_fetched == {}
+
+
 @pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, "A" * 40, 7])
 def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(checkpoint, tmp_path, pin):
     with pytest.raises(ValueError, match="40-hex"):

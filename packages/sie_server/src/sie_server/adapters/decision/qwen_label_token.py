@@ -568,6 +568,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
     def unload(self) -> None:
         with self._lora_lock:
             self._lora_slots.clear()
+            self._lora_staged.clear()
+            self._lora_fetched.clear()
             self._restricted.clear()
             self._slot_scoring.clear()
             self._leases.clear()
@@ -658,8 +660,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         read = self._read_adapter_config(directory)
         # Stage what was read so the attach after an eviction cannot meet different files: a directory
         # overwritten in between fails here, before anything is evicted, never half-way through the attach.
-        # The preload fetch runs before the engine exists, so its head and weights are read at attach as
-        # before; no eviction can intervene there.
+        # The preload fetch runs before the engine exists, so it stages only the config validation and
+        # load_lora reads config, head and weights together at attach as before; no eviction can intervene there.
         head: torch.Tensor | None = None
         blocks: Any = None
         ready = self._engine is not None
@@ -702,13 +704,13 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         engine = self._engine
         # Attach what fetch_lora staged, not whatever the directory holds now (see _FetchedLora). A load
         # with no staged fetch — a second load of a resident adapter — reads the directory as before.
-        staged = self._lora_staged.get(canonical)
-        if staged is not None and staged.directory == str(directory):
-            del self._lora_staged[canonical]
+        staged = self._lora_staged.pop(canonical, None)
+        if staged is not None and staged.directory == str(directory) and staged.head_ready and staged.blocks_ready:
             order, inactive, scoring = staged.config
-            head = staged.head if staged.head_ready else self._read_head(directory, order)
-            blocks = staged.blocks if staged.blocks_ready else engine.m.read_lora(directory)
+            head, blocks = staged.head, staged.blocks
         else:
+            # The preload fetch ran before the engine existed and staged only the config validation, so
+            # read config, head and weights together here; they must come from one directory read.
             order, inactive, scoring = self._read_adapter_config(directory)
             head = self._read_head(directory, order)
             blocks = engine.m.read_lora(directory)
