@@ -4,8 +4,6 @@ Provides SIEExtractor for extracting entities, relations, classifications,
 and detected objects from text.
 """
 
-from __future__ import annotations
-
 import contextlib
 import math
 import numbers

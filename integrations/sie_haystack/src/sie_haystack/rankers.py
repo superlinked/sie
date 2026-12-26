@@ -3,8 +3,6 @@
 Provides SIERanker for reranking documents by relevance to a query.
 """
 
-from __future__ import annotations
-
 import contextlib
 import math
 import numbers

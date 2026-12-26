@@ -1,7 +1,5 @@
 """Unit tests for SIE embedding components."""
 
-from __future__ import annotations
-
 from haystack import Document, Pipeline, component
 from haystack.dataclasses import SparseEmbedding
 from sie_haystack import (

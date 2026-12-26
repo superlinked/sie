@@ -1,12 +1,10 @@
-"""A saved pipeline must load with the settings each component was created with."""
-
-from __future__ import annotations
+"""Every component must work in a pipeline: connect to others, and keep its settings when the pipeline is saved."""
 
 from typing import Any
 
 import pytest
 import sie_haystack
-from haystack.core.serialization import component_to_dict
+from haystack import Pipeline
 
 _COMMON = {
     "base_url": "https://sie.example.com",
@@ -16,23 +14,31 @@ _COMMON = {
     "timeout_s": 5.0,
 }
 
+_EXTRA: dict[str, dict[str, Any]] = {
+    "SIETextEmbedder": {},
+    "SIEDocumentEmbedder": {"meta_fields_to_embed": ["title"]},
+    "SIESparseTextEmbedder": {},
+    "SIESparseDocumentEmbedder": {"meta_fields_to_embed": ["title"]},
+    "SIEImageEmbedder": {},
+    "SIEMultivectorTextEmbedder": {},
+    "SIEMultivectorDocumentEmbedder": {"meta_fields_to_embed": ["title"]},
+    "SIERanker": {"top_k": 3},
+    "SIEExtractor": {"labels": ["city"]},
+}
 
-@pytest.mark.parametrize(
-    ("name", "extra"),
-    [
-        ("SIETextEmbedder", {}),
-        ("SIEDocumentEmbedder", {"meta_fields_to_embed": ["title"]}),
-        ("SIESparseTextEmbedder", {}),
-        ("SIESparseDocumentEmbedder", {"meta_fields_to_embed": ["title"]}),
-        ("SIEImageEmbedder", {}),
-        ("SIEMultivectorTextEmbedder", {}),
-        ("SIEMultivectorDocumentEmbedder", {"meta_fields_to_embed": ["title"]}),
-        ("SIERanker", {"top_k": 3}),
-        ("SIEExtractor", {"labels": ["city"]}),
-    ],
-)
+
+@pytest.mark.parametrize("name", _EXTRA)
+def test_component_declares_its_inputs_as_types(name: str) -> None:
+    """Haystack before 2.24 connects nothing to an input whose annotation is a string."""
+    annotations = getattr(sie_haystack, name).run.__annotations__
+
+    assert [text for text in annotations.values() if isinstance(text, str)] == []
+
+
+@pytest.mark.parametrize(("name", "extra"), _EXTRA.items())
 def test_component_keeps_its_settings_when_saved(name: str, extra: dict[str, Any]) -> None:
     settings = {**_COMMON, **extra}
-    component = getattr(sie_haystack, name)(**settings)
+    pipeline = Pipeline()
+    pipeline.add_component("component", getattr(sie_haystack, name)(**settings))
 
-    assert component_to_dict(component, "component")["init_parameters"] == settings
+    assert pipeline.to_dict()["components"]["component"]["init_parameters"] == settings

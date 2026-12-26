@@ -9,8 +9,6 @@ Provides embedder components following Haystack's conventions:
 - SIEMultivectorDocumentEmbedder: For multivector (ColBERT) embeddings of documents
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 from typing import Any
 
