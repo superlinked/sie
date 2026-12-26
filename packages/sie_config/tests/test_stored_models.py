@@ -26,6 +26,7 @@ from sie_config.config_api import _MAX_CONFIG_BODY_BYTES
 from sie_config.config_store import ConfigStore, StoreUnavailableError, as_replacement, is_replacement
 from sie_config.model_registry import ModelRegistry
 from sie_config.nats_publisher import NatsPublisher
+from sie_sdk.storage import LocalBackend
 from sie_server.config.model import ModelConfig
 
 _MODEL = "acme/encoder"
@@ -502,6 +503,37 @@ def test_the_id_of_a_profile_reads_its_model(root: Path) -> None:
     with _started() as client:
         assert f"{_MODEL}:short" in {model["model_id"] for model in client.get("/v1/configs/models").json()["models"]}
         assert yaml.safe_load(client.get(f"/v1/configs/models/{_MODEL}:short").text) == _WHOLE
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("gone"), KeyError("NoSuchKey"), RuntimeError("read failed")])
+def test_a_read_during_a_delete_returns_the_built_in_model(
+    root: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def deleted(_backend: LocalBackend, path: str) -> str:
+        Path(path).unlink()
+        raise error
+
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        monkeypatch.setattr(LocalBackend, "read_text", deleted)
+        response = client.get(f"{_MODELS}/{_MODEL}")
+
+    assert response.status_code == 200
+    assert yaml.safe_load(response.text) == _BUILT_IN
+
+
+def test_a_stored_model_that_cannot_be_read_is_not_taken_as_deleted(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        monkeypatch.setattr(LocalBackend, "read_text", _unavailable)
+        response = client.get(f"{_MODELS}/{_MODEL}")
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == "store_unavailable"
+
+        monkeypatch.setattr(ConfigStore, "has_model", _unavailable)
+        assert client.get(f"{_MODELS}/{_MODEL}").status_code == 503
 
 
 @_needs_file_modes

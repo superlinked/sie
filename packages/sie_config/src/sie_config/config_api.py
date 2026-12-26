@@ -942,7 +942,12 @@ async def get_model(request: Request, model_id: str) -> Response:
     content = None
     if config_store:
         _validate_model_id(model_id)
-        content = await asyncio.to_thread(config_store.read_model, model_id)
+        try:
+            content = await asyncio.to_thread(config_store.read_model, model_id)
+        except StoreUnavailableError:
+            # Without the write lock, a delete can remove the file while it is read.
+            if await asyncio.to_thread(config_store.has_model, model_id):
+                raise
     if content:
         served = None if is_replacement(content) else model_registry.get_full_config(model_id)
         if served is not None:
