@@ -827,9 +827,13 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- if $rs.probes.enabled }}
-          # worker-sidecar K8s probes
-          # Off by default while the adapter container's existing
-          # /healthz + /readyz on port 8080 remain the K8s contract.
+          # The pod is ready when the adapter container and the sidecar are. The
+          # sidecar is ready later: it first applies the config export. It stops
+          # waiting after about 30 s without an answer from the config service, and
+          # at once when the export holds a config it cannot pass on, for example
+          # one that is too large. The pod is then ready with the configs of its
+          # image, and the gateway sends it no work while their hash differs from
+          # the hash of the config service.
           startupProbe:
             httpGet:
               path: /healthz

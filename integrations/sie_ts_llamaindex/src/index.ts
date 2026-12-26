@@ -29,7 +29,7 @@ import {
   denseEmbedding,
   sparseEmbedding,
 } from "@superlinked/sie-sdk";
-import { BaseEmbedding } from "llamaindex";
+import { BaseEmbedding, type MessageContentDetail } from "llamaindex";
 
 /**
  * Configuration options for SIEEmbedding.
@@ -182,11 +182,28 @@ export class SIEEmbedding extends BaseEmbedding {
    * @returns Embedding vector as array of numbers.
    */
   async getTextEmbedding(text: string): Promise<number[]> {
+    return this.embedText(text, false);
+  }
+
+  /**
+   * Get embedding for a query. BaseEmbedding would embed it like a document.
+   *
+   * @param query - Query content to embed.
+   * @returns Embedding vector as array of numbers, or null if the query has no text.
+   */
+  override async getQueryEmbedding(query: MessageContentDetail): Promise<number[] | null> {
+    if (query.type !== "text" || !query.text) {
+      return null;
+    }
+    return this.embedText(query.text, true);
+  }
+
+  private async embedText(text: string, isQuery: boolean): Promise<number[]> {
     const options: EncodeOptions = {
       outputTypes: ["dense"],
       instruction: this.instruction,
       outputDtype: this.outputDtype,
-      isQuery: false,
+      isQuery,
     };
 
     const result = await this.client.encode(this.modelName, { text }, options);

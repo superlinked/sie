@@ -212,8 +212,11 @@ async def test_async_concurrent_calls_keep_context_through_retry_and_continuatio
 
 
 def test_sync_call_context_is_not_forwarded_cross_origin() -> None:
-    with SIEClient(_BASE, api_key="", base_url_headers=_EDGE) as client:
-        hook = client._client.event_hooks["request"][0]
+    with (
+        patch("sie_sdk.client.sync.httpx.Client") as http,
+        SIEClient(_BASE, api_key="", base_url_headers=_EDGE),
+    ):
+        hook = http.call_args.kwargs["event_hooks"]["request"][0]
         request = httpx.Request(
             "POST", "https://other.example.test/path", extensions={"sie_encode_traceparent": _FIRST}
         )

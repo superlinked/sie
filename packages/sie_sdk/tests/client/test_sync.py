@@ -24,16 +24,7 @@ class TestSIEClientInit:
             assert call_kwargs["base_url"] == "http://localhost:8080"
             assert call_kwargs["timeout"] == httpx.Timeout(180.0, connect=10.0)
             assert call_kwargs["headers"]["Content-Type"] == "application/msgpack"
-            assert "limits" not in call_kwargs
-            client.close()
-
-    def test_max_connections(self) -> None:
-        """Client configures both total and keep-alive connection limits."""
-        with patch("sie_sdk.client.sync.httpx.Client") as mock_client:
-            client = SIEClient("http://localhost:8080", max_connections=512)
-            limits = mock_client.call_args.kwargs["limits"]
-            assert limits.max_connections == 512
-            assert limits.max_keepalive_connections == 512
+            assert call_kwargs["limits"] == httpx.Limits(max_connections=1, max_keepalive_connections=1)
             client.close()
 
     def test_custom_timeout(self) -> None:
