@@ -889,7 +889,11 @@ emits worker identity, bundle, machine profile, readiness, the current
 bundle config hash, and, when non-empty, the `unsupported_models` committed
 with that hash. It also mirrors the latest `loaded_models` list reported by
 the backend IPC heartbeat so gateway pool/model gauges reflect live residency in
-NATS health mode.
+NATS health mode. It publishes at its interval, and at once when the set of
+loading models changes or the worker becomes ready, also after a stalled ping.
+The Helm chart points the sidecar's readiness probe at `/readyz`, so the gateway
+normally knows a new worker before Kubernetes stops the next one in a rolling
+update. The gateway does not confirm the message, so this order is not guaranteed.
 
 Source: [`runtime_state.rs`](../src/runtime_state.rs),
 [`readiness.rs`](../src/readiness.rs), and
@@ -929,6 +933,19 @@ When `SIE_CONFIG_SERVICE_URL` is configured, the export reconciler fetches
 `/v1/configs/epoch` and `/v1/configs/export` from `sie-config`. Bundle-relevant
 exports are sent to the backend through `ReplaceModelConfigs`, with the
 export's `bundle_adapters` list for this bundle.
+
+A starting worker is not ready before its first export has an outcome. If
+`sie-config` does not answer, the reconciler asks again every second for about
+30 s. After that the worker becomes ready with the models of its image. The same
+happens at once when the export holds a config the sidecar cannot pass on, for
+example one over the size limit. The gateway sends such a worker no work while its
+config hash differs from the one of `sie-config`.
+
+The reconciler then polls the epoch at `SIE_WORKER_CONFIG_POLL_INTERVAL_MS`. It
+fetches the export again when the epoch differs from its own or the config
+fingerprint has changed. At epoch `0` it also does so when no export has succeeded
+within `SIE_WORKER_CONFIG_FULL_EXPORT_INTERVAL_MS`. If that interval is `0`, a
+failed first export at epoch `0` is not repeated until the configs change.
 
 The reconciler authenticates with `SIE_CONFIG_SERVICE_TOKEN`
 (`--config-service-token`), `sie-config`'s read-scoped `SIE_CONFIG_READ_TOKEN`,
