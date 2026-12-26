@@ -12,6 +12,8 @@ Model YAML (``adapter_options.loadtime``): ``prompt_template``, ``labels``, ``no
   the template after ``{text}`` so the label cue stays last; unset, a longer prompt than ``max_seq_length`` is an
   error. With it set, an item's text is read up to 64 characters per allowed
   token before tokenizing, which bounds tokenizer work on very long inputs;
+- ``clean_text``: put an input's text into plain letters before tokenizing (see ``text_cleanup``); off by default, because
+  it changes what the model reads;
 - ``reuse_prefix``: run the prompt's leading tokens shared by every message once at load and start every row from
   their state (exact);
 - ``graph_tokens``: token buckets of at most ``max_forward_tokens`` with one CUDA graph each, rows packed exactly; a
@@ -74,6 +76,7 @@ from sie_server.adapters.decision.label_scoring import (
     valid_unicode,
 )
 from sie_server.adapters.decision.questions import Question, neutralize, spelled_across
+from sie_server.adapters.decision.text_cleanup import clean_text as in_plain_letters
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.lora import LoraRuntimeConfig, LoraUnavailableError
 from sie_server.adapters.sglang._lora import validate_preload_loras
@@ -343,6 +346,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         max_prompt_tokens: int | None = None,
         max_seq_length: int | None = None,
         max_forward_tokens: int = 2048,
+        clean_text: bool = False,
         reuse_prefix: bool = True,
         graph_tokens: Sequence[int] = (),
         allow_eager_rows: bool = False,
@@ -394,11 +398,14 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise ValueError("graph_tokens must be token counts between 1 and max_forward_tokens")
         if type(allow_eager_rows) is not bool:
             raise ValueError("allow_eager_rows must be true or false")
+        if type(clean_text) is not bool:
+            raise ValueError("clean_text must be true or false")
         self._config = self.label_config(prompt_template, labels, none_label, scoring, calibration)
         self._model_name_or_path, self._revision = str(model_name_or_path), revision
         self._linear = linear
         self._max_seq_length, self._max_forward_tokens = max_seq_length, max_forward_tokens
         self._max_prompt_tokens = max_prompt_tokens
+        self._clean_text = clean_text
         self._reuse_prefix = bool(reuse_prefix)
         self._graph_tokens = tuple(sorted(graph_tokens or ()))
         self._allow_eager_rows = allow_eager_rows
@@ -933,6 +940,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
             raise InvalidInputError("The input is not valid Unicode text")
         if self._max_prompt_tokens is not None:
             state = state[: _CHARS_PER_TOKEN_BOUND * self._max_prompt_tokens]
+        if self._clean_text:
+            state = in_plain_letters(state)  # before the escapes: it can spell a special token
         return self._config.render(self._neutralized(state), self._neutralized(instructions))
 
     def _neutralized(self, text: str) -> str:

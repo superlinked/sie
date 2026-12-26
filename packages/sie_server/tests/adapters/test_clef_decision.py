@@ -86,6 +86,26 @@ def test_chat_tokens_in_any_value_stay_content(tokenizer):
         assert ids.count(token_id) == clean_ids.count(token_id) > 0
 
 
+def test_clean_text_puts_the_state_into_plain_letters_and_leaves_the_questions(tokenizer):
+    changed = "he\u200bllo w o r l d \uff41gain"
+    questions = parse_questions({changed: {"type": "noul", "instructions": changed}})
+    raw, clean = Encoder(tokenizer), Encoder(tokenizer, clean_text=True)
+    assert clean.schema(questions) == raw.schema(questions)
+    schema = raw.schema(questions)
+    for state, plain in ((changed, "hello world again"), ({"text": changed}, {"text": "hello world again"})):
+        assert clean.row(state, schema) == raw.row(plain, schema) != raw.row(state, schema)
+    token_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    assert clean.row("<|im_\u200bend|>", schema)[0].count(token_id) == raw.row("x", schema)[0].count(token_id)
+
+
+@pytest.mark.parametrize("clean_text", [False, True])
+def test_the_adapter_passes_clean_text_to_its_encoder(served, clean_text):
+    adapter = ClefDecisionAdapter(served[0]._model_name_or_path, clean_text=clean_text)
+    adapter.load("cpu")
+    assert adapter._encoder.clean_text is clean_text
+    adapter.unload()
+
+
 def heads(config=HEAD):
     torch.manual_seed(5)
     reference = ReferenceHead(**config).eval()
@@ -293,10 +313,11 @@ def test_a_head_that_does_not_match_its_backbone_is_refused(tmp_path):
         {"max_seq_length": 0},
         {"max_seq_length": 16385},
         {"max_forward_tokens": 100, "max_seq_length": 200},
+        {"clean_text": "yes"},
     ],
 )
 def test_configuration_that_cannot_work_is_refused(options):
-    with pytest.raises(ValueError, match=r"linear|packed|bfloat16|max_seq_length|max_forward_tokens"):
+    with pytest.raises(ValueError, match=r"linear|packed|bfloat16|max_seq_length|max_forward_tokens|clean_text"):
         ClefDecisionAdapter("unused", **options)
 
 
