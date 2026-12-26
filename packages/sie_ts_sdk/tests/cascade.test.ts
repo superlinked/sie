@@ -70,6 +70,19 @@ function run(
 }
 
 describe("cascadeDecisions", () => {
+  it("asks about the inputs it was given, also when the caller changes its request", async () => {
+    const inputs = [{ input: "unsure" }];
+    const questions = { ...QUESTIONS };
+    const { outcome, calls } = run({ unsure: [0.5, 0.1, 0.5] }, { inputs, questions });
+    inputs.length = 0;
+    questions.spam = {};
+    await outcome;
+    expect(calls[1]).toMatchObject({
+      input: "unsure",
+      questions: [{ name: "spam", instructions: "Is it advertising?" }],
+    });
+  });
+
   it("sends only uncertain questions to the second model", async () => {
     const { outcome, calls } = run({
       sure: [0.95, 0.1, 0.5],

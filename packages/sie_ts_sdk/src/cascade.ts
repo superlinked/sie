@@ -168,9 +168,11 @@ export async function cascadeDecisions(
   if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
     throw new RangeError("maxConcurrency must be a positive integer");
   }
-  const questions = Object.entries(request.questions);
+  // Copies, because the caller can change both between the calls.
+  const asked = { ...request.questions };
+  const inputs = [...request.inputs];
+  const questions = Object.entries(asked);
   checkQuestions(questions);
-  const { inputs } = request;
   const results = inputs.map(() => new Map<string, CascadeAnswer>());
   const open = new Map<number, string[]>();
   const first = newStage();
@@ -178,7 +180,7 @@ export async function cascadeDecisions(
 
   const route = (index: number, name: string, result: CascadeAnswer, uncertain: boolean) => {
     results[index]?.set(name, result);
-    if (!uncertain || !request.questions[name]?.instructions) return;
+    if (!uncertain || !asked[name]?.instructions) return;
     open.set(index, [...(open.get(index) ?? []), name]);
   };
 
@@ -230,7 +232,7 @@ export async function cascadeDecisions(
             (name): PredicateQuestion => ({
               type: "predicate",
               name,
-              instructions: request.questions[name]?.instructions,
+              instructions: asked[name]?.instructions,
             }),
           ),
           ...(request.secondLoraAdapter !== undefined && {

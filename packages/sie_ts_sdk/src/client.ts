@@ -2549,10 +2549,12 @@ export class SIEClient {
   ): Promise<DecisionResult | DecisionBatchResult> {
     checkDecisionsRequest(req);
     validateLoraSelectors({ lora_adapter: req.lora_adapter });
+    // The caller can change its list during the request.
+    const inputs = req.inputs?.slice();
     const { pool, gpu } = this.parseGpuParam(options.gpu);
     const response = await this.requestWithRetry(
       "/v1/decisions",
-      req,
+      inputs ? { ...req, inputs } : req,
       pool,
       gpu,
       options.waitForCapacity ?? this.defaultWaitForCapacity,
@@ -2560,11 +2562,7 @@ export class SIEClient {
       JSON_CONTENT_TYPE,
     );
     const data = await parseTerminalJsonObject(response, "decisions");
-    checkDecisionsResponse(
-      data,
-      req.inputs ?? undefined,
-      parseRequestMetadata(response.headers, data),
-    );
+    checkDecisionsResponse(data, inputs, parseRequestMetadata(response.headers, data));
     const result = data as unknown as DecisionResult | DecisionBatchResult;
     attachRequestMetadata([result], response.headers, data);
     return result;
