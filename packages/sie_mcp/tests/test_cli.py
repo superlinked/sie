@@ -63,7 +63,9 @@ def test_serve_names_the_log_levels_when_it_refuses_one(serve: Any) -> None:
 
     assert result.exit_code == 2
     assert "SIE_LOG_LEVEL" in result.output
-    assert "debug, info, warning, error, critical" in result.output
+    # One by one, because a narrow terminal breaks the line between them.
+    for level in ("debug", "info", "warning", "error", "critical"):
+        assert level in result.output
     assert started == {}
 
 

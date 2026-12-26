@@ -22,7 +22,9 @@ def test_serve_accepts_the_usual_level_names(given: str, used: str) -> None:
 
 def test_serve_names_the_levels_it_accepts() -> None:
     with patch("sie_config.cli.uvicorn.run") as run:
-        result = CliRunner().invoke(app, ["serve"], env={"SIE_LOG_LEVEL": "verbose", "COLUMNS": "200"})
+        result = CliRunner().invoke(app, ["serve"], env={"SIE_LOG_LEVEL": "verbose"})
     assert result.exit_code == 2
-    assert "debug, info, warning, error, critical" in result.output
+    # One by one, because a narrow terminal breaks the line between them.
+    for level in ("debug", "info", "warning", "error", "critical"):
+        assert level in result.output
     run.assert_not_called()
