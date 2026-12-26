@@ -435,15 +435,17 @@ class TestSlashInModelName:
         return path
 
     @staticmethod
-    def _reloader(models_dir: Path, model_filter: list[str] | None = None) -> tuple[HotReloader, ModelRegistry]:
-        registry = ModelRegistry(models_dir=models_dir, device="cpu", model_filter=model_filter)
+    def _reloader(
+        models_dir: Path, model_filter: list[str] | None = None, pool_name: str | None = None
+    ) -> tuple[HotReloader, ModelRegistry]:
+        registry = ModelRegistry(models_dir=models_dir, device="cpu", model_filter=model_filter, pool_name=pool_name)
         reloader = HotReloader(registry, models_dir)
-        reloader._files_at_start = {path.name for path in models_dir.glob("*.yaml")}
+        reloader._note_left_out_files()
         return reloader, registry
 
     @staticmethod
     async def _change(reloader: HotReloader, path: Path, change_type: ChangeType) -> ReloadResult:
-        name = reloader._watcher._extract_model_name(reloader.models_dir / path.name)
+        name = reloader._watcher._extract_model_name(path)
         assert name is not None
         return await reloader._process_reload(ModelChange(model_name=name, change_type=change_type, path=path))
 
@@ -495,26 +497,71 @@ class TestSlashInModelName:
         assert registry.model_names == []
 
     @pytest.mark.asyncio
-    async def test_a_delete_event_for_a_file_that_exists_is_an_edit(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("change_type", [ChangeType.ADDED, ChangeType.DELETED])
+    async def test_a_save_that_replaces_the_file_is_an_edit(self, tmp_path: Path, change_type: ChangeType) -> None:
         path = self._write(tmp_path, "org/model", 128)
         reloader, registry = self._reloader(tmp_path)
+        await registry.load_async("org/model", "cpu")
         self._write(tmp_path, "org/model", 256)
 
-        result = await self._change(reloader, path, ChangeType.DELETED)
+        result = await self._change(reloader, path, change_type)
 
         assert (result.status, result.change_type) == (ReloadStatus.SUCCESS, ChangeType.MODIFIED)
         assert registry.get_config("org/model").max_sequence_length == 256
+        assert registry.is_loaded("org/model")
+        await registry.unload_async("org/model")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("file_name", ["adapter.py", "notes.yaml"])
+    async def test_a_model_stays_when_only_a_file_in_its_folder_is_deleted(
+        self, tmp_path: Path, file_name: str
+    ) -> None:
+        self._write(tmp_path, "org/model", 128)
+        reloader, registry = self._reloader(tmp_path)
+
+        await self._change(reloader, tmp_path / "org__model" / file_name, ChangeType.DELETED)
+
+        assert registry.model_names == ["org/model"]
+
+    @pytest.mark.asyncio
+    async def test_a_new_model_is_served_when_its_events_end_with_the_adapter(self, tmp_path: Path) -> None:
+        reloader, registry = self._reloader(tmp_path)
+        self._write(tmp_path, "org/new", 128)
+        adapter = tmp_path / "org__new" / "adapter.py"
+        adapter.parent.mkdir()
+        adapter.write_text("")
+
+        result = await self._change(reloader, adapter, ChangeType.ADDED)
+
+        assert (result.status, result.model_name) == (ReloadStatus.SUCCESS, "org/new")
+        assert registry.model_names == ["org/new"]
+
+    @pytest.mark.asyncio
+    async def test_a_model_moved_to_another_pool_can_come_back(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "org/model", 128)
+        reloader, registry = self._reloader(tmp_path, pool_name="default")
+        original = path.read_text()
+        path.write_text(original + "pool: elsewhere\n")
+        await self._change(reloader, path, ChangeType.MODIFIED)
+        assert registry.model_names == []
+        path.write_text(original)
+
+        result = await self._change(reloader, path, ChangeType.MODIFIED)
+
+        assert result.status == ReloadStatus.SUCCESS
+        assert registry.model_names == ["org/model"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change_type", [ChangeType.ADDED, ChangeType.MODIFIED])
     async def test_an_edit_does_not_serve_a_model_that_was_filtered_out(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, change_type: ChangeType
     ) -> None:
         self._write(tmp_path, "org/model", 128)
         path = self._write(tmp_path, "org/other", 128)
         reloader, registry = self._reloader(tmp_path, ["org/model"])
 
         with caplog.at_level("INFO", logger="sie_server.core.hot_reload"):
-            result = await self._change(reloader, path, ChangeType.MODIFIED)
+            result = await self._change(reloader, path, change_type)
             reloader._log_reload_result(result)
 
         assert result.status == ReloadStatus.SKIPPED

@@ -126,9 +126,9 @@ class HotReloader:
         self._reload_task: asyncio.Task[None] | None = None
         self._running = False
 
-        # Config files present at start. One whose model is not served was left
-        # out by the bundle or model filter, and an edit must not add it.
-        self._files_at_start: set[str] = set()
+        # Config files whose model the bundle or model filter left out at start.
+        # An edit must not add it.
+        self._left_out_files: set[str] = set()
 
         # Track models being reloaded (for request draining)
         self._reloading: set[str] = set()
@@ -173,7 +173,7 @@ class HotReloader:
 
         logger.info("Starting hot reloader on %s", self._models_dir)
 
-        self._files_at_start = {path.name for path in self._models_dir.glob("*.yaml")}
+        self._note_left_out_files()
 
         # Register callback and start watcher
         self._watcher.on_change(self._on_file_change)
@@ -278,8 +278,7 @@ class HotReloader:
             Result of the reload operation.
         """
         model_name = change.model_name
-        if change.change_type == ChangeType.DELETED and change.path.exists():
-            # A save that replaces the file can end in a delete event.
+        if self._is_edit(change):
             change = replace(change, change_type=ChangeType.MODIFIED)
 
         async with self._reload_lock:
@@ -304,6 +303,30 @@ class HotReloader:
                     change_type=change.change_type,
                     error=str(e),
                 )
+
+    def _note_left_out_files(self) -> None:
+        self._left_out_files = {
+            path.name for path in self._models_dir.glob("*.yaml") if self._served_model_id(path.stem) is None
+        }
+
+    def _config_path(self, change: ModelChange) -> Path:
+        """Return the model's own file. ``adapter.py`` lives in a folder named like it."""
+        return self._models_dir / f"{change.model_name}.yaml"
+
+    def _is_edit(self, change: ModelChange) -> bool:
+        """Whether an add or delete event only changes a model that has its file.
+
+        A save that replaces the file can end in either event, and a file in the
+        model's folder can come and go.
+        """
+        config_path = self._config_path(change)
+        if not config_path.exists():
+            return False
+        return (
+            change.change_type == ChangeType.DELETED
+            or config_path.name in self._left_out_files
+            or self._served_model_id(change.model_name) is not None
+        )
 
     def _is_served(self, model_id: str) -> bool:
         return any(name == model_id or name.startswith(f"{model_id}:") for name in self._registry.model_names)
@@ -332,12 +355,7 @@ class HotReloader:
             Result of the operation.
         """
         model_name = change.model_name
-        # Flat YAML config: models/{model_name}.yaml
-        config_path = change.path
-        if not config_path.exists():
-            # Also try the flat naming convention
-            config_path = self._models_dir / f"{model_name_to_folder(model_name)}.yaml"
-
+        config_path = self._config_path(change)
         if not config_path.exists():
             return ReloadResult(
                 model_name=model_name,
@@ -358,7 +376,6 @@ class HotReloader:
             )
 
         model_name = config.sie_id
-        self._files_at_start.discard(config_path.name)
         await self._registry.add_config_async(config, self._models_dir)
 
         logger.info("Added new model: %s", model_name)
@@ -388,9 +405,7 @@ class HotReloader:
             Result of the operation.
         """
         model_name = change.model_name
-        # adapter.py lives in a folder named like the model's config file.
-        config_path = change.path if change.path.suffix == ".yaml" else self._models_dir / f"{model_name}.yaml"
-
+        config_path = self._config_path(change)
         if not config_path.exists():
             return ReloadResult(
                 model_name=model_name,
@@ -410,7 +425,7 @@ class HotReloader:
             )
 
         model_name = config.sie_id
-        if config_path.name in self._files_at_start and not self._is_served(model_name):
+        if config_path.name in self._left_out_files and not self._is_served(model_name):
             return ReloadResult(
                 model_name=model_name,
                 status=ReloadStatus.SKIPPED,
@@ -470,7 +485,7 @@ class HotReloader:
         Returns:
             Result of the operation.
         """
-        self._files_at_start.discard(change.path.name)
+        self._left_out_files.discard(self._config_path(change).name)
         model_name = self._served_model_id(change.model_name) or change.model_name
 
         # The registry owns config mutation and drains any loaded base/profile
