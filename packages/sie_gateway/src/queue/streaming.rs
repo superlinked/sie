@@ -1510,7 +1510,8 @@ pub enum ChunkApplied {
     /// tell a redelivery apart from a cross-attempt stale chunk.
     Duplicate,
     /// Per-attempt ``seq`` skipped one or more values
-    /// (``chunk.seq > last_applied_seq + 1``) — a required content
+    /// (``chunk.seq > last_applied_seq + 1``, or the first chunk of
+    /// the attempt is not number 0) — a required content
     /// chunk was dropped on the worker → gateway path and the stream
     /// is no longer reconstructable. The caller must fail the pending
     /// request with a ``transport_failure`` error (mirrors the worker's
