@@ -23,12 +23,15 @@ from sie_sdk.cascade import cascade_decisions, fit_second_look
 HERE = Path(__file__).parent
 LIMITS = HERE / "limits.json"
 FIRST_START_S = 3600  # The first request to a server downloads the weights and loads them.
-READER_ANSWER_S = 5  # Limits one attempt, and all retries together, before the classifier decides alone.
+# For one attempt, and for all retries together. A message can wait about three times as long.
+READER_ANSWER_S = 5
 
 
 def connect(server: dict[str, str], *, required: bool = True, **limits: float) -> SIEClient:
     if not os.environ.get("SIE_API_KEY"):
         raise SystemExit("Set SIE_API_KEY to the key that the servers were started with.")
+    if not server["url"].startswith(("http://", "https://")):
+        raise SystemExit(f"The url of {server['model']} in policy.yaml must start with http:// or https://.")
     client = SIEClient(server["url"], api_key=os.environ["SIE_API_KEY"], **limits)
     if required:
         # Stop at once when the server is down or refuses the key. A decision would wait for FIRST_START_S.
@@ -37,6 +40,17 @@ def connect(server: dict[str, str], *, required: bool = True, **limits: float) -
         except SIEError as error:
             raise SystemExit(f"No server for {server['model']}: {error}") from None
     return client
+
+
+def read_policy(*needed: str) -> dict[str, Any]:
+    try:
+        policy = yaml.safe_load((HERE / "policy.yaml").read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise SystemExit(f"policy.yaml is not valid YAML. A rule with a colon needs quotes.\n{error}") from None
+    missing = [key for key in needed if not (policy or {}).get(key)]
+    if missing:
+        raise SystemExit(f"policy.yaml needs {' and '.join(missing)}.")
+    return policy
 
 
 def ask(policy: dict[str, Any], text: str, rule: str | None) -> None:
@@ -48,7 +62,7 @@ def ask(policy: dict[str, Any], text: str, rule: str | None) -> None:
             policy["reader"]["model"],
             text,
             questions=[{"type": "predicate", "instructions": rule}],
-            provision_timeout_s=FIRST_START_S,
+            provision_timeout_s=3 * FIRST_START_S,  # The reader's weights are large, and some lines are slow.
         )
     except SIEError as error:
         raise SystemExit(f"No answer: {error}") from None
@@ -59,34 +73,50 @@ def ask(policy: dict[str, Any], text: str, rule: str | None) -> None:
 
 
 def read(path: Path) -> list[dict[str, Any]]:
-    with path.open(encoding="utf-8-sig") as lines:
-        return [json.loads(line) for line in lines if line.strip()]
+    try:
+        lines = path.read_text(encoding="utf-8-sig").rstrip().split("\n")
+    except (OSError, UnicodeError) as error:
+        raise SystemExit(f"Cannot read the messages: {error}") from None
+    messages = []
+    for number, line in enumerate(lines, 1):
+        try:
+            message = json.loads(line)
+            has_text = bool(message["text"].strip())
+        except (ValueError, TypeError, KeyError, AttributeError):
+            has_text = False
+        if not has_text:
+            raise SystemExit(f'Line {number} of {path} is not {{"text": "..."}} with a text in it.')
+        messages.append(message)
+    return messages
 
 
 def both(
     policy: dict[str, Any], messages: list[dict[str, Any]], routing: dict[str, Any], reader: SIEClient, **options: Any
 ) -> list[dict[str, Any]]:
     start = time.perf_counter()
-    outcome = cascade_decisions(
-        connect(policy["classifier"]),
-        [{"input": message["text"]} for message in messages],
-        questions={policy["name"]: {"instructions": policy["rule"], **routing}},
-        first_model=policy["classifier"]["model"],
-        second_model=policy["reader"]["model"],
-        second_client=reader,
-        provision_timeout_s=FIRST_START_S,
-        max_concurrency=32,
-        **options,
-    )
+    try:
+        outcome = cascade_decisions(
+            connect(policy["classifier"]),
+            [{"input": message["text"]} for message in messages],
+            questions={policy["name"]: {"instructions": policy["rule"], **routing}},
+            first_model=policy["classifier"]["model"],
+            second_model=policy["reader"]["model"],
+            second_client=reader,
+            provision_timeout_s=FIRST_START_S,
+            max_concurrency=32,
+            **options,
+        )
+    except SIEError as error:
+        raise SystemExit(f"No decisions: {error}") from None
     seconds, reads = time.perf_counter() - start, outcome["second"]["calls"]
     print(f"{len(messages)} messages in {seconds:.1f} s, {reads} sent to the reader")
     return [result[policy["name"]] for result in outcome["results"]]
 
 
 def fit(policy: dict[str, Any], path: Path) -> None:
-    messages, reads, flags = read(path), policy["read_share"], policy["flag_share"]
-    if not 0 < flags < reads < 1:
-        raise SystemExit("policy.yaml needs shares between 0 and 1, with read_share above flag_share.")
+    messages, reads, flags = read(path), policy.get("read_share"), policy.get("flag_share")
+    if not (isinstance(reads, float) and isinstance(flags, float) and 0 < flags < reads < 1):
+        raise SystemExit("policy.yaml needs shares between 0 and 1, like 0.08, with read_share above flag_share.")
     if flags * len(messages) < 1:
         raise SystemExit(f"flag_share={flags} of {len(messages)} messages is less than one. Use more messages.")
     # This band sends every message to the reader.
@@ -120,8 +150,18 @@ def on_lines(rows: list[bool]) -> str:
     return f"{len(lines)}, on line {', '.join(lines[:10] + ['…'] * (len(lines) > 10)) or '-'}"
 
 
+def no_second_look(answer: dict[str, Any]) -> str | None:
+    """Why the reader did not score a message that was sent to it."""
+    if "second_error" in answer:
+        return answer["second_error"]["code"]
+    kind = answer["answer"]["type"]
+    return None if kind == "predicate" else kind
+
+
 def flag(policy: dict[str, Any], path: Path) -> list[dict[str, Any]]:
-    look, messages = fitted(policy), read(path)
+    look, messages, decisions = fitted(policy), read(path), path.with_suffix(".decisions.jsonl")
+    if not os.access(decisions if decisions.exists() else decisions.parent, os.W_OK):
+        raise SystemExit(f"Cannot write {decisions}.")
     logging.getLogger("sie_sdk").setLevel(logging.ERROR)  # One line at the end replaces a warning per retry.
     answers = both(
         policy,
@@ -131,10 +171,9 @@ def flag(policy: dict[str, Any], path: Path) -> list[dict[str, Any]]:
         on_second_error="first",
         second_options={"provision_timeout_s": READER_ANSWER_S},
     )
-    decisions = path.with_suffix(".decisions.jsonl")
     decisions.write_text("".join(json.dumps(answer) + "\n" for answer in answers), encoding="utf-8")
     print(f"Flagged {on_lines([answer.get('flagged', False) for answer in answers])}")
-    alone = [answer["second_error"]["code"] for answer in answers if "second_error" in answer and "flagged" in answer]
+    alone = [why for answer in answers if "flagged" in answer and (why := no_second_look(answer))]
     if alone:
         print(f"No second look for {len(alone)} ({', '.join(sorted(set(alone)))}): the classifier decided them alone")
     undecided = ["flagged" not in answer for answer in answers]
@@ -173,10 +212,10 @@ def main() -> None:
     ):
         commands.add_parser(name, help=text).add_argument("messages", type=Path, help='JSON lines of {"text": "..."}')
     args = parser.parse_args()
-    policy = yaml.safe_load((HERE / "policy.yaml").read_text(encoding="utf-8"))
     if args.command == "ask":
-        ask(policy, args.text, args.rule)
+        ask(read_policy("reader", *([] if args.rule else ["rule"])), args.text, args.rule)
     else:
+        policy = read_policy("name", "rule", "classifier", "reader")
         {"fit": fit, "flag": flag, "check": check}[args.command](policy, args.messages)
 
 

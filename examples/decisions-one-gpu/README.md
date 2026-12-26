@@ -40,6 +40,9 @@ terminal. After a change of the key, run `docker compose up -d` again.
 
 ## 1. The first decision
 
+The server downloads 19 GB of weights before its first answer, and `ask` prints
+nothing until then. That took two minutes here; at 100 Mbit/s it takes about 25.
+
 ```sh
 docker compose up -d --wait reader
 uv run --frozen decide.py ask "I will find you and break your legs."
@@ -51,10 +54,8 @@ Probability of yes: 0.967
 Answered in 126.48 s
 ```
 
-Most of that time went into the first download of the weights, 19 GB, and loading
-them. The next question does not wait. The rule comes from
-[policy.yaml](policy.yaml), and any other yes-or-no question works as well, without
-training:
+The next question does not wait. The rule comes from [policy.yaml](policy.yaml), and
+any other yes-or-no question works as well, without training:
 
 ```sh
 uv run --frozen decide.py ask "My parcel is late again." --rule "Does the writer complain about a delivery?"
@@ -139,15 +140,18 @@ Every decision in data/new.decisions.jsonl
 Every message that the classifier can score still gets a decision. One that missed
 its second look has a `second_error` with the reason, and the classifier's own limit
 decided it. The same happens while the reader is loading again, and when it needs
-more than 5 seconds, `READER_ANSWER_S` in [decide.py](decide.py).
+more than 5 seconds, `READER_ANSWER_S` in [decide.py](decide.py). `flag` sends 32
+messages at a time to the reader, so while it is down every 32 of them take 5 seconds.
 
 ## 3. Your own policies
 
 **Change the rule.** Write yours in `policy.yaml`, and `ask` uses it at once. With a
 class that toxic-bert has (`toxic`, `severe_toxic`, `obscene`, `threat`, `insult`,
 `identity_hate`), set `name` to it and run `fit` on your own messages, one
-`{"text": "..."}` per line. The sample's shares are for a rare policy. For a common
-one raise both, with `read_share` well above `flag_share`.
+`{"text": "..."}` per line. Use so many that `flag_share` of them is at least a few
+dozen; with fewer, the share that is flagged later can be far off. The sample's shares
+are for a rare policy. For a common one raise both, with `read_share` well above
+`flag_share`.
 
 **Train the classifier.** For a policy of your own, use the reader alone until you
 have labels. Then train a classifier on them. The recipe is in
@@ -179,8 +183,8 @@ END
 
 Name the new class, rule and model in `policy.yaml`. The rule says what counts as
 unfair, because the reader knows only your words. One sentence in nine is unfair
-here, so more are read and flagged. This replaces the sample policy, and
-`git checkout policy.yaml` brings it back:
+here, so more are read and flagged. This replaces `policy.yaml`: copy the file first
+if it holds a rule of your own. `git checkout policy.yaml` brings the sample back:
 
 ```sh
 cat > policy.yaml <<END
@@ -247,11 +251,13 @@ them.
 [GLiNER2.5-Decide](https://huggingface.co/fastino/GLiNER2.5-Decide) (Apache 2.0) runs
 in the same image, is a download of 2 GB and used less than 3 GB of GPU memory. It
 reads up to 512 tokens, the rule included. Set it in `policy.yaml` before step 1,
-and again in step 3:
+and again in step 3, and use its name in the `curl` command:
 
 ```yaml
 reader: { url: "http://127.0.0.1:8080", model: fastino/GLiNER2.5-Decide }
 ```
+
+The training in step 3 has only been run on 24 GB.
 
 ## What this was run on
 
