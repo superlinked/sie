@@ -237,6 +237,34 @@ async def test_extract_raises_typed_error_on_malformed_response(resp: Any) -> No
         await structured.extract_structured(_Malformed(), content="x", output_schema={"type": "object"}, model=_MODEL)
 
 
+_RECORD_FORMAT = {"type": "json_schema", "json_schema": {"name": "record", "schema": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [("length", r"token limit.*max_output_tokens"), ("error", "'error'"), ("cancelled", "'cancelled'")],
+)
+@pytest.mark.parametrize(
+    "response_format", [None, _RECORD_FORMAT, {"type": "json_object"}, {"type": "regex", "regex": "EUR [0-9]+"}]
+)
+async def test_an_unfinished_answer_is_an_error_that_names_the_reason(
+    response_format: dict[str, Any] | None, reason: str, message: str
+) -> None:
+    class _Unfinished:
+        async def chat_completions(self, model: str, messages: Any, **kwargs: Any) -> Any:
+            return {"choices": [{"message": {"content": "{}"}, "finish_reason": reason}]}
+
+    with pytest.raises(StructuredOutputError, match=message):
+        if response_format is None:
+            await structured.extract_structured(
+                _Unfinished(), content="x", output_schema={"type": "object"}, model=_MODEL
+            )
+        else:
+            await structured.generate_structured(
+                _Unfinished(), prompt="x", response_format=response_format, model=_MODEL
+            )
+
+
 # ── generate_structured ─────────────────────────────────────────────────
 
 

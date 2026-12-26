@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import NamedTuple
 
 import yaml
@@ -22,6 +25,19 @@ def as_replacement(config_yaml: str) -> str:
 
 def is_replacement(stored_yaml: str) -> bool:
     return stored_yaml.startswith(_REPLACEMENT_MARK)
+
+
+class StoreUnavailableError(OSError):
+    """The store cannot be read or written now. It says nothing about what the store holds."""
+
+
+@contextmanager
+def _store_access(action: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as e:
+        msg = f"Cannot {action}: {e}"
+        raise StoreUnavailableError(msg) from e
 
 
 class StoredModel(NamedTuple):
@@ -68,8 +84,6 @@ class ConfigStore:
 
         # For local backend, ensure directories exist
         if not self._is_cloud:
-            from pathlib import Path
-
             Path(self._models_path).mkdir(parents=True, exist_ok=True)
 
     @property
@@ -81,14 +95,19 @@ class ConfigStore:
 
         Returns:
             Current epoch, or 0 if epoch file doesn't exist.
+
+        Raises:
+            StoreUnavailableError: If the epoch cannot be read. Zero would send
+                every gateway back to the start.
         """
-        try:
+        with _store_access("read the epoch"):
             if not self._backend.exists(self._epoch_path):
                 return 0
             content = self._backend.read_text(self._epoch_path).strip()
+        try:
             return int(content) if content else 0
-        except (ValueError, OSError):
-            logger.warning("Failed to read epoch, returning 0")
+        except ValueError:
+            logger.warning("The stored epoch is not a number, returning 0")
             return 0
 
     def increment_epoch(self) -> int:
@@ -103,7 +122,8 @@ class ConfigStore:
         current = self.read_epoch()
         new_epoch = current + 1
         try:
-            self._backend.write_text(self._epoch_path, str(new_epoch))
+            with _store_access("write the epoch"):
+                self._backend.write_text(self._epoch_path, str(new_epoch))
         except Exception:
             sie_metrics.record_store_write(
                 sie_metrics.STORE_OP_INCREMENT_EPOCH,
@@ -144,7 +164,8 @@ class ConfigStore:
         filename = model_id.replace("/", "__") + ".yaml"
         filepath = join_path(self._models_path, filename)
         try:
-            self._backend.write_text(filepath, config_yaml)
+            with _store_access(f"write the config of {model_id!r}"):
+                self._backend.write_text(filepath, config_yaml)
         except Exception:
             sie_metrics.record_store_write(
                 sie_metrics.STORE_OP_WRITE_MODEL,
@@ -164,39 +185,52 @@ class ConfigStore:
             model_id: Model identifier.
 
         Returns:
-            YAML content string, or None if not found.
+            YAML content string, or None if not found or not text.
 
         Raises:
             ValueError: If model_id contains reserved sequence '__'.
+            StoreUnavailableError: If the store cannot be read.
         """
         self._validate_model_id(model_id)
         filename = model_id.replace("/", "__") + ".yaml"
         filepath = join_path(self._models_path, filename)
-        try:
+        with _store_access(f"read the config of {model_id!r}"):
             if not self._backend.exists(filepath):
                 return None
-            return self._backend.read_text(filepath)
-        except Exception:  # noqa: BLE001 -- read failure should not crash
-            logger.warning("Failed to read model config: %s", model_id)
-            return None
+            try:
+                return self._backend.read_text(filepath)
+            except UnicodeDecodeError:
+                logger.warning("The stored model config is not UTF-8: %s", model_id)
+                return None
+
+    def has_model(self, model_id: str) -> bool:
+        """Return whether the store holds a config of this model.
+
+        Raises:
+            ValueError: If model_id contains reserved sequence '__'.
+            StoreUnavailableError: If the store cannot be read.
+        """
+        self._validate_model_id(model_id)
+        filepath = join_path(self._models_path, model_id.replace("/", "__") + ".yaml")
+        with _store_access(f"read the config of {model_id!r}"):
+            return self._backend.exists(filepath)
 
     def delete_model(self, model_id: str) -> bool:
         """Delete one API-persisted model config.
 
         Returns ``True`` only when a stored file/object existed. A repeated
-        delete is a successful no-op. The caller owns write serialization and
-        the subsequent registry mutation + epoch bump.
+        delete is a successful no-op. The caller owns write serialization, the
+        epoch bump before the deletion and the registry mutation after it.
 
         Raises:
             ValueError: If model_id contains reserved sequence ``__``.
         """
-        self._validate_model_id(model_id)
-        filename = model_id.replace("/", "__") + ".yaml"
-        filepath = join_path(self._models_path, filename)
-        if not self._backend.exists(filepath):
+        if not self.has_model(model_id):
             return False
+        filepath = join_path(self._models_path, model_id.replace("/", "__") + ".yaml")
         try:
-            self._backend.delete_file(filepath)
+            with _store_access(f"delete the config of {model_id!r}"):
+                self._backend.delete_file(filepath)
         except Exception:
             sie_metrics.record_store_write(
                 sie_metrics.STORE_OP_DELETE_MODEL,
@@ -215,11 +249,15 @@ class ConfigStore:
 
         Returns:
             List of model IDs (with / restored from __).
+
+        Raises:
+            StoreUnavailableError: If the store cannot be listed.
         """
-        try:
+        with _store_access("list the stored models"):
+            if not self._is_cloud:
+                # Path.glob gives nothing for a directory it may not read.
+                next(Path(self._models_path).iterdir(), None)
             filenames = list(self._backend.list_files(self._models_path, "*.yaml"))
-        except Exception:  # noqa: BLE001
-            return []
         return sorted(fn.removesuffix(".yaml").replace("__", "/") for fn in filenames)
 
     def load_all_models(self) -> dict[str, StoredModel]:
@@ -260,7 +298,8 @@ class ConfigStore:
         """Replace the stored model aliases with ``aliases``."""
         content = yaml.safe_dump(dict(sorted(aliases.items())), default_flow_style=False)
         try:
-            self._backend.write_text(self._aliases_path, content)
+            with _store_access("write the model aliases"):
+                self._backend.write_text(self._aliases_path, content)
         except Exception:
             sie_metrics.record_store_write(
                 sie_metrics.STORE_OP_WRITE_ALIASES,

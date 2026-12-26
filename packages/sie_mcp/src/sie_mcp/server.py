@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.streamable_http_manager import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.server.transport_security import TransportSecuritySettings
 from sie_sdk import SIEAsyncClient
 from sie_sdk.client._shared import url_origin_for_logging
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 def _decode_base64_text(content_base64: str, max_bytes: int) -> str:
     try:
-        raw = base64.b64decode(content_base64, validate=True)
+        raw = base64.b64decode("".join(content_base64.split()), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("content_base64 must be valid base64") from exc
     if len(raw) > max_bytes:
@@ -148,10 +149,20 @@ def _transport_security(config: MCPConfig) -> TransportSecuritySettings:
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
+def _max_request_body_size(config: MCPConfig) -> int:
+    """The request limit that lets a document or image of the configured size through.
+
+    Base64 takes 4/3 of the size of the file. The rest up to 3/2 is for line breaks in
+    it and for the JSON around it.
+    """
+    return max(DEFAULT_MAX_REQUEST_BODY_SIZE, max(config.max_document_bytes, config.max_image_bytes) * 3 // 2)
+
+
 def build_server(config: MCPConfig) -> FastMCP:
     server = FastMCP(
         "sie-mcp",
         stateless_http=True,
+        max_request_body_size=_max_request_body_size(config),
         lifespan=_lifespan,
         transport_security=_transport_security(config),
     )
@@ -271,7 +282,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             filename: Optional source filename; used when ``document_base64`` is set.
             engine: Document conversion engine for ``document_base64`` inputs.
             model: Optional generation model override.
-            max_output_tokens: Optional summary token ceiling.
+            max_output_tokens: Optional summary token ceiling. ``metadata.truncated`` says that it was reached.
         """
         lifespan_ctx = ctx.request_context.lifespan_context
         client = lifespan_ctx["client"]

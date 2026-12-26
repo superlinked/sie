@@ -264,6 +264,13 @@ def _message_content(resp: Any) -> str:
     # Defensive against a malformed response shape (e.g. ``choices: [null]`` or a
     # null ``message``): surface a clear typed error, not a raw AttributeError.
     first = choices[0]
+    reason = first.get("finish_reason") if isinstance(first, dict) else None
+    if reason == "length":
+        msg = "the answer was cut off at its token limit; raise max_output_tokens"
+        raise StructuredOutputError(msg)
+    if reason not in (None, "stop"):
+        msg = f"the model did not finish its answer (finish_reason {reason!r})"
+        raise StructuredOutputError(msg)
     message = first.get("message") if isinstance(first, dict) else None
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str):

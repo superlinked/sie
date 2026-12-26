@@ -7,7 +7,10 @@ model the hash covers: the stored values, and the built-in ones they lack.
 
 from __future__ import annotations
 
+import os
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -16,26 +19,31 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from httpx import Response
+from pydantic import ValidationError
 from sie_config.app_factory import AppFactory
 from sie_config.config_api import _MAX_CONFIG_BODY_BYTES
-from sie_config.config_store import ConfigStore, as_replacement, is_replacement
+from sie_config.config_store import ConfigStore, StoreUnavailableError, as_replacement, is_replacement
 from sie_config.model_registry import ModelRegistry
 from sie_config.nats_publisher import NatsPublisher
+from sie_sdk.storage import LocalBackend
 from sie_server.config.model import ModelConfig
 
 _MODEL = "acme/encoder"
+_ADAPTER_PATH = "sie_server.adapters.bert_flash:BertFlashAdapter"
 _BUILT_IN: dict[str, Any] = {
     "sie_id": _MODEL,
     "hf_id": _MODEL,
     "max_sequence_length": 512,
     "tasks": {"encode": {"dense": {"dim": 384}}},
-    "profiles": {
-        "default": {"adapter_path": "sie_server.adapters.bert_flash:BertFlashAdapter", "max_batch_tokens": 4096}
-    },
+    "profiles": {"default": {"adapter_path": _ADAPTER_PATH, "max_batch_tokens": 4096}},
 }
 _ADDED = {"short": {"extends": "default", "max_batch_tokens": 1024}}
 _APPEND = {"sie_id": _MODEL, "profiles": _ADDED}
 _WHOLE = {**_BUILT_IN, "profiles": {**_BUILT_IN["profiles"], **_ADDED}}
+_MODELS = "/v1/configs/models"
+
+_needs_file_modes = pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes a file whatever its mode")
 
 
 def _write(path: Path, content: dict[str, Any]) -> None:
@@ -457,6 +465,301 @@ def test_a_top_level_field_added_without_a_profile_is_exported(root: Path) -> No
     with _started() as client:
         assert client.post("/v1/configs/models", content=yaml.safe_dump(body)).status_code == 200
         assert _exported(client, root) == body
+
+
+def test_a_top_level_field_added_without_a_profile_is_stored_and_sent(root: Path) -> None:
+    body = {**_BUILT_IN, "hf_revision": "0123abc"}
+    with _started() as client:
+        publisher = MagicMock(spec=NatsPublisher, connected=True, router_id="test")
+        publisher.publish_config_notification = AsyncMock()
+        client.app.state.nats_publisher = publisher
+        before = client.get("/v1/configs/epoch").json()["epoch"]
+
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(body)).status_code == 200
+
+        assert client.get("/v1/configs/epoch").json()["epoch"] == before + 1
+        sent = publisher.publish_config_notification.await_args.kwargs
+        assert yaml.safe_load(sent["model_config_yaml"]) == body
+        assert sent["affected_bundles"] == ["default"]
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(body)).status_code == 200
+        assert client.get("/v1/configs/epoch").json()["epoch"] == before + 1
+    with _started() as client:
+        assert _exported(client, root) == body
+
+
+def test_a_model_with_an_added_profile_is_read_whole(root: Path) -> None:
+    url = f"/v1/configs/models/{_MODEL}"
+    with _started() as client:
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(_APPEND)).status_code == 201
+        returned = yaml.safe_load(client.get(url).text)
+        assert returned == _WHOLE
+        changed = {**returned, "max_sequence_length": 256}
+        assert client.put(url, content=yaml.safe_dump(changed)).status_code == 200
+        assert _exported(client, root) == changed
+
+
+def test_the_id_of_a_profile_reads_its_model(root: Path) -> None:
+    _write(root / "models/acme__encoder.yaml", _WHOLE)
+    with _started() as client:
+        assert f"{_MODEL}:short" in {model["model_id"] for model in client.get("/v1/configs/models").json()["models"]}
+        assert yaml.safe_load(client.get(f"/v1/configs/models/{_MODEL}:short").text) == _WHOLE
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("gone"), KeyError("NoSuchKey"), RuntimeError("read failed")])
+def test_a_read_during_a_delete_returns_the_built_in_model(
+    root: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def deleted(_backend: LocalBackend, path: str) -> str:
+        Path(path).unlink()
+        raise error
+
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        monkeypatch.setattr(LocalBackend, "read_text", deleted)
+        response = client.get(f"{_MODELS}/{_MODEL}")
+
+    assert response.status_code == 200
+    assert yaml.safe_load(response.text) == _BUILT_IN
+
+
+def test_a_stored_model_that_cannot_be_read_is_not_taken_as_deleted(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        monkeypatch.setattr(LocalBackend, "read_text", _unavailable)
+        response = client.get(f"{_MODELS}/{_MODEL}")
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == "store_unavailable"
+
+        monkeypatch.setattr(ConfigStore, "has_model", _unavailable)
+        assert client.get(f"{_MODELS}/{_MODEL}").status_code == 503
+
+
+@_needs_file_modes
+@pytest.mark.parametrize("unreadable", ["models", "epoch"])
+def test_a_store_that_cannot_be_read_stops_the_start(root: Path, unreadable: str) -> None:
+    with _started() as client:
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(_APPEND)).status_code == 201
+    path = root / "store" / unreadable
+    path.chmod(0)
+    try:
+        with pytest.raises(StoreUnavailableError), _started():
+            pass
+    finally:
+        path.chmod(0o755)
+
+
+@_needs_file_modes
+def test_an_append_does_not_replace_a_stored_model_that_cannot_be_read(root: Path) -> None:
+    with _started() as client:
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(_APPEND)).status_code == 201
+        path = root / "store/models/acme__encoder.yaml"
+        path.chmod(0)
+        try:
+            added = {"sie_id": _MODEL, "profiles": _OWN}
+            response = client.post("/v1/configs/models", content=yaml.safe_dump(added))
+        finally:
+            path.chmod(0o644)
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == "store_unavailable"
+        assert _stored(root) == _APPEND
+
+
+def _unavailable(*_args: object) -> None:
+    raise StoreUnavailableError("the store does not answer")
+
+
+def _change(client: TestClient, route: str) -> Response:
+    """One change to a service that stores ``_APPEND``."""
+    if route == "append":
+        return client.post(_MODELS, content=yaml.safe_dump({"sie_id": _MODEL, "profiles": _OWN}))
+    if route == "replace":
+        return client.put(f"{_MODELS}/{_MODEL}", content=yaml.safe_dump({**_WHOLE, "max_sequence_length": 256}))
+    if route == "alias":
+        return client.put("/v1/configs/aliases/live", content=yaml.safe_dump({"target": _MODEL}))
+    return client.delete(f"{_MODELS}/{_MODEL}")
+
+
+@pytest.mark.parametrize("step", ["read_epoch", "increment_epoch"])
+@pytest.mark.parametrize("route", ["append", "replace", "delete", "alias"])
+def test_an_epoch_that_cannot_be_raised_refuses_a_change_before_anything_is_written(
+    root: Path, route: str, step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        with monkeypatch.context() as patch:
+            patch.setattr(ConfigStore, step, _unavailable)
+            assert _change(client, route).status_code == 503
+        assert _stored(root) == _APPEND
+        assert not (root / "store/aliases.yaml").exists()
+        assert _exported(client, root) == _WHOLE
+
+        assert _change(client, route).is_success
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+
+
+_STORES = {"append": "write_model", "replace": "write_model", "delete": "delete_model", "alias": "write_aliases"}
+
+
+@pytest.mark.parametrize("route", _STORES)
+def test_whoever_sees_the_new_epoch_early_exports_the_new_state(
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The epoch rises before the change is stored, and gateways take the epoch of their export as known."""
+    storing, may_store = threading.Event(), threading.Event()
+    store = getattr(ConfigStore, _STORES[route])
+
+    def _held(*args: Any) -> Any:
+        storing.set()
+        assert may_store.wait(10)
+        return store(*args)
+
+    def _export() -> tuple[int, Any, Any]:
+        snapshot = client.get("/v1/configs/export").json()
+        return snapshot["epoch"], snapshot["models"], snapshot["model_aliases"]
+
+    with _started() as client, ThreadPoolExecutor() as pool:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        _, *before = _export()
+        monkeypatch.setattr(ConfigStore, _STORES[route], _held)
+        change = pool.submit(_change, client, route)
+        assert storing.wait(10)
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+        export = pool.submit(_export)
+        with pytest.raises(TimeoutError):
+            export.result(timeout=0.2)
+        may_store.set()
+        assert change.result(10).is_success
+        epoch, *seen = export.result(10)
+        assert epoch == 2
+        assert seen != before
+        assert seen == list(_export()[1:])
+
+
+@pytest.mark.parametrize("route", _STORES)
+def test_a_change_that_cannot_be_stored_can_be_sent_again(
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        publisher = MagicMock(spec=NatsPublisher, connected=True, router_id="test")
+        publisher.publish_config_notification = AsyncMock()
+        client.app.state.nats_publisher = publisher
+        with monkeypatch.context() as patch:
+            patch.setattr(ConfigStore, _STORES[route], _unavailable)
+            assert _change(client, route).status_code == 503
+        assert _exported(client, root) == _WHOLE
+        publisher.publish_config_notification.assert_not_awaited()
+
+        assert _change(client, route).is_success
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 3
+        sent = [call.kwargs["epoch"] for call in publisher.publish_config_notification.await_args_list]
+        assert sent == ([3] if route in ("append", "replace") else [])
+
+
+def test_a_delete_that_finds_nothing_keeps_the_epoch(root: Path) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        assert client.delete(f"{_MODELS}/{_MODEL}").json()["epoch"] == 2
+        again = client.delete(f"{_MODELS}/{_MODEL}").json()
+        assert (again["unchanged"], again["epoch"]) == (True, 2)
+
+
+@pytest.mark.parametrize("route", ["append", "replace", "delete"])
+def test_a_store_that_cannot_be_listed_does_not_stop_a_stored_change(
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The list only feeds a metric."""
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        publisher = MagicMock(spec=NatsPublisher, connected=True, router_id="test")
+        publisher.publish_config_notification = AsyncMock()
+        client.app.state.nats_publisher = publisher
+        with monkeypatch.context() as patch:
+            patch.setattr(ConfigStore, "list_models", _unavailable)
+            assert _change(client, route).is_success
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+        assert publisher.publish_config_notification.await_count == (0 if route == "delete" else 1)
+
+
+def test_the_returned_model_can_be_sent_back_as_an_append(root: Path) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        returned = client.get(f"{_MODELS}/{_MODEL}").text
+
+        same = client.post(_MODELS, content=returned)
+        assert same.status_code == 200, same.text
+        assert _stored(root) == _APPEND
+
+        more = client.post(_MODELS, content=yaml.safe_dump({**yaml.safe_load(returned), "hf_revision": "a" * 40}))
+        assert more.is_success, more.text
+        whole = {**_WHOLE, "hf_revision": "a" * 40}
+        assert _exported(client, root) == whole
+    with _started() as client:
+        assert _exported(client, root) == whole
+
+
+@pytest.mark.parametrize("model", [_MODEL, "acme/other"])
+def test_an_added_profile_that_the_store_lost_is_not_taken_as_stored(root: Path, model: str) -> None:
+    added = {**_WHOLE, "sie_id": model}
+    path = root / "store/models" / f"{model.replace('/', '__')}.yaml"
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(added)).status_code == 201
+        _write(path, {**added, "profiles": _BUILT_IN["profiles"]})
+
+        repeated = client.post(_MODELS, content=yaml.safe_dump(added))
+        assert repeated.status_code == 409, repeated.text
+        assert repeated.json()["detail"]["conflicting_profiles"] == list(_ADDED)
+
+
+@_needs_file_modes
+def test_a_write_to_a_read_only_store_says_so(root: Path) -> None:
+    with _started() as client:
+        (root / "store/models").chmod(0o555)
+        try:
+            response = client.post("/v1/configs/models", content=yaml.safe_dump(_APPEND))
+        finally:
+            (root / "store/models").chmod(0o755)
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == "store_unavailable"
+        assert _exported(client, root) == _BUILT_IN
+        assert client.post("/v1/configs/models", content=yaml.safe_dump(_APPEND)).status_code == 201
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"tasks": None}, "'tasks' is missing"),
+        ({"hf_id": None}, "'hf_id'"),
+        ({"profiles": {"default": {"adapter_path": _ADAPTER_PATH}}}, "profile 'default' has no 'max_batch_tokens'"),
+        (
+            {"profiles": {**_WHOLE["profiles"], "tiny": {"extends": "short"}}},
+            "profile 'tiny' extends 'short', which extends another profile",
+        ),
+    ],
+)
+def test_a_model_that_no_worker_can_load_is_answered_with_a_warning(
+    root: Path, change: dict[str, Any], problem: str
+) -> None:
+    config = {key: value for key, value in {**_WHOLE, "sie_id": "acme/new", **change}.items() if value is not None}
+    with pytest.raises(ValidationError):
+        ModelConfig(**config)
+    with _started() as client:
+        for response in (
+            client.post("/v1/configs/models", content=yaml.safe_dump(config)),
+            client.put("/v1/configs/models/acme/new2", content=yaml.safe_dump({**config, "sie_id": "acme/new2"})),
+        ):
+            assert response.status_code in (200, 201)
+            (warning,) = response.json()["warnings"]
+            assert warning.startswith("model_incomplete: ")
+            assert problem in warning
+
+
+def test_a_model_that_a_worker_can_load_is_answered_without_a_warning(root: Path) -> None:
+    with _started() as client:
+        for body in (_APPEND, {**_WHOLE, "sie_id": "acme/new"}):
+            assert client.post("/v1/configs/models", content=yaml.safe_dump(body)).json()["warnings"] == []
 
 
 def test_a_stored_profile_wins_over_a_built_in_one_that_a_release_adds(root: Path) -> None:
