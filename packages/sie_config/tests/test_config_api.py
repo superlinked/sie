@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import copy
 import logging
 import tempfile
@@ -1382,10 +1383,10 @@ class TestConfigAPIExportSingleFlight:
             first_build_started = threading.Event()
             release_builds = threading.Event()
             read_epoch, increment_epoch = store.read_epoch, store.increment_epoch
-            in_write = threading.local()
+            in_write = contextvars.ContextVar("in_write", default=False)
 
             def gated_read_epoch() -> int:
-                if getattr(in_write, "active", False):
+                if in_write.get():
                     return read_epoch()
                 order.append("export")
                 first_build_started.set()
@@ -1394,11 +1395,7 @@ class TestConfigAPIExportSingleFlight:
 
             def recorded_increment_epoch() -> int:
                 order.append("write")
-                in_write.active = True
-                try:
-                    return increment_epoch()
-                finally:
-                    in_write.active = False
+                return increment_epoch()
 
             monkeypatch.setattr(store, "read_epoch", gated_read_epoch)
             monkeypatch.setattr(store, "increment_epoch", recorded_increment_epoch)
@@ -1416,6 +1413,10 @@ class TestConfigAPIExportSingleFlight:
 
             monkeypatch.setattr(config_api, "_get_write_lock", counted_get_write_lock)
 
+            async def write(client: httpx.AsyncClient) -> httpx.Response:
+                in_write.set(True)
+                return await client.post("/v1/configs/models", content=_WRITE_BODY)
+
             async def scenario() -> list[int]:
                 exports_queued, write_queued = asyncio.Event(), asyncio.Event()
                 lock_request_events.update({exports: exports_queued, exports + 1: write_queued})
@@ -1424,7 +1425,7 @@ class TestConfigAPIExportSingleFlight:
                     export_tasks = [asyncio.create_task(client.get("/v1/configs/export")) for _ in range(exports)]
                     assert await asyncio.to_thread(first_build_started.wait, 10)
                     await exports_queued.wait()
-                    write_task = asyncio.create_task(client.post("/v1/configs/models", content=_WRITE_BODY))
+                    write_task = asyncio.create_task(write(client))
                     await write_queued.wait()
                     release_builds.set()
                     responses = await asyncio.gather(write_task, *export_tasks)
