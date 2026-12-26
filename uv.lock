@@ -5627,6 +5627,7 @@ source = { editable = "integrations/sie_cognee" }
 dependencies = [
     { name = "cognee" },
     { name = "litellm" },
+    { name = "openai" },
     { name = "sie-sdk" },
 ]
 
@@ -5640,6 +5641,7 @@ dev = [
 requires-dist = [
     { name = "cognee", specifier = "==1.6.18" },
     { name = "litellm", specifier = ">=1.108.1,<2" },
+    { name = "openai", specifier = "<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "sie-sdk", editable = "packages/sie_sdk" },
