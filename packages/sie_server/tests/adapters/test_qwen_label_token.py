@@ -576,9 +576,7 @@ def test_an_attach_uses_the_files_fetch_read_not_what_the_directory_holds_now(
     assert engine.m.heads[slot] is None
 
 
-def test_an_attach_uses_the_staged_label_head_not_the_overwritten_one(
-    cuda_free, checkpoint, tmp_path, monkeypatch
-):
+def test_an_attach_uses_the_staged_label_head_not_the_overwritten_one(cuda_free, checkpoint, tmp_path, monkeypatch):
     adapter, engine, sources = loaded(checkpoint, tmp_path)
     # Give the adapter its own head files so fetch stages a reordered label head.
     order = list(reversed(adapter._label_ids))
