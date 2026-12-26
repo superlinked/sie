@@ -4,7 +4,7 @@
 use candle::npy::NpzTensors;
 use candle::{Device, Error, Result, Tensor};
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 fn write_named_tensor(path: &Path, name: &str) -> Result<()> {
@@ -28,6 +28,25 @@ fn assert_named_tensor(path: &Path, name: &str) -> Result<()> {
     let tensor = lazy.get(name)?.expect("the named tensor must be indexed");
     assert_eq!(tensor.to_vec1::<u32>()?, vec![2, 4, 6]);
     Ok(())
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.bytes_read += count as u64;
+        Ok(count)
+    }
+}
+
+impl<R: Seek> Seek for CountingReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
 }
 
 fn use_cp437_name(path: &Path, ascii_name: &[u8]) -> Result<()> {
@@ -65,6 +84,35 @@ fn set_utf8_flag(path: &Path, enabled: bool) -> Result<()> {
     }
     assert_eq!(headers, 2);
     std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// `PthTensors` opens the archive again for every tensor, so an open that reads
+/// the tensor data makes the load time grow with tensors times file size.
+#[test]
+fn opening_an_archive_does_not_read_the_tensor_data() -> Result<()> {
+    const DATA_BYTES: usize = 4 << 20;
+    const END_RECORD_BYTES: usize = 22;
+    // PyTorch writes zip64 records between the directory and the end record.
+    const ZIP64_RECORDS_BYTES: usize = 76;
+    let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    archive.start_file("archive/data/0", stored)?;
+    archive.write_all(&vec![0; DATA_BYTES])?;
+    let mut bytes = archive.finish()?.into_inner();
+    let end_record = bytes.len() - END_RECORD_BYTES;
+    bytes.splice(end_record..end_record, [0; ZIP64_RECORDS_BYTES]);
+    let mut reader = CountingReader {
+        inner: std::io::Cursor::new(bytes),
+        bytes_read: 0,
+    };
+    assert_eq!(zip::ZipArchive::new(&mut reader)?.len(), 1);
+    assert!(
+        reader.bytes_read < DATA_BYTES as u64 / 4,
+        "opening the archive read {} bytes",
+        reader.bytes_read
+    );
     Ok(())
 }
 
