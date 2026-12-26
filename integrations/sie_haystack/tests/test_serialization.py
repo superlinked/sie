@@ -42,3 +42,11 @@ def test_component_keeps_its_settings_when_saved(name: str, extra: dict[str, Any
     pipeline.add_component("component", getattr(sie_haystack, name)(**settings))
 
     assert pipeline.to_dict()["components"]["component"]["init_parameters"] == settings
+
+
+def test_an_extractor_takes_the_entities_of_another() -> None:
+    pipeline = Pipeline()
+    pipeline.add_component("entities", sie_haystack.SIEExtractor(labels=["city"]))
+    pipeline.add_component("relations", sie_haystack.SIEExtractor(labels=["located in"]))
+
+    pipeline.connect("entities.entities", "relations.entities")

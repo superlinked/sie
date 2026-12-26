@@ -9,7 +9,7 @@ import math
 import numbers
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional, Union
 
 from haystack import component
 from sie_sdk import RequestError
@@ -158,8 +158,9 @@ class SIEExtractor:
     def run(
         self,
         text: str,
-        labels: list[str] | None = None,
-        entities: list[Entity | dict[str, Any]] | None = None,
+        # Haystack before 2.17 connects nothing to ``list[...] | None``.
+        labels: Optional[list[str]] = None,  # noqa: UP045
+        entities: Optional[list[Union[Entity, dict[str, Any]]]] = None,  # noqa: UP007, UP045
     ) -> dict[str, list]:
         """Extract structured information from text.
 
