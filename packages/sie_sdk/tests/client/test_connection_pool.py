@@ -3,9 +3,10 @@ from __future__ import annotations
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import httpx
 import pytest
@@ -28,6 +29,7 @@ class _Server(ThreadingHTTPServer):
         self.connections = 0
         self.open_connections = 0
         self.cookies: list[str | None] = []
+        self.paths: list[str] = []
         self.lock = threading.Lock()
 
     @property
@@ -50,6 +52,7 @@ class _Handler(BaseHTTPRequestHandler):
         assert isinstance(self.server, _Server)
         self.rfile.read(int(self.headers["Content-Length"]))
         self.server.cookies.append(self.headers["Cookie"])
+        self.server.paths.append(self.path)
         self.server.together.wait(timeout=30)
         body = b'{"answers": []}'
         self.send_response(200)
@@ -98,8 +101,21 @@ def test_threads_above_max_connections_wait_for_a_free_one(server: _Server) -> N
     assert server.connections <= 2
 
 
+def _one_connection(server: _Server, pool_timeout_s: float = 30) -> SingleConnectionClients:
+    return SingleConnectionClients(
+        max_connections=1, base_url=server.url, timeout=httpx.Timeout(30, pool=pool_timeout_s)
+    )
+
+
+def _wait_until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+
 def test_a_request_gives_up_when_no_connection_becomes_free(server: _Server) -> None:
-    clients = SingleConnectionClients(max_connections=1, base_url=server.url, timeout=httpx.Timeout(30, pool=0.05))
+    clients = _one_connection(server, pool_timeout_s=0.05)
     with clients.stream("POST", "/", content=b"") as response:
         with pytest.raises(httpx.PoolTimeout):
             clients.post("/", content=b"")
@@ -109,16 +125,58 @@ def test_a_request_gives_up_when_no_connection_becomes_free(server: _Server) -> 
     assert server.connections == 1
 
 
+def test_waiting_threads_get_a_connection_in_their_order(server: _Server) -> None:
+    clients = _one_connection(server)
+    with ThreadPoolExecutor(5) as threads:
+        with clients.stream("POST", "/first", content=b"") as response:
+            for position in range(5):
+                threads.submit(clients.post, f"/{position}", content=b"")
+                _wait_until(lambda position=position: len(clients._waiting) == position + 1)
+            response.read()
+        # It comes after the five, although this thread has just returned the connection.
+        clients.post("/last", content=b"")
+    clients.close()
+    assert server.paths == ["/first", "/0", "/1", "/2", "/3", "/4", "/last"]
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt])
+def test_a_failed_request_frees_its_place_but_not_its_connection(server: _Server, error: type[BaseException]) -> None:
+    clients = _one_connection(server, pool_timeout_s=0.05)
+    with pytest.raises(error), clients.stream("POST", "/", content=b"") as response:
+        response.read()
+        raise error
+    assert clients.post("/", content=b"").status_code == 200
+    clients.close()
+    assert server.connections == 2
+
+
+def test_a_stream_can_end_in_a_thread_that_is_taking_a_connection(
+    server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clients = SingleConnectionClients(max_connections=2, base_url=server.url, timeout=httpx.Timeout(30))
+    abandoned = clients.stream("POST", "/", content=b"")
+    abandoned.__enter__()
+    new_client = httpx.Client
+
+    def collect_garbage_first(**kwargs: Any) -> httpx.Client:
+        abandoned.__exit__(None, None, None)
+        return new_client(**kwargs)
+
+    monkeypatch.setattr(_sync_pool.httpx, "Client", collect_garbage_first)
+    request = threading.Thread(target=clients.post, args=("/",), kwargs={"content": b""}, daemon=True)
+    request.start()
+    request.join(timeout=10)
+    assert not request.is_alive()
+    clients.close()
+
+
 def test_the_idle_connections_of_a_burst_are_closed(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
     with SIEClient(server.url, timeout_s=30) as client:
         _ask_together(client, server, 10)
         assert server.open_connections == 10
         monkeypatch.setattr(_sync_pool, "_IDLE_LIMIT_S", 0.0)
         _ask(client)
-        deadline = time.monotonic() + 10
-        while server.open_connections > 1 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert server.open_connections == 1
+        _wait_until(lambda: server.open_connections == 1)
         assert server.connections == 11
 
 
@@ -133,9 +191,13 @@ def test_close_closes_every_connection_and_refuses_new_requests(server: _Server)
     client = SIEClient(server.url, timeout_s=30)
     _ask_together(client, server, 5)
     client.close()
-    deadline = time.monotonic() + 10
-    while server.open_connections and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.open_connections == 0
+    _wait_until(lambda: server.open_connections == 0)
     with pytest.raises(RuntimeError, match="closed"):
         _ask(client)
+
+
+def test_close_ends_a_running_request(server: _Server) -> None:
+    clients = _one_connection(server)
+    with clients.stream("POST", "/", content=b""):
+        clients.close()
+        _wait_until(lambda: server.open_connections == 0)

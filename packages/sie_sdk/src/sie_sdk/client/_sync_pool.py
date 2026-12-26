@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.cookiejar import CookieJar
+from queue import Empty, SimpleQueue
 from time import monotonic
 from typing import Any
 
@@ -34,9 +35,15 @@ class SingleConnectionClients:
             "cookies": CookieJar(),
         }
         self.timeout: httpx.Timeout = client_kwargs["timeout"]
-        self._slots = threading.BoundedSemaphore(max_connections)
-        self._lock = threading.Lock()
+        # Reentrant, because the garbage collector can end an abandoned stream
+        # in a thread that holds the lock.
+        self._lock = threading.RLock()
         self._closed = False
+        self._free = max_connections
+        # The threads that wait for a free connection, the longest first. A
+        # connection goes straight to the first of them: a thread that ends one
+        # request and starts the next would otherwise overtake them every time.
+        self._waiting: deque[SimpleQueue[None]] = deque()
         self._lent: set[httpx.Client] = set()
         # The oldest first, each with the time of its return.
         self._idle: deque[tuple[float, httpx.Client]] = deque()
@@ -73,17 +80,44 @@ class SingleConnectionClients:
 
     @contextmanager
     def _lend(self, request_kwargs: dict[str, Any]) -> Iterator[httpx.Client]:
-        wait_s = httpx.Timeout(request_kwargs.get("timeout", self.timeout)).as_dict()["pool"]
-        if not self._slots.acquire(timeout=wait_s):
-            raise httpx.PoolTimeout("Timed out waiting for a free connection")
+        self._start_turn(httpx.Timeout(request_kwargs.get("timeout", self.timeout)).as_dict()["pool"])
         try:
             client = self._take()
+            reusable = False
             try:
                 yield client
+                reusable = True
             finally:
-                self._give_back(client)
+                # An interrupted request can leave its client unusable.
+                self._give_back(client, reusable=reusable)
         finally:
-            self._slots.release()
+            self._end_turn()
+
+    def _start_turn(self, timeout_s: float | None) -> None:
+        with self._lock:
+            if self._free:
+                self._free -= 1
+                return
+            turn: SimpleQueue[None] = SimpleQueue()
+            self._waiting.append(turn)
+        try:
+            turn.get(timeout=None if timeout_s is None else max(timeout_s, 0))
+        except BaseException as error:
+            with self._lock:
+                if turn in self._waiting:
+                    self._waiting.remove(turn)
+                else:
+                    self._end_turn()
+            if isinstance(error, Empty):
+                raise httpx.PoolTimeout("Timed out waiting for a free connection") from None
+            raise
+
+    def _end_turn(self) -> None:
+        with self._lock:
+            if self._waiting:
+                self._waiting.popleft().put(None)
+            else:
+                self._free += 1
 
     def _take(self) -> httpx.Client:
         expired = []
@@ -98,8 +132,10 @@ class SingleConnectionClients:
             old.close()
         return client
 
-    def _give_back(self, client: httpx.Client) -> None:
+    def _give_back(self, client: httpx.Client, *, reusable: bool) -> None:
         with self._lock:
             self._lent.discard(client)
-            if not self._closed:
+            if reusable and not self._closed:
                 self._idle.append((monotonic(), client))
+                return
+        client.close()
