@@ -149,6 +149,13 @@ export interface JobResultItem {
   units: unknown;
   dims: number | null;
   dense: number[] | Float32Array | null;
+  /**
+   * The item's whole result as the server sent it, or `null` when it failed.
+   * Encode: an object with `dense`, `sparse` or `multivector`. Score: the list of
+   * `item_id`, `score` and `rank`. Extract: an object with `entities` and the
+   * other kinds. Generate: an object with `text` and `finish_reason`.
+   */
+  result: unknown;
   /** Why this item failed; absent on a success (and on a bare-count chunk error). */
   error?: JobItemErrorDetail;
 }
@@ -347,15 +354,18 @@ export function decodeResultItem(result: unknown): JobResultItem {
   const rec: Record<string, unknown> =
     result != null && typeof result === "object" ? (result as Record<string, unknown>) : {};
   const payload = rec.result_msgpack;
-  let decoded: Record<string, unknown> | null = null;
+  let decoded: unknown = null;
   if (payload instanceof Uint8Array) {
     try {
-      decoded = unpackMessage<Record<string, unknown>>(payload);
+      decoded = unpackMessage<unknown>(payload);
     } catch {
       decoded = null;
     }
   }
-  const dense = decoded && typeof decoded === "object" ? decoded.dense : null;
+  const dense =
+    decoded != null && typeof decoded === "object"
+      ? (decoded as Record<string, unknown>).dense
+      : null;
   const { dims, vector } = denseInfo(dense);
   // The wire id is `work_item_id`; older/inline results use `id`. The bare-count
   // chunk error names no ids, so a per-item id comes only from the item's own
@@ -372,6 +382,7 @@ export function decodeResultItem(result: unknown): JobResultItem {
     units: rec.units ?? null,
     dims,
     dense: vector,
+    result: decoded,
   };
   const error = resultItemError(rec);
   if (error !== undefined) item.error = error;

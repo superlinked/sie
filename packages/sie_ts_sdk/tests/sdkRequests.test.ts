@@ -332,7 +332,12 @@ function successFor(path: string, accept: string | undefined, itemCount: number)
     return msgpackResponse({ model: "m", items });
   }
   if (path.startsWith("/v1/score/")) {
-    return msgpackResponse({ model: "m", scores: [{ item_id: "doc-1", score: 0.5, rank: 0 }] });
+    const scores = Array.from({ length: itemCount }, (_, index) => ({
+      item_id: `item-${index}`,
+      score: 0.5,
+      rank: index,
+    }));
+    return msgpackResponse({ model: "m", scores });
   }
   if (path.startsWith("/v1/extract/")) {
     const items = Array.from({ length: itemCount }, () => ({ entities: [] }));

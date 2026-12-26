@@ -505,7 +505,10 @@ describe("SIEClient.streamChatCompletions", () => {
         retry_after_s: 12,
       },
     };
-    mockFetch.mockResolvedValueOnce(sseResponse([JSON.stringify(errorChunkBody)]));
+    const { error: _error, ...chunk } = errorChunkBody;
+    mockFetch.mockResolvedValueOnce(
+      sseResponse([JSON.stringify(chunk), JSON.stringify(errorChunkBody)]),
+    );
 
     const client = new SIEClient("http://localhost:8080");
     const gen = client.streamChatCompletions({
@@ -513,6 +516,7 @@ describe("SIEClient.streamChatCompletions", () => {
       messages: [{ role: "user", content: "hi" }],
     });
 
+    await gen.next();
     try {
       await gen.next();
       throw new Error("expected SIEStreamError");
@@ -653,7 +657,7 @@ describe("SIEClient.streamChatCompletions", () => {
 
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe("http://localhost:8080/v1/chat/completions");
-    expect(init.redirect).toBe("error");
+    expect(init.redirect).toBe("manual");
     expect(init.headers.Accept).toBe("text/event-stream");
     const body = JSON.parse(init.body);
     expect(body.stream).toBe(true);
@@ -877,7 +881,8 @@ describe("SIEClient.streamGenerate", () => {
   it("exposes a validated RESOURCE_EXHAUSTED retry hint on native stream errors", async () => {
     mockFetch.mockResolvedValueOnce(
       sseResponse([
-        generateChunk(0, "", {
+        generateChunk(0, "a"),
+        generateChunk(1, "", {
           done: true,
           finish_reason: "error",
           error: {
@@ -891,6 +896,7 @@ describe("SIEClient.streamGenerate", () => {
 
     const client = new SIEClient("http://localhost:8080");
     const gen = client.streamGenerate("m", "hi", { maxNewTokens: 8 });
+    await gen.next();
     try {
       await gen.next();
       throw new Error("expected SIEStreamError");
@@ -917,9 +923,10 @@ describe("SIEClient.streamGenerate", () => {
     if (retryAfterSeconds !== undefined) error.retry_after_s = retryAfterSeconds;
     mockFetch.mockResolvedValueOnce(
       sseResponse([
+        generateChunk(0, "a"),
         JSON.stringify({
           request_id: "req-1",
-          seq: 0,
+          seq: 1,
           text_delta: "",
           done: true,
           finish_reason: "error",
@@ -930,6 +937,7 @@ describe("SIEClient.streamGenerate", () => {
 
     const client = new SIEClient("http://localhost:8080");
     const gen = client.streamGenerate("m", "hi", { maxNewTokens: 8 });
+    await gen.next();
     try {
       await gen.next();
       throw new Error("expected SIEStreamError");
@@ -1021,7 +1029,7 @@ describe("SIEClient.streamGenerate", () => {
     }
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe("http://localhost:8080/v1/generate/Qwen__Qwen3-4B-Instruct-2507");
-    expect(init.redirect).toBe("error");
+    expect(init.redirect).toBe("manual");
     expect(init.headers.Accept).toBe("text/event-stream");
     const body = JSON.parse(init.body);
     expect(body).toEqual({
@@ -1202,46 +1210,151 @@ describe("SIEClient.streamGenerate", () => {
     }
   });
 
-  it("retries 503 MODEL_LOADING even when waitForCapacity:false (BUG 13b)", async () => {
-    vi.useFakeTimers();
-    try {
-      mockFetch
-        .mockResolvedValueOnce(
-          new Response(JSON.stringify({ error: { code: "MODEL_LOADING", message: "loading" } }), {
-            status: 503,
-            headers: { "Content-Type": "application/json" },
-          }),
-        )
-        .mockResolvedValueOnce(
-          sseResponse([
-            generateChunk(0, "Loaded"),
-            generateChunk(1, "", { done: true, finish_reason: "stop" }),
-          ]),
-        );
-
-      const client = new SIEClient("http://localhost:8080", {
-        timeout: 30_000,
-        provisionTimeout: 60_000,
+  describe("a capacity refusal as the first event", () => {
+    const refusalEvent = (code: string, retryAfterSeconds?: number) =>
+      generateChunk(0, "", {
+        done: true,
+        finish_reason: "error",
+        error: { code, message: "no capacity", retry_after_s: retryAfterSeconds },
       });
-      const chunks: GenerateChunk[] = [];
-      const consume = (async () => {
-        for await (const chunk of client.streamGenerate(
-          "m",
-          "hi",
-          { maxNewTokens: 8, waitForCapacity: false },
-          undefined,
-        )) {
-          chunks.push(chunk);
-        }
-      })();
-      await vi.advanceTimersByTimeAsync(5_000);
-      await consume;
+    const STREAMS: Record<string, (client: SIEClient) => AsyncGenerator<unknown>> = {
+      streamGenerate: (client) => client.streamGenerate("m", "hi", { maxNewTokens: 8 }),
+      streamChatCompletions: (client) => client.streamChatCompletions({ model: "m", messages: [] }),
+      streamResponses: (client) => client.streamResponses({ model: "m", input: "hi" }),
+    };
+    const EVENTS: Record<string, [refusal: string, chunk: string]> = {
+      streamGenerate: [refusalEvent("X"), generateChunk(0, "ok", { done: true })],
+      streamChatCompletions: ['{"error":{"code":"X"}}', '{"choices":[]}'],
+      streamResponses: [
+        '{"type":"response.failed","response":{"error":{"code":"X"}}}',
+        '{"type":"response.completed"}',
+      ],
+    };
 
-      expect(mockFetch.mock.calls.length).toBe(2);
-      expect(chunks.map((c) => c.text_delta).join("")).toBe("Loaded");
-    } finally {
+    beforeEach(() => {
+      mockFetch.mockReset();
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
       vi.useRealTimers();
+    });
+
+    async function collect(stream: AsyncGenerator<unknown>, advanceMs: number) {
+      const chunks: unknown[] = [];
+      const outcome = (async () => {
+        for await (const chunk of stream) chunks.push(chunk);
+      })().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(advanceMs);
+      return { error: await outcome, chunks };
     }
+
+    it.each(
+      Object.entries(STREAMS).flatMap(([name, stream]) =>
+        [
+          "PROVISIONING",
+          "MODEL_LOADING",
+          "RESOURCE_EXHAUSTED",
+          "QUEUE_FULL",
+          "BILLING_CAPACITY_UNAVAILABLE",
+        ].map((code) => [name, code, stream] as const),
+      ),
+    )("%s opens the stream again after %s", async (name, code, stream) => {
+      const [refusal, chunk] = EVENTS[name] as [string, string];
+      mockFetch
+        .mockResolvedValueOnce(sseResponse([refusal.replace('"X"', `"${code}"`)]))
+        .mockResolvedValueOnce(sseResponse([chunk]));
+
+      const { error, chunks } = await collect(stream(new SIEClient("http://h")), 10_000);
+
+      expect(error).toBeUndefined();
+      expect(chunks).toEqual([JSON.parse(chunk)]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("waits the retry hint of the event and gives up like a 503", async () => {
+      const start = Date.now();
+      const opened: number[] = [];
+      mockFetch.mockImplementation(async () => {
+        opened.push(Date.now() - start);
+        return sseResponse([refusalEvent("RESOURCE_EXHAUSTED", 7)]);
+      });
+      const client = new SIEClient("http://h", { provisionTimeout: 10_000 });
+
+      const stream = client.streamGenerate("m", "hi", { maxNewTokens: 8 });
+      const { error } = await collect(stream, 60_000);
+
+      expect(error).toMatchObject({ name: "ResourceExhaustedError", retries: 2 });
+      expect(opened[1]).toBe(7_000);
+      expect(opened[2]).toBeLessThanOrEqual(10_000);
+      expect(opened).toHaveLength(3);
+    });
+
+    it("throws the typed error at once when waitForCapacity is false", async () => {
+      mockFetch.mockImplementation(async () =>
+        sseResponse([refusalEvent("RESOURCE_EXHAUSTED", 7)]),
+      );
+      const client = new SIEClient("http://h", { waitForCapacity: false });
+
+      const stream = client.streamGenerate("m", "hi", { maxNewTokens: 8 });
+      const { error } = await collect(stream, 0);
+
+      expect(error).toMatchObject({
+        name: "ResourceExhaustedError",
+        retryAfter: 7_000,
+        request: { id: "req-1" },
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not open the stream again once a chunk was yielded", async () => {
+      mockFetch.mockImplementation(async () =>
+        sseResponse([generateChunk(0, "a"), refusalEvent("PROVISIONING")]),
+      );
+      const client = new SIEClient("http://h");
+
+      const stream = client.streamGenerate("m", "hi", { maxNewTokens: 8 });
+      const { error, chunks } = await collect(stream, 10_000);
+
+      expect(error).toMatchObject({ name: "SIEStreamError", code: "PROVISIONING" });
+      expect(chunks).toHaveLength(1);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("throws a RequestError for a redirect", async () => {
+    mockFetch.mockResolvedValueOnce(
+      new Response(null, { status: 303, headers: { Location: "http://h/x" } }),
+    );
+    const stream = new SIEClient("http://h").streamGenerate("m", "hi", { maxNewTokens: 8 });
+
+    await expect(stream.next()).rejects.toMatchObject({
+      name: "RequestError",
+      statusCode: 303,
+      message: "Unexpected HTTP redirect (status=303)",
+    });
+  });
+
+  it("throws 503 MODEL_LOADING at once when waitForCapacity:false", async () => {
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: "MODEL_LOADING", message: "loading" } }), {
+        status: 503,
+        headers: { "Content-Type": "application/json", "Retry-After": "3" },
+      }),
+    );
+    const client = new SIEClient("http://localhost:8080");
+
+    const gen = client.streamGenerate("m", "hi", { maxNewTokens: 8, waitForCapacity: false });
+
+    await expect(gen.next()).rejects.toMatchObject({
+      name: "ModelLoadingError",
+      message: "Model 'm' is loading; not waiting because waitForCapacity is false",
+      retryAfter: 3_000,
+    });
+    expect(mockFetch).toHaveBeenCalledOnce();
   });
 
   // A generic 503 is not a provisioning contract. It must stay terminal even

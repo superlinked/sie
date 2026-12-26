@@ -507,7 +507,7 @@ class TestSyncTransportErrorRetryScoreExtract:
 
             mock_client.return_value.post.side_effect = None
             mock_client.return_value.post.return_value = _mock_score_response_200()
-            client.score("bge-reranker-v2-m3", query={"text": "q"}, items=[{"text": "a"}])
+            client.score("bge-reranker-v2-m3", query={"text": "q"}, items=[{"text": "a"}, {"text": "b"}])
             assert client.last_retry_count == 0
             client.close()
 

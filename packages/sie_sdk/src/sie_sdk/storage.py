@@ -529,13 +529,15 @@ class S3Backend(StorageBackend):
         client.download_file(bucket, key, str(dst))
 
     def exists(self, path: str) -> bool:
-        """Check if S3 object exists."""
+        """Check if S3 object exists. Any error but a missing object is raised."""
         client = self._get_client()
         bucket, key = self._parse_s3_url(path)
         try:
             client.head_object(Bucket=bucket, Key=key)
-        except client.exceptions.ClientError:
-            return False
+        except client.exceptions.ClientError as error:
+            if error.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return False
+            raise
         return True
 
     def has_children(self, path: str) -> bool:

@@ -44,6 +44,17 @@ describe("maxsim", () => {
     const doc = [new Float32Array([0, 1]), new Float32Array([1, 0])];
     expect(maxsim(query, doc)).toBeCloseTo(1.0);
   });
+
+  it("refuses tokens of different dimensions", () => {
+    const short = [new Float32Array([1, 0])];
+    const long = [new Float32Array([1, 0, 0])];
+    expect(() => maxsim(short, long)).toThrow(RangeError);
+    expect(() => maxsim(long, short)).toThrow(
+      "query and document tokens must have the same dimension, got 3 and 2",
+    );
+    expect(() => maxsimDocuments(short, [short, long])).toThrow(RangeError);
+    expect(() => maxsimBatch([short], [long])).toThrow(RangeError);
+  });
 });
 
 describe("maxsimDocuments", () => {

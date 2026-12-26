@@ -144,6 +144,8 @@ export class ServerError extends SIEError {
    * Python SDK's `ServerError.request`.
    */
   readonly request: RequestMetadata | undefined;
+  /** Suggested retry delay in milliseconds, when the response had a `Retry-After`. */
+  readonly retryAfter: number | undefined;
 
   constructor(
     message: string,
@@ -152,6 +154,7 @@ export class ServerError extends SIEError {
     requestId?: string,
     param?: string | null,
     request?: RequestMetadata,
+    retryAfter?: number,
   ) {
     super(message);
     this.name = "ServerError";
@@ -160,6 +163,7 @@ export class ServerError extends SIEError {
     this.requestId = requestId ?? request?.id;
     this.param = param;
     this.request = request;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -265,11 +269,11 @@ export class LoraLoadingError extends SIEError {
 }
 
 /**
- * Error when model is loading and retry limit exceeded.
+ * Error when model is loading and the caller does not wait any longer.
  *
  * Raised when:
  * - Server returns 503 with MODEL_LOADING code
- * - Retry limit is exceeded
+ * - waitForCapacity is false, or the provisioning timeout is exceeded
  *
  * This usually means the model is being loaded from disk/HuggingFace
  * and the caller should wait longer.
@@ -281,13 +285,22 @@ export class ModelLoadingError extends SIEError {
   readonly param: string | null | undefined;
   /** Request metadata of the last refusal, when it carried any (see {@link ProvisioningError}). */
   readonly request: RequestMetadata | undefined;
+  /** Suggested retry delay in milliseconds, when the response had a `Retry-After`. */
+  readonly retryAfter: number | undefined;
 
-  constructor(message: string, model?: string, param?: string | null, request?: RequestMetadata) {
+  constructor(
+    message: string,
+    model?: string,
+    param?: string | null,
+    request?: RequestMetadata,
+    retryAfter?: number,
+  ) {
     super(message);
     this.name = "ModelLoadingError";
     this.model = model;
     this.param = param;
     this.request = request;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -296,8 +309,8 @@ export class ModelLoadingError extends SIEError {
  *
  * Raised when:
  * - Server returns 503 with RESOURCE_EXHAUSTED code
- * - SDK retry limit is exceeded (or the next backoff would exhaust the
- *   provision-timeout budget)
+ * - waitForCapacity is false, or the SDK retry limit or the provisioning
+ *   timeout is exceeded
  *
  * Subclass of {@link ServerError} so callers that already catch
  * `ServerError` continue to behave correctly; new code can catch
@@ -318,9 +331,18 @@ export class ResourceExhaustedError extends ServerError {
       retries?: number;
       param?: string | null;
       request?: RequestMetadata;
+      retryAfter?: number;
     },
   ) {
-    super(message, "RESOURCE_EXHAUSTED", 503, undefined, options?.param, options?.request);
+    super(
+      message,
+      "RESOURCE_EXHAUSTED",
+      503,
+      undefined,
+      options?.param,
+      options?.request,
+      options?.retryAfter,
+    );
     this.name = "ResourceExhaustedError";
     this.model = options?.model;
     this.retries = options?.retries ?? 0;
@@ -504,7 +526,7 @@ export class IncompleteBatchError extends ServerError {
    *
    * Positions do not line up with the submitted items; match them by `id`.
    * Extract results may still carry a per-item `error`. The response body
-   * names no reason for the items it dropped.
+   * names no reason for the items it dropped. Empty for `score()`.
    */
   readonly results: readonly (EncodeResult | ExtractResult)[];
 
@@ -612,8 +634,14 @@ export class MalformedChunkError extends SIEError {
  * Subclass of {@link ServerError} so existing 5xx handlers keep working.
  */
 export class EstimateUnroutableError extends ServerError {
-  constructor(message: string, code?: string, param?: string | null, request?: RequestMetadata) {
-    super(message, code, 503, undefined, param, request);
+  constructor(
+    message: string,
+    code?: string,
+    param?: string | null,
+    request?: RequestMetadata,
+    retryAfter?: number,
+  ) {
+    super(message, code, 503, undefined, param, request, retryAfter);
     this.name = "EstimateUnroutableError";
   }
 }
@@ -801,8 +829,9 @@ export class AccountStateUnavailableError extends ServerError {
     requestId?: string,
     param?: string | null,
     request?: RequestMetadata,
+    retryAfter?: number,
   ) {
-    super(message, "ACCOUNT_STATE_UNAVAILABLE", 503, requestId, param, request);
+    super(message, "ACCOUNT_STATE_UNAVAILABLE", 503, requestId, param, request, retryAfter);
     this.name = "AccountStateUnavailableError";
   }
 }

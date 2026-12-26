@@ -67,6 +67,18 @@ describe("SIEClient.decisions", () => {
     expect(result.results[1]?.error?.code).toBe("INPUT_TOO_LONG");
   });
 
+  it("sends and checks the inputs it was given, also when the caller changes its list", async () => {
+    const answered = { model: MODEL, results: [{ answers: [] }, { answers: [] }], usage: {} };
+    const inputs = [{ input: "a" }, { input: "b" }];
+    mockFetch.mockImplementationOnce(async () => {
+      inputs.pop();
+      return reply(429, {}, { "Retry-After": "0" });
+    });
+    mockFetch.mockResolvedValueOnce(reply(200, answered));
+    expect(await client.decisions({ model: MODEL, inputs })).toEqual(answered);
+    expect(sentBody(1)).toEqual(TWO_INPUTS);
+  });
+
   it.each(["LORA_LOADING", "MODEL_LOADING", "PROVISIONING", "RESOURCE_EXHAUSTED"])(
     "sends the request again after 503 %s",
     async (code) => {

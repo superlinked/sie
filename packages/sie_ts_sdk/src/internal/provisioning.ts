@@ -5,13 +5,10 @@
  * receive the same pre-execution capacity signals from the gateway —
  * `503` with a known error code (`PROVISIONING`, `MODEL_LOADING` or
  * `RESOURCE_EXHAUSTED`) — and retry them under a `provisionTimeout`
- * budget. Only `503 PROVISIONING` is gated by the caller's
- * `waitForCapacity` flag; `503 MODEL_LOADING` and `503
- * RESOURCE_EXHAUSTED` are retried regardless (the worker already
- * accepted the request). A `504` is post-publish, and a rejected
- * `performFetch` may fire after the body was sent, so both are terminal
- * here — this loop serves non-idempotent generation and a retry could
- * double-bill.
+ * budget when the caller's `waitForCapacity` flag is set. A `504` is
+ * post-publish, and a rejected `performFetch` may fire after the body was
+ * sent, so both are terminal here — this loop serves non-idempotent
+ * generation and a retry could double-bill.
  *
  * This helper centralises that loop. Callers supply a `performFetch`
  * callback that issues a fresh `fetch` per attempt (the request must be
@@ -19,9 +16,9 @@
  * body is a plain object). The loop returns the first successful
  * response or throws a typed error.
  *
- * The streaming path keeps its own inline copy because it needs
- * abortable sleeps composed with the caller's `AbortSignal` (see
- * `consumeSseStream` in `client.ts`).
+ * The streaming path has its own loop, because it needs abortable sleeps
+ * composed with the caller's `AbortSignal` (see `consumeSseStream` in
+ * `client.ts`). Both take their delays from {@link generationRetryDelay}.
  */
 
 import {
@@ -57,7 +54,7 @@ import {
   readRequestId,
   throwIfModelLoadFailed,
 } from "./parsing.js";
-import { applyRetryJitter, computeOomBackoff } from "./retry.js";
+import { applyRetryJitter, computeOomBackoff, retryAfterOrDefault } from "./retry.js";
 
 /** Options controlling the provisioning retry loop. */
 export interface ProvisioningOptions {
@@ -66,20 +63,14 @@ export interface ProvisioningOptions {
   /** GPU label passed through to `ProvisioningError`. May be `undefined`. */
   gpu: string | undefined;
   /**
-   * Controls `503 PROVISIONING` ONLY. When `true`, the loop retries a
-   * `PROVISIONING` signal until `provisionTimeoutMs` is exhausted; when
-   * `false`, the first `PROVISIONING` signal throws `ProvisioningError`
-   * (the call-site opted out of capacity waiting). It does NOT gate any
-   * other outcome:
-   *   - `503 MODEL_LOADING` and `503 RESOURCE_EXHAUSTED` are retried
-   *     regardless of this flag (each retry bounded by
-   *     `provisionTimeoutMs`; `RESOURCE_EXHAUSTED` additionally bounded by
-   *     `RESOURCE_EXHAUSTED_MAX_RETRIES`) because the worker already
-   *     accepted the request — matching the Python SDK.
-   *   - A `504` gateway timeout and any rejected `performFetch`
-   *     (fetch-level connection failure) are ALWAYS terminal here, never
-   *     retried under any flag value: this loop serves non-idempotent
-   *     generation, so a retry could double-bill.
+   * Whether to wait for capacity. When `true`, `503 PROVISIONING`,
+   * `503 MODEL_LOADING` and `503 RESOURCE_EXHAUSTED` are retried until
+   * `provisionTimeoutMs` is exhausted (`RESOURCE_EXHAUSTED` additionally
+   * bounded by `RESOURCE_EXHAUSTED_MAX_RETRIES`); when `false`, the first one
+   * throws its typed error, matching the Python SDK. It does NOT gate the
+   * admission rejections of {@link admissionRetryDelay}. A `504` gateway
+   * timeout and any rejected `performFetch` are ALWAYS terminal here: this
+   * loop serves non-idempotent generation, so a retry could double-bill.
    */
   waitForCapacity: boolean;
   /**
@@ -99,22 +90,20 @@ function sleep(ms: number): Promise<void> {
  * Budget check + backoff for one `503 RESOURCE_EXHAUSTED` retry.
  *
  * Mirrors the Python SDK's `next_oom_retry_delay`: throws
- * {@link ResourceExhaustedError} when the retry budget is exhausted
- * (`oomRetries >= maxOomRetries`), the provision budget has elapsed, or
- * the next backoff would consume the remaining budget without leaving
- * room for the retried request to run (surfacing the *root cause* now
- * instead of a later "provisioning timeout"). Otherwise returns the
- * delay (ms) to sleep before the next attempt.
+ * {@link ResourceExhaustedError} when the caller does not wait for capacity,
+ * the retry budget is exhausted (`oomRetries >= maxOomRetries`) or the
+ * provision budget has elapsed. Otherwise returns the delay (ms) to sleep
+ * before the next attempt. A backoff longer than the remaining budget is
+ * shortened to it, so one last attempt is made when the budget ends.
  *
  * Distinct from MODEL_LOADING: the model is already resident, the
  * request just lost the race for compute resources. This is a SAFE
- * pre-execution signal (the worker rejected the request before running
- * it), so on the buffered paths it is retried regardless of
- * `waitForCapacity`, matching the Python SDK.
+ * pre-execution signal: the worker rejected the request before running it.
  *
  * @internal
  */
 export function nextOomRetryDelay(opts: {
+  waitForCapacity: boolean;
   retryAfter: number | undefined;
   oomRetries: number;
   maxOomRetries: number;
@@ -125,6 +114,7 @@ export function nextOomRetryDelay(opts: {
   request?: RequestMetadata;
 }): number {
   const {
+    waitForCapacity,
     retryAfter,
     oomRetries,
     maxOomRetries,
@@ -134,15 +124,48 @@ export function nextOomRetryDelay(opts: {
     param,
     request,
   } = opts;
-  const message = `Server resource exhausted after ${oomRetries} retry attempt(s) for model '${model}'`;
-  if (oomRetries >= maxOomRetries || elapsedMs >= provisionTimeoutMs) {
-    throw new ResourceExhaustedError(message, { model, retries: oomRetries, param, request });
+  if (!waitForCapacity || oomRetries >= maxOomRetries || elapsedMs >= provisionTimeoutMs) {
+    throw new ResourceExhaustedError(
+      `Server resource exhausted after ${oomRetries} retry attempt(s) for model '${model}'`,
+      { model, retries: oomRetries, param, request, retryAfter },
+    );
   }
-  const delay = computeOomBackoff(retryAfter, oomRetries);
-  if (delay >= provisionTimeoutMs - elapsedMs) {
-    throw new ResourceExhaustedError(message, { model, retries: oomRetries, param, request });
+  return Math.min(computeOomBackoff(retryAfter, oomRetries), provisionTimeoutMs - elapsedMs);
+}
+
+/**
+ * Delay (ms) before retrying a `503 MODEL_LOADING`. Throws
+ * {@link ModelLoadingError} when the caller does not wait for capacity or the
+ * provision budget has elapsed.
+ *
+ * @internal
+ */
+export async function modelLoadingRetryDelay(
+  response: Response,
+  opts: {
+    waitForCapacity: boolean;
+    elapsedMs: number;
+    provisionTimeoutMs: number;
+    model: string;
+  },
+): Promise<number> {
+  const { waitForCapacity, elapsedMs, provisionTimeoutMs, model } = opts;
+  const retryAfter = getRetryAfter(response);
+  if (!waitForCapacity || elapsedMs >= provisionTimeoutMs) {
+    throw new ModelLoadingError(
+      waitForCapacity
+        ? `Model loading timeout after ${(elapsedMs / 1000).toFixed(1)}s for '${model}'`
+        : `Model '${model}' is loading; not waiting because waitForCapacity is false`,
+      model,
+      await getErrorParam(response.clone()),
+      parseRequestMetadata(response.headers),
+      retryAfter,
+    );
   }
-  return delay;
+  return Math.min(
+    retryAfterOrDefault(retryAfter, MODEL_LOADING_DEFAULT_DELAY),
+    provisionTimeoutMs - elapsedMs,
+  );
 }
 
 /**
@@ -175,11 +198,12 @@ export function nextOomRetryDelay(opts: {
  * both SDKs.
  *
  * Retry timing mirrors the PROVISIONING arm: the server-supplied `Retry-After`
- * is honored verbatim, and only the SDK's own fallback default is jittered.
- * Give-up mirrors `nextOomRetryDelay`: when the budget is spent OR the next
- * wait would consume the rest of it (leaving no room for the retried request to
- * run), the typed root cause is surfaced NOW instead of sleeping the budget
- * away and letting the outer loop mask it.
+ * is honored as `retryAfterOrDefault` describes, and the SDK's own fallback
+ * default is jittered.
+ * Give-up: when the budget is spent OR the next wait would consume the rest of
+ * it (leaving no room for the retried request to run), the typed root cause is
+ * surfaced NOW instead of sleeping the budget away and letting the outer loop
+ * mask it.
  *
  * IMPORTANT: 402/403 credit/account failures are deliberately NOT handled here.
  * They are terminal and must never be retried; {@link handleError} maps them to
@@ -199,7 +223,10 @@ export async function admissionRetryDelay(
     const retryAfter = getRetryAfter(response);
     const elapsed = Date.now() - startTime;
     const remaining = provisionTimeoutMs - elapsed;
-    const delay = retryAfter ?? applyRetryJitter(Math.min(RATE_LIMIT_DEFAULT_DELAY, remaining));
+    const delay = retryAfterOrDefault(
+      retryAfter,
+      applyRetryJitter(Math.min(RATE_LIMIT_DEFAULT_DELAY, remaining)),
+    );
     if (remaining <= 0 || delay >= remaining) {
       // Preserve the gateway request id from the final 429 so the typed
       // give-up stays correlatable with gateway logs, matching the direct
@@ -227,8 +254,10 @@ export async function admissionRetryDelay(
     if (backpressure) {
       const elapsed = Date.now() - startTime;
       const remaining = provisionTimeoutMs - elapsed;
-      const delay =
-        retryAfter ?? applyRetryJitter(Math.min(BACKPRESSURE_503_DEFAULT_DELAY, remaining));
+      const delay = retryAfterOrDefault(
+        retryAfter,
+        applyRetryJitter(Math.min(BACKPRESSURE_503_DEFAULT_DELAY, remaining)),
+      );
       if (remaining <= 0 || delay >= remaining) {
         // Budget spent (or the next wait would consume it): surface the
         // server's terminal 503 (ServerError, code preserved). `handleError`
@@ -265,146 +294,187 @@ export async function submitRetryDelay(
   return admissionRetryDelay(response, opts);
 }
 
+/** The retries one generation call has made so far. */
+export interface GenerationRetryState {
+  startTime: number;
+  oomRetries: number;
+}
+
+/**
+ * Delay (ms) before sending a refused generation request again.
+ *
+ * Only explicit pre-execution signals are retried: `503 PROVISIONING`,
+ * `503 MODEL_LOADING`, `503 RESOURCE_EXHAUSTED` and the admission rejections
+ * of {@link admissionRetryDelay}. Any other answer throws its typed error.
+ * Shared by the buffered calls and the streams, so a refusal is treated the
+ * same whether it is an HTTP status or the first event of a stream. Mirrors
+ * the Python SDK's `next_stream_retry_delay`.
+ *
+ * @internal
+ */
+export async function generationRetryDelay(
+  response: Response,
+  opts: ProvisioningOptions,
+  state: GenerationRetryState,
+): Promise<number> {
+  const { model, gpu, waitForCapacity, provisionTimeoutMs } = opts;
+
+  // 502 MODEL_LOAD_FAILED is terminal — surface immediately.
+  await throwIfModelLoadFailed(response, model);
+
+  if (response.status === 503) {
+    const errorCode = await getErrorCode(response.clone());
+    const elapsed = Date.now() - state.startTime;
+    if (errorCode === PROVISIONING_ERROR_CODE) {
+      const retryAfter = getRetryAfter(response);
+      if (!waitForCapacity || elapsed >= provisionTimeoutMs) {
+        throw new ProvisioningError(
+          waitForCapacity
+            ? `Provisioning timeout after ${elapsed}ms`
+            : "No capacity available. Server is provisioning.",
+          gpu,
+          retryAfter,
+          await getErrorParam(response.clone()),
+          parseRequestMetadata(response.headers),
+        );
+      }
+      return Math.min(
+        retryAfterOrDefault(retryAfter, applyRetryJitter(DEFAULT_RETRY_DELAY)),
+        provisionTimeoutMs - elapsed,
+      );
+    }
+    if (errorCode === MODEL_LOADING_ERROR_CODE) {
+      return modelLoadingRetryDelay(response, {
+        waitForCapacity,
+        elapsedMs: elapsed,
+        provisionTimeoutMs,
+        model,
+      });
+    }
+    if (errorCode === RESOURCE_EXHAUSTED_ERROR_CODE) {
+      const delay = nextOomRetryDelay({
+        waitForCapacity,
+        retryAfter: getRetryAfter(response),
+        oomRetries: state.oomRetries,
+        maxOomRetries: RESOURCE_EXHAUSTED_MAX_RETRIES,
+        elapsedMs: elapsed,
+        provisionTimeoutMs,
+        model,
+        param: await getErrorParam(response.clone()),
+        request: parseRequestMetadata(response.headers),
+      });
+      state.oomRetries += 1;
+      return delay;
+    }
+  }
+
+  // Retryable pre-execution admission backpressure (pass-2 audit B1/B2/B7):
+  // a 429 RATE_LIMIT, or a retryable 503 (BILLING_CAPACITY_UNAVAILABLE /
+  // QUEUE_FULL). These are admission rejections BEFORE the work is published,
+  // so retrying is safe (unlike the post-publish 504 below). Honor
+  // Retry-After within the provision-timeout budget; a give-up throws a typed
+  // RateLimitError (429) or the server's terminal 503. 402/403 credit/account
+  // errors are terminal and NOT handled here.
+  const admissionDelay = await admissionRetryDelay(response, {
+    startTime: state.startTime,
+    provisionTimeoutMs,
+  });
+  if (admissionDelay !== undefined) return admissionDelay;
+
+  // Do NOT retry 504. A 504 GATEWAY_TIMEOUT is a *post-publish* timeout:
+  // the work item is already on the queue and a worker may be — or have
+  // finished — generating. Generation is non-idempotent and carries no
+  // dedup key, so retrying could issue a SECOND billable generation.
+  // The pre-execution 503 signals above remain retryable because those
+  // fire before any generation can have started (Python SDK parity).
+  if (response.status === HTTP_GATEWAY_TIMEOUT) {
+    throw new ServerError(
+      "Gateway timed out (504) after the request was published to the queue; " +
+        "a worker may already be generating. Not retried because generation is " +
+        "non-idempotent (retrying could double-bill). Re-issue manually if needed.",
+      await getErrorCode(response.clone()),
+      HTTP_GATEWAY_TIMEOUT,
+      readRequestId(response),
+      await getErrorParam(response.clone()),
+      parseRequestMetadata(response.headers),
+      getRetryAfter(response),
+    );
+  }
+
+  if (!response.ok) {
+    await handleError(response);
+  }
+  throw new RequestError(`Unexpected response status ${response.status}`);
+}
+
+/**
+ * Throw a capacity or admission refusal that answers a request the server
+ * already accepted.
+ *
+ * Such an answer came back through a Modal continuation. The POST may have run,
+ * so it is never sent again, even for a `503 PROVISIONING` or a `429` with
+ * `Retry-After`. Mirrors the Python SDK's `raise_for_accepted_response`.
+ */
+async function throwIfAcceptedRefused(
+  response: Response,
+  { model, gpu }: ProvisioningOptions,
+  retries: number,
+): Promise<void> {
+  if (response.status !== 503 && response.status !== HTTP_TOO_MANY_REQUESTS) return;
+  const errorCode = response.status === 503 ? await getErrorCode(response.clone()) : undefined;
+  const retryAfter = getRetryAfter(response);
+  const param = await getErrorParam(response.clone());
+  const request = parseRequestMetadata(response.headers);
+  const when = "when the accepted request answered; it is not sent again";
+  if (errorCode === PROVISIONING_ERROR_CODE) {
+    throw new ProvisioningError(`No capacity ${when}`, gpu, retryAfter, param, request);
+  }
+  if (errorCode === MODEL_LOADING_ERROR_CODE) {
+    throw new ModelLoadingError(
+      `Model '${model}' was still loading ${when}`,
+      model,
+      param,
+      request,
+      retryAfter,
+    );
+  }
+  if (errorCode === RESOURCE_EXHAUSTED_ERROR_CODE) {
+    throw new ResourceExhaustedError(`Server resource exhausted for model '${model}' ${when}`, {
+      model,
+      retries,
+      param,
+      request,
+      retryAfter,
+    });
+  }
+  await handleError(response);
+}
+
 /**
  * Wrap a non-streaming POST attempt in the shared provisioning retry loop.
  *
  * The `performFetch` callback MUST re-issue the request from scratch on
  * each invocation — never reuse a consumed `Response`. It is responsible
  * for its own per-attempt timeout and for translating low-level
- * `TypeError` / `AbortError` into `SIEConnectionError`.
+ * `TypeError` / `AbortError` into `SIEConnectionError`. It gets the start of
+ * the retry budget, and says whether the answer came through a continuation
+ * of a request the server had already accepted.
  *
  * The loop returns the first non-retryable success (`status === 200`).
- * Any other terminal status is handed to {@link handleError}, which
- * always throws.
+ * Any other terminal status throws (see {@link generationRetryDelay}).
  *
  * @internal
  */
 export async function withProvisioningRetry(
-  performFetch: () => Promise<Response>,
+  performFetch: (startTime: number) => Promise<{ response: Response; accepted: boolean }>,
   opts: ProvisioningOptions,
 ): Promise<Response> {
-  const startTime = Date.now();
-  let oomRetries = 0;
+  const state: GenerationRetryState = { startTime: Date.now(), oomRetries: 0 };
 
   while (true) {
-    // INTENTIONAL divergence from the Python SDK: Python's generate() retries
-    // `httpx.ConnectError` because httpx guarantees it fires *before* the
-    // request body is sent. `fetch` offers no such distinction — a rejected
-    // fetch promise (`TypeError`) can mean a pre-connect DNS/refused failure
-    // OR a connection reset *after* the (non-idempotent, non-deduped) request
-    // body was transmitted, when a worker may already be generating. Retrying
-    // here could issue a second billable generation, so fetch-level failures
-    // from `performFetch` are surfaced as terminal `SIEConnectionError`
-    // instead of being retried.
-    const response = await performFetch();
-
-    // 502 MODEL_LOAD_FAILED is terminal — surface immediately.
-    await throwIfModelLoadFailed(response, opts.model);
-
-    if (response.status === 503) {
-      const errorCode = await getErrorCode(response.clone());
-      if (errorCode === PROVISIONING_ERROR_CODE) {
-        if (!opts.waitForCapacity) {
-          throw new ProvisioningError(
-            "No capacity available. Server is provisioning.",
-            opts.gpu,
-            getRetryAfter(response),
-            await getErrorParam(response.clone()),
-            parseRequestMetadata(response.headers),
-          );
-        }
-        const elapsed = Date.now() - startTime;
-        if (elapsed >= opts.provisionTimeoutMs) {
-          throw new ProvisioningError(
-            `Provisioning timeout after ${elapsed}ms`,
-            opts.gpu,
-            getRetryAfter(response),
-            await getErrorParam(response.clone()),
-            parseRequestMetadata(response.headers),
-          );
-        }
-        const retryAfter = getRetryAfter(response);
-        const delay = retryAfter ?? applyRetryJitter(DEFAULT_RETRY_DELAY);
-        await sleep(Math.min(delay, opts.provisionTimeoutMs - elapsed));
-        continue;
-      }
-      if (errorCode === MODEL_LOADING_ERROR_CODE) {
-        const elapsed = Date.now() - startTime;
-        if (elapsed >= opts.provisionTimeoutMs) {
-          throw new ModelLoadingError(
-            `Model loading timeout for '${opts.model}'`,
-            opts.model,
-            await getErrorParam(response.clone()),
-            parseRequestMetadata(response.headers),
-          );
-        }
-        const delay = getRetryAfter(response) ?? MODEL_LOADING_DEFAULT_DELAY;
-        await sleep(Math.min(delay, opts.provisionTimeoutMs - elapsed));
-        continue;
-      }
-      if (errorCode === RESOURCE_EXHAUSTED_ERROR_CODE) {
-        // Retried regardless of `waitForCapacity` (bounded budget), matching
-        // the Python SDK: the signal fires before any generation starts.
-        const delay = nextOomRetryDelay({
-          retryAfter: getRetryAfter(response),
-          oomRetries,
-          maxOomRetries: RESOURCE_EXHAUSTED_MAX_RETRIES,
-          elapsedMs: Date.now() - startTime,
-          provisionTimeoutMs: opts.provisionTimeoutMs,
-          model: opts.model,
-          param: await getErrorParam(response.clone()),
-          request: parseRequestMetadata(response.headers),
-        });
-        oomRetries += 1;
-        await sleep(delay);
-        continue;
-      }
-    }
-
-    // Retryable pre-execution admission backpressure (pass-2 audit B1/B2/B7):
-    // a 429 RATE_LIMIT, or a retryable 503 (BILLING_CAPACITY_UNAVAILABLE /
-    // QUEUE_FULL). These are admission rejections BEFORE the work is published,
-    // so retrying is safe (unlike the post-publish 504 below). Honor
-    // Retry-After within the provision-timeout budget; a give-up throws a typed
-    // RateLimitError (429) or the server's terminal 503. 402/403 credit/account
-    // errors are terminal and NOT handled here.
-    const admissionDelay = await admissionRetryDelay(response, {
-      startTime,
-      provisionTimeoutMs: opts.provisionTimeoutMs,
-    });
-    if (admissionDelay !== undefined) {
-      await sleep(admissionDelay);
-      continue;
-    }
-
-    // Do NOT retry 504. A 504 GATEWAY_TIMEOUT is a *post-publish* timeout:
-    // the work item is already on the queue and a worker may be — or have
-    // finished — generating. Generation is non-idempotent and carries no
-    // dedup key, so retrying could issue a SECOND billable generation.
-    // The pre-execution 503 signals above remain retryable because those
-    // fire before any generation can have started (Python SDK parity).
-    if (response.status === HTTP_GATEWAY_TIMEOUT) {
-      throw new ServerError(
-        "Gateway timed out (504) after the request was published to the queue; " +
-          "a worker may already be generating. Not retried because generation is " +
-          "non-idempotent (retrying could double-bill). Re-issue manually if needed.",
-        await getErrorCode(response.clone()),
-        HTTP_GATEWAY_TIMEOUT,
-        readRequestId(response),
-        await getErrorParam(response.clone()),
-        parseRequestMetadata(response.headers),
-      );
-    }
-
-    if (!response.ok) {
-      await handleError(response);
-    }
-
-    // Defensive: handleError always throws on !ok, but if a future caller
-    // adds a non-200 success status we still want to surface it cleanly.
-    if (response.status !== 200) {
-      throw new RequestError(`Unexpected response status ${response.status}`);
-    }
-    return response;
+    const { response, accepted } = await performFetch(state.startTime);
+    if (response.status === 200) return response;
+    if (accepted) await throwIfAcceptedRefused(response, opts, state.oomRetries);
+    await sleep(await generationRetryDelay(response, opts, state));
   }
 }

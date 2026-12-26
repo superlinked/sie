@@ -7,6 +7,7 @@
  * 3. Round-trip data correctly
  */
 
+import { ExtData } from "@msgpack/msgpack";
 import { describe, expect, it } from "vitest";
 import { packMessage, unpackMessage } from "../src/msgpack.js";
 
@@ -36,6 +37,37 @@ describe("msgpack basic types", () => {
     // msgpack treats undefined as nil (null)
     expect(unpacked.a).toBeNull();
     expect(unpacked.b).toBeNull();
+  });
+
+  it.each([
+    ["a Date as a timestamp", new Date(1_700_000_000_000), "d6ff6553f100"],
+    ["an extension value as it is", new ExtData(5, new Uint8Array([1, 2])), "d5050102"],
+  ])("sends %s", (_label, value, hex) => {
+    expect(Buffer.from(packMessage(value)).toString("hex")).toBe(hex);
+  });
+
+  it("sends a lone surrogate as U+FFFD at every length and depth", () => {
+    const half = "\u{1F600}".slice(0, 1);
+    for (const padding of ["", "x".repeat(40), "x".repeat(300)]) {
+      const packed = packMessage({
+        [`k${half}`]: [{ text: `${padding}${half}`, whole: "\u{1F600}" }],
+      });
+      expect(unpackMessage(packed)).toEqual({
+        "k\ufffd": [{ text: `${padding}\ufffd`, whole: "\u{1F600}" }],
+      });
+      // The surrogate itself as three bytes, which is not UTF-8.
+      expect(Buffer.from(packed).includes(Buffer.from([0xed, 0xa0, 0xbd]))).toBe(false);
+    }
+  });
+
+  it("refuses two keys that would become one", () => {
+    expect(() => packMessage([{ "\ud800": 1, "\ud801": 2 }])).toThrow(/lone surrogates/);
+    expect(() => packMessage({ "\ud800": 1, "\ufffd": 2 })).toThrow(/lone surrogates/);
+  });
+
+  it("does not change bytes or arrays of numbers", () => {
+    const data = { image: new Uint8Array([0xed, 0xa0, 0x80]), vector: [1, 2.5] };
+    expect(unpackMessage(packMessage(data))).toEqual(data);
   });
 });
 
