@@ -24,7 +24,13 @@ echo ""
 for dir in integrations/sie_{chroma,cognee,crewai,dspy,haystack,lancedb,langchain,llamaindex,qdrant,weaviate}/tests; do
   name=$(echo "$dir" | cut -d/ -f2)
   echo "--- ${name} ---"
-  if ! mise exec -- uv run --frozen --project "${dir%/tests}" --no-sync pytest -c pyproject.toml "${dir}" -q; then
+  with=()
+  if [[ "$name" == sie_crewai ]]; then
+    # The shared lock holds a crewai below the package's minimum. See override-dependencies.
+    # Only `python -m pytest` runs in the environment that --with adds.
+    with=(--with "crewai==0.201.0" --exclude-newer 2026-12-25)
+  fi
+  if ! mise exec -- uv run --frozen --project "${dir%/tests}" --no-sync ${with[@]+"${with[@]}"} python -m pytest -c pyproject.toml "${dir}" -q; then
     rc=1
   fi
   echo ""

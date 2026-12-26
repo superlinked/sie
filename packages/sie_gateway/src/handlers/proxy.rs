@@ -58,11 +58,11 @@ use super::serving_disclosure::{
     UnansweredBeforeDeadline,
 };
 use super::worker_outcome::{
-    map_chat_finish_reason, unary_client_error_code, unary_retryable_error_code,
-    unary_terminal_client_error, COLD_START_RATE_LIMITED_ERROR_CODE, INPUT_TOO_LONG_ERROR_CODE,
-    INVALID_INPUT_ERROR_CODE, LORA_LOADING_ERROR_CODE, MODEL_LOADING_ERROR_CODE,
-    MODEL_LOADING_RETRY_AFTER, PAYLOAD_TOO_LARGE_ERROR_CODE, QUEUE_FULL_RETRY_AFTER,
-    RESOURCE_EXHAUSTED_RETRY_AFTER,
+    map_chat_finish_reason, shorten_item_errors, unary_client_error_code,
+    unary_retryable_error_code, unary_terminal_client_error, COLD_START_RATE_LIMITED_ERROR_CODE,
+    INPUT_TOO_LONG_ERROR_CODE, INVALID_INPUT_ERROR_CODE, LORA_LOADING_ERROR_CODE,
+    MODEL_LOADING_ERROR_CODE, MODEL_LOADING_RETRY_AFTER, PAYLOAD_TOO_LARGE_ERROR_CODE,
+    QUEUE_FULL_RETRY_AFTER, RESOURCE_EXHAUSTED_RETRY_AFTER,
 };
 // Only the child test modules read these through `use super::*`.
 pub(crate) use super::worker_outcome::{
@@ -5143,6 +5143,7 @@ async fn queue_mode_proxy(
             *error = hide_alias_lora_source(error, source);
         }
     }
+    shorten_item_errors(&mut results);
     let errors: Vec<&publisher::WorkResult> = results.iter().filter(|r| !r.success).collect();
     // A whole batch answers every item in its slot, a failed one as its error,
     // and its caller decides the request from all of them at once.

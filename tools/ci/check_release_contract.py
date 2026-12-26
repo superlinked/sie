@@ -171,6 +171,7 @@ PUBLISHER_JOBS = (
     (".github/workflows/release.yml", "npm-publish", "npm", {"contents": "read", "id-token": "write"}),
     (".github/workflows/publish-audio.yml", "publish", "github-release", {"contents": "write"}),
     (".github/workflows/publish-native.yml", "publish", "github-release", {"contents": "write"}),
+    (".github/workflows/publish-sbom.yml", "publish", "github-release", {"contents": "write"}),
     (".github/workflows/publish-docker.yml", "push-server", "ghcr", {"contents": "read", "packages": "write"}),
     (".github/workflows/publish-docker.yml", "push-service", "ghcr", {"contents": "read", "packages": "write"}),
     (".github/workflows/publish-docker.yml", "push-index", "ghcr", {"contents": "read", "packages": "write"}),
@@ -211,6 +212,7 @@ JOB_AUTHORITY: dict[tuple[str, str], tuple[str | None, list[str]]] = {
     (RELEASE_WORKFLOW, "helm"): (None, ["packages"]),
     (RELEASE_WORKFLOW, "audio"): (None, ["contents"]),
     (RELEASE_WORKFLOW, "native"): (None, ["contents"]),
+    (RELEASE_WORKFLOW, "sbom"): (None, ["contents"]),
     (RELEASE_WORKFLOW, "recover"): (None, ["actions"]),
 }
 PUBLISH_GUARD = (
@@ -1000,10 +1002,10 @@ def release_step_errors(name: str, text: str) -> list[str]:
 def release_workflow_errors() -> list[str]:
     errors: list[str] = []
     top = (ROOT / ".github/workflows/release.yml").read_text()
-    for family in ("python", "npm", "audio", "docker", "helm", "native"):
+    for family in ("python", "npm", "audio", "docker", "helm", "native", "sbom"):
         if f"uses: ./.github/workflows/release-{family}.yml" not in top:
             errors.append(f"top-level release does not call {family} directly")
-    for family in ("python", "npm", "docker", "helm", "audio", "native"):
+    for family in ("python", "npm", "docker", "helm", "audio", "native", "sbom"):
         text = (ROOT / f".github/workflows/release-{family}.yml").read_text()
         if "id-token:" in text or "environment:" in text or ": write" in text or "  publish:" in text:
             errors.append(f"{family} reusable must only build and test")
@@ -1049,10 +1051,12 @@ def release_workflow_errors() -> list[str]:
         "helm-build",
         "audio-build",
         "native-build",
+        "sbom-build",
         "docker",
         "helm",
         "audio",
         "native",
+        "sbom",
         "python-publish",
         "npm-publish",
     ):
@@ -1060,19 +1064,20 @@ def release_workflow_errors() -> list[str]:
             errors.append(f"{family} must consume the published-release prepare identity")
     barrier = blocks.get("artifacts-ready", "")
     if (
-        job_scalar(barrier, "needs") != "[prepare, python, npm, docker-build, helm-build, audio-build, native-build]"
+        job_scalar(barrier, "needs")
+        != "[prepare, python, npm, docker-build, helm-build, audio-build, native-build, sbom-build]"
         or "always()" not in barrier
         or 'job["result"] != "success"' not in barrier
         or "raise SystemExit" not in barrier
     ):
         errors.append("every artifact family must succeed before the publication barrier opens")
-    for family in ("python-publish", "npm-publish", "docker", "helm", "audio", "native"):
+    for family in ("python-publish", "npm-publish", "docker", "helm", "audio", "native", "sbom"):
         block = blocks.get(family, "")
         if "artifacts-ready" not in (
             job_scalar(block, "needs") or ""
         ) or "needs.artifacts-ready.result == 'success'" not in (job_scalar(block, "if") or ""):
             errors.append(f"{family} must wait for the complete tested artifact set")
-    for family in ("docker", "helm", "audio", "native"):
+    for family in ("docker", "helm", "audio", "native", "sbom"):
         if f"uses: ./.github/workflows/publish-{family}.yml" not in blocks.get(family, ""):
             errors.append(f"{family} must publish retained archives through its guarded publisher")
     for family in ("helm", "native"):
@@ -1095,7 +1100,7 @@ def release_workflow_errors() -> list[str]:
         errors.append("release completion must reject every non-success result")
     if (
         job_scalar(complete, "needs")
-        != "[prepare, artifacts-ready, python-publish, npm-publish, docker, helm, audio, native]"
+        != "[prepare, artifacts-ready, python-publish, npm-publish, docker, helm, audio, native, sbom]"
     ):
         errors.append("release completion must include every artifact family")
     if (ROOT / ".github/workflows/repair-audio-asset.yml").exists():
