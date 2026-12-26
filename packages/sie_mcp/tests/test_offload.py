@@ -120,6 +120,31 @@ def test_chunk_text_cuts_a_long_section_at_a_line_or_a_space() -> None:
     assert offload.chunk_text("x" * 25, 10) == ["x" * 10, "x" * 10, "x" * 5]
 
 
+@pytest.mark.parametrize(
+    ("start", "line"),
+    [("1. Results\n", "x" * 250), ("1. Results\n", "word " * 50), ("a ", "x" * 250), (" ", "x" * 250)],
+    ids=["heading", "heading-and-words", "word", "space"],
+)
+def test_chunk_text_keeps_a_short_start_with_the_text_after_it(start: str, line: str) -> None:
+    chunks = offload.chunk_text(start + line, 100)
+
+    assert "".join(chunks) == start + line
+    assert chunks[0].startswith(start)
+    assert 50 < len(chunks[0]) <= 100
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["A\n\n\n" + "x" * 250, "\n" + "x" * 250, "x" * 100 + "\n" + " " * 150 + "\n\nB"],
+    ids=["three-line-breaks", "line-break-first", "only-spaces"],
+)
+def test_chunk_text_returns_no_chunk_without_text(text: str) -> None:
+    chunks = offload.chunk_text(text, 100)
+
+    assert all(chunk.strip() for chunk in chunks)
+    assert "".join("".join(chunks).split()) == "".join(text.split())
+
+
 async def _summarize_with(finish_reasons: dict[str, str], content: str) -> dict[str, Any]:
     """Summarize ``content`` with the given ``finish_reason`` for each prompt that holds one of the keys."""
 

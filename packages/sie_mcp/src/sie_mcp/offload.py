@@ -92,14 +92,16 @@ class OffloadError(ValueError):
 def chunk_text(text: str, chunk_chars: int = SUMMARY_CHUNK_CHARS) -> list[str]:
     """Split text on paragraph boundaries into chunks of at most ``chunk_chars``.
 
-    A longer paragraph is cut after the last line break in reach, else after the last
-    space, else at ``chunk_chars``.
+    A longer paragraph is cut after the last line break in the second half of the
+    window, else after the last space there, else at ``chunk_chars``. So a short first
+    line stays with the text below it.
     """
     if chunk_chars <= 0:
         raise OffloadError("chunk_chars must be positive")
     if len(text) <= chunk_chars:
         return [text]
 
+    half = chunk_chars // 2
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
@@ -108,7 +110,11 @@ def chunk_text(text: str, chunk_chars: int = SUMMARY_CHUNK_CHARS) -> list[str]:
             if current:
                 chunks.append("\n\n".join(current))
                 current, current_len = [], 0
-            cut = paragraph.rfind("\n", 0, chunk_chars) + 1 or paragraph.rfind(" ", 0, chunk_chars) + 1 or chunk_chars
+            cut = (
+                paragraph.rfind("\n", half, chunk_chars) + 1
+                or paragraph.rfind(" ", half, chunk_chars) + 1
+                or chunk_chars
+            )
             chunks.append(paragraph[:cut])
             paragraph = paragraph[cut:]
         if current_len + len(paragraph) + 2 > chunk_chars and current:
