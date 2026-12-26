@@ -10,6 +10,7 @@ import httpx
 import pytest
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.client._shared import modal_continuation_path, request_under_base_url
+from sie_sdk.client.errors import RequestError
 from typing_extensions import Self
 
 BASE_URL = "https://gateway.example.test"
@@ -96,7 +97,8 @@ def test_sync_adversarial_ref_origins_stay_bare(ref: str) -> None:
         patch("sie_sdk.client.sync.httpx.get", return_value=response) as ref_get,
     ):
         client = SIEClient(BASE_URL, api_key="sie-secret", base_url_headers=EDGE_HEADERS)
-        assert client.jobs._read_ref(ref) == b"redirect"
+        with pytest.raises(RequestError):
+            client.jobs._read_ref(ref)
 
         assert ref_get.call_count == 1
         assert ref_get.call_args.kwargs["headers"] == {"Accept": "application/octet-stream"}
@@ -290,7 +292,8 @@ async def test_async_adversarial_redirect_ref_is_not_followed_or_credentialed() 
     )
     with patch("sie_sdk.client.async_.aiohttp.ClientSession", return_value=session):
         client = SIEAsyncClient(BASE_URL, api_key="sie-secret", base_url_headers=EDGE_HEADERS)
-        assert await client.jobs._read_ref("https://gateway.example.test.attacker.example/chunk") == b"redirect"
+        with pytest.raises(RequestError):
+            await client.jobs._read_ref("https://gateway.example.test.attacker.example/chunk")
 
         assert session.get_calls == [
             (

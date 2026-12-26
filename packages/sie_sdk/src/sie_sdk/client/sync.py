@@ -43,7 +43,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -135,6 +135,7 @@ from ._shared import (
     JOB_NOT_TERMINAL_ERROR_CODE,
     JOB_RESULT_NOT_FOUND_ERROR_CODE,
     JOB_RESULT_REF_MAX_REFRESHES,
+    JOB_RESULT_REF_MAX_RETRIES,
     JSON_CONTENT_TYPE,
     MODAL_CONTINUATION_MAX_HOPS,
     MODEL_REVISION_HEADER,
@@ -158,14 +159,17 @@ from ._shared import (
     check_base_url_headers_origin,
     check_header_value,
     check_version_skew,
+    compute_oom_backoff,
     compute_retry_delay,
     continuation_deadline,
     continuation_timeout,
     convert_score_images_for_wire,
     copy_base_url_headers,
+    dump_json,
     get_sdk_version,
     handle_error,
     is_transient_connect_error,
+    is_transient_poll_error,
     modal_continuation_path,
     model_path,
     next_stream_retry_delay,
@@ -174,11 +178,13 @@ from ._shared import (
     parse_extract_results,
     parse_gpu_param,
     parse_json_reply,
+    parse_model_list,
     parse_request_metadata,
     parse_score_result,
     parse_terminal_json_object,
     parse_terminal_msgpack_object,
     path_segment,
+    poll_retry_delay,
     pool_error_message,
     pool_renewal_path,
     pool_reply,
@@ -187,6 +193,7 @@ from ._shared import (
     raise_if_estimate_unroutable,
     raise_if_input_too_long,
     raise_if_model_load_failed,
+    raise_if_not_success,
     read_timeout_message,
     request_matches_base_url_origin,
     request_under_base_url,
@@ -211,7 +218,7 @@ from ._shared import (
     watch_message_data,
     websocket_matches_base_url_origin,
 )
-from ._sse import SSECompletion, iter_sse_payloads
+from ._sse import SSECompletion, iter_sse_payloads, iter_text_lines
 from ._sync_pool import SingleConnectionClients
 from .errors import (
     JobFailedError,
@@ -220,6 +227,7 @@ from .errors import (
     RequestError,
     ServerError,
     SIEConnectionError,
+    SIEError,
 )
 
 logger = logging.getLogger(__name__)
@@ -644,6 +652,14 @@ class SIEClient:
     def _record_retry(self) -> None:
         self._request_state.last_retry_count = self.last_retry_count + 1
 
+    def _get_with_repeat(self, get: Callable[..., httpx.Response], *args: Any, **kwargs: Any) -> httpx.Response:
+        """Send a ``GET``, and once more after a lost connection, as aiohttp does in the async client."""
+        try:
+            return get(*args, **kwargs)
+        except _RETRYABLE_TRANSPORT_ERRORS:
+            self._record_retry()
+            return get(*args, **kwargs)
+
     def _attempt_timeout(
         self, remaining: float, read_timeout_s: float | None = None, *, final_attempt: bool = False
     ) -> httpx.Timeout:
@@ -726,11 +742,12 @@ class SIEClient:
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
         # Set by the first redirect, so a response that is not one reads no clock.
         deadline: float | None = None
-        continued = False
-        for _ in range(MODAL_CONTINUATION_MAX_HOPS):
+        hops = 0
+        repeated = False
+        while hops < MODAL_CONTINUATION_MAX_HOPS:
             path = modal_continuation_path(self._base_url, response)
             if path is None:
-                if continued and accepted is not None:
+                if hops and accepted is not None:
                     raise_for_accepted_response(response, accepted)
                 return response
             now = time.monotonic()
@@ -758,9 +775,14 @@ class SIEClient:
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
             except httpx.HTTPError as exc:
+                if isinstance(exc, _RETRYABLE_TRANSPORT_ERRORS) and not repeated:
+                    repeated = True
+                    self._record_retry()
+                    continue
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
-            continued = True
+            hops += 1
+            repeated = False
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
             raise ProvisioningError(msg)
@@ -854,7 +876,7 @@ class SIEClient:
             except httpx.RequestError as e:
                 raise SIEConnectionError(transport_failure_message(e, "POST", self._base_url, "/v1/pools")) from e
 
-            if response.status_code >= HTTP_CLIENT_ERROR:
+            if not 200 <= response.status_code < 300:
                 # Parse error
                 error_msg = pool_error_message(response)
                 msg = f"Failed to create pool '{safe_label(pool_name)}': {error_msg}"
@@ -1058,7 +1080,7 @@ class SIEClient:
         except httpx.RequestError as e:
             raise SIEConnectionError(transport_failure_message(e, "POST", self._base_url, "/v1/pools")) from e
 
-        if response.status_code >= HTTP_CLIENT_ERROR:
+        if not 200 <= response.status_code < 300:
             # Parse error
             error_msg = pool_error_message(response)
             msg = f"Failed to create pool '{safe_label(name)}': {error_msg}"
@@ -1168,7 +1190,8 @@ class SIEClient:
             return None
 
         try:
-            response = self._client.get(
+            response = self._get_with_repeat(
+                self._client.get,
                 f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
@@ -1190,7 +1213,7 @@ class SIEClient:
             # Pool doesn't exist yet (not created)
             return None
 
-        if response.status_code >= HTTP_CLIENT_ERROR:
+        if not 200 <= response.status_code < 300:
             error_msg = pool_error_message(response)
             msg = f"Failed to get pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
@@ -1273,7 +1296,7 @@ class SIEClient:
                 self._pool_created = False
             return False
 
-        if response.status_code >= HTTP_CLIENT_ERROR:
+        if not 200 <= response.status_code < 300:
             error_msg = pool_error_message(response)
             msg = f"Failed to delete pool '{safe_label(pool_name)}': {error_msg}"
             raise PoolError(msg, pool_name=pool_name)
@@ -1658,7 +1681,10 @@ class SIEClient:
         timing = response_data.get("timing")
 
         # Parse results and inject timing into each
-        results = parse_encode_results(response_data["items"])
+        request_metadata = parse_request_metadata(response.headers)
+        results = parse_encode_results(
+            response_data.get("items"), request=request_metadata, status_code=response.status_code
+        )
         response_model = response_data.get("model")
         if isinstance(response_model, str) and response_model:
             for result in results:
@@ -1676,10 +1702,10 @@ class SIEClient:
         # zip-inputs-to-outputs consumer (#1526, finding U1).
         validate_batch_result_count(
             results,
-            items_list,  # ty: ignore[invalid-argument-type]
+            items_for_wire,
             model,
             operation="encode",
-            request=parse_request_metadata(response.headers),
+            request=request_metadata,
         )
 
         # Return single result if single item was passed
@@ -1703,7 +1729,8 @@ class SIEClient:
         """
         self._reset_retry_count()
         try:
-            response = self._client.get(
+            response = self._get_with_repeat(
+                self._client.get,
                 "/v1/models",
                 headers={"Accept": JSON_CONTENT_TYPE},  # Models endpoint returns JSON
             )
@@ -1719,8 +1746,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = parse_json_reply(response, owner="models")
-        return data["models"]
+        return parse_model_list(response)
 
     def system_one(
         self,
@@ -2100,7 +2126,7 @@ class SIEClient:
             raise_if_estimate_unroutable(response)
             handle_error(response)
 
-        return parse_cost_estimate(parse_json_reply(response, owner="estimate"))
+        return parse_cost_estimate(parse_terminal_json_object(response, owner="estimate"))
 
     def recommend(
         self,
@@ -2185,7 +2211,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return cast("Recommendation", parse_json_reply(response, owner="recommendation"))
+        return cast("Recommendation", parse_terminal_json_object(response, owner="recommendation"))
 
     def get_model(self, model: str) -> ModelInfo:
         """Get details for a specific model.
@@ -2212,7 +2238,8 @@ class SIEClient:
         """
         self._reset_retry_count()
         try:
-            response = self._client.get(
+            response = self._get_with_repeat(
+                self._client.get,
                 f"/v1/models/{model_path(model)}",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
@@ -2232,12 +2259,13 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        return parse_json_reply(response, owner="model")
+        return cast("ModelInfo", parse_terminal_json_object(response, owner="model"))
 
     def _detect_endpoint_type(self) -> Literal["cluster", "worker"]:
         """Detect whether base_url is a gateway (cluster) or worker endpoint."""
         try:
-            response = self._client.get(
+            response = self._get_with_repeat(
+                self._client.get,
                 "/health",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
@@ -2363,7 +2391,8 @@ class SIEClient:
         """
         self._reset_retry_count()
         try:
-            response = self._client.get(
+            response = self._get_with_repeat(
+                self._client.get,
                 "/health",
                 headers={"Accept": JSON_CONTENT_TYPE},
             )
@@ -2379,7 +2408,7 @@ class SIEClient:
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
 
-        data = parse_json_reply(response, owner="capacity")
+        data = parse_terminal_json_object(response, owner="capacity")
 
         # Check if this is a gateway (has 'type': 'gateway') or worker
         if data.get("type") != "gateway":
@@ -2456,8 +2485,11 @@ class SIEClient:
             CapacityInfo once capacity is available.
 
         Raises:
-            ProvisioningError: If timeout is exceeded waiting for capacity.
-            SIEConnectionError: If unable to connect to the server.
+            ProvisioningError: If timeout is exceeded waiting for capacity. A lost
+                connection and a 429, 502, 503 or 504 reply do not end the wait.
+            RequestError: If the server refuses the request (for example 401 or
+                403), or the endpoint is a worker, not a gateway.
+            ServerError: For other 5xx responses.
 
         Example:
             >>> # Wait for L4 capacity before running benchmarks
@@ -2490,8 +2522,9 @@ class SIEClient:
                 capacity = self.get_capacity(gpu=gpu)
                 if capacity.get("worker_count", 0) > 0:
                     return capacity
-            except (SIEConnectionError, RequestError):
-                pass  # Keep trying
+            except SIEError as e:
+                if not is_transient_poll_error(e):
+                    raise
 
             elapsed = time.monotonic() - start_time
             if elapsed >= timeout:
@@ -2756,7 +2789,11 @@ class SIEClient:
         response_data = parse_terminal_msgpack_object(response, owner="score")
 
         # Build ScoreResult
-        result = parse_score_result(response_data)
+        request_metadata = parse_request_metadata(response.headers)
+        result = parse_score_result(response_data, request=request_metadata, status_code=response.status_code)
+        validate_batch_result_count(
+            result["scores"], items_for_wire, model, operation="score", request=request_metadata
+        )
         attach_request_metadata([result], response.headers, response_data)
         return result
 
@@ -3671,13 +3708,17 @@ class SIEClient:
             final_attempt = after_capacity_wait
             after_capacity_wait = False
             retry_delay: float | None = None
+            # The budget limits only the wait for a connection. An open stream
+            # has the client's own timeout for each read, however long it runs.
+            stream_timeout = self._attempt_timeout(remaining, final_attempt=final_attempt)
+            stream_timeout.read = stream_timeout.write = self._timeout
             try:
                 with self._client.stream(
                     "POST",
                     url,
                     content=body,
                     headers=headers,
-                    timeout=self._attempt_timeout(remaining, final_attempt=final_attempt),
+                    timeout=stream_timeout,
                 ) as response:
                     if response.status_code != 200:
                         # Buffer the body so the decision helper can read the
@@ -3703,7 +3744,7 @@ class SIEClient:
                             if chat_choices is None:
                                 chat_choices = 1
                         completion = SSECompletion(chat_choices=chat_choices, responses=url == "/v1/responses")
-                        for payload in iter_sse_payloads(response.iter_lines(), completion=completion):
+                        for payload in iter_sse_payloads(iter_text_lines(response.iter_bytes()), completion=completion):
                             malformed = None
                             try:
                                 chunk = json.loads(payload)
@@ -4137,7 +4178,7 @@ class SIEClient:
         # input, and the queue path drops failed items from a 200 body.
         validate_batch_result_count(
             results,
-            items_list,  # ty: ignore[invalid-argument-type]
+            items_for_wire,
             model,
             operation="extract",
             request=parse_request_metadata(response.headers),
@@ -4159,9 +4200,10 @@ class _SyncNamespace:
     def __init__(self, client: SIEClient) -> None:
         self._c = client
 
-    def _request_json(self, method: str, url: str) -> Any:
+    def _request_json(self, method: str, url: str, *, listing: bool = False) -> Any:
         """One JSON request over the client's httpx transport (bearer auth reused)."""
-        return self._read_json(self._send_json(method, url, content=None, timeout_s=self._c._timeout))
+        response = self._send_json(method, url, content=None, timeout_s=self._c._timeout)
+        return self._read_json(response, method=method, listing=listing)
 
     def _submit_json(self, url: str, json_body: Any) -> Any:
         """``POST`` new work, sending it again while the gateway refuses it as busy.
@@ -4172,8 +4214,8 @@ class _SyncNamespace:
         first attempt.
         """
         # Serialized once, so a caller that changes its items or metadata during
-        # a wait does not change the job. The options are those of httpx's ``json=``.
-        content = json.dumps(json_body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        # a wait does not change the job.
+        content = dump_json(json_body).encode("utf-8")
         timeout_s = max(self._c._timeout, SUBMIT_TIMEOUT_FLOOR_S)
         start_time = time.monotonic()
         while True:
@@ -4189,14 +4231,9 @@ class _SyncNamespace:
 
     def _send_json(self, method: str, url: str, *, content: bytes | None, timeout_s: float) -> httpx.Response:
         headers = {"Accept": JSON_CONTENT_TYPE, "Content-Type": JSON_CONTENT_TYPE}
+        send = partial(self._c._client.request, method, url, content=content, headers=headers, timeout=timeout_s)
         try:
-            response = self._c._client.request(
-                method,
-                url,
-                content=content,
-                headers=headers,
-                timeout=timeout_s,
-            )
+            response = self._c._get_with_repeat(send) if method == "GET" else send()
         except httpx.ConnectError as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
@@ -4207,13 +4244,17 @@ class _SyncNamespace:
             raise SIEConnectionError(transport_failure_message(e, method, self._c._base_url, url)) from e
         return response
 
-    def _read_json(self, response: httpx.Response) -> Any:
+    def _read_json(self, response: httpx.Response, *, method: str = "POST", listing: bool = False) -> Any:
+        """The reply's JSON object. Only a ``listing`` may be a bare array, and only a ``DELETE`` or a 204 empty."""
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
-        if not response.content:
+        raise_if_not_success(response, owner="gateway")
+        if not response.content and (method == "DELETE" or response.status_code == 204):
             return {}
-        return parse_json_reply(response, owner="gateway")
+        if listing:
+            return parse_json_reply(response, owner="gateway")
+        return parse_terminal_json_object(response, owner="gateway")
 
 
 class _SyncJobs(_SyncNamespace):
@@ -4277,7 +4318,7 @@ class _SyncJobs(_SyncNamespace):
     def list(self) -> Sequence[JobStatus]:
         """List the org's jobs (``GET /v1/jobs``; scoped to the key's org)."""
         self._c._reset_retry_count()
-        data = self._request_json("GET", "/v1/jobs")
+        data = self._request_json("GET", "/v1/jobs", listing=True)
         if isinstance(data, dict):
             return data.get("data", [])
         return data if isinstance(data, list) else []
@@ -4386,11 +4427,24 @@ class _SyncJobs(_SyncNamespace):
         carrying the status doc's ``outcome``/``error_code`` so the failure is
         actionable without re-reading the doc. The default is unchanged and
         back-compatible: every terminal is returned as-is.
+
+        A lost connection and a 429, 502, 503 or 504 reply to one poll do not
+        end the wait, unless the next poll would come after ``timeout_s``.
+        Every other error does.
         """
         self._c._reset_retry_count()
         deadline = time.monotonic() + timeout_s
         while True:
-            job = self.get(job_id)
+            try:
+                job = self.get(job_id)
+            except SIEError as e:
+                delay = poll_retry_delay(e, poll_s=poll_s, remaining=deadline - time.monotonic())
+                if delay is None:
+                    raise
+                time.sleep(delay)
+                if time.monotonic() >= deadline:
+                    raise
+                continue
             state = job.get("state")
             if state in TERMINAL_JOB_STATES:
                 if raise_on_failure and state != "succeeded":
@@ -4412,7 +4466,21 @@ class _SyncJobs(_SyncNamespace):
             time.sleep(poll_s)
 
     def _read_ref(self, ref: str) -> bytes:
-        """Retrieve a chunk's payload-store ref, which must be an http(s) URL.
+        """Retrieve a chunk's payload-store ref, again after a passing failure (see :meth:`_fetch_ref`)."""
+        retries = 0
+        while True:
+            try:
+                return self._fetch_ref(ref)
+            except SIEError as e:
+                if retries >= JOB_RESULT_REF_MAX_RETRIES or not is_transient_poll_error(e):
+                    raise
+                delay = compute_oom_backoff(getattr(e, "retry_after", None), retries, base_delay=1.0)
+            self._c._record_retry()
+            time.sleep(delay)
+            retries += 1
+
+    def _fetch_ref(self, ref: str) -> bytes:
+        """Fetch a chunk's payload-store ref once. It must be an http(s) URL.
 
         The server chooses the ref, so any other value is refused: a path would
         make the client open a local file of the server's choosing. Refs are
@@ -4454,6 +4522,7 @@ class _SyncJobs(_SyncNamespace):
             raise RequestError(msg, code="bad_ref", status_code=400)
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
+        raise_if_not_success(response, owner="payload-store ref")
         return response.content
 
 
@@ -4516,7 +4585,7 @@ class _SyncFiles(_SyncNamespace):
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
         self._c._check_server_version(response)
-        return parse_json_reply(response, owner="file")
+        return cast("File", parse_terminal_json_object(response, owner="file"))
 
     def create(
         self,
@@ -4566,7 +4635,7 @@ class _SyncFiles(_SyncNamespace):
             if value is not None
         }
         path = f"/v1/files?{urlencode(params)}" if params else "/v1/files"
-        data = self._request_json("GET", path)
+        data = self._request_json("GET", path, listing=True)
         if isinstance(data, dict):
             return cast("FileList", data)
         files = data if isinstance(data, list) else []
@@ -4582,7 +4651,8 @@ class _SyncFiles(_SyncNamespace):
         """Download a file's raw bytes (``GET /v1/files/{id}/content``)."""
         self._c._reset_retry_count()
         try:
-            response = self._c._client.get(
+            response = self._c._get_with_repeat(
+                self._c._client.get,
                 f"/v1/files/{path_segment(file_id, 'file id')}/content",
                 headers={"Accept": "application/jsonl"},
             )
@@ -4602,6 +4672,7 @@ class _SyncFiles(_SyncNamespace):
             ) from e
         if response.status_code >= HTTP_CLIENT_ERROR:
             handle_error(response)
+        raise_if_not_success(response, owner="file content")
         return response.content
 
     def delete(self, file_id: str) -> FileDeleted:
@@ -4662,7 +4733,7 @@ class _SyncBatches(_SyncNamespace):
         self._c._reset_retry_count()
         params = {key: value for key, value in {"after": after, "limit": limit}.items() if value is not None}
         path = f"/v1/batches?{urlencode(params)}" if params else "/v1/batches"
-        data = self._request_json("GET", path)
+        data = self._request_json("GET", path, listing=True)
         if isinstance(data, dict):
             return cast("BatchList", data)
         batches = data if isinstance(data, list) else []
