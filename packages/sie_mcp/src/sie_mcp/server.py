@@ -6,6 +6,7 @@ requests.
 
 import base64
 import binascii
+import codecs
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -33,7 +34,18 @@ def _decode_base64_text(content_base64: str, max_bytes: int) -> str:
         raise ValueError("content_base64 must be valid base64") from exc
     if len(raw) > max_bytes:
         raise ValueError(f"decoded content exceeds {max_bytes} bytes")
-    return raw.decode("utf-8", errors="replace")
+    # Both codecs drop the byte order mark.
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        text = "\0"
+    if "\0" in text:
+        raise ValueError(
+            "content_base64 must be UTF-8 text, or UTF-16 text with a byte order mark; "
+            "convert the text to UTF-8, or send a file that is not plain text as document_base64"
+        )
+    return text
 
 
 def _validate_plain_text_size(content: str, max_bytes: int) -> str:
@@ -168,6 +180,8 @@ def build_server(config: MCPConfig) -> FastMCP:
         Send the document's raw bytes base64-encoded; you get markdown back. Read the
         source as bytes — do NOT view or attach the document in the conversation — then
         operate on the returned markdown so the page-image tokens are never billed.
+        When pages could not be read, ``missing_pages`` in the metadata lists their
+        numbers: tell the user, because the markdown is without them.
 
         Args:
             document_base64: The document's raw bytes, base64-encoded.

@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.14.1](https://github.com/superlinked/sie/compare/v0.14.0...v0.14.1) (2026-12-25)
+
+
+### Features
+
+* **examples:** move from Perspective API to GLiGuard ([#1449](https://github.com/superlinked/sie/issues/1449)) ([c5fb298](https://github.com/superlinked/sie/commit/c5fb2982e5ce28148f2afea3def618ae315f8393))
+
+
+### Bug Fixes
+
+* **config:** leave out a stored profile whose stored parent was left out ([#1457](https://github.com/superlinked/sie/issues/1457)) ([183711a](https://github.com/superlinked/sie/commit/183711a38d45b8819323d5ba08e673f61a153695)), closes [#1436](https://github.com/superlinked/sie/issues/1436)
+* **docling:** do not return a document read in part as a complete one ([#1466](https://github.com/superlinked/sie/issues/1466)) ([39b96e0](https://github.com/superlinked/sie/commit/39b96e070311cbbca6874364fa5f473a4316b997))
+* **gateway:** limit the length of an item's error code and message ([#1456](https://github.com/superlinked/sie/issues/1456)) ([6f66236](https://github.com/superlinked/sie/commit/6f66236a4df0d5406e6aa1875b4ee596753e4df4))
+* **gateway:** report a failed stream conversion as a server failure ([#1458](https://github.com/superlinked/sie/issues/1458)) ([dc5e306](https://github.com/superlinked/sie/commit/dc5e306859eeb6886427f861915ec95dc2e96eec))
+* **mcp:** report text that could not be read or processed ([#1486](https://github.com/superlinked/sie/issues/1486)) ([46811d8](https://github.com/superlinked/sie/commit/46811d86cb2c5c48d619dbef5c97aa974a6fefad))
+* **server:** keep a native server from deleting models of other programs ([#1447](https://github.com/superlinked/sie/issues/1447)) ([bd1ecf4](https://github.com/superlinked/sie/commit/bd1ecf4e4f0757139fd0ccadb5e3cbdc3281e238))
+* **server:** keep gliner below 0.2.30 so that GLiFormer models load ([#1478](https://github.com/superlinked/sie/issues/1478)) ([c65b882](https://github.com/superlinked/sie/commit/c65b882aa3fa0f00be0c17b9eb2944e7eead655d))
+* **server:** let the default bundle's resolved requirements install ([#1448](https://github.com/superlinked/sie/issues/1448)) ([68aa95b](https://github.com/superlinked/sie/commit/68aa95bb7b4dc8a132c5ea4b9fbde8a37715bfcf))
+* **server:** load jina-reranker-v2-base-multilingual on Apple Silicon ([#1480](https://github.com/superlinked/sie/issues/1480)) ([d614733](https://github.com/superlinked/sie/commit/d6147337e81ed7e02b112d5a710ce6ac31f61a70))
+* show worker values as text, keep schema references inside the schema, encode texts as text ([#1485](https://github.com/superlinked/sie/issues/1485)) ([6618a72](https://github.com/superlinked/sie/commit/6618a7262c35450e04de1e6d5fad0197935071e2))
+* **sie-crewai:** require CrewAI 0.201 and name the model as it reads it ([#1487](https://github.com/superlinked/sie/issues/1487)) ([0a1fdd5](https://github.com/superlinked/sie/commit/0a1fdd50dd1847869ae413ca98bfd327ac3a9aff))
+* **tools:** find the FlashInfer wheels of every GPU generation in mise run serve ([#1453](https://github.com/superlinked/sie/issues/1453)) ([3878741](https://github.com/superlinked/sie/commit/3878741c6a56756ffd72d3fe7eb2cbf9315e0dcb))
+
+
+### Performance Improvements
+
+* **docling:** skip cuDNN autotuning in docling's convolutions ([#1467](https://github.com/superlinked/sie/issues/1467)) ([952745a](https://github.com/superlinked/sie/commit/952745a15799217568465c6163384f6f681c8c01))
+
 ## [0.14.0](https://github.com/superlinked/sie/compare/v0.13.0...v0.14.0) (2026-12-23)
 
 

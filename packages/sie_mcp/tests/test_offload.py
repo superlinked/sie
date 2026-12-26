@@ -254,6 +254,19 @@ def test_redact_text_drops_overlapping_lower_score_spans() -> None:
     assert count == 1
 
 
+def test_redact_text_maps_the_placeholder_of_overlapping_detections_to_the_whole_range() -> None:
+    text = "Ship to 354 Washington Street, Franklin today."
+    entities = [
+        {"label": "address", "start": 8, "end": 29, "score": 0.9},
+        {"label": "location", "start": 23, "end": 39, "score": 0.4},
+    ]
+
+    redacted, placeholder_map, _ = offload.redact_text(text, entities)
+
+    assert redacted == "Ship to [ADDRESS_1] today."
+    assert placeholder_map == {"[ADDRESS_1]": "354 Washington Street, Franklin"}
+
+
 def test_redact_text_masks_every_occurrence_of_a_detected_value() -> None:
     # The model found the name and the fax number only once each, but both appear
     # again elsewhere; every copy must get the same placeholder.

@@ -93,6 +93,22 @@ jobs:
           --platform "$PLATFORM" --bundle "$BUNDLE" ${ARCH:+--arch "$ARCH"}
           --source-revision '${{ inputs.sha }}'
           --run-id '${{ github.run_id }}' --archive-dir artifact --evidence-dir evidence
+      - name: Write the SBOM and third-party notices of the tested image
+        if: steps.restore.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          image="$(jq -er .metadata.image artifact/provenance.json)"
+          mise exec -- python tools/ci/sbom.py image --image "$image" --out sbom
+          python3 tools/ci/release_artifact.py stamp --directory sbom --kind sbom-image --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+      # Uploaded before the image, so a retry that reuses the image also finds its SBOM.
+      - if: steps.restore.outputs.restored != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-image-server-${{ matrix.platform }}-${{ matrix.bundle }}${{ matrix.arch && format('-{0}', matrix.arch) || '' }}-${{ inputs.version }}
+          path: sbom/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ github.event_name == 'release' && 30 || 5 }}
       - if: steps.restore.outputs.restored != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         env:
@@ -174,6 +190,22 @@ jobs:
           --service '${{ matrix.service }}'
           --source-revision '${{ inputs.sha }}'
           --run-id '${{ github.run_id }}' --archive-dir artifact --evidence-dir evidence
+      - name: Write the SBOM and third-party notices of the tested image
+        if: steps.restore.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          image="$(jq -er .metadata.image artifact/provenance.json)"
+          mise exec -- python tools/ci/sbom.py image --image "$image" --out sbom
+          python3 tools/ci/release_artifact.py stamp --directory sbom --kind sbom-image --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}' --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+      # Uploaded before the image, so a retry that reuses the image also finds its SBOM.
+      - if: steps.restore.outputs.restored != 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-image-service-${{ matrix.service }}-${{ inputs.version }}
+          path: sbom/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ github.event_name == 'release' && 30 || 5 }}
       - if: steps.restore.outputs.restored != 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         env:

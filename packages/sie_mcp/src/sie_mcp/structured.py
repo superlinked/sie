@@ -226,10 +226,19 @@ def _validate_against_schema(data: Any, schema: dict[str, Any]) -> None:
     """
     try:
         import jsonschema  # noqa: PLC0415  (lazy: keeps structured.py standalone-importable)
+        import referencing.exceptions  # noqa: PLC0415  (a dependency of jsonschema)
     except ImportError:
         return
     try:
-        jsonschema.validate(instance=data, schema=schema)
+        validator = jsonschema.validators.validator_for(schema)
+        validator.check_schema(schema)
+        # An empty registry resolves references inside the schema only.
+        error = jsonschema.exceptions.best_match(validator(schema, registry=referencing.Registry()).iter_errors(data))
+        if error is not None:
+            raise error
+    except referencing.exceptions.Unresolvable as exc:
+        msg = "output_schema holds a reference that does not resolve inside the schema itself"
+        raise StructuredOutputError(msg) from exc
     except jsonschema.ValidationError as exc:
         msg = (
             "cluster output does not conform to the requested schema — the serving "
@@ -242,6 +251,9 @@ def _validate_against_schema(data: Any, schema: dict[str, Any]) -> None:
         # stricter; don't fail the request on validator strictness — the cluster
         # is the authority on what it can compile.
         return
+    except Exception as exc:
+        msg = "output_schema cannot be used to check the output"
+        raise StructuredOutputError(msg) from exc
 
 
 def _message_content(resp: Any) -> str:

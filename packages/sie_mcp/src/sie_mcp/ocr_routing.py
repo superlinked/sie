@@ -98,8 +98,9 @@ class RouteResult:
     """Outcome of routing a document to markdown.
 
     ``document`` carries Docling's per-item document dict (page metadata) when the
-    Docling path won; ``pages`` carries the rendered page count on the VL-OCR path,
-    and ``ocr_pages`` each page's number, markdown and start offset in ``markdown``.
+    Docling path won, and ``missing_pages`` the numbers of the pages it could not read;
+    ``pages`` carries the rendered page count on the VL-OCR path, and ``ocr_pages`` each
+    page's number, markdown and start offset in ``markdown``.
     """
 
     markdown: str
@@ -107,6 +108,7 @@ class RouteResult:
     document: Any = None
     pages: int | None = None
     ocr_pages: tuple[OcrPage, ...] = ()
+    missing_pages: tuple[int, ...] = ()
 
 
 def entities_to_markdown(result: Any) -> str:
@@ -179,10 +181,7 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
         pdf.init_forms()  # Without it, the values of form fields are not drawn.
         n_pages = len(pdf)
         if n_pages > _MAX_VLOCR_PAGES:
-            msg = (
-                f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. "
-                "Split the document or use engine='docling'."
-            )
+            msg = f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. Split the document."
             raise DocsToMarkdownError(msg)
         images: list[Image.Image] = []
         total_pixels = 0
@@ -201,7 +200,7 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
             if total_pixels > _MAX_TOTAL_PIXELS:
                 msg = (
                     f"rendered pixels exceed the {_MAX_TOTAL_PIXELS:,}px VL-OCR budget "
-                    f"by page {len(images) + 1}. Split the document or use engine='docling'."
+                    f"by page {len(images) + 1}. Split the document."
                 )
                 raise DocsToMarkdownError(msg)
             images.append(image)
@@ -293,8 +292,8 @@ async def _docling_markdown(
     ocr: bool,
     model: str,
     gpu: str | None,
-) -> tuple[str, Any]:
-    """Run the Docling front door; return ``(markdown, document_metadata)``."""
+) -> RouteResult:
+    """Run the Docling front door."""
     document: dict[str, Any] = {"data": data}
     if fmt:
         document["format"] = fmt
@@ -303,10 +302,15 @@ async def _docling_markdown(
 
     payload = _docling_payload(result)
     markdown = payload.get("markdown") or ""
-    error = payload.get("error")
+    error = _item_error(result) or payload.get("error")
     if error and not markdown:
         raise DocsToMarkdownError(str(error))
-    return markdown, payload.get("document")
+    return RouteResult(
+        markdown=markdown,
+        engine="docling",
+        document=payload.get("document"),
+        missing_pages=tuple(payload.get("missing_pages") or ()),
+    )
 
 
 def _docling_payload(result: Any) -> dict[str, Any]:
@@ -469,9 +473,7 @@ async def route_to_markdown(
         # why Docling's built-in OCR never ran (VL-OCR fallback owns scans in auto).
         logger.debug("ocr=True ignored under engine=%r; VL-OCR fallback owns OCR in auto", engine)
     try:
-        markdown, document = await _docling_markdown(
-            client, data=data, fmt=fmt, ocr=docling_ocr, model=docling_model, gpu=gpu
-        )
+        docling = await _docling_markdown(client, data=data, fmt=fmt, ocr=docling_ocr, model=docling_model, gpu=gpu)
     except DocsToMarkdownError as docling_error:
         # Docling refused (e.g. no text layer). For a rasterizable input, try VL-OCR
         # before giving up; otherwise the error stands.
@@ -487,6 +489,7 @@ async def route_to_markdown(
             raise DocsToMarkdownError(msg) from docling_error
         raise
 
+    markdown = docling.markdown
     if engine == "auto" and _looks_text_poor(markdown) and is_renderable(data):
         try:
             vl_markdown, ocr_pages = await _vl_ocr()
@@ -503,7 +506,7 @@ async def route_to_markdown(
             msg = f"neither Docling nor the VL-OCR fallback model {vlocr_model!r} returned any text"
             raise DocsToMarkdownError(msg)
 
-    return RouteResult(markdown=markdown, engine="docling", document=document)
+    return docling
 
 
 def _vl_ocr_result(markdown: str, ocr_pages: tuple[OcrPage, ...]) -> RouteResult:

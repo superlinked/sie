@@ -75,6 +75,8 @@ async def docs_to_markdown(
         pages=result.pages,
         engine=result.engine,
     )
+    if result.missing_pages:
+        metadata["missing_pages"] = list(result.missing_pages)
     if result.ocr_pages:
         # Offsets only: the page text is already in ``markdown``, and the tools that
         # echo this metadata (redact_pii among them) must not hand the text back.
