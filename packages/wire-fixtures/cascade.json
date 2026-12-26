@@ -45,6 +45,21 @@
         "first_limit": 0.5,
         "second_limit": 0.5
       }
+    },
+    {
+      "name": "a share of almost all inputs reads all but the last",
+      "first": [0.1, 0.2, 0.6, 0.9],
+      "second": [0.2, 0.1, 0.9, 0.7],
+      "read_share": 0.9999999999,
+      "flag_share": 0.25,
+      "band": [0.2, 1.0],
+      "combine": {
+        "first_spread": 1.69567827,
+        "second_spread": 1.74804806,
+        "limit": 1.49607567,
+        "first_limit": 0.6,
+        "second_limit": 0.7
+      }
     }
   ],
   "fit_refused": [

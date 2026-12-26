@@ -332,6 +332,7 @@ describe("second look", () => {
 
   it("lets the second stage have its own client and options", async () => {
     const other = fakeClient({}, { text: 0.7 });
+    const secondOptions = { waitForCapacity: false };
     const { outcome, calls } = run(
       { text: [0.5] },
       { questions: { spam: QUESTIONS.spam ?? {} } },
@@ -339,9 +340,10 @@ describe("second look", () => {
         gpu: "l4",
         waitForCapacity: true,
         secondClient: other.client,
-        secondOptions: { waitForCapacity: false },
+        secondOptions,
       },
     );
+    secondOptions.waitForCapacity = true; // The caller can change its own options between the calls.
     const { results } = await outcome;
     expect(results[0]?.get("spam")?.answer).toMatchObject({ probability: 0.7 });
     expect(calls.map(({ model, options }) => [model, options])).toEqual([
@@ -379,6 +381,31 @@ describe("second look", () => {
       code: "INVALID_RESPONSE",
     },
     {
+      name: "a null answer",
+      said: { answers: [null], usage: { input_tokens: 1 } },
+      code: "INVALID_RESPONSE",
+    },
+    {
+      name: "a probability as text",
+      said: { answers: [{ type: "predicate", probability: "0.9" }], usage: { input_tokens: 1 } },
+      code: "INVALID_RESPONSE",
+    },
+    {
+      name: "two answers to one question",
+      said: { answers: [{ type: "refusal" }, { type: "refusal" }], usage: { input_tokens: 1 } },
+      code: "INVALID_RESPONSE",
+    },
+    {
+      name: "a number for the usage",
+      said: { answers: [{ type: "refusal" }], usage: 5 },
+      code: "INVALID_RESPONSE",
+    },
+    {
+      name: "an error of the package's other build",
+      said: Object.assign(new Error("lost"), { name: "SIEConnectionError" }),
+      code: "SIEConnectionError",
+    },
+    {
       name: "a lost connection",
       said: new SIEConnectionError("connection reset", "other"),
       code: "SIEConnectionError",
@@ -391,10 +418,16 @@ describe("second look", () => {
     await expect(run({ text: [0.5, 0.1, 0.5] }, { second }).outcome).rejects.toThrow();
   });
 
-  it("throws a mistake in the call also with onSecondError first", async () => {
-    const second = { text: new TypeError("not a function") };
-    const { outcome } = run({ text: [0.5, 0.1, 0.5] }, { second }, { onSecondError: "first" });
-    await expect(outcome).rejects.toThrow("not a function");
+  it.each([
+    { name: "a mistake in the call", thrown: new TypeError("not a function") },
+    { name: "the caller's own abort", thrown: new DOMException("stopped", "AbortError") },
+  ])("throws $name also with onSecondError first", async ({ thrown }) => {
+    const { outcome } = run(
+      { text: [0.5, 0.1, 0.5] },
+      { second: { text: thrown } },
+      { onSecondError: "first" },
+    );
+    await expect(outcome).rejects.toThrow(thrown.message);
   });
 
   it.each([

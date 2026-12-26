@@ -147,8 +147,9 @@ def fit_second_look(
     """Set the limits of one question from both models' probabilities for the same earlier inputs.
 
     No labels are needed. Collect the probabilities with one question in a call: a model can score a question
-    differently beside others, and a question with ``combine`` is asked alone. The limits hold for these weights and for inputs like these: fit them again when either
-    changes. Use so many inputs that ``flag_share`` of them is at least a few dozen.
+    differently beside others, and a question with ``combine`` is asked alone. The limits hold for these weights and
+    for inputs like these: fit them again when either changes. Use so many inputs that ``flag_share`` of them is at
+    least a few dozen.
 
     Args:
         first: The first model's probability for each input.
@@ -178,6 +179,7 @@ def fit_second_look(
         raise ValueError("every probability must be a number from 0 to 1")
     # 0.29 * 100 is a little less than 29 in floating point.
     read, flag = int(read_share * len(first) + 1e-9), int(flag_share * len(first) + 1e-9)
+    read = min(read, len(first) - 1)
     if flag < 1:
         raise ValueError(f"flag_share={flag_share} of {len(first)} inputs is less than one input")
     first_spread, second_spread = _spread([_log_odds(p) for p in first]), _spread([_log_odds(p) for p in second])
@@ -201,6 +203,18 @@ def fit_second_look(
             "second_limit": by_second[flag],
         },
     }
+
+
+def _is_number(value: object) -> bool:
+    """Whether a value of a reply is a number, which ``true`` and Python's ``NaN`` in JSON are not."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < math.inf
+
+
+def _is_readable(answer: Any) -> bool:
+    """Whether an answer has its type, and a predicate its probability."""
+    if not isinstance(answer, Mapping) or not isinstance(answer.get("type"), str):
+        return False
+    return answer["type"] != "predicate" or _is_number(answer.get("probability"))
 
 
 def _check_combine(name: str, question: CascadeQuestion) -> None:
@@ -293,10 +307,15 @@ class _Cascade:
 
     @staticmethod
     def checked(names: Sequence[str], reply: DecisionResult) -> DecisionResult:
-        answers: Sequence[Mapping[str, Any]] = reply.get("answers") or ()
-        usage: Mapping[str, Any] = reply.get("usage") or {}
-        whole = all("type" in a and (a["type"] != "predicate" or a.get("probability") is not None) for a in answers)
-        if len(answers) != len(names) or not whole or not isinstance(usage.get("input_tokens"), int):
+        answers: Any = reply.get("answers")
+        usage: Any = reply.get("usage")
+        if (
+            not isinstance(answers, list)
+            or len(answers) != len(names)
+            or not all(_is_readable(answer) for answer in answers)
+            or not isinstance(usage, Mapping)
+            or not _is_number(usage.get("input_tokens"))
+        ):
             raise RequestError("unreadable decisions response", "INVALID_RESPONSE", 200)
         return reply
 
@@ -307,7 +326,8 @@ class _Cascade:
     def take_second(self, i: int, names: Sequence[str], reply: DecisionResult | SIEError) -> None:
         if isinstance(reply, SIEError):
             self.second["calls"] += 1
-            code = getattr(reply, "code", None) or type(reply).__name__
+            code = getattr(reply, "code", None)
+            code = code if isinstance(code, str) and code else type(reply).__name__
             for name in names:
                 error: DecisionInputError = {"code": code, "message": str(reply)}
                 if self.on_second_error == "first":
@@ -390,7 +410,7 @@ def cascade_decisions(
         first_lora_adapter: LoRA of the first model, as for :meth:`SIEClient.decisions`.
         second_lora_adapter: LoRA of the second model.
         second_client: The client of the second stage, for a second model on another server or with a ``timeout_s`` of
-            its own, which limits one attempt.
+            its own.
         second_options: Options of the second-stage calls, over ``**options``. ``provision_timeout_s`` limits the
             waits and retries of one call, 900 seconds by default.
         on_second_error: What a failed second-stage call does. ``"raise"`` raises it, except that an input too long
@@ -405,6 +425,7 @@ def cascade_decisions(
             ``on_second_error`` is ``"raise"``. No partial result is returned.
     """
     cascade = _Cascade(inputs, questions, max_concurrency, on_second_error)
+    second_call: dict[str, Any] = {"lora_adapter": second_lora_adapter, **options, **(second_options or {})}
     for positions in cascade.chunks:
         reply = client.decisions(
             first_model,
@@ -416,7 +437,6 @@ def cascade_decisions(
         cascade.take_first(positions, reply)
 
     second = second_client or client
-    second_call: dict[str, Any] = {"lora_adapter": second_lora_adapter, **options, **(second_options or {})}
 
     def ask(look: tuple[int, list[str]]) -> DecisionResult | SIEError:
         i, names = look
@@ -459,6 +479,7 @@ async def cascade_decisions_async(
 ) -> CascadeResult:
     """:func:`cascade_decisions` with an async client."""
     cascade = _Cascade(inputs, questions, max_concurrency, on_second_error)
+    second_call: dict[str, Any] = {"lora_adapter": second_lora_adapter, **options, **(second_options or {})}
     for positions in cascade.chunks:
         reply = await client.decisions(
             first_model,
@@ -469,7 +490,6 @@ async def cascade_decisions_async(
         )
         cascade.take_first(positions, reply)
     second = second_client or client
-    second_call: dict[str, Any] = {"lora_adapter": second_lora_adapter, **options, **(second_options or {})}
     slots = asyncio.Semaphore(max_concurrency)
 
     async def ask(i: int, names: list[str]) -> DecisionResult | SIEError:

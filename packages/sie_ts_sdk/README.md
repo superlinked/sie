@@ -246,7 +246,7 @@ const { results } = await cascadeDecisions(
   { inputs, questions: { threat: { instructions, ...look } }, ...models },
   {
     onSecondError: "first",
-    secondClient: new SIEClient(url, { timeout: 5_000, provisionTimeout: 5_000 }),
+    secondClient: new SIEClient(url, { timeoutMs: 5_000, provisionTimeout: 5_000 }),
   },
 );
 for (const result of results) {
@@ -256,18 +256,18 @@ for (const result of results) {
 ```
 
 The second model reads the inputs with the highest first scores, about
-`readShare` of all, and those that the first model could not read. An input below
-that is never flagged. About `flagShare` of all inputs are flagged: leave the
-inputs that break the policy out of `earlierInputs`, and it is the false-alarm
-rate. `look` is plain data that you can keep as JSON. Fit it again when a model's
-weights or the kind of inputs change.
+`readShare` of all, and those that are too long for the first model or that it
+declines. An input below that is never flagged. About `flagShare` of all inputs
+are flagged: leave the inputs that break the policy out of `earlierInputs`, and
+it is the false-alarm rate. `look` is plain data that you can keep as JSON. Fit
+it again when a model's weights or the kind of inputs change.
 
 With `onSecondError: "first"` the first model's result stands when the second
 model fails, is down or finds the input too long. `secondError` then holds the
 reason, and with `combine` the first model's own limit decides `flagged`. Give
 the second stage a client with short time limits: by default a call waits up to
 900 seconds for a model that is not there. `provisionTimeout` limits the waits
-and retries, and `timeout` limits one attempt. That client can also point to
+and retries, and `timeoutMs` limits one attempt. That client can also point to
 another server.
 
 [Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
