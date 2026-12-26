@@ -1662,6 +1662,16 @@ its port is published on `127.0.0.1` only: a web page open on the same machine c
 then use it. Before 0.14.0 the server logged a warning for another `Host` and did
 not check `Origin`.
 
+### Device and models
+
+`sie-server serve` reads these when the matching option is not on the command line.
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DEVICE` | `auto` | Same as `--device`. |
+| `SIE_MODELS_DIR` | the packaged models | Same as `--models-dir`. The images pass `--models-dir` in their start command, which wins over the variable. |
+| `SIE_MODEL_FILTER` | unset | Same as `--models`. Ignored, with a notice, when `--bundle` is given. |
+
 ### Memory & OOM resilience
 
 SGLang generation, embedding and vision-extraction adapters size memory per

@@ -49,7 +49,10 @@ from sie_server.api.generate import router as generate_router
 from sie_server.api.openai_audio import router as openai_audio_router
 from sie_server.api.openai_speech import router as openai_speech_router
 from sie_server.app.app_state_config import (
+    ENV_DEVICE,
     ENV_DEVICES,
+    ENV_MODEL_FILTER,
+    ENV_MODELS_DIR,
     ENV_PINNED_MODELS,
     ENV_POOL,
     ENV_PRELOAD_MODELS,
@@ -531,14 +534,19 @@ def serve(
         help="Address to bind to. The default accepts connections from this machine only; "
         "use 0.0.0.0 to listen on every interface.",
     ),
-    device: str = typer.Option("auto", "--device", "-d", help="Device to use (auto, cuda, mps, cpu)"),
+    device: str = typer.Option(
+        "auto", "--device", "-d", envvar=ENV_DEVICE, help="Device to use (auto, cuda, mps, cpu)"
+    ),
     models_dir: str = typer.Option(
         DEFAULT_MODELS_DIR,
         "--models-dir",
+        envvar=ENV_MODELS_DIR,
         help="Models directory (local path, s3://, gs://, abfs(s)://, or oss://)",
     ),
     bundle: str | None = typer.Option(None, "--bundle", "-b", help="Bundle name to load (from bundles/ dir)"),
-    models: str | None = typer.Option(None, "--models", "-m", help="Comma-separated model names to load"),
+    models: str | None = typer.Option(
+        None, "--models", "-m", envvar=ENV_MODEL_FILTER, help="Comma-separated model names to load"
+    ),
     local_cache: str | None = typer.Option(None, "--local-cache", help="Local cache directory (default: HF_HOME)"),
     cluster_cache: str | None = typer.Option(
         None,
@@ -629,6 +637,9 @@ def serve(
 
     # Handle bundle/models filter
     model_filter: list[str] | None = None
+    if bundle and models and _parameter_source("models") == ParameterSource.ENVIRONMENT:
+        typer.echo(f"Notice: --bundle {bundle} was given, so {ENV_MODEL_FILTER} is ignored.", err=True)
+        models = None
     if bundle and models:
         typer.echo("Error: Cannot specify both --bundle and --models", err=True)
         raise typer.Exit(1)
@@ -786,7 +797,8 @@ def serve(
             )
             raise typer.Exit(1)
 
-    os.environ["SIE_INSTRUMENTATION"] = "true" if instrumentation else "false"
+    if instrumentation:
+        os.environ["SIE_INSTRUMENTATION"] = "true"
     os.environ.setdefault(gc_heap.ENV, "1")
     if baked_bundle:
         os.environ["SIE_BUNDLE"] = baked_bundle

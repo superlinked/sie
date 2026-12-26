@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from click.testing import Result
+from sie_server import cli
+from sie_server.app.app_state_config import AppStateConfig
+from typer.testing import CliRunner
+
+
+class _Serve:
+    """Run ``sie-server serve`` up to the point where the server would start."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        self.config: AppStateConfig | None = None
+        self.instrumentation: str | None = None
+        self.models_dir = tmp_path / "models"
+        self.models_dir.mkdir()
+        for name in ("org/one", "org/two"):
+            (self.models_dir / f"{name.replace('/', '__')}.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "sie_id": name,
+                        "package_backed": True,
+                        "tasks": {"extract": {}},
+                        "profiles": {
+                            "default": {
+                                "max_batch_tokens": 1024,
+                                "adapter_path": "sie_server.adapters.fake.adapter:FakeAdapter",
+                            }
+                        },
+                    }
+                )
+            )
+        for variable in [v for v in os.environ if v.startswith("SIE_")]:
+            monkeypatch.delenv(variable)
+        monkeypatch.setattr(cli, "run_server", self._capture)
+
+    def _capture(self, *, config: AppStateConfig, **_: Any) -> None:
+        self.config = config
+        self.instrumentation = os.environ.get("SIE_INSTRUMENTATION")
+
+    def __call__(self, *args: str, **env: str) -> Result:
+        return CliRunner().invoke(cli.app, ["serve", *args], env=env)
+
+
+@pytest.fixture
+def serve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Serve:
+    return _Serve(monkeypatch, tmp_path)
+
+
+def test_serve_reads_its_settings_from_the_environment(serve: _Serve) -> None:
+    result = serve(SIE_DEVICE="cpu", SIE_MODELS_DIR=str(serve.models_dir), SIE_MODEL_FILTER="org/one")
+
+    assert result.exit_code == 0, result.output
+    assert serve.config is not None
+    assert serve.config.device == "cpu"
+    assert serve.config.models_dir == str(serve.models_dir)
+    assert serve.config.model_filter == ["org/one"]
+
+
+def test_a_flag_wins_over_its_variable(serve: _Serve, tmp_path: Path) -> None:
+    result = serve(
+        "--device",
+        "cpu",
+        "--models-dir",
+        str(serve.models_dir),
+        "--models",
+        "org/two",
+        SIE_DEVICE="mps",
+        SIE_MODELS_DIR=str(tmp_path / "elsewhere"),
+        SIE_MODEL_FILTER="org/one",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert serve.config is not None
+    assert serve.config.device == "cpu"
+    assert serve.config.models_dir == str(serve.models_dir)
+    assert serve.config.model_filter == ["org/two"]
+
+
+def test_a_bundle_flag_wins_over_the_model_filter_variable(serve: _Serve) -> None:
+    result = serve(
+        "--bundle", "fake", "--device", "cpu", "--models-dir", str(serve.models_dir), SIE_MODEL_FILTER="org/one"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "SIE_MODEL_FILTER is ignored" in result.output
+    assert serve.config is not None
+    assert serve.config.model_filter == ["org/one", "org/two"]
+
+
+def test_two_selecting_flags_are_still_an_error(serve: _Serve) -> None:
+    result = serve("--bundle", "fake", "--models", "org/one", "--models-dir", str(serve.models_dir))
+
+    assert result.exit_code == 1
+    assert "Cannot specify both --bundle and --models" in result.output
+
+
+def test_an_empty_variable_counts_as_unset(serve: _Serve) -> None:
+    result = serve("--bundle", "fake", "--models-dir", str(serve.models_dir), SIE_DEVICE="", SIE_MODEL_FILTER="")
+
+    assert result.exit_code == 0, result.output
+    assert "ignored" not in result.output
+    assert serve.config is not None
+    assert serve.config.model_filter == ["org/one", "org/two"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "env", "expected"),
+    [((), {"SIE_INSTRUMENTATION": "1"}, "1"), (("--instrumentation",), {}, "true"), ((), {}, None)],
+)
+def test_serve_keeps_the_instrumentation_variable(
+    serve: _Serve, flags: tuple[str, ...], env: dict[str, str], expected: str | None
+) -> None:
+    result = serve("--bundle", "fake", "--device", "cpu", "--models-dir", str(serve.models_dir), *flags, **env)
+
+    assert result.exit_code == 0, result.output
+    assert serve.instrumentation == expected

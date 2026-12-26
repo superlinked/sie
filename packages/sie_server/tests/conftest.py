@@ -52,6 +52,17 @@ def _freeze_session_heap() -> None:
     gc.freeze()
 
 
+@pytest.fixture(autouse=True)
+def _restore_sie_environment() -> Generator[None]:
+    # ``serve`` writes SIE_* variables for the server process it starts and reads
+    # them as defaults, so one test's values would configure the next test.
+    before = {name: value for name, value in os.environ.items() if name.startswith("SIE_")}
+    yield
+    for name in [name for name in os.environ if name.startswith("SIE_") and name not in before]:
+        del os.environ[name]
+    os.environ.update(before)
+
+
 @pytest.fixture(scope="session")
 def device() -> str:
     """Auto-detected device for integration tests (cuda:0, mps, or cpu)."""
