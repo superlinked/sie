@@ -200,10 +200,10 @@ export async function modelLoadingRetryDelay(
  * Retry timing mirrors the PROVISIONING arm: the server-supplied `Retry-After`
  * is honored as `retryAfterOrDefault` describes, and the SDK's own fallback
  * default is jittered.
- * Give-up mirrors `nextOomRetryDelay`: when the budget is spent OR the next
- * wait would consume the rest of it (leaving no room for the retried request to
- * run), the typed root cause is surfaced NOW instead of sleeping the budget
- * away and letting the outer loop mask it.
+ * Give-up: when the budget is spent OR the next wait would consume the rest of
+ * it (leaving no room for the retried request to run), the typed root cause is
+ * surfaced NOW instead of sleeping the budget away and letting the outer loop
+ * mask it.
  *
  * IMPORTANT: 402/403 credit/account failures are deliberately NOT handled here.
  * They are terminal and must never be retried; {@link handleError} maps them to

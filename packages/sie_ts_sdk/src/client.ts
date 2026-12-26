@@ -955,11 +955,15 @@ async function bufferResponse(response: Response, signal: AbortSignal): Promise<
       controller.close();
     },
   });
-  return new Response(NULL_BODY_STATUSES.has(status) ? null : body, {
-    status,
-    statusText,
+  // `fetch` passes on a status above 599 and any reason phrase. `new Response` refuses
+  // the one, and in the other every character that is not Latin-1.
+  const buffered = new Response(NULL_BODY_STATUSES.has(status) ? null : body, {
+    status: Math.min(status, 599),
+    statusText: statusText.replace(/[^\t\x20-\x7e\x80-\xff]/g, "?"),
     headers,
   });
+  if (status > 599) Object.defineProperty(buffered, "status", { value: status });
+  return buffered;
 }
 
 /**
@@ -1662,9 +1666,14 @@ export class SIEClient {
       }
     });
 
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (event) => {
       closed = true;
-      if (!open) fail(new SIEConnectionError("WebSocket closed before it opened", "connect"));
+      if (!open) {
+        fail(new SIEConnectionError("WebSocket closed before it opened", "connect"));
+      } else if (event.wasClean === false) {
+        // Node 22 sends no error event for a connection that broke.
+        fail(new SIEConnectionError("WebSocket connection lost", "other"));
+      }
       notify();
     });
 

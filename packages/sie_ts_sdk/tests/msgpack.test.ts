@@ -38,6 +38,11 @@ describe("msgpack basic types", () => {
     expect(unpacked.b).toBeNull();
   });
 
+  it("sends a Date as a msgpack timestamp", () => {
+    const packed = packMessage(new Date(1_700_000_000_000));
+    expect(Buffer.from(packed).toString("hex")).toBe("d6ff6553f100");
+  });
+
   it("sends a lone surrogate as U+FFFD at every length and depth", () => {
     const half = "\u{1F600}".slice(0, 1);
     for (const padding of ["", "x".repeat(40), "x".repeat(300)]) {

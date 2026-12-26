@@ -13,6 +13,7 @@ export function wellFormed(value: unknown): unknown {
   if (
     value === null ||
     typeof value !== "object" ||
+    value instanceof Date ||
     value instanceof ArrayBuffer ||
     ArrayBuffer.isView(value)
   ) {

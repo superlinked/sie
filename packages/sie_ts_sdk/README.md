@@ -331,9 +331,9 @@ Retry semantics for transient `503` codes:
   exponential backoff; throws `ResourceExhaustedError` (a `ServerError`
   subclass) when retries run out, or at once with `waitForCapacity: false`.
 
-A stream treats one of these codes as its first event like the same `503`.
-The error that is thrown carries the server's `Retry-After` as
-`retryAfter`, in milliseconds.
+A stream treats `PROVISIONING`, `MODEL_LOADING` or `RESOURCE_EXHAUSTED` as its
+first event like the same `503`. The error that is thrown for these three
+carries the server's `Retry-After` as `retryAfter`, in milliseconds.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provisionTimeout`, honouring

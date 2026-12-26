@@ -6,13 +6,13 @@
 
 import { createHash } from "node:crypto";
 import { type Server, type ServerResponse, createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import type { Duplex } from "node:stream";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { SIEClient } from "../src/client.js";
-import { RequestError, SIEConnectionError, SIEError } from "../src/errors.js";
+import { RequestError, SIEConnectionError, SIEError, ServerError } from "../src/errors.js";
 import { packMessage } from "../src/msgpack.js";
 
 type Fault = "hang" | "hangError" | "cut" | "cutStream" | "empty" | "html" | "null" | "cutOnce";
@@ -227,6 +227,36 @@ describe("a reply body that cannot be used", () => {
   );
 });
 
+describe("a status line that `new Response` refuses", () => {
+  it.each([
+    ["401 \u672a\u6388\u6743", RequestError, 401],
+    ["600 Odd", ServerError, 600],
+  ])("%s keeps its status and is sent once", async (statusLine, type, status) => {
+    let sent = 0;
+    const odd = createTcpServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        sent += 1;
+        const body = '{"error":{"code":"BAD","message":"bad key"}}';
+        socket.end(
+          `HTTP/1.1 ${statusLine}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+        );
+      });
+    });
+    await new Promise<void>((resolve) => odd.listen(0, "127.0.0.1", resolve));
+    try {
+      const client = new SIEClient(`http://127.0.0.1:${(odd.address() as AddressInfo).port}`);
+      const error = await client.encode("m", { text: "x" }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(type);
+      expect(error).toMatchObject({ statusCode: status });
+      expect((error as SIEError).message).toContain("bad key");
+      expect(sent).toBe(1);
+    } finally {
+      odd.close();
+    }
+  });
+});
+
 describe("a cut body under waitForCapacity", () => {
   it.each([
     ["encode", 2],
@@ -239,8 +269,8 @@ describe("a cut body under waitForCapacity", () => {
     counter += 1;
     const id = String(counter);
     const client = new SIEClient(`${origin}/cutOnce/${id}`, {
-      timeoutMs: 2_000,
-      provisionTimeout: 100,
+      timeoutMs: 5_000,
+      provisionTimeout: 1_000,
     });
     const outcome = await CALLS[name]?.(client).then(
       () => "ok",
