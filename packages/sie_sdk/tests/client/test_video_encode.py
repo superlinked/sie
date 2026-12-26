@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -60,9 +61,18 @@ def test_encode_takes_every_bytes_type(as_type: type) -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_encode_reads_a_video_path(tmp_path: Path) -> None:
+async def test_async_encode_reads_a_video_path_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "clip.webm"
     path.write_bytes(_MP4)
+    readers: list[int] = []
+
+    def read_bytes(self: Path) -> bytes:
+        readers.append(threading.get_ident())
+        return _MP4
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
     client = SIEAsyncClient("http://localhost:8080")
     post = AsyncMock(return_value=_AioResponse(200, _RESPONSE, {}))
 
@@ -72,6 +82,8 @@ async def test_async_encode_reads_a_video_path(tmp_path: Path) -> None:
     assert msgpack.unpackb(post.call_args.kwargs["data"], raw=False)["items"] == [
         {"video": {"data": _MP4, "format": "webm"}}
     ]
+    assert len(readers) == 1
+    assert readers != [threading.get_ident()]
     await client.close()
 
 
