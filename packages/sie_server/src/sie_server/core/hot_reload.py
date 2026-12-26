@@ -310,8 +310,15 @@ class HotReloader:
         }
 
     def _config_path(self, change: ModelChange) -> Path:
-        """Return the model's own file. ``adapter.py`` lives in a folder named like it."""
-        return self._models_dir / f"{change.model_name}.yaml"
+        """Return the model's own file. ``adapter.py`` lives in a folder named like it.
+
+        Kubernetes replaces a mounted ConfigMap by writing the files into a new
+        ``..<timestamp>`` folder, so there the changed file itself counts.
+        """
+        config_path = self._models_dir / f"{change.model_name}.yaml"
+        if not config_path.exists() and change.path.suffix == ".yaml" and change.path.exists():
+            return change.path
+        return config_path
 
     def _is_edit(self, change: ModelChange) -> bool:
         """Whether an add or delete event only changes a model that has its file.
@@ -325,7 +332,7 @@ class HotReloader:
         return (
             change.change_type == ChangeType.DELETED
             or config_path.name in self._left_out_files
-            or self._served_model_id(change.model_name) is not None
+            or self._served_model_id(config_path.stem) is not None
         )
 
     def _is_served(self, model_id: str) -> bool:

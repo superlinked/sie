@@ -524,6 +524,27 @@ class TestSlashInModelName:
         assert registry.model_names == ["org/model"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("change_type", [ChangeType.ADDED, ChangeType.MODIFIED])
+    async def test_an_updated_config_map_is_applied(self, tmp_path: Path, change_type: ChangeType) -> None:
+        for revision, length in (("..first", 128), ("..second", 256)):
+            (tmp_path / revision).mkdir()
+            self._write(tmp_path / revision, "org/model", length)
+        data = tmp_path / "..data"
+        data.symlink_to("..first")
+        (tmp_path / "org__model.yaml").symlink_to("..data/org__model.yaml")
+        reloader, registry = self._reloader(tmp_path)
+        await registry.load_async("org/model", "cpu")
+        data.unlink()
+        data.symlink_to("..second")
+
+        result = await self._change(reloader, tmp_path / "..second" / "org__model.yaml", change_type)
+
+        assert (result.status, result.model_name) == (ReloadStatus.SUCCESS, "org/model")
+        assert registry.get_config("org/model").max_sequence_length == 256
+        assert registry.is_loaded("org/model")
+        await registry.unload_async("org/model")
+
+    @pytest.mark.asyncio
     async def test_a_new_model_is_served_when_its_events_end_with_the_adapter(self, tmp_path: Path) -> None:
         reloader, registry = self._reloader(tmp_path)
         self._write(tmp_path, "org/new", 128)
