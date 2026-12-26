@@ -16,11 +16,13 @@ max_sequence_length: 8192
 profiles:
   default:
     max_batch_tokens: 8192
+    bounded_batch_progress: true
     compute_precision: bfloat16
     adapter_path: sie_server.adapters.sglang.decision:SGLangDecisionAdapter
     adapter_options:
       loadtime:
         max_forward_tokens: 8192
+        max_concurrent_dispatch: 64
         structured_noul: true
         temperatures:
           score: 0.6944

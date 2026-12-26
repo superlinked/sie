@@ -6,20 +6,8 @@ This package provides CrewAI tools and embedders that use SIE for inference:
 - SIEExtractorTool: Extract entities from text
 - SIESparseEmbedder: Sparse embeddings for hybrid search workflows
 
-For dense embeddings, use SIE's OpenAI-compatible API directly with CrewAI:
-
-    crew = Crew(
-        agents=[...],
-        tasks=[...],
-        memory=True,
-        embedder={
-            "provider": "openai",
-            "config": {
-                "model": "BAAI/bge-m3",
-                "api_base": "http://localhost:8080/v1",
-            }
-        }
-    )
+For dense embeddings, use SIE's OpenAI-compatible API directly with CrewAI 0.201 or newer:
+see "Embeddings" in the README.
 
 For hybrid search (dense + sparse), use SIESparseEmbedder alongside the OpenAI API:
 

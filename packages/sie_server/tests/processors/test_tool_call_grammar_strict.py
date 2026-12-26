@@ -6,6 +6,7 @@ the backend SGLang uses for it, and run when ``xgrammar`` is installed.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import meteorjson
@@ -250,6 +251,26 @@ def test_qwen_xml_value_rules_per_type() -> None:
     # Strings stay raw text; a string enum behind ``$ref`` is an alternation.
     assert contents["note"] == {"type": "any_text", "excludes": ["</parameter>", "</tool_call>"]}
     assert contents["kind"] == {"type": "regex", "pattern": "(?:metric|fact|label|null)"}
+
+
+def test_nested_text_limits_are_left_to_validation() -> None:
+    """XGrammar cannot write an escape in length-limited JSON text."""
+    text = {"type": "string", "minLength": 1, "maxLength": 9}
+    parameters = {
+        "type": "object",
+        "properties": {
+            "payload": {"type": "object", "properties": {"maxLength": text, "ref": {"$ref": "#/$defs/T"}}},
+            "lines": {"type": "array", "items": text, "maxItems": 3},
+        },
+        "$defs": {"T": text},
+    }
+    for fmt in ("qwen_xml", "hermes_json"):
+        spec = build_strict_tool_grammar([_tool("f", parameters)], "required", fmt)
+        rendered = json.dumps(spec.value)
+        assert "minLength" not in rendered
+        assert 'maxLength": {"type": "string"}' in rendered
+        assert "maxItems" in rendered
+    assert parameters["$defs"]["T"] == text
 
 
 def test_enum_values_are_regex_escaped() -> None:

@@ -16,6 +16,7 @@ from sentence_transformers import SentenceTransformer, SparseEncoder
 from sentence_transformers.base.modules import Transformer
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._sentence_transformer_input import text_input
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
@@ -199,7 +200,7 @@ class SentenceTransformerDenseAdapter(BaseAdapter):
 
         with torch.inference_mode():
             embeddings: np.ndarray = self._model.encode(
-                texts,
+                [text_input(self._model, text) for text in texts],
                 prompt_name=prompt_name,
                 normalize_embeddings=normalize,
                 convert_to_numpy=True,
@@ -337,14 +338,14 @@ class SentenceTransformerSparseAdapter(BaseAdapter):
             # Use sparse COO tensor output for efficiency
             if is_query:
                 embeddings = self._model.encode_query(
-                    texts,
+                    [text_input(self._model, text, task="query") for text in texts],
                     prompt=instruction,
                     convert_to_tensor=True,
                     convert_to_sparse_tensor=True,
                 )
             else:
                 embeddings = self._model.encode_document(
-                    texts,
+                    [text_input(self._model, text, task="document") for text in texts],
                     prompt=instruction,
                     convert_to_tensor=True,
                     convert_to_sparse_tensor=True,
