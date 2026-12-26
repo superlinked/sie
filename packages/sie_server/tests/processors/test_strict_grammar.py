@@ -496,8 +496,9 @@ async def test_invalid_strict_tool_arguments_are_never_streamed() -> None:
 async def test_strict_tool_deltas_are_released_in_order_once_valid() -> None:
     text = GenerationChunk(text_delta="Looking it up.")
     trailing = GenerationChunk(text_delta=" Done.")
+    progress = GenerationChunk(text_delta="")
     calls = _tool_call("lookup", '{"name": "Ada", "count": 2}')
-    upstream = [text, *calls[:2], trailing, calls[2]]
+    upstream = [text, *calls[:2], trailing, progress, calls[2]]
     released: list[GenerationChunk] = []
 
     async for chunk in enforce_strict_tool_arguments(_stream(upstream), _TOOL_SCHEMAS):
@@ -506,18 +507,19 @@ async def test_strict_tool_deltas_are_released_in_order_once_valid() -> None:
             # Text before any strict call is not delayed.
             assert len(released) == 1
 
-    assert released == upstream
+    # Progress is passed on at once, and stands in for the text while it is held.
+    assert released == [text, progress, progress, *calls[:2], trailing, calls[2]]
 
 
 @pytest.mark.asyncio
 async def test_a_choice_finish_after_a_strict_call_is_held_until_validation() -> None:
     """With ``n > 1`` a choice closes before the terminal; it must not close on an invalid call."""
     calls = _tool_call("lookup", '{"name": "Ada", "count": 0}')
-    choice_finish = GenerationChunk(text_delta="", finish_reason="tool_calls")
+    choice_finish = GenerationChunk(text_delta="", finish_reason="tool_calls", choice_index=1)
 
     chunks = await _drain(enforce_strict_tool_arguments(_stream([*calls[:2], choice_finish, calls[2]]), _TOOL_SCHEMAS))
 
-    assert [chunk.finish_reason for chunk in chunks] == ["error"]
+    assert [(chunk.choice_index, chunk.finish_reason) for chunk in chunks] == [(1, None), (0, "error")]
 
 
 @pytest.mark.asyncio
