@@ -766,6 +766,52 @@ def test_an_async_client_works_on_a_second_event_loop(
     assert caplog.records == []
 
 
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_close_waits_until_the_session_of_an_ended_event_loop_is_closed(
+    server: _ScriptedServer, cancelled: bool
+) -> None:
+    server.script = [_json({"models": []})]
+    client = SIEAsyncClient(server.url)
+    asyncio.run(client.list_models())
+    first_session = client._session
+    assert first_session is not None
+
+    async def next_loop() -> set[asyncio.Task[Any]]:
+        with pytest.raises(ValueError, match="model"):
+            async with client:
+                try:
+                    await client.get_model("")
+                finally:
+                    assert client._closing_session is not None
+                    if cancelled:
+                        client._closing_session.cancel()
+        return asyncio.all_tasks() - {asyncio.current_task()}
+
+    assert asyncio.run(asyncio.wait_for(next_loop(), timeout=10)) == set()
+    assert first_session.closed or cancelled
+
+
+@pytest.mark.parametrize("ended", ["closed", "stopped"])
+def test_close_does_not_wait_for_a_task_of_another_event_loop(server: _ScriptedServer, ended: str) -> None:
+    server.script = [_json({"models": []})]
+    client = SIEAsyncClient(server.url)
+
+    async def refused() -> None:
+        with pytest.raises(ValueError, match="model"):
+            await client.get_model("")
+
+    loops = [asyncio.new_event_loop() for _ in range(3)]
+    try:
+        for loop, call in zip(loops, (client.list_models, refused, client.close), strict=True):
+            loop.run_until_complete(asyncio.wait_for(call(), timeout=10))
+            if ended == "closed":
+                loop.close()
+    finally:
+        for loop in loops:
+            loop.close()
+    assert client._closed
+
+
 def test_a_pool_lease_is_renewed_on_a_second_event_loop(
     server: _ScriptedServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1635,6 +1635,11 @@ class SIEAsyncClient:
     async def close(self) -> None:
         """Close the HTTP session and cleanup pool resources."""
         await self._cleanup_all_pools()
+        closing = self._closing_session
+        # A task of another event loop cannot be awaited here.
+        if closing is not None and closing.get_loop() is asyncio.get_running_loop():
+            await asyncio.wait({closing})
+        self._closing_session = None
         if self._session is not None:
             await self._session.close()
         self._closed = True
