@@ -598,6 +598,19 @@ def test_the_returned_model_can_be_sent_back_as_an_append(root: Path) -> None:
         assert _exported(client, root) == whole
 
 
+@pytest.mark.parametrize("model", [_MODEL, "acme/other"])
+def test_an_added_profile_that_the_store_lost_is_not_taken_as_stored(root: Path, model: str) -> None:
+    added = {**_WHOLE, "sie_id": model}
+    path = root / "store/models" / f"{model.replace('/', '__')}.yaml"
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(added)).status_code == 201
+        _write(path, {**added, "profiles": _BUILT_IN["profiles"]})
+
+        repeated = client.post(_MODELS, content=yaml.safe_dump(added))
+        assert repeated.status_code == 409, repeated.text
+        assert repeated.json()["detail"]["conflicting_profiles"] == list(_ADDED)
+
+
 @_needs_file_modes
 def test_a_write_to_a_read_only_store_says_so(root: Path) -> None:
     with _started() as client:

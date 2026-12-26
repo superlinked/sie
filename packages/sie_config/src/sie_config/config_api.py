@@ -1109,10 +1109,16 @@ async def add_model(request: Request) -> Response:
                 if existing_yaml:
                     try:
                         existing = yaml.safe_load(existing_yaml) or {}
-                        existing_profiles = existing.get("profiles", {})
+                        existing_profiles = existing.get("profiles") or {}
+                        built_in_profiles: dict[str, Any] = {}
+                        if not is_replacement(existing_yaml) and not existing_profiles.keys() >= set(skipped_profiles):
+                            built_in_yaml = await asyncio.to_thread(
+                                _load_filesystem_yaml, model_registry.models_dir, model_id
+                            )
+                            built_in_profiles = (yaml.safe_load(built_in_yaml or "") or {}).get("profiles") or {}
                         conflicting = []
                         for pname in skipped_profiles:
-                            if pname not in existing_profiles and not is_replacement(existing_yaml):
+                            if pname in built_in_profiles and pname not in existing_profiles:
                                 continue  # A stored append lacks the built-in profiles, which the registry compared.
                             new_profile = config.get("profiles", {}).get(pname, {})
                             old_profile = existing_profiles.get(pname, {})
