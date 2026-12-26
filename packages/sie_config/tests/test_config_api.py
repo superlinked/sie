@@ -1,5 +1,4 @@
 import asyncio
-import contextvars
 import copy
 import logging
 import tempfile
@@ -230,7 +229,7 @@ class TestConfigAPIModels:
         assert accepted.status_code == 200
         assert accepted.json()["deleted"] is True
 
-    def test_delete_store_failure_leaves_registry_and_epoch_unchanged(self, monkeypatch) -> None:
+    def test_delete_store_failure_leaves_registry_unchanged(self, monkeypatch) -> None:
         yaml_body = (
             "sie_id: api/store-failure\n"
             "profiles:\n"
@@ -238,7 +237,6 @@ class TestConfigAPIModels:
             "    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n"
         )
         assert self.client.put("/v1/configs/models/api/store-failure", content=yaml_body).status_code == 200
-        before_epoch = self.client.get("/v1/configs/epoch").json()["epoch"]
 
         def fail_delete(_model_id: str) -> bool:
             raise OSError("storage unavailable")
@@ -254,7 +252,6 @@ class TestConfigAPIModels:
 
         assert response.status_code == 500
         assert self.client.get("/v1/configs/models/api/store-failure").status_code == 200
-        assert self.client.get("/v1/configs/epoch").json()["epoch"] == before_epoch
 
     def test_delete_invalid_filesystem_fallback_does_not_delete_override(self) -> None:
         replacement = (
@@ -1383,10 +1380,10 @@ class TestConfigAPIExportSingleFlight:
             first_build_started = threading.Event()
             release_builds = threading.Event()
             read_epoch, increment_epoch = store.read_epoch, store.increment_epoch
-            in_write = contextvars.ContextVar("in_write", default=False)
+            in_write = threading.local()
 
             def gated_read_epoch() -> int:
-                if in_write.get():
+                if getattr(in_write, "active", False):
                     return read_epoch()
                 order.append("export")
                 first_build_started.set()
@@ -1395,7 +1392,11 @@ class TestConfigAPIExportSingleFlight:
 
             def recorded_increment_epoch() -> int:
                 order.append("write")
-                return increment_epoch()
+                in_write.active = True
+                try:
+                    return increment_epoch()
+                finally:
+                    in_write.active = False
 
             monkeypatch.setattr(store, "read_epoch", gated_read_epoch)
             monkeypatch.setattr(store, "increment_epoch", recorded_increment_epoch)
@@ -1413,10 +1414,6 @@ class TestConfigAPIExportSingleFlight:
 
             monkeypatch.setattr(config_api, "_get_write_lock", counted_get_write_lock)
 
-            async def write(client: httpx.AsyncClient) -> httpx.Response:
-                in_write.set(True)
-                return await client.post("/v1/configs/models", content=_WRITE_BODY)
-
             async def scenario() -> list[int]:
                 exports_queued, write_queued = asyncio.Event(), asyncio.Event()
                 lock_request_events.update({exports: exports_queued, exports + 1: write_queued})
@@ -1425,7 +1422,7 @@ class TestConfigAPIExportSingleFlight:
                     export_tasks = [asyncio.create_task(client.get("/v1/configs/export")) for _ in range(exports)]
                     assert await asyncio.to_thread(first_build_started.wait, 10)
                     await exports_queued.wait()
-                    write_task = asyncio.create_task(write(client))
+                    write_task = asyncio.create_task(client.post("/v1/configs/models", content=_WRITE_BODY))
                     await write_queued.wait()
                     release_builds.set()
                     responses = await asyncio.gather(write_task, *export_tasks)
@@ -1865,7 +1862,8 @@ class TestIdempotencyEvictionSafety:
                 assert calls == ["idem/concurrent-failure"]
 
         asyncio.run(run())
-        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 0
+        # The failed write raised the epoch too, because that comes first.
+        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 1
 
     def test_waiter_reports_failed_owner_even_if_later_retry_starts_first(self, monkeypatch) -> None:
         body = (
@@ -1934,7 +1932,8 @@ class TestIdempotencyEvictionSafety:
                 assert calls == ["idem/concurrent-failure-retry", "idem/concurrent-failure-retry"]
 
         asyncio.run(run())
-        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 1
+        # The failed write raised the epoch too, because that comes first.
+        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 2
 
     def test_concurrent_same_key_cancellation_waits_for_durable_outcome(self, monkeypatch) -> None:
         body = (

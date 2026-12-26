@@ -190,6 +190,9 @@ class _IdempotencyInFlight:
 #     the epoch file. Concurrent writers would both read N, both
 #     write N+1, and we'd lose an epoch bump (and the NATS monotonic
 #     sequence number the gateway poller relies on).
+#   - The epoch is raised before anything is written. A change without a
+#     new epoch would look unchanged to a retry, and no gateway would hear
+#     of it. A new epoch without a change costs each gateway one export.
 #   - Disk persist must happen before the in-memory registry mutation
 #     so a restart cannot observe a registry-only model that has no
 #     backing YAML. That invariant only holds if nothing slips
@@ -402,23 +405,12 @@ def _emit_audit_log(
     audit_logger.info(json_codec.dumps(entry.to_dict()).decode())
 
 
-def _validate_model_id(model_id: str) -> None:
-    """Validate model_id to prevent path traversal and gateway route ambiguity."""
+def _validate_route_id(model_id: str) -> None:
+    """Validate the id of a model or a profile route, against path traversal and gateway route ambiguity."""
     if ".." in model_id or "\\" in model_id or not _MODEL_ID_PATTERN.fullmatch(model_id):
         raise HTTPException(
             status_code=400,
             detail={"error": "invalid_model_id", "message": "Model ID contains invalid characters."},
-        )
-    if "__" in model_id or len(model_id.replace("/", "__")) > _MAX_MODEL_FILE_STEM:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "invalid_model_id",
-                "message": (
-                    f"Model ID must not contain '__' and may hold at most {_MAX_MODEL_FILE_STEM} characters, "
-                    "each '/' counted twice."
-                ),
-            },
         )
     # The gateway's `GET /v1/configs/models/{*id}` uses a `/status` suffix
     # as an in-band signal for the worker-ack status endpoint. A model id
@@ -431,6 +423,22 @@ def _validate_model_id(model_id: str) -> None:
             detail={
                 "error": "invalid_model_id",
                 "message": "Model ID must not end with '/status' (reserved for the gateway status endpoint).",
+            },
+        )
+
+
+def _validate_model_id(model_id: str) -> None:
+    """Validate the id of a model, which the store must be able to hold as a file name."""
+    _validate_route_id(model_id)
+    if "__" in model_id or len(model_id.replace("/", "__")) > _MAX_MODEL_FILE_STEM:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_model_id",
+                "message": (
+                    f"Model ID must not contain '__' and may hold at most {_MAX_MODEL_FILE_STEM} characters, "
+                    "each '/' counted twice."
+                ),
             },
         )
 
@@ -916,7 +924,7 @@ async def get_model(request: Request, model_id: str) -> Response:
     The id of one of its profiles (``org/model:fast``) returns the same model.
     """
     _check_read_auth(request)
-    _validate_model_id(model_id)
+    _validate_route_id(model_id)
     config_store: ConfigStore | None = getattr(request.app.state, "config_store", None)
     model_registry = _require_model_registry(request)
 
@@ -931,6 +939,7 @@ async def get_model(request: Request, model_id: str) -> Response:
         )
 
     model_id = model_registry.get_catalog_model_name(model_id)
+    _validate_model_id(model_id)
     content = (await asyncio.to_thread(config_store.read_model, model_id)) if config_store else None
     if content:
         served = None if is_replacement(content) else model_registry.get_full_config(model_id)
@@ -1035,8 +1044,8 @@ async def add_model(request: Request) -> Response:
 
         # -------------------------------------------------------------
         # Serialize the full write critical section. See `_get_write_lock`
-        # docstring for the ordering constraints (persist → mutate
-        # registry → increment_epoch → publish). Validation runs inside
+        # docstring for the ordering constraints (increment_epoch → persist
+        # → mutate registry → publish). Validation runs inside
         # the lock too, so a concurrent write cannot sneak a conflicting
         # profile in between validation and mutation.
         # -------------------------------------------------------------
@@ -1245,8 +1254,9 @@ async def add_model(request: Request) -> Response:
                 if existing_yaml and existing_config and is_replacement(existing_yaml):
                     config_yaml = as_replacement(config_yaml)
 
-                # Read here too, so that an unreadable epoch refuses the request before anything is written.
-                await asyncio.to_thread(config_store.read_epoch)
+                # A read-modify-write, so it MUST stay inside `write_lock`, and before the
+                # model: an epoch that cannot be raised refuses the request unchanged.
+                epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
 
@@ -1287,19 +1297,14 @@ async def add_model(request: Request) -> Response:
                     # we don't publish an empty payload.
                     config_yaml = body.decode()
 
-            # 5. Increment epoch atomically. This is a read-modify-write
-            #    on `ConfigStore`, so it MUST stay inside `write_lock`.
-            if config_store and changed:
-                epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
-
             # Refresh the canonical `sie.config.models` OTel gauge now that the
             # registry has been mutated. Cheap (in-memory dict scan)
             # and inside the write lock so the count we report is the
-            # one that corresponds to the epoch we just bumped.
+            # one that corresponds to the epoch of this write.
             if changed:
                 await _await_committed(asyncio.to_thread(_update_models_gauge, model_registry, config_store))
 
-            # 6. Compute bundle config hashes and publish NATS. Publish
+            # 5. Compute bundle config hashes and publish NATS. Publish
             #    stays inside the lock so the `(bundle_id, epoch)` pairs
             #    reach the wire in strict monotonic order per bundle —
             #    gateways rely on that for their `ConfigEpoch` invariant.
@@ -1585,8 +1590,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 config_yaml = _replacement_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
-                    # Read here too, so that an unreadable epoch refuses the request before anything is written.
-                    await asyncio.to_thread(config_store.read_epoch)
+                    # Before the model, as in add_model.
+                    epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
                 try:
                     affected_bundles = model_registry.replace_model_config(config)
@@ -1599,8 +1604,6 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 merged = model_registry.get_full_config(model_id)
                 if merged is not None:
                     config_yaml = _dump_stored_config(merged)
-                if config_store:
-                    epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
                 await _await_committed(asyncio.to_thread(_update_models_gauge, model_registry, config_store))
             elif config_store:
@@ -1837,8 +1840,10 @@ async def delete_model(request: Request, model_id: str) -> Response:
                     ) from exc
                 fallback_config = parsed_fallback
 
-            # Before the deletion, so that an unreadable epoch refuses the request before anything is deleted.
-            epoch = await asyncio.to_thread(config_store.read_epoch)
+            # Before the deletion, as in add_model.
+            stored = await asyncio.to_thread(config_store.has_model, model_id)
+            next_epoch = config_store.increment_epoch if stored else config_store.read_epoch
+            epoch = await _await_committed(asyncio.to_thread(next_epoch))
             deleted = await _await_committed(asyncio.to_thread(config_store.delete_model, model_id))
             affected_bundles: list[str] = []
             if deleted:
@@ -1846,7 +1851,6 @@ async def delete_model(request: Request, model_id: str) -> Response:
                     model_id,
                     fallback_config=fallback_config,
                 )
-                epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
                 await _await_committed(asyncio.to_thread(_update_models_gauge, model_registry, config_store))
 
@@ -2119,8 +2123,8 @@ async def list_aliases(request: Request) -> dict[str, Any]:
 async def _write_alias(request: Request, alias: str, target: str | None, *, event: str, body_bytes: int) -> Response:
     """Set (``target`` given) or remove (``target`` None) one alias under the write lock.
 
-    The alias map is persisted first, then installed in the registry, then the
-    epoch is bumped. Gateways pick the change up through the epoch/export path
+    The epoch is bumped first, then the alias map is persisted and installed in
+    the registry. Gateways pick the change up through the epoch/export path
     (and the ``model_aliases_hash`` fingerprint on ``/epoch`` when no store
     keeps an epoch); there is no NATS delta for aliases.
     """
@@ -2129,12 +2133,12 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
     config_store: ConfigStore | None = getattr(request.app.state, "config_store", None)
 
     def commit(aliases: dict[str, str]) -> int:
+        epoch = 0
         if config_store:
-            # Read here too, so that an unreadable epoch refuses the request before anything is written.
-            config_store.read_epoch()
+            epoch = config_store.increment_epoch()
             config_store.write_aliases(aliases)
         model_registry.replace_model_aliases(aliases)
-        return config_store.increment_epoch() if config_store else 0
+        return epoch
 
     async with _get_write_lock(request.app.state):
         if target is not None:
@@ -2152,7 +2156,7 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
                 aliases.pop(alias, None)
             else:
                 aliases[alias] = target
-            # Persist, install and bump the epoch as one unit: a cancelled
+            # Bump the epoch, persist and install as one unit: a cancelled
             # request must not leave the store ahead of the live registry.
             committing = asyncio.ensure_future(asyncio.to_thread(commit, aliases))
             try:

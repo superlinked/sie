@@ -52,6 +52,17 @@ def test_the_longest_accepted_id_can_be_stored(client: TestClient) -> None:
     assert client.put(f"/v1/configs/models/{longer}", content=_body(longer)).status_code == 400
 
 
+@pytest.mark.parametrize("profile", ["short", "very__fast"])
+def test_a_profile_route_may_be_longer_than_a_model_id(client: TestClient, profile: str) -> None:
+    model_id = "acme/" + "m" * 230
+    body = yaml.safe_load(_body(model_id))
+    body["profiles"][profile] = body["profiles"]["default"]
+    assert client.put(f"/v1/configs/models/{model_id}", content=yaml.safe_dump(body)).status_code == 200
+    response = client.get(f"/v1/configs/models/{model_id}:{profile}")
+    assert response.status_code == 200, response.text
+    assert yaml.safe_load(response.text)["sie_id"] == model_id
+
+
 def test_a_key_given_twice_is_refused(client: TestClient) -> None:
     profile = f"profiles:\n  {{name}}:\n    adapter_path: {_ADAPTER}:Bert\n"
     body = "sie_id: acme/twice\n" + profile.format(name="default") + profile.format(name="other")

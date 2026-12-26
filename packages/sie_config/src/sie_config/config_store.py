@@ -203,22 +203,31 @@ class ConfigStore:
                 logger.warning("The stored model config is not UTF-8: %s", model_id)
                 return None
 
+    def has_model(self, model_id: str) -> bool:
+        """Return whether the store holds a config of this model.
+
+        Raises:
+            ValueError: If model_id contains reserved sequence '__'.
+            StoreUnavailableError: If the store cannot be read.
+        """
+        self._validate_model_id(model_id)
+        filepath = join_path(self._models_path, model_id.replace("/", "__") + ".yaml")
+        with _store_access(f"read the config of {model_id!r}"):
+            return self._backend.exists(filepath)
+
     def delete_model(self, model_id: str) -> bool:
         """Delete one API-persisted model config.
 
         Returns ``True`` only when a stored file/object existed. A repeated
-        delete is a successful no-op. The caller owns write serialization and
-        the subsequent registry mutation + epoch bump.
+        delete is a successful no-op. The caller owns write serialization, the
+        epoch bump before the deletion and the registry mutation after it.
 
         Raises:
             ValueError: If model_id contains reserved sequence ``__``.
         """
-        self._validate_model_id(model_id)
-        filename = model_id.replace("/", "__") + ".yaml"
-        filepath = join_path(self._models_path, filename)
-        with _store_access(f"read the config of {model_id!r}"):
-            if not self._backend.exists(filepath):
-                return False
+        if not self.has_model(model_id):
+            return False
+        filepath = join_path(self._models_path, model_id.replace("/", "__") + ".yaml")
         try:
             with _store_access(f"delete the config of {model_id!r}"):
                 self._backend.delete_file(filepath)

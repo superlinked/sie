@@ -547,14 +547,15 @@ def _change(client: TestClient, route: str) -> Response:
     return client.delete(f"{_MODELS}/{_MODEL}")
 
 
+@pytest.mark.parametrize("step", ["read_epoch", "increment_epoch"])
 @pytest.mark.parametrize("route", ["append", "replace", "delete", "alias"])
-def test_an_unreadable_epoch_refuses_a_change_before_anything_is_written(
-    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+def test_an_epoch_that_cannot_be_raised_refuses_a_change_before_anything_is_written(
+    root: Path, route: str, step: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _started() as client:
         assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
         with monkeypatch.context() as patch:
-            patch.setattr(ConfigStore, "read_epoch", _unavailable)
+            patch.setattr(ConfigStore, step, _unavailable)
             assert _change(client, route).status_code == 503
         assert _stored(root) == _APPEND
         assert not (root / "store/aliases.yaml").exists()
@@ -562,6 +563,43 @@ def test_an_unreadable_epoch_refuses_a_change_before_anything_is_written(
 
         assert _change(client, route).is_success
         assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+
+
+@pytest.mark.parametrize(
+    ("route", "step"),
+    [
+        ("append", "write_model"),
+        ("replace", "write_model"),
+        ("delete", "delete_model"),
+        ("alias", "write_aliases"),
+    ],
+)
+def test_a_change_that_cannot_be_stored_can_be_sent_again(
+    root: Path, route: str, step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        publisher = MagicMock(spec=NatsPublisher, connected=True, router_id="test")
+        publisher.publish_config_notification = AsyncMock()
+        client.app.state.nats_publisher = publisher
+        with monkeypatch.context() as patch:
+            patch.setattr(ConfigStore, step, _unavailable)
+            assert _change(client, route).status_code == 503
+        assert _exported(client, root) == _WHOLE
+        publisher.publish_config_notification.assert_not_awaited()
+
+        assert _change(client, route).is_success
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 3
+        sent = [call.kwargs["epoch"] for call in publisher.publish_config_notification.await_args_list]
+        assert sent == ([3] if route in ("append", "replace") else [])
+
+
+def test_a_delete_that_finds_nothing_keeps_the_epoch(root: Path) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        assert client.delete(f"{_MODELS}/{_MODEL}").json()["epoch"] == 2
+        again = client.delete(f"{_MODELS}/{_MODEL}").json()
+        assert (again["unchanged"], again["epoch"]) == (True, 2)
 
 
 @pytest.mark.parametrize("route", ["append", "replace", "delete"])
