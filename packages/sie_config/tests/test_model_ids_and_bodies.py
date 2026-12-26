@@ -63,6 +63,14 @@ def test_a_profile_route_may_be_longer_than_a_model_id(client: TestClient, profi
     assert yaml.safe_load(response.text)["sie_id"] == model_id
 
 
+def test_a_built_in_model_that_no_store_could_hold_is_still_returned(client: TestClient, tmp_path: Path) -> None:
+    (tmp_path / "models/old.yaml").write_text(_body("acme/my__model"))
+    client.app.state.model_registry = ModelRegistry(tmp_path / "bundles", tmp_path / "models")
+    client.app.state.config_store = None
+    response = client.get("/v1/configs/models/acme/my__model")
+    assert response.status_code == 200, response.text
+
+
 def test_a_key_given_twice_is_refused(client: TestClient) -> None:
     profile = f"profiles:\n  {{name}}:\n    adapter_path: {_ADAPTER}:Bert\n"
     body = "sie_id: acme/twice\n" + profile.format(name="default") + profile.format(name="other")

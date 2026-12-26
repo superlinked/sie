@@ -192,7 +192,7 @@ class _IdempotencyInFlight:
 #     sequence number the gateway poller relies on).
 #   - The epoch is raised before anything is written. A change without a
 #     new epoch would look unchanged to a retry, and no gateway would hear
-#     of it. A new epoch without a change costs each gateway one export.
+#     of it. A new epoch without a change costs each reader one export.
 #   - Disk persist must happen before the in-memory registry mutation
 #     so a restart cannot observe a registry-only model that has no
 #     backing YAML. That invariant only holds if nothing slips
@@ -939,8 +939,10 @@ async def get_model(request: Request, model_id: str) -> Response:
         )
 
     model_id = model_registry.get_catalog_model_name(model_id)
-    _validate_model_id(model_id)
-    content = (await asyncio.to_thread(config_store.read_model, model_id)) if config_store else None
+    content = None
+    if config_store:
+        _validate_model_id(model_id)
+        content = await asyncio.to_thread(config_store.read_model, model_id)
     if content:
         served = None if is_replacement(content) else model_registry.get_full_config(model_id)
         if served is not None:
@@ -1455,7 +1457,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
     the source YAML regardless of prior content.
 
     Same admin write-auth, same ``Idempotency-Key`` semantics, and the same
-    persist -> mutate-registry -> increment-epoch -> publish ordering (under the
+    increment-epoch -> persist -> mutate-registry -> publish ordering (under the
     per-app write lock) as ``add_model``. Unchanged content is a genuine no-op:
     it neither bumps the epoch nor publishes, so a re-sync of an already-current
     catalog produces no churn. It only brings an already stored document in line
@@ -1726,8 +1728,8 @@ async def delete_model(request: Request, model_id: str) -> Response:
     """Delete one API-persisted model config.
 
     Deletion is admin-authenticated, idempotent, and serialized with every
-    other config write/export. The durable store is changed first, the live
-    registry second, and the epoch last. A baked filesystem config is never
+    other config write/export. The epoch is raised first, then the durable
+    store is changed, and the live registry last. A baked filesystem config is never
     deleted; removing an API override reveals that baseline immediately.
 
     Model removal is distributed through the authoritative epoch/export path

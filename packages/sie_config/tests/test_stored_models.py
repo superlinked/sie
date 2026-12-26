@@ -8,7 +8,9 @@ model the hash covers: the stored values, and the built-in ones they lack.
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -565,17 +567,47 @@ def test_an_epoch_that_cannot_be_raised_refuses_a_change_before_anything_is_writ
         assert client.get("/v1/configs/epoch").json()["epoch"] == 2
 
 
-@pytest.mark.parametrize(
-    ("route", "step"),
-    [
-        ("append", "write_model"),
-        ("replace", "write_model"),
-        ("delete", "delete_model"),
-        ("alias", "write_aliases"),
-    ],
-)
+_STORES = {"append": "write_model", "replace": "write_model", "delete": "delete_model", "alias": "write_aliases"}
+
+
+@pytest.mark.parametrize("route", _STORES)
+def test_whoever_sees_the_new_epoch_early_exports_the_new_state(
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The epoch rises before the change is stored, and gateways take the epoch of their export as known."""
+    storing, may_store = threading.Event(), threading.Event()
+    store = getattr(ConfigStore, _STORES[route])
+
+    def _held(*args: Any) -> Any:
+        storing.set()
+        assert may_store.wait(10)
+        return store(*args)
+
+    def _export() -> tuple[int, Any, Any]:
+        snapshot = client.get("/v1/configs/export").json()
+        return snapshot["epoch"], snapshot["models"], snapshot["model_aliases"]
+
+    with _started() as client, ThreadPoolExecutor() as pool:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        _, *before = _export()
+        monkeypatch.setattr(ConfigStore, _STORES[route], _held)
+        change = pool.submit(_change, client, route)
+        assert storing.wait(10)
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+        export = pool.submit(_export)
+        with pytest.raises(TimeoutError):
+            export.result(timeout=0.2)
+        may_store.set()
+        assert change.result(10).is_success
+        epoch, *seen = export.result(10)
+        assert epoch == 2
+        assert seen != before
+        assert seen == list(_export()[1:])
+
+
+@pytest.mark.parametrize("route", _STORES)
 def test_a_change_that_cannot_be_stored_can_be_sent_again(
-    root: Path, route: str, step: str, monkeypatch: pytest.MonkeyPatch
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _started() as client:
         assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
@@ -583,7 +615,7 @@ def test_a_change_that_cannot_be_stored_can_be_sent_again(
         publisher.publish_config_notification = AsyncMock()
         client.app.state.nats_publisher = publisher
         with monkeypatch.context() as patch:
-            patch.setattr(ConfigStore, step, _unavailable)
+            patch.setattr(ConfigStore, _STORES[route], _unavailable)
             assert _change(client, route).status_code == 503
         assert _exported(client, root) == _WHOLE
         publisher.publish_config_notification.assert_not_awaited()
