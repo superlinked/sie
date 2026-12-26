@@ -20,7 +20,7 @@ from yaml.constructor import ConstructorError
 
 from sie_config import json_codec
 from sie_config import metrics as sie_metrics
-from sie_config.config_store import ConfigStore, as_replacement, is_replacement
+from sie_config.config_store import ConfigStore, StoreUnavailableError, as_replacement, is_replacement
 from sie_config.model_registry import (
     BundleConflictError,
     ModelNotFoundError,
@@ -439,6 +439,17 @@ def _incomplete_warning(config: dict[str, Any] | None) -> list[str]:
     """The warning for a stored model that no worker can load."""
     missing = missing_for_a_worker(config) if config else []
     return [f"model_incomplete: No worker can load this model: {'; '.join(missing)}."] if missing else []
+
+
+def _update_models_gauge(model_registry: ModelRegistry, config_store: ConfigStore | None) -> None:
+    """Report how many models there are. The change they come from is stored, so a failure here must not end it."""
+    try:
+        api_count = len(config_store.list_models()) if config_store else 0
+    except StoreUnavailableError:
+        logger.warning("Cannot count the stored models", exc_info=True)
+        return
+    total = len(model_registry.list_models())
+    sie_metrics.update_models_gauge(api_count=api_count, filesystem_count=max(total - api_count, 0))
 
 
 async def _read_capped_body(request: Request, limit: int, message: str) -> bytes:
@@ -1101,6 +1112,8 @@ async def add_model(request: Request) -> Response:
                         existing_profiles = existing.get("profiles", {})
                         conflicting = []
                         for pname in skipped_profiles:
+                            if pname not in existing_profiles and not is_replacement(existing_yaml):
+                                continue  # A stored append lacks the built-in profiles, which the registry compared.
                             new_profile = config.get("profiles", {}).get(pname, {})
                             old_profile = existing_profiles.get(pname, {})
                             if new_profile != old_profile:
@@ -1226,6 +1239,8 @@ async def add_model(request: Request) -> Response:
                 if existing_yaml and existing_config and is_replacement(existing_yaml):
                     config_yaml = as_replacement(config_yaml)
 
+                # Read here too, so that an unreadable epoch refuses the request before anything is written.
+                await asyncio.to_thread(config_store.read_epoch)
                 # Disk write BEFORE registry mutation.
                 await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
 
@@ -1276,14 +1291,7 @@ async def add_model(request: Request) -> Response:
             # and inside the write lock so the count we report is the
             # one that corresponds to the epoch we just bumped.
             if changed:
-                total = len(model_registry.list_models())
-                api_count = 0
-                if config_store:
-                    api_count = len(await _await_committed(asyncio.to_thread(config_store.list_models)))
-                sie_metrics.update_models_gauge(
-                    api_count=api_count,
-                    filesystem_count=max(total - api_count, 0),
-                )
+                await _await_committed(asyncio.to_thread(_update_models_gauge, model_registry, config_store))
 
             # 6. Compute bundle config hashes and publish NATS. Publish
             #    stays inside the lock so the `(bundle_id, epoch)` pairs
@@ -1571,6 +1579,8 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 config_yaml = _replacement_yaml(config)
                 # Persist FIRST (disk is source of truth on restart), then mutate.
                 if config_store:
+                    # Read here too, so that an unreadable epoch refuses the request before anything is written.
+                    await asyncio.to_thread(config_store.read_epoch)
                     await _await_committed(asyncio.to_thread(config_store.write_model, model_id, config_yaml))
                 try:
                     affected_bundles = model_registry.replace_model_config(config)
@@ -1586,14 +1596,7 @@ async def replace_model(request: Request, model_id: str) -> Response:
                 if config_store:
                     epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
-                total = len(model_registry.list_models())
-                api_count = 0
-                if config_store:
-                    api_count = len(await _await_committed(asyncio.to_thread(config_store.list_models)))
-                sie_metrics.update_models_gauge(
-                    api_count=api_count,
-                    filesystem_count=max(total - api_count, 0),
-                )
+                await _await_committed(asyncio.to_thread(_update_models_gauge, model_registry, config_store))
             elif config_store:
                 # Nothing to send, but a document that an append or an older version
                 # stored must from now on give exactly this model after a restart.
@@ -1828,9 +1831,10 @@ async def delete_model(request: Request, model_id: str) -> Response:
                     ) from exc
                 fallback_config = parsed_fallback
 
+            # Before the deletion, so that an unreadable epoch refuses the request before anything is deleted.
+            epoch = await asyncio.to_thread(config_store.read_epoch)
             deleted = await _await_committed(asyncio.to_thread(config_store.delete_model, model_id))
             affected_bundles: list[str] = []
-            epoch = await asyncio.to_thread(config_store.read_epoch)
             if deleted:
                 affected_bundles = model_registry.remove_model_config(
                     model_id,
@@ -1838,12 +1842,7 @@ async def delete_model(request: Request, model_id: str) -> Response:
                 )
                 epoch = await _await_committed(asyncio.to_thread(config_store.increment_epoch))
 
-                api_count = len(await _await_committed(asyncio.to_thread(config_store.list_models)))
-                total = len(model_registry.list_models())
-                sie_metrics.update_models_gauge(
-                    api_count=api_count,
-                    filesystem_count=max(total - api_count, 0),
-                )
+                await _await_committed(asyncio.to_thread(_update_models_gauge, model_registry, config_store))
 
         response_body: dict[str, Any] = {
             "model_id": model_id,
@@ -2125,6 +2124,8 @@ async def _write_alias(request: Request, alias: str, target: str | None, *, even
 
     def commit(aliases: dict[str, str]) -> int:
         if config_store:
+            # Read here too, so that an unreadable epoch refuses the request before anything is written.
+            config_store.read_epoch()
             config_store.write_aliases(aliases)
         model_registry.replace_model_aliases(aliases)
         return config_store.increment_epoch() if config_store else 0
@@ -2283,7 +2284,8 @@ async def resolve_config(request: Request) -> Response:
             detail={"error": "invalid_model_spec", "message": str(e)},
         ) from e
 
-    # As in the gateway, a model id wins over an alias, and the request's bundle over the alias's.
+    # As in the gateway, a model id wins over an alias, and a bundle in 'model' over the alias's,
+    # which wins over the 'bundle' field.
     if not model_registry.model_exists(model_name):
         target = model_registry.get_model_aliases().get(model_name.lower())
         if target is not None:

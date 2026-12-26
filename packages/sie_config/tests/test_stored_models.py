@@ -7,6 +7,7 @@ model the hash covers: the stored values, and the built-in ones they lack.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from httpx import Response
 from pydantic import ValidationError
 from sie_config.app_factory import AppFactory
 from sie_config.config_api import _MAX_CONFIG_BODY_BYTES
@@ -36,6 +38,9 @@ _BUILT_IN: dict[str, Any] = {
 _ADDED = {"short": {"extends": "default", "max_batch_tokens": 1024}}
 _APPEND = {"sie_id": _MODEL, "profiles": _ADDED}
 _WHOLE = {**_BUILT_IN, "profiles": {**_BUILT_IN["profiles"], **_ADDED}}
+_MODELS = "/v1/configs/models"
+
+_needs_file_modes = pytest.mark.skipif(os.geteuid() == 0, reason="root reads and writes a file whatever its mode")
 
 
 def _write(path: Path, content: dict[str, Any]) -> None:
@@ -497,6 +502,7 @@ def test_the_id_of_a_profile_reads_its_model(root: Path) -> None:
         assert yaml.safe_load(client.get(f"/v1/configs/models/{_MODEL}:short").text) == _WHOLE
 
 
+@_needs_file_modes
 @pytest.mark.parametrize("unreadable", ["models", "epoch"])
 def test_a_store_that_cannot_be_read_stops_the_start(root: Path, unreadable: str) -> None:
     with _started() as client:
@@ -510,6 +516,7 @@ def test_a_store_that_cannot_be_read_stops_the_start(root: Path, unreadable: str
         path.chmod(0o755)
 
 
+@_needs_file_modes
 def test_an_append_does_not_replace_a_stored_model_that_cannot_be_read(root: Path) -> None:
     with _started() as client:
         assert client.post("/v1/configs/models", content=yaml.safe_dump(_APPEND)).status_code == 201
@@ -525,6 +532,73 @@ def test_an_append_does_not_replace_a_stored_model_that_cannot_be_read(root: Pat
         assert _stored(root) == _APPEND
 
 
+def _unavailable(*_args: object) -> None:
+    raise StoreUnavailableError("the store does not answer")
+
+
+def _change(client: TestClient, route: str) -> Response:
+    """One change to a service that stores ``_APPEND``."""
+    if route == "append":
+        return client.post(_MODELS, content=yaml.safe_dump({"sie_id": _MODEL, "profiles": _OWN}))
+    if route == "replace":
+        return client.put(f"{_MODELS}/{_MODEL}", content=yaml.safe_dump({**_WHOLE, "max_sequence_length": 256}))
+    if route == "alias":
+        return client.put("/v1/configs/aliases/live", content=yaml.safe_dump({"target": _MODEL}))
+    return client.delete(f"{_MODELS}/{_MODEL}")
+
+
+@pytest.mark.parametrize("route", ["append", "replace", "delete", "alias"])
+def test_an_unreadable_epoch_refuses_a_change_before_anything_is_written(
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        with monkeypatch.context() as patch:
+            patch.setattr(ConfigStore, "read_epoch", _unavailable)
+            assert _change(client, route).status_code == 503
+        assert _stored(root) == _APPEND
+        assert not (root / "store/aliases.yaml").exists()
+        assert _exported(client, root) == _WHOLE
+
+        assert _change(client, route).is_success
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+
+
+@pytest.mark.parametrize("route", ["append", "replace", "delete"])
+def test_a_store_that_cannot_be_listed_does_not_stop_a_stored_change(
+    root: Path, route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The list only feeds a metric."""
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        publisher = MagicMock(spec=NatsPublisher, connected=True, router_id="test")
+        publisher.publish_config_notification = AsyncMock()
+        client.app.state.nats_publisher = publisher
+        with monkeypatch.context() as patch:
+            patch.setattr(ConfigStore, "list_models", _unavailable)
+            assert _change(client, route).is_success
+        assert client.get("/v1/configs/epoch").json()["epoch"] == 2
+        assert publisher.publish_config_notification.await_count == (0 if route == "delete" else 1)
+
+
+def test_the_returned_model_can_be_sent_back_as_an_append(root: Path) -> None:
+    with _started() as client:
+        assert client.post(_MODELS, content=yaml.safe_dump(_APPEND)).status_code == 201
+        returned = client.get(f"{_MODELS}/{_MODEL}").text
+
+        same = client.post(_MODELS, content=returned)
+        assert same.status_code == 200, same.text
+        assert _stored(root) == _APPEND
+
+        more = client.post(_MODELS, content=yaml.safe_dump({**yaml.safe_load(returned), "hf_revision": "a" * 40}))
+        assert more.is_success, more.text
+        whole = {**_WHOLE, "hf_revision": "a" * 40}
+        assert _exported(client, root) == whole
+    with _started() as client:
+        assert _exported(client, root) == whole
+
+
+@_needs_file_modes
 def test_a_write_to_a_read_only_store_says_so(root: Path) -> None:
     with _started() as client:
         (root / "store/models").chmod(0o555)

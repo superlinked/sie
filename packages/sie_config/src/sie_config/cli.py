@@ -92,6 +92,7 @@ def serve(
             "--log-level",
             "-l",
             envvar="SIE_LOG_LEVEL",
+            metavar="LEVEL",
             help="Log level (DEBUG, INFO, WARNING, ERROR, CRITICAL).",
             parser=_parse_log_level,
         ),
