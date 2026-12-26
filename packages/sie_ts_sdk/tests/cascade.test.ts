@@ -378,14 +378,23 @@ describe("second look", () => {
       said: { answers: [{ type: "refusal" }], usage: { input_tokens: null } },
       code: "INVALID_RESPONSE",
     },
-    // What fetch throws when the connection breaks inside a reply.
-    { name: "a broken connection", said: new TypeError("terminated"), code: "TypeError" },
+    {
+      name: "a lost connection",
+      said: new SIEConnectionError("connection reset", "other"),
+      code: "SIEConnectionError",
+    },
   ])("keeps or throws any failure of the second call: $name", async ({ said, code }) => {
     const second = { text: said };
     const kept = await run({ text: [0.5, 0.1, 0.5] }, { second }, { onSecondError: "first" })
       .outcome;
     expect(kept.results[0]?.get("spam")).toMatchObject({ stage: "first", secondError: { code } });
     await expect(run({ text: [0.5, 0.1, 0.5] }, { second }).outcome).rejects.toThrow();
+  });
+
+  it("throws a mistake in the call also with onSecondError first", async () => {
+    const second = { text: new TypeError("not a function") };
+    const { outcome } = run({ text: [0.5, 0.1, 0.5] }, { second }, { onSecondError: "first" });
+    await expect(outcome).rejects.toThrow("not a function");
   });
 
   it.each([

@@ -15,7 +15,7 @@ import type {
   DecisionResult,
   PredicateQuestion,
 } from "./decisions.js";
-import { RequestError } from "./errors.js";
+import { RequestError, SIEError } from "./errors.js";
 
 // Limits of one /v1/decisions request.
 const MAX_INPUTS = 512;
@@ -146,8 +146,7 @@ export interface CascadeOptions extends DecisionOptions {
   /**
    * What a failed second-stage call does. `"throw"` (the default) rejects,
    * except that an input too long for the second model gets no answer. `"first"`
-   * keeps the first model's result, whatever the failure, and puts the reason
-   * into `secondError`.
+   * keeps the first model's result and puts the reason into `secondError`.
    */
   onSecondError?: "throw" | "first";
 }
@@ -471,8 +470,7 @@ export async function cascadeDecisions(
       }
     } catch (caught) {
       const tooLong = caught instanceof RequestError && caught.code === TOO_LONG;
-      // A connection that breaks inside a reply is a plain TypeError, so "first" keeps every error.
-      if (!(caught instanceof Error) || (onSecondError === "throw" && !tooLong)) throw caught;
+      if (!(caught instanceof SIEError) || (onSecondError === "throw" && !tooLong)) throw caught;
       const { code } = caught as { code?: unknown };
       error = { code: typeof code === "string" ? code : caught.name, message: caught.message };
       reply = undefined;

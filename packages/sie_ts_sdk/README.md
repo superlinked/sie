@@ -267,8 +267,8 @@ model fails, is down or finds the input too long. `secondError` then holds the
 reason, and with `combine` the first model's own limit decides `flagged`. Give
 the second stage a client with short time limits: by default a call waits up to
 900 seconds for a model that is not there. `provisionTimeout` limits the waits
-and retries, and `timeout` how long one attempt waits for a reply to begin. That
-client can also point to another server.
+and retries, and `timeout` limits one attempt. That client can also point to
+another server.
 
 ## Generation
 
