@@ -204,6 +204,7 @@ authorization:
             - "cancel.>"
             - "work_cancel.>"
             - "batch_cancel.>"
+            - "results_wanted.>"
             - "$JS.API.STREAM.INFO.*"
             - "$JS.API.STREAM.CREATE.*"
             - "$JS.API.STREAM.UPDATE.*"
@@ -236,6 +237,7 @@ authorization:
             - "cancel.>"
             - "work_cancel.>"
             - "batch_cancel.>"
+            - "results_wanted.>"
             - "_INBOX_WORKER.>"
     {{- if dig "allowAnonymous" false $auth }}
     - user: sie-anonymous

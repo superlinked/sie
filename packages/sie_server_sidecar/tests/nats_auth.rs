@@ -524,6 +524,7 @@ async fn deliveries_the_server_makes_for_a_worker_are_recognised() {
 
     for (index, subject) in [
         "work_cancel.gateway-auth-test.req-9",
+        "results_wanted.gateway-auth-test",
         "cancel.gateway-auth-test.req-9",
         "batch_cancel.gateway-auth-test.auth-worker-0.req-9",
     ]

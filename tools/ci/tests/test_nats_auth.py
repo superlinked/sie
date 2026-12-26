@@ -227,6 +227,7 @@ def test_gateway_permissions(nats_url: str) -> None:
         gateway = await _connect(nats_url, "gateway")
         worker = await _connect(nats_url, "worker")
         at_worker = await worker.client.subscribe("work_cancel.>")
+        questions = await worker.client.subscribe("results_wanted.>")
         await worker.client.flush()
 
         stream = {
@@ -245,10 +246,12 @@ def test_gateway_permissions(nats_url: str) -> None:
         dlq = {"name": "DEAD_LETTERS", "subjects": ["sie.dlq.>"], "storage": "memory", "num_replicas": 1}
         assert "error" not in await _api(gateway, "$JS.API.STREAM.CREATE.DEAD_LETTERS", dlq)
         await gateway.client.publish("work_cancel.router.request", b"")
+        await gateway.client.publish("results_wanted.router", b"items")
         await gateway.client.subscribe("sie.health.>")
         await gateway.client.subscribe("$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>")
         await gateway.client.flush()
         assert await _received(at_worker) == [b""]
+        assert await _received(questions) == [b"items"]
         assert gateway.violations() == []
 
         await gateway.client.publish("sie.config.models._all", b"{}")
@@ -308,14 +311,25 @@ def test_worker_permissions(nats_url: str) -> None:
         await work.ack()
         await worker.client.publish("_INBOX.router.request", b"result")
         await worker.client.publish("sie.health.matrix-0", b"heartbeat")
-        for subject in ("cancel.>", "work_cancel.>", "batch_cancel.>", "sie.config.models.default"):
+        for subject in (
+            "cancel.>",
+            "work_cancel.>",
+            "batch_cancel.>",
+            "results_wanted.>",
+            "sie.config.models.default",
+        ):
             await worker.client.subscribe(subject)
         await worker.client.flush()
         assert await _received(results) == [b"result"]
         assert await _received(heartbeats) == [b"heartbeat"]
         assert worker.violations() == [], worker.errors
 
-        for subject in ("sie.config.models._all", "sie.work.wmatrix.cpu.default.model.matrix-0", "cancel.r.q"):
+        for subject in (
+            "sie.config.models._all",
+            "sie.work.wmatrix.cpu.default.model.matrix-0",
+            "cancel.r.q",
+            "results_wanted.r",
+        ):
             await worker.client.publish(subject, b"forged")
         await worker.client.subscribe("_INBOX.>")
         await worker.client.subscribe("sie.health.>")
@@ -324,7 +338,7 @@ def test_worker_permissions(nats_url: str) -> None:
         assert await _refused(worker, "$JS.API.STREAM.PURGE.WORK_WORKER_matrix-0")
         assert await _refused(worker, "$JS.API.STREAM.MSG.GET.WORK_WORKER_matrix-0")
         assert await _refused(worker, "$JS.API.DIRECT.GET.WORK_WORKER_matrix-0")
-        assert len(worker.violations()) >= 5, worker.errors
+        assert len(worker.violations()) >= 6, worker.errors
         info = await _api(gateway, "$JS.API.STREAM.INFO.WORK_WORKER_matrix-0")
         assert info["state"]["messages"] == 0
         for session in (gateway, worker):

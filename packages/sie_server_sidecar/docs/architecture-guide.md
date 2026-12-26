@@ -251,8 +251,8 @@ that runs model code.
 
 The client uses the inbox prefix `_INBOX_WORKER` for its JetStream API replies
 and pull deliveries. The chart's `sie-worker` user may subscribe to that
-prefix, to `sie.config.models.*`, and to the three cancel subject trees, and
-may publish results into the gateway's `_INBOX` subjects, heartbeats on
+prefix, to `sie.config.models.*`, to the three cancel subject trees, and to
+`results_wanted.>`, and may publish results into the gateway's `_INBOX` subjects, heartbeats on
 `sie.health.>`, acknowledgements on `$JS.ACK.>`, and the JetStream API calls
 above: stream info, create, and update (the sidecar creates its
 direct-dispatch stream and reconciles the pool stream), and consumer list,
@@ -264,8 +264,9 @@ do are in the chart README ("NATS authentication"). The worker pod mounts no
 Kubernetes API token.
 
 Because stream management lets the server deliver stored messages on a
-worker's behalf past its publish permissions, the sidecar drops cancel
-signals that carry a reply subject or a `Nats-` header, and drops (ACKs) work
+worker's behalf past its publish permissions, the sidecar drops cancel signals
+and requests for results that carry a reply subject or a `Nats-` header, and
+drops (ACKs) work
 that carries a `Nats-` header other than the gateway's `Nats-Msg-Id`. A
 subject transform on the pool stream still adds work without such a header.
 
@@ -283,12 +284,39 @@ Many sidecars reconnect together when a NATS server restarts, so the copies are
 bounded. Otherwise they could overload a gateway's connection, and the server
 would close it. Each sidecar:
 
-- repeats only results of at most 64 KiB, and at most 4 MiB in a round, the newest
-  ones;
+- repeats results of at most 64 KiB in these rounds, and at most 4 MiB in a round,
+  the newest ones. Larger results are sent again only once;
 - sends copies at no more than 1 MiB per second, counting each one as at least
   1 KiB, and adds a random delay to each round;
 - stops repeating a result 45 s after it was first sent, also when the connection
   is replaced again.
+
+When only a gateway loses its connection, the sidecar cannot see it, and the
+results sent to that gateway in the meantime are lost. So after its reconnect the
+gateway publishes `results_wanted.{router_id}`, a msgpack map with the encode,
+score, and extract items that it still waits for:
+
+```json
+{"requests": [{"request_id": "...", "items": [0, 3]}]}
+```
+
+It asks at once and 1, 3, 7, and 15 s later, each time only for what is still
+missing. Every sidecar that has one of these results sends it again to the
+subject it was first sent to. For this a sidecar:
+
+- keeps the results of the last 30 s, at most 64 MiB, the newest ones. Results in
+  several chunks are kept too, up to 8 MiB each. The large results that are sent
+  again after a reconnect come from here as well;
+- sends these copies within the same 1 MiB per second as the repeats above, and
+  waits a random part of the first copy's sending time, because every sidecar
+  gets the question at the same moment;
+- sends a result once for a question, also when the gateway asks again before the
+  copy is sent.
+
+A gateway or a sidecar without this feature ignores the other's, so they can be
+upgraded in any order. The NATS users need the permission for `results_wanted.>`,
+which the chart grants. Without it the NATS server refuses the subject, both
+sides log that, and everything else works.
 
 Lost ACKs are not repeated. Without a confirmation that the gateway has the
 result, JetStream must still be able to redeliver the item, so it runs again
@@ -298,11 +326,10 @@ after `ack_wait` (30 s). Not covered:
   requests expired. JetStream redelivers it after `ack_wait`.
 - Generation chunks. The gateway's architecture guide describes what a lost one
   causes.
-- Results above these bounds. If the ACK was lost too, JetStream redelivers the
-  item. A result sent after the sidecar's reconnect to a gateway that is still
-  disconnected is lost, and its request ends in `504`. Upgrade the gateways before
-  the sidecars, because older gateways take longer to reconnect.
-- Results published while only the gateway is disconnected.
+- Results above all of these bounds. If the ACK was lost too, JetStream redelivers
+  the item. Otherwise the request ends in `504`.
+- Older gateways, which do not ask. They miss the results published while only
+  they are disconnected, and results over 64 KiB sent before they are back.
 
 On the generation path the sidecar publishes a backend `publish` event only
 when its reply subject equals the work item's `reply_subject`. The backend
@@ -310,6 +337,8 @@ runs model code, so it must not choose where the sidecar's NATS user
 publishes.
 
 Source: [`nats_consumer.rs`](../src/nats_consumer.rs),
+[`sent_log.rs`](../src/sent_log.rs),
+[`kept_results.rs`](../src/kept_results.rs),
 [`subject.rs`](../src/subject.rs), and the gateway
 [queue publisher](../../sie_gateway/src/queue/publisher.rs).
 

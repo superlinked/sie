@@ -10,9 +10,10 @@ use half::f16;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::ipc_types::{Disposition, ItemOutcome, RawOutput};
+use crate::kept_results::MAX_RESULT_BYTES;
 use crate::observability::metrics::{
     ResultTransportMode, ResultTransportOutcome, SidecarTelemetry,
 };
@@ -313,24 +314,43 @@ impl WorkPublisher {
     async fn publish_recorded(
         &self,
         subject: Subject,
-        payload: Vec<u8>,
+        item_index: u32,
+        mut payload: Vec<u8>,
     ) -> Result<(), async_nats::PublishError> {
+        // The encoder reserves up to twice the size of a large result.
+        payload.shrink_to_fit();
         let allocated = payload.capacity();
         let payload = Bytes::from(payload);
         self.sent
             .record(subject.clone(), payload.clone(), allocated);
+        self.sent.keep(
+            subject.clone(),
+            item_index,
+            vec![payload.clone()],
+            allocated,
+        );
         self.client.publish(subject, payload).await
     }
 
     /// After each reconnect, repeat the results that a gateway may have missed.
+    /// Also send those again that a gateway asks for.
     pub async fn repeat_results(&self) {
-        self.sent
-            .repeat(|subject, payload| async move {
-                if let Err(error) = self.client.publish(subject, payload).await {
-                    warn!(error = %error, "failed to repeat a result after a NATS reconnect");
-                }
-            })
-            .await;
+        let send = |subject: Subject, payload: Bytes| async move {
+            if let Err(error) = self.client.publish(subject, payload).await {
+                warn!(error = %error, "failed to repeat a result after a NATS reconnect");
+            }
+        };
+        tokio::join!(self.sent.repeat(send), self.sent.send_wanted(send));
+    }
+
+    /// The gateway `router_id` names the items it still waits for after its
+    /// NATS connection was replaced.
+    pub(crate) fn results_wanted(&self, router_id: &str, question: &[u8]) {
+        match self.sent.want(router_id, question) {
+            Ok(0) => debug!(router_id, "a gateway asks for results that are not here"),
+            Ok(results) => info!(router_id, results, "a gateway asks for results again"),
+            Err(error) => warn!(router_id, error = %error, "undecodable request for results"),
+        }
     }
 
     pub fn worker_id(&self) -> &str {
@@ -407,7 +427,10 @@ impl WorkPublisher {
                 } else {
                     ResultTransportMode::Single
                 };
-                match self.publish_recorded(reply_subject.into(), bytes).await {
+                match self
+                    .publish_recorded(reply_subject.into(), outcome.item_index, bytes)
+                    .await
+                {
                     Ok(()) => self
                         .telemetry
                         .result_transport_completed(mode, ResultTransportOutcome::Published),
@@ -426,8 +449,10 @@ impl WorkPublisher {
                     chunk_count = chunked.chunk_count,
                     "publishing chunked WorkResult"
                 );
+                let mut kept = (chunked.total_bytes() <= MAX_RESULT_BYTES).then(Vec::new);
+                let mut allocated = 0;
                 for chunk_index in 0..chunked.chunk_count {
-                    let bytes = match chunked.encode_chunk(chunk_index) {
+                    let mut bytes = match chunked.encode_chunk(chunk_index) {
                         Ok(bytes) => bytes,
                         Err(error) => {
                             self.telemetry.result_transport_completed(
@@ -452,9 +477,16 @@ impl WorkPublisher {
                     // deliberately leaves the JetStream item unacked so the
                     // whole transfer is retried.
                     let envelope_bytes = bytes.len();
-                    // Not recorded: only small results are repeated.
+                    bytes.shrink_to_fit();
+                    allocated += bytes.capacity();
+                    let bytes = Bytes::from(bytes);
+                    if let Some(kept) = &mut kept {
+                        kept.push(bytes.clone());
+                    }
+                    // Not recorded for the rounds of repeats, which are for
+                    // small results.
                     let subject = reply_subject.to_string();
-                    let published = self.client.publish(subject, bytes.into()).await;
+                    let published = self.client.publish(subject, bytes).await;
                     match published {
                         Ok(()) => {
                             self.telemetry.result_chunk_published(envelope_bytes);
@@ -467,6 +499,10 @@ impl WorkPublisher {
                             return Err(error.into());
                         }
                     }
+                }
+                if let Some(kept) = kept {
+                    self.sent
+                        .keep(reply_subject.into(), chunked.item_index, kept, allocated);
                 }
                 // ``Client::publish`` queues each Core NATS message in the
                 // async client. One flush after the complete ordered sequence
@@ -1021,6 +1057,91 @@ mod tests {
         assert!(should_publish(&Disposition::PublishAndAck));
         assert!(should_publish(&Disposition::PublishErrorAndAck));
         assert!(!should_publish(&Disposition::NakRetry));
+    }
+
+    /// Accepts one connection and passes on the payload of every message.
+    async fn nats_server_for_one(
+        max_payload: usize,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        let (published, payloads) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().0.into_split();
+            let info = format!(
+                "INFO {{\"server_id\":\"test\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":{max_payload}}}\r\n"
+            );
+            write.write_all(info.as_bytes()).await.unwrap();
+            let mut read = BufReader::new(read);
+            let mut line = String::new();
+            while read.read_line(&mut line).await.unwrap() > 0 {
+                if line.starts_with("PING") {
+                    write.write_all(b"PONG\r\n").await.unwrap();
+                } else if line.starts_with("PUB ") {
+                    let size: usize = line.split_whitespace().last().unwrap().parse().unwrap();
+                    let mut payload = vec![0; size + 2];
+                    read.read_exact(&mut payload).await.unwrap();
+                    payload.truncate(size);
+                    let _ = published.send(payload);
+                }
+                line.clear();
+            }
+        });
+        (url, payloads)
+    }
+
+    #[tokio::test]
+    async fn a_gateway_gets_a_result_again_whether_it_was_chunked_or_not() {
+        for (max_payload, is_chunked) in [(1024 * 1024, false), (16 * 1024, true)] {
+            let (url, mut published) = nats_server_for_one(max_payload).await;
+            let client = async_nats::connect(url).await.unwrap();
+            let publisher = Arc::new(WorkPublisher::new(
+                client,
+                Arc::new(SentLog::default()),
+                "w",
+                SidecarTelemetry::default(),
+            ));
+            let mut result = outcome();
+            result.item_index = 3;
+            result.work_item_id = "req-1.3".into();
+            result.result_msgpack = vec![7; 100 * 1024];
+            let context = PublishResultContext {
+                caller_item_id: None,
+                timings: None,
+                worker_direct: false,
+                executed_bundle_config_hash: None,
+                accepts_result_chunks: true,
+            };
+            publisher
+                .publish_result("_INBOX.gw.req-1", &result, context)
+                .await
+                .unwrap();
+            let mut next = async || {
+                tokio::time::timeout(std::time::Duration::from_secs(5), published.recv())
+                    .await
+                    .expect("a message")
+                    .unwrap()
+            };
+            let first = next().await;
+            let mut original = vec![first];
+            if is_chunked {
+                let chunk: ResultChunkV1 = rmp_serde::from_slice(&original[0]).unwrap();
+                assert!(chunk.chunk_count > 1);
+                for _ in 1..chunk.chunk_count {
+                    original.push(next().await);
+                }
+            }
+
+            let answering = Arc::clone(&publisher);
+            let answering = tokio::spawn(async move { answering.repeat_results().await });
+            let question = serde_json::json!({"requests": [{"request_id": "req-1", "items": [3]}]});
+            publisher.results_wanted("gw", &rmp_serde::to_vec_named(&question).unwrap());
+            for message in &original {
+                assert_eq!(&next().await, message, "chunked: {is_chunked}");
+            }
+            answering.abort();
+        }
     }
 
     #[test]
