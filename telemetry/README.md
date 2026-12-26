@@ -12,8 +12,8 @@ conditionally owned queue/adaptive-scheduler surfaces. Only authoritative lane
 lifecycle signals remain excluded until a deployed producer owns them;
 undeclared new instruments are not permitted.
 
-The current inventory is 122 application families: 120 may reach the remote
-OTLP branch and two remain Prometheus-only controls. Ten additional,
+The current inventory is 149 application families: 146 may reach the remote
+OTLP branch and three remain Prometheus-only controls. Ten additional,
 exact collector-self families form a separate operational allowlist without
 turning collector self-telemetry into a version-dependent wildcard.
 
@@ -714,6 +714,25 @@ histograms, timestamps, temporality or producer domain policies. Local Prometheu
 processing remains unchanged. The pinned collector regression sends raw duplicate
 keys through both rendered receiver branches, including reversed service claims,
 nested values and missing optional fields on successive points.
+
+### Item errors
+
+A worker can return an extract item with an error in its result, for example
+when the model output does not match `output_schema`. The dispatch succeeded and
+the answer is still a `200`, so request and dispatch outcomes do not show it.
+`sie.gateway.item.errors` counts these items once per completed dispatch by
+operation, model and error code. The code is `INFERENCE_ERROR`,
+`INPUT_TOO_LONG`, `INVALID_INPUT` or `other`. In each gateway process, the first
+256 models with an item error keep their name and later ones count as `other`.
+The error message is never a label.
+
+### Billing faults
+
+A composition that bills usage can end a request, a stream or a job chunk in a
+billing fault, for example because the worker reported no units.
+`sie.gateway.billing.faults` counts these faults by operation and fault code.
+The codes are a closed list in the contract and an unknown code counts as
+`other`. The model, the account and the error message are never labels.
 
 ### Remote fallback observations
 

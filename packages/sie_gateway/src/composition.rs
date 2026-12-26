@@ -78,9 +78,10 @@ pub mod middleware {
 /// records.
 pub mod observability {
     pub use crate::observability::metrics::{
-        record_dispatch, record_key_snapshot_poll, record_settlement_confirm, AdmissionOutcome,
-        AdmissionOutcomeSlot, DispatchObservation, DispatchOutcome, DispatchPath, FallbackReason,
-        KeySnapshotPollOutcome, RequestTraceContext, SettlementConfirmOutcome,
+        record_billing_fault, record_dispatch, record_item_errors, record_key_snapshot_poll,
+        record_settlement_confirm, AdmissionOutcome, AdmissionOutcomeSlot, DispatchObservation,
+        DispatchOutcome, DispatchPath, FallbackReason, KeySnapshotPollOutcome, RequestTraceContext,
+        SettlementConfirmOutcome,
     };
     pub use crate::observability::propagation::inject_current_context;
     #[cfg(feature = "telemetry-benchmarks")]
