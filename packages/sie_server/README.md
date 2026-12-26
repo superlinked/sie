@@ -958,6 +958,48 @@ An adapter whose `adapter_config.json` records another commit of this model's
 repository as its base (`base_model_name_or_path` and `revision`) is refused
 when it loads.
 
+#### Content policies without labels of your own
+
+`superlinked/policy-vector-v3` gives a message a probability for each of 24 fixed
+content policies, such as `threat`, `hate` or `self_harm`, in one forward. It
+is a rank 8 LoRA adapter on `Qwen/Qwen3.5-9B` and runs on the adapter above in
+the `transformers5` bundle. The adapter loads with the model, so requests select
+nothing.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "superlinked/policy-vector-v3",
+    {"text": "I will find you and hurt you."},
+    output_schema={"threat": {"type": "noul"}, "self_harm": {"type": "noul"}},
+)
+```
+
+On `/v1/decisions`, a `predicate` question's `name` selects a policy, and a
+request without `questions` returns all 24. The policies are fixed:
+`instructions` do not change them.
+
+On Civil Comments, the model finds clearly fewer toxic comments and insults than
+the best open model we tested. Labels of your own show you how many it misses.
+
+Seven policies have no quality measurement, and their scores are not calibrated:
+`violence_graphic`, `weapons`, `fraud`, `malware`, `misinformation`,
+`professional_advice` and `extremism`. Test them on your own messages before you
+rely on them. `answer` on `extract` is true above 0.5, which is seldom the right
+limit for your traffic: choose a threshold per policy on your own messages.
+
+A prompt holds at most 1,024 tokens, five of them for the fixed words around the
+message. A longer message returns `INPUT_TOO_LONG` and is never cut; the other
+messages of the request are answered. The model runs in FP8, so it needs a GPU of
+CUDA compute capability 8.9 (Ada) or newer, with 24 GB of memory. The first load
+on a machine also compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the
+result, as for Clef Flash. The
+[model card](https://huggingface.co/superlinked/policy-vector-v3) has the policy
+definitions, the quality numbers, and the sources and licences of the training
+data.
+
 #### Rules in the prompt
 
 `sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter` runs the

@@ -1242,6 +1242,7 @@ def test_actual_release_completion_script_rejects_non_success(monkeypatch, resul
             "helm",
             "audio",
             "native",
+            "sbom",
         )
     }
     results["native"]["result"] = result

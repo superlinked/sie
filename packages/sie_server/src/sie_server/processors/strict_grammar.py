@@ -195,6 +195,8 @@ async def _validated_tool_calls(
     # From the first strict call on, chunks are held back until the terminal
     # check passes, so a client never receives arguments that are then
     # declared invalid. Holding everything after that point keeps the order.
+    # Each later chunk that is not part of a strict call is passed on as an empty
+    # progress chunk, because the gateway ends a stream that is silent for too long.
     held: list[GenerationChunk] = []
     terminal_outcome_selected = False
 
@@ -216,9 +218,11 @@ async def _validated_tool_calls(
                     continue
             if not chunk.done:
                 if held:
-                    held.append(chunk)
-                else:
-                    yield chunk
+                    progress = GenerationChunk(text_delta="", choice_index=chunk.choice_index)
+                    if chunk != progress:
+                        held.append(chunk)
+                    chunk = progress
+                yield chunk
                 continue
             terminal_outcome_selected = True
             if chunk.error_code is not None:
