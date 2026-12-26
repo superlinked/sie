@@ -219,6 +219,7 @@ from ._shared import (
     websocket_matches_base_url_origin,
 )
 from ._sse import SSECompletion, iter_sse_payloads, iter_text_lines
+from ._sync_pool import SingleConnectionClients
 from .errors import (
     JobFailedError,
     PoolError,
@@ -263,6 +264,8 @@ _MID_FLIGHT_TRANSPORT_ERRORS: tuple[type[Exception], ...] = (
 
 _LEASE_RENEWAL_MAX_RETRIES = 5
 
+_DEFAULT_MAX_CONNECTIONS = 100
+
 
 def _get_with_repeat(get: Callable[..., httpx.Response], *args: Any, **kwargs: Any) -> httpx.Response:
     """Send a ``GET``, and once more after a lost connection, as aiohttp does in the async client."""
@@ -272,7 +275,7 @@ def _get_with_repeat(get: Callable[..., httpx.Response], *args: Any, **kwargs: A
         return get(*args, **kwargs)
 
 
-def _close_transport(transport: httpx.Client) -> None:
+def _close_transport(transport: httpx.Client | SingleConnectionClients) -> None:
     """Safety net: close httpx transport if SIEClient.close() was not called.
 
     This is a module-level function (not a method) so it does not prevent
@@ -423,8 +426,9 @@ class SIEClient:
         options: Options dict for requests. Merged with per-call options (per-call wins).
         pool: DEPRECATED. Use create_pool() instead. Resource pool spec for isolated
             capacity. Format: {"name": "pool-name", "gpus": {"l4": 2}}.
-        max_connections: Optional maximum number of HTTP connections. Uses
-            httpx defaults when omitted.
+        max_connections: Optional maximum number of HTTP connections (default:
+            100). All are kept open for reuse. One that was idle for 4 seconds
+            is not used again; the next request or ``close()`` closes it.
         base_url_headers: Optional additional headers for the configured gateway
             origin. Values are copied at construction and never forwarded to an
             external payload-store reference or redirect target. Same-origin
@@ -448,7 +452,10 @@ class SIEClient:
             URL must match ``base_url`` exactly and redirects must be disabled.
             It cannot be combined with userinfo in ``base_url``. SDK headers are added and requests stay confined to the gateway
             origin. Existing hooks, authentication, and transport settings are
-            preserved. Pass ``api_key=""`` to avoid SDK environment credentials
+            preserved. To use the SDK client from many threads, set the HTTP
+            client's ``max_keepalive_connections`` to its ``max_connections``;
+            httpx keeps only 20 by default and can then lose an answer.
+            Pass ``api_key=""`` to avoid SDK environment credentials
             when the HTTP client supplies its own authentication. The SDK owns
             and closes this client; do not share it with another owner.
 
@@ -572,13 +579,12 @@ class SIEClient:
             ],
             "response": [_read_body_within_deadline],
         }
-        if max_connections is not None:
-            client_kwargs["limits"] = httpx.Limits(
-                max_connections=max_connections,
-                max_keepalive_connections=max_connections,
-            )
+        self._client: httpx.Client | SingleConnectionClients
         if http_client is None:
-            self._client = httpx.Client(**client_kwargs)
+            self._client = SingleConnectionClients(
+                max_connections=_DEFAULT_MAX_CONNECTIONS if max_connections is None else max_connections,
+                **client_kwargs,
+            )
         else:
             # The http_client's own base URL would keep the userinfo in every
             # request URL, and its requests could not be confined to the origin.

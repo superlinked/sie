@@ -1163,6 +1163,19 @@ def test_ha_overlay_admits_only_gateway_pods_to_every_worker_port(tmp_path: Path
     assert {port["port"] for port in rule["ports"]} == worker_ports == {8080, 8081}
 
 
+def test_a_worker_pod_is_ready_only_when_its_sidecar_is(tmp_path: Path) -> None:
+    for doc in worker_statefulsets(tmp_path, L4_POOL):
+        containers = {item["name"]: item for item in doc["spec"]["template"]["spec"]["containers"]}
+        sidecar = containers.pop("worker-sidecar")
+        (probe_port,) = [port["containerPort"] for port in sidecar["ports"] if port["name"] == "probe"]
+        assert {env["name"]: env.get("value") for env in sidecar["env"]}["SIE_WORKER_PROBE_PORT"] == str(probe_port)
+        assert sidecar["readinessProbe"]["httpGet"] == {"path": "/readyz", "port": "probe"}
+        for probe in ("startupProbe", "livenessProbe"):
+            assert sidecar[probe]["httpGet"] == {"path": "/healthz", "port": "probe"}
+        assert containers
+        assert all(item["readinessProbe"]["httpGet"]["path"] == "/readyz" for item in containers.values())
+
+
 def test_worker_network_policy_appends_extra_ingress_rules(tmp_path: Path) -> None:
     extra = {
         "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "bench"}}}],

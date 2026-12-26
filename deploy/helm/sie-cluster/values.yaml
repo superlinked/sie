@@ -877,10 +877,13 @@ workers:
         # after the startup export.
         fullExportIntervalMs: 300000
       # -- K8s probes on the worker-sidecar.
-      # Disabled by default while the adapter container's existing
-      # /healthz + /readyz remain the K8s contract.
+      # The gateway sends work to a worker only after its sidecar is ready. With
+      # these probes, Kubernetes counts the pod as ready only then too. The
+      # sidecar sends its health when it becomes ready, normally before a rolling
+      # update stops the next worker. The gateway does not confirm it, so this
+      # order is not guaranteed. The health is sent again at every interval.
       probes:
-        enabled: false
+        enabled: true
         startup:
           periodSeconds: 5
           failureThreshold: 60
