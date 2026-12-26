@@ -8,6 +8,15 @@ decision:
   # The threshold is the lowest score that reaches this precision on the validation rows.
   precision: 0.95
 
+# Only ask_clef.py reads this: the model that answers for the rows without a label, and the
+# question it gets about each text. "Yes" must mean the positive class.
+teacher:
+  model: Cloudflare/clef-flash
+  question: >-
+    Does this sentence limit the company's liability, let the company change the terms,
+    remove content or end the service on its own, bind the user by mere use, force
+    arbitration, or choose the law or the court?
+
 # The sie_id of the server config that recipe.py writes, and what serve.py asks for.
 served_model: my-team/unfair-clause
 
