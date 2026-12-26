@@ -15,15 +15,19 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any, TextIO
+from unittest.mock import NonCallableMock
 
 import httpx
 import pytest
 from sie_sdk import SIEClient
 from sie_sdk.client.async_ import SIEAsyncClient
+from sie_server.adapters.sglang import _server as sglang_server
+from sie_server.observability import worker_telemetry
 
 # starlette's TestClient is an httpx2 client when httpx2 is installed, which the
 # workspace is through a development dependency. These tests pass the TestClient
@@ -50,6 +54,40 @@ def _freeze_session_heap() -> None:
     # object the session has accumulated; frozen objects are skipped.
     gc.collect()
     gc.freeze()
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging() -> Generator[None]:
+    """Undo ``configure_logging``, which ``serve`` also calls: it changes these loggers for the whole process."""
+    loggers = [logging.getLogger(name) for name in (None, "sie_server", "uvicorn.access", "httpx")]
+    levels = [changed.level for changed in loggers]
+    root = logging.getLogger()
+    handlers = root.handlers[:]
+    yield
+    for changed, level in zip(loggers, levels, strict=True):
+        changed.setLevel(level)
+    root.handlers[:] = handlers
+
+
+@pytest.fixture(autouse=True)
+def _own_catalog_name_limit() -> Generator[None]:
+    """Give each test the whole limit on model names in the metrics, which is used up once per process."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(worker_telemetry, "_admitted_catalog_pairs", set())
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _follow_only_real_engines() -> Generator[None]:
+    """Start no output reader for a mocked engine: it never exits, so the thread would poll until pytest ends."""
+    follow = sglang_server.follow_engine_output
+
+    def follow_real(process: subprocess.Popen[bytes], log_path: str) -> threading.Thread | None:
+        return None if isinstance(process, NonCallableMock) else follow(process, log_path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sglang_server, "follow_engine_output", follow_real)
+        yield
 
 
 @pytest.fixture(scope="session")

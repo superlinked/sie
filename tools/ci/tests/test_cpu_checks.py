@@ -12,6 +12,7 @@ import yaml
 from tools.ci import cpu_stack_smoke, live_sdk, rust_tests
 
 ROOT = Path(__file__).resolve().parents[3]
+NATS_PORTS = {"nats": ["nats://127.0.0.1:4222"], "monitoring": ["http://127.0.0.1:8222"]}
 
 
 def test_rust_fails_without_nats(monkeypatch):
@@ -27,11 +28,26 @@ def test_rust_fails_when_broker_exits():
         rust_tests.wait_for_jetstream("http://127.0.0.1:1/jsz", process)
 
 
+def test_rust_reads_the_ports_that_nats_reports(tmp_path):
+    process = Mock()
+    process.poll.return_value = None
+    (tmp_path / "nats-server_1.ports").write_text(json.dumps(NATS_PORTS))
+    assert rust_tests.wait_for_ports(tmp_path, process) == NATS_PORTS
+
+
+def test_rust_fails_when_broker_exits_before_it_reports_its_ports(tmp_path):
+    process = Mock()
+    process.poll.return_value = 1
+    with pytest.raises(RuntimeError, match="NATS exited"):
+        rust_tests.wait_for_ports(tmp_path, process)
+
+
 def test_rust_runs_real_nats_opt_in_and_cloud_feature_without_benchmarks(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SIE_RUN_TELEMETRY_BENCHMARK", "1")
     monkeypatch.setattr(rust_tests.shutil, "which", lambda _: "/test/bin")
     monkeypatch.setattr(rust_tests, "wait_for_jetstream", Mock())
+    monkeypatch.setattr(rust_tests, "wait_for_ports", Mock(return_value=NATS_PORTS))
     process = Mock()
     monkeypatch.setattr(rust_tests.subprocess, "Popen", Mock(return_value=process))
     run = Mock()
@@ -44,7 +60,7 @@ def test_rust_runs_real_nats_opt_in_and_cloud_feature_without_benchmarks(monkeyp
         ["cargo", "test", "--locked", "--manifest-path", "packages/sie_server_rust/Cargo.toml"],
     ]
     for call in run.call_args_list:
-        assert call.kwargs["env"]["NATS_URL"].startswith("nats://127.0.0.1:")
+        assert call.kwargs["env"]["NATS_URL"] == "nats://127.0.0.1:4222"
         assert call.kwargs["env"]["SIE_RUN_NATS_PUBLISHER_TEST"] == "1"
         assert not any("BENCHMARK" in key for key in call.kwargs["env"])
     process.terminate.assert_called_once()
@@ -54,6 +70,7 @@ def test_rust_runs_only_the_named_suites(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rust_tests.shutil, "which", lambda _: "/test/bin")
     monkeypatch.setattr(rust_tests, "wait_for_jetstream", Mock())
+    monkeypatch.setattr(rust_tests, "wait_for_ports", Mock(return_value=NATS_PORTS))
     monkeypatch.setattr(rust_tests.subprocess, "Popen", Mock(return_value=Mock()))
     run = Mock()
     monkeypatch.setattr(rust_tests.subprocess, "run", run)
@@ -83,6 +100,23 @@ def test_live_sdk_fails_when_server_exits():
     process.poll.return_value = 1
     with pytest.raises(RuntimeError, match="SIE server exited"):
         live_sdk.wait_for_api("http://127.0.0.1:1", process)
+
+
+def test_live_sdk_reads_the_url_that_the_server_logs(tmp_path):
+    process = Mock()
+    process.poll.return_value = None
+    log = tmp_path / "server.log"
+    log.write_text(
+        "Starting SIE server on 127.0.0.1:0\nUvicorn running on http://127.0.0.1:8123 (Press CTRL+C to quit)\n"
+    )
+    assert live_sdk.wait_for_url(log, process) == "http://127.0.0.1:8123"
+
+
+def test_live_sdk_fails_when_server_exits_before_it_listens(tmp_path):
+    process = Mock()
+    process.poll.return_value = 1
+    with pytest.raises(RuntimeError, match="SIE server exited"):
+        live_sdk.wait_for_url(tmp_path / "server.log", process)
 
 
 @pytest.mark.parametrize("endpoint", ["tcp://remote.example:2375", "ssh://remote.example"])

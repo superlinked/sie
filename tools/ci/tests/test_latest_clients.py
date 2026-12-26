@@ -70,10 +70,10 @@ def test_every_probe_can_time_out_within_the_job_limit(monkeypatch: pytest.Monke
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    try:
         stat = Path(f"/proc/{pid}/stat").read_text()
+    except ProcessLookupError:
+        # Reaped before kill(), or since the stat file was opened.
+        return False
     except FileNotFoundError:
         # Reaped since kill() answered, unless the system has no /proc to read.
         return not Path("/proc").is_dir()
@@ -81,13 +81,19 @@ def _alive(pid: int) -> bool:
     return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
 
 
-@pytest.mark.parametrize(("state", "alive"), [("S", True), ("Z", False), ("X", False)])
+@pytest.mark.parametrize(("state", "alive"), [("S", True), ("Z", False), ("X", False), (None, False)])
 def test_alive_reads_a_zombie_and_a_process_being_reaped_as_dead(
-    monkeypatch: pytest.MonkeyPatch, state: str, alive: bool
+    monkeypatch: pytest.MonkeyPatch, state: str | None, alive: bool
 ) -> None:
     # While its parent reaps a zombie, kill() still finds the pid and /proc shows it as "X (dead)".
+    # Once it is reaped, a stat file that is already open fails to read.
+    def read_text(path: Path) -> str:
+        if state is None:
+            raise ProcessLookupError
+        return f"42 (python -c) {state} 1 42 42 0 -1"
+
     monkeypatch.setattr(os, "kill", lambda pid, signal: None)
-    monkeypatch.setattr(Path, "read_text", lambda path: f"42 (python -c) {state} 1 42 42 0 -1")
+    monkeypatch.setattr(Path, "read_text", read_text)
 
     assert _alive(42) is alive
 

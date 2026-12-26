@@ -722,12 +722,13 @@ class Controls(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(rows[0]["status"], "known_unattempted")
         pid = json.loads((output / "pieces" / self.pieces[0]["id"] / "descendant.json").read_bytes())["pid"]
-        path = Path(f"/proc/{pid}/stat")
-        if path.exists():
-            self.assertEqual(path.read_text().split()[2], "Z")  # Exited; the OS owns orphan reaping.
-        else:
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split()[2]
+        except (FileNotFoundError, ProcessLookupError):  # Reaped, maybe while the file was open; or no /proc.
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+        else:
+            self.assertIn(state, ("Z", "X"))  # Exited; the OS owns orphan reaping.
 
     def test_finite_settings_before_output_creation(self):
         for key, value in [

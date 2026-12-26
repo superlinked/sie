@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -17,10 +17,19 @@ from sie_sdk import SIEClient
 MODEL = "sie-fake"
 
 
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def wait_for_url(log: Path, process: subprocess.Popen, timeout: float = 300) -> str:
+    """Return the URL that a server started with ``-p 0 --log-level info`` writes to its log once it listens.
+
+    The server picks its port itself: a port picked here could be taken before the server binds it.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("SIE server exited before becoming ready")
+        if running := re.search(r"Uvicorn running on (http://[\d.]+:\d+) ", log.read_text(errors="replace")):
+            return running[1]
+        time.sleep(0.2)
+    raise RuntimeError("SIE server did not report its URL")
 
 
 def wait_for_api(url: str, process: subprocess.Popen | None = None, timeout: float = 300) -> None:
@@ -69,8 +78,6 @@ def smoke_typescript(url: str) -> None:
 def main() -> None:
     logs = Path(".cache/ci-logs")
     logs.mkdir(parents=True, exist_ok=True)
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
     with (
         tempfile.TemporaryDirectory(prefix="sie-live-", dir="/tmp") as runtime,
         (logs / "live-sdk.log").open("w") as log,
@@ -94,7 +101,9 @@ def main() -> None:
                 "--host",
                 "127.0.0.1",
                 "-p",
-                str(port),
+                "0",
+                "--log-level",
+                "info",
                 "-d",
                 "cpu",
                 "-b",
@@ -106,6 +115,7 @@ def main() -> None:
             start_new_session=True,
         )
         try:
+            url = wait_for_url(logs / "live-sdk.log", process)
             wait_for_api(url, process)
             smoke_python(url)
             smoke_typescript(url)

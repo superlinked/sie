@@ -126,39 +126,51 @@ pub fn spawn_probe_server(
                 return;
             }
         };
-        info!(addr = %addr, "probe server listening");
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.wait() => {
-                    info!("probe server stopping (shutdown)");
-                    return;
-                }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _peer)) => {
-                            let readiness = Arc::clone(&readiness);
-                            tokio::spawn(async move {
-                                let service = service_fn(move |request| {
-                                    handle_request(request, Arc::clone(&readiness))
-                                });
-                                if let Err(error) = hyper::server::conn::http1::Builder::new()
-                                    .serve_connection(TokioIo::new(stream), service)
-                                    .await
-                                {
-                                    warn!(error = %error, "probe connection failed");
-                                }
-                            });
-                        }
-                        Err(error) => warn!(error = %error, "probe accept failed"),
-                    }
-                }
-            }
-        }
+        serve_probes(listener, readiness, shutdown).await;
     });
 
     Ok(handle)
+}
+
+/// Serve the probes on `listener` until `shutdown`.
+pub async fn serve_probes(
+    listener: TcpListener,
+    readiness: Arc<Readiness>,
+    shutdown: Arc<Shutdown>,
+) {
+    // With port 0 the system picks the port, and only this line tells which.
+    if let Ok(addr) = listener.local_addr() {
+        info!(addr = %addr, "probe server listening");
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => {
+                info!("probe server stopping (shutdown)");
+                return;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let readiness = Arc::clone(&readiness);
+                        tokio::spawn(async move {
+                            let service = service_fn(move |request| {
+                                handle_request(request, Arc::clone(&readiness))
+                            });
+                            if let Err(error) = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await
+                            {
+                                warn!(error = %error, "probe connection failed");
+                            }
+                        });
+                    }
+                    Err(error) => warn!(error = %error, "probe accept failed"),
+                }
+            }
+        }
+    }
 }
 
 async fn handle_request(
