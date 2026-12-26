@@ -177,7 +177,13 @@ class BGEM3Adapter(BGEM3ScoreMixin, BaseAdapter):
         # Resolve the actual directory: could be a local path or HF model ID
         base_path = Path(model_path)
         if not base_path.is_dir():
-            base_path = Path(snapshot_download(model_path, revision=self._revision))
+            base_path = Path(
+                snapshot_download(
+                    model_path,
+                    revision=self._revision,
+                    allow_patterns=["colbert_linear.pt", "sparse_linear.pt"],
+                )
+            )
 
         # ColBERT linear: hidden_size -> hidden_size (1024 -> 1024)
         colbert_path = base_path / "colbert_linear.pt"
