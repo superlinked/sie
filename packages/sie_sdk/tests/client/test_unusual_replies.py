@@ -567,13 +567,25 @@ def test_a_certificate_error_that_the_caller_is_handling_does_not_end_a_wait(
 
 
 @pytest.mark.parametrize("client", _CLIENTS)
-def test_the_last_failure_ends_the_wait_for_a_job_when_the_time_is_over(server: _ScriptedServer, client: str) -> None:
-    server.script = [_http(503, headers={"Retry-After": "60"})]
-    started = time.monotonic()
+@pytest.mark.parametrize(("retry_after", "poll_s"), [("60", 0.05), ("0", 60.0), ("30", 0.05)])
+def test_a_failure_ends_the_wait_for_a_job_when_no_time_is_left_for_another_poll(
+    server: _ScriptedServer, slept: list[float], client: str, retry_after: str, poll_s: float
+) -> None:
+    server.script = [_http(503, headers={"Retry-After": retry_after}), _json(_JOB)]
     with pytest.raises(ServerError) as error:
-        _run(client, server.url, lambda c: c.jobs.wait("job-1", timeout_s=0.3, poll_s=0.05))
+        _run(client, server.url, lambda c: c.jobs.wait("job-1", timeout_s=30.0, poll_s=poll_s))
     assert error.value.status_code == 503
-    assert 0.3 <= time.monotonic() - started < 5.0
+    assert (len(server.requests), slept) == (1, [])
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+def test_repeated_failures_end_the_wait_for_a_job_when_the_time_is_over(server: _ScriptedServer, client: str) -> None:
+    server.script = [_http(503)]
+    started = time.monotonic()
+    with pytest.raises(ServerError):
+        _run(client, server.url, lambda c: c.jobs.wait("job-1", timeout_s=2.0, poll_s=0.05))
+    assert time.monotonic() - started < 10.0
+    assert len(server.requests) > 1
 
 
 @pytest.mark.parametrize("client", _CLIENTS)

@@ -4429,7 +4429,8 @@ class _SyncJobs(_SyncNamespace):
         back-compatible: every terminal is returned as-is.
 
         A lost connection and a 429, 502, 503 or 504 reply to one poll do not
-        end the wait, unless ``timeout_s`` has passed. Every other error does.
+        end the wait, unless the next poll would come after ``timeout_s``.
+        Every other error does.
         """
         self._c._reset_retry_count()
         deadline = time.monotonic() + timeout_s

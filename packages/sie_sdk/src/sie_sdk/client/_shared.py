@@ -1567,12 +1567,13 @@ def is_transient_poll_error(error: SIEError) -> bool:
 def poll_retry_delay(error: SIEError, *, poll_s: float, remaining: float) -> float | None:
     """The wait before the next poll after a failed one, or ``None`` to raise ``error``.
 
-    A ``Retry-After`` longer than ``poll_s`` is honoured. The wait never
-    passes the end of the time that is left.
+    A ``Retry-After`` longer than ``poll_s`` is honoured. A wait that would use
+    up the time that is left is not started, because no poll could follow it.
     """
-    if remaining <= 0 or not is_transient_poll_error(error):
+    delay = max(getattr(error, "retry_after", None) or 0.0, poll_s)
+    if delay >= remaining or not is_transient_poll_error(error):
         return None
-    return min(max(getattr(error, "retry_after", None) or 0.0, poll_s), remaining)
+    return delay
 
 
 def compute_oom_backoff(
