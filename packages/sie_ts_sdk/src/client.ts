@@ -1020,7 +1020,9 @@ function checkedTimeout(timeoutMs: number): number {
  * `fetch` itself removes white space at the end of a header.
  */
 function checkHeaderValue(value: string, label: string): void {
-  if (/[^\x20-\x7e]/.test(value.replace(/[\t\n\r ]+$/, ""))) {
+  let end = value.length;
+  while (end > 0 && "\t\n\r ".includes(value.charAt(end - 1))) end -= 1;
+  if (/[^\x20-\x7e]/.test(value.slice(0, end))) {
     throw new TypeError(
       `${label} holds a control character or a non-ASCII character and cannot be sent as a header`,
     );
