@@ -150,19 +150,20 @@ def test_a_failed_request_frees_its_place_but_not_its_connection(server: _Server
     assert server.connections == 2
 
 
+@pytest.mark.parametrize(("module", "name", "connections"), [(httpx, "Client", 2), (_sync_pool, "SimpleQueue", 1)])
 def test_a_stream_can_end_in_a_thread_that_is_taking_a_connection(
-    server: _Server, monkeypatch: pytest.MonkeyPatch
+    server: _Server, monkeypatch: pytest.MonkeyPatch, module: Any, name: str, connections: int
 ) -> None:
-    clients = SingleConnectionClients(max_connections=2, base_url=server.url, timeout=httpx.Timeout(30))
+    clients = SingleConnectionClients(max_connections=connections, base_url=server.url, timeout=httpx.Timeout(30))
     abandoned = clients.stream("POST", "/", content=b"")
     abandoned.__enter__()
-    new_client = httpx.Client
+    create = getattr(module, name)
 
-    def collect_garbage_first(**kwargs: Any) -> httpx.Client:
+    def collect_garbage_first(**kwargs: Any) -> Any:
         abandoned.__exit__(None, None, None)
-        return new_client(**kwargs)
+        return create(**kwargs)
 
-    monkeypatch.setattr(_sync_pool.httpx, "Client", collect_garbage_first)
+    monkeypatch.setattr(module, name, collect_garbage_first)
     request = threading.Thread(target=clients.post, args=("/",), kwargs={"content": b""}, daemon=True)
     request.start()
     request.join(timeout=10)
@@ -196,8 +197,14 @@ def test_close_closes_every_connection_and_refuses_new_requests(server: _Server)
         _ask(client)
 
 
-def test_close_ends_a_running_request(server: _Server) -> None:
+def test_close_ends_running_and_waiting_requests(server: _Server) -> None:
     clients = _one_connection(server)
-    with clients.stream("POST", "/", content=b""):
+    with ThreadPoolExecutor(1) as threads, clients.stream("POST", "/", content=b""):
+        waiting = threads.submit(clients.post, "/", content=b"")
+        _wait_until(lambda: len(clients._waiting) == 1)
         clients.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            waiting.result(timeout=10)
+        with pytest.raises(RuntimeError, match="closed"):
+            clients.post("/", content=b"")
         _wait_until(lambda: server.open_connections == 0)

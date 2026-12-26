@@ -75,6 +75,9 @@ class SingleConnectionClients:
             self._closed = True
             clients = [*self._lent, *(client for _, client in self._idle)]
             self._idle.clear()
+            while self._waiting:
+                self._free -= 1
+                self._waiting.popleft().put(None)
         for client in clients:
             client.close()
 
@@ -94,11 +97,14 @@ class SingleConnectionClients:
             self._end_turn()
 
     def _start_turn(self, timeout_s: float | None) -> None:
+        # Made first, because it can start the garbage collector, and that can
+        # free the connection this thread would otherwise wait for.
+        turn: SimpleQueue[None] = SimpleQueue()
         with self._lock:
-            if self._free:
+            # After close(), nobody waits: ``_take`` refuses the request.
+            if self._free > 0 or self._closed:
                 self._free -= 1
                 return
-            turn: SimpleQueue[None] = SimpleQueue()
             self._waiting.append(turn)
         try:
             turn.get(timeout=None if timeout_s is None else max(timeout_s, 0))
