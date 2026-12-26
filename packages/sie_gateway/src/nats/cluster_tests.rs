@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,20 +67,34 @@ struct Cluster {
 /// listener into a server that another test starts at the same time.
 fn free_ports(count: usize) -> Vec<u16> {
     const BLOCK: u16 = 200;
-    // Each test process has a block of its own. It listens on the first port of
-    // the block, so that no other process takes the same one.
-    static CLAIM: LazyLock<(std::net::TcpListener, u16)> = LazyLock::new(|| {
-        (20_000..30_000)
-            .step_by(usize::from(BLOCK))
-            .find_map(|port| Some((std::net::TcpListener::bind(("127.0.0.1", port)).ok()?, port)))
-            .expect("a free block of ports")
+    // Each test process takes its ports from blocks of its own, and each port
+    // once. It listens on the first port of a block, so that no other process
+    // takes the same ones.
+    static PORTS: LazyLock<Mutex<Box<dyn Iterator<Item = u16> + Send>>> = LazyLock::new(|| {
+        let mut claims = Vec::new();
+        let blocks = (20_000..30_000).step_by(usize::from(BLOCK));
+        Mutex::new(Box::new(blocks.flat_map(move |first| {
+            let claim = std::net::TcpListener::bind(("127.0.0.1", first)).ok();
+            let size = if claim.is_some() { BLOCK } else { 1 };
+            claims.extend(claim);
+            first + 1..first + size
+        })))
     });
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = CLAIM.1 + 1;
-    std::iter::repeat_with(|| first + NEXT.fetch_add(1, Ordering::Relaxed) % (BLOCK - 1))
+    let ports: Vec<u16> = PORTS
+        .lock()
+        .unwrap()
+        .by_ref()
         .filter(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
         .take(count)
-        .collect()
+        .collect();
+    assert_eq!(ports.len(), count, "too few free ports");
+    ports
+}
+
+#[test]
+fn a_port_is_given_out_once() {
+    let ports = free_ports(500);
+    assert_eq!(ports.iter().collect::<HashSet<_>>().len(), ports.len());
 }
 
 fn nats_server_binary() -> Option<PathBuf> {
