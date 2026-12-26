@@ -8,7 +8,7 @@
  * @example
  * ```typescript
  * import { connect } from "@lancedb/lancedb";
- * import { getRegistry, LanceSchema } from "@lancedb/lancedb/embedding";
+ * import { LanceSchema } from "@lancedb/lancedb/embedding";
  * import { SIEEmbeddingFunction } from "@superlinked/sie-lancedb";
  *
  * const func = new SIEEmbeddingFunction({ model: "BAAI/bge-m3" });
@@ -27,6 +27,12 @@
 
 import { createRequire } from "node:module";
 import {
+  type EmbeddingFunction,
+  TextEmbeddingFunction,
+  getRegistry,
+  register,
+} from "@lancedb/lancedb/embedding";
+import {
   type EncodeOptions,
   type EncodeResult,
   type OutputDType,
@@ -44,7 +50,11 @@ export interface SIEEmbeddingFunctionOptions {
   baseUrl?: string;
   /** Model name/ID to use for encoding. @default "BAAI/bge-m3" */
   model?: string;
-  /** Optional pre-configured SIEClient instance. */
+  /**
+   * Optional pre-configured SIEClient instance. A client cannot be saved in a
+   * table's schema, so pass `baseUrl` too when using `LanceSchema`: LanceDB
+   * builds its own instance from the saved options to embed rows and queries.
+   */
   client?: SIEClient;
   /** Instruction prefix for instruction-tuned models (e.g., E5). */
   instruction?: string;
@@ -59,11 +69,15 @@ export interface SIEEmbeddingFunctionOptions {
 /**
  * Dense text embeddings via SIE for LanceDB.
  *
- * Implements LanceDB's EmbeddingFunction interface. Embeddings are computed
+ * Extends LanceDB's TextEmbeddingFunction. Embeddings are computed
  * automatically when using `sourceField()` / `vectorField()` schema helpers.
  *
- * Use `ndims()` or pass `{ dims }` to `vectorField()` for schema definition.
+ * Pass `{ dims }` to `vectorField()`, or await `ndims()` first, for schema definition.
  * `ndims()` queries the `/v1/models` metadata API (lightweight, no model loading).
+ *
+ * LanceDB saves the options (except `client`) in the table's schema, and a
+ * process that opens the table must import this package. Do not put a secret
+ * in them: use LanceDB's `$var:name` syntax for such a value.
  *
  * @example
  * ```typescript
@@ -77,7 +91,7 @@ export interface SIEEmbeddingFunctionOptions {
  * });
  * ```
  */
-export class SIEEmbeddingFunction {
+export class SIEEmbeddingFunction extends TextEmbeddingFunction<SIEEmbeddingFunctionOptions> {
   private readonly model: string;
   private readonly baseUrl: string;
   private readonly instruction: string | undefined;
@@ -85,17 +99,19 @@ export class SIEEmbeddingFunction {
   private readonly clientOptions: SIEClientOptions;
   private _client: SIEClient | undefined;
   private _ndims: number | undefined;
+  private readonly serializable: boolean;
 
-  constructor(options: SIEEmbeddingFunctionOptions = {}) {
+  constructor({ client, ...options }: SIEEmbeddingFunctionOptions = {}) {
+    super();
     const {
       baseUrl = "http://localhost:8080",
       model = "BAAI/bge-m3",
-      client,
       instruction,
       outputDtype,
       gpu,
       timeout = 180_000,
-    } = options;
+    } = this.resolveVariables(options);
+    this.serializable = client === undefined || options.baseUrl !== undefined;
 
     this.baseUrl = baseUrl;
     this.model = model;
@@ -112,13 +128,63 @@ export class SIEEmbeddingFunction {
     return this._client;
   }
 
+  /** The options LanceDB saves in the table's schema. */
+  override toJSON(): Record<string, unknown> {
+    if (!this.serializable) {
+      // The saved options would name the default server, not the client's.
+      throw new Error(
+        "SIEEmbeddingFunction with a `client` needs `baseUrl` too, to be saved in a table's schema",
+      );
+    }
+    return super.toJSON();
+  }
+
   /**
-   * Return embedding dimensionality from /v1/models metadata.
+   * The vector column for `LanceSchema`.
+   *
+   * @param optionsOrDatatype - `{ dims, datatype }`, or a datatype alone. The
+   * datatype is a float type (default Float32) or a whole FixedSizeList. `dims`
+   * may be left out once `ndims()` has resolved.
+   */
+  override vectorField(
+    optionsOrDatatype: Parameters<EmbeddingFunction["vectorField"]>[0] = {},
+  ): ReturnType<EmbeddingFunction["vectorField"]> {
+    const arrow = lanceArrow();
+    // Built here because LanceDB's own version refuses `dims` without a
+    // datatype and reads `ndims()` synchronously.
+    const { datatype = new arrow.Float32(), dims = this._ndims } =
+      "typeId" in optionsOrDatatype
+        ? { datatype: optionsOrDatatype }
+        : (optionsOrDatatype as { datatype?: import("apache-arrow").DataType; dims?: number });
+
+    let vectorType: import("apache-arrow").DataType;
+    if (arrow.DataType.isFixedSizeList(datatype)) {
+      vectorType = datatype;
+    } else if (!arrow.DataType.isFloat(datatype)) {
+      throw new Error("vectorField() needs a float or FixedSizeList datatype");
+    } else if (dims === undefined) {
+      throw new Error("vectorField() needs `dims`: pass it, or await ndims() first");
+    } else {
+      vectorType = new arrow.FixedSizeList(dims, new arrow.Field("item", datatype, true));
+    }
+    return [vectorType, new Map([["vector_column_for", this]])];
+  }
+
+  /**
+   * Return embedding dimensionality from /v1/models metadata, as a
+   * `Promise<number>`.
    *
    * Queries the SIE server's model config (lightweight GET, no model
    * loading or inference). Cached after first call.
    */
-  async ndims(): Promise<number> {
+  // LanceDB types ndims() as a synchronous number, which a network lookup
+  // cannot give, and `Promise<number>` would not type-check as an override.
+  // biome-ignore lint/suspicious/noExplicitAny: see above
+  override ndims(): any {
+    return this.fetchNdims();
+  }
+
+  private async fetchNdims(): Promise<number> {
     if (this._ndims === undefined) {
       const info = await this.client.getModel(this.model);
       if (!info?.dims?.dense) {
@@ -174,6 +240,11 @@ export class SIEEmbeddingFunction {
     return this.extractDense((results as EncodeResult[])[0] as EncodeResult);
   }
 
+  /** Called by LanceDB to embed a text query, such as `table.search("...")`. */
+  override async computeQueryEmbeddings(text: string): Promise<number[]> {
+    return this.embedQuery(text);
+  }
+
   private extractDense(result: EncodeResult): number[] {
     const dense = result.dense;
     if (!dense) {
@@ -187,6 +258,18 @@ export class SIEEmbeddingFunction {
       await this._client.close();
     }
   }
+}
+
+// A process can load both the ESM and the CommonJS build of this package, and
+// LanceDB throws when a name is registered twice. The second class only gets
+// the name, in the metadata key LanceDB's register() sets, so that its tables
+// are saved as "sie" too.
+if (!getRegistry().get("sie")) {
+  register("sie")(SIEEmbeddingFunction);
+} else {
+  (
+    Reflect as unknown as { defineMetadata(key: string, value: string, target: object): void }
+  ).defineMetadata("lancedb::embedding::name", "sie", SIEEmbeddingFunction);
 }
 
 /**
