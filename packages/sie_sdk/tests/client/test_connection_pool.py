@@ -127,14 +127,16 @@ def test_a_request_gives_up_when_no_connection_becomes_free(server: _Server) -> 
 
 def test_waiting_threads_get_a_connection_in_their_order(server: _Server) -> None:
     clients = _one_connection(server)
+    waiting: list[Future[httpx.Response]] = []
     with ThreadPoolExecutor(5) as threads:
         with clients.stream("POST", "/first", content=b"") as response:
             for position in range(5):
-                threads.submit(clients.post, f"/{position}", content=b"")
+                waiting.append(threads.submit(clients.post, f"/{position}", content=b""))
                 _wait_until(lambda position=position: len(clients._waiting) == position + 1)
             response.read()
         # It comes after the five, although this thread has just returned the connection.
-        clients.post("/last", content=b"")
+        last = clients.post("/last", content=b"")
+        assert [answer.status_code for answer in (*(x.result() for x in waiting), last)] == [200] * 6
     clients.close()
     assert server.paths == ["/first", "/0", "/1", "/2", "/3", "/4", "/last"]
 
