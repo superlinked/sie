@@ -1711,8 +1711,9 @@ not check `Origin`.
 | Env var | Default | Effect |
 |--|--|--|
 | `SIE_DEVICE` | `auto` | Same as `--device`. |
-| `SIE_MODELS_DIR` | the packaged models | Same as `--models-dir`. The images pass `--models-dir` in their start command, which wins over the variable. |
+| `SIE_MODELS_DIR` | the packaged models | Same as `--models-dir`. The images pass `--models-dir` in their start command, which wins over the variable. The Helm chart starts the server without it, so there the variable counts. |
 | `SIE_MODEL_FILTER` | unset | Same as `--models`. Ignored, with a notice, when `--bundle` is given. |
+| `SIE_INSTRUMENTATION` | `false` | `true` is the same as `--instrumentation`. |
 
 ### Memory & OOM resilience
 
