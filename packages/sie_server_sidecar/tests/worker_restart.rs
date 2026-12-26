@@ -410,6 +410,7 @@ impl Sidecar {
             .env("SIE_BUNDLE", "default")
             .env("SIE_IPC_SOCKET_PATHS", sockets.join(","))
             .env("SIE_CONFIG_SERVICE_URL", config_url)
+            .env("NO_PROXY", "127.0.0.1")
             .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
             .env("SIE_WORKER_ID", "restart-worker")
             .env(
@@ -428,9 +429,12 @@ impl Sidecar {
     }
 
     async fn wait_until_ready(&self, ready: bool) {
+        // The sidecar is local, so HTTP_PROXY must not apply.
+        let http = reqwest::Client::builder().no_proxy().build();
+        let http = http.expect("HTTP client");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let response = reqwest::get(&self.readyz).await;
+            let response = http.get(&self.readyz).send().await;
             if response.is_ok_and(|response| response.status().is_success() == ready) {
                 return;
             }

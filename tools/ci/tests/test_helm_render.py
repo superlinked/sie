@@ -1704,7 +1704,9 @@ def route_ports() -> Iterator[list[int]]:
 
 
 def _route_count(monitor_url: str) -> int:
-    with urllib.request.urlopen(f"{monitor_url}/routez", timeout=2) as response:
+    # The server is local, so HTTP_PROXY must not apply.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f"{monitor_url}/routez", timeout=2) as response:
         return len({route["remote_id"] for route in json.load(response).get("routes") or []})
 
 

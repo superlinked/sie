@@ -126,7 +126,9 @@ async fn connect(port: u16) -> async_nats::Client {
 /// between them. They drop a request that needs either, so nobody answers it.
 async fn wait_until_formed(monitors: &[u16]) {
     let started = Instant::now();
-    let http = reqwest::Client::new();
+    // The servers are local, so HTTP_PROXY must not apply.
+    let http = reqwest::Client::builder().no_proxy().build();
+    let http = http.expect("HTTP client");
     loop {
         let states = monitors.iter().map(|port| cluster_state(&http, *port));
         let states = futures_util::future::join_all(states).await;

@@ -38,12 +38,14 @@ def wait_for_ports(directory: Path, process: subprocess.Popen, timeout: float = 
 
 
 def wait_for_jetstream(url: str, process: subprocess.Popen, timeout: float = 30) -> None:
+    # The server is local, so HTTP_PROXY must not apply.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError("NATS exited before JetStream became ready")
         try:
-            with urllib.request.urlopen(url, timeout=1) as response:
+            with opener.open(url, timeout=1) as response:
                 if "streams" in json.load(response):
                     return
         except (OSError, urllib.error.URLError):

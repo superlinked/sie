@@ -176,6 +176,7 @@ impl Sidecar {
             .env("SIE_BUNDLE", "default")
             .env("SIE_IPC_SOCKET_PATH", ipc)
             .env("SIE_CONFIG_SERVICE_URL", config_url)
+            .env("NO_PROXY", "127.0.0.1")
             .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
             .env("SIE_WORKER_PROBE_PORT", "0")
             .env("SIE_WORKER_ID", "apply-worker")
