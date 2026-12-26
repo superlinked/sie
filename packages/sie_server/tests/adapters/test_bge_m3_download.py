@@ -10,7 +10,7 @@ from typing import Any
 import huggingface_hub
 import pytest
 import torch
-from huggingface_hub.utils import filter_repo_objects
+from huggingface_hub.utils import filter_repo_objects, reset_sessions
 from sie_server.adapters import bge_m3, bge_m3_flash
 from sie_server.adapters.bge_m3 import BGEM3Adapter
 from sie_server.adapters.bge_m3_flash import BGEM3FlashAdapter
@@ -94,7 +94,12 @@ def test_offline_load_reads_the_layers_from_a_filled_cache(
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path))
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
 
-    _assert_layers(_load_layers(adapter_class, "BAAI/bge-m3"), layers)
+    # A session keeps the offline flag that it was created with.
+    reset_sessions()
+    try:
+        _assert_layers(_load_layers(adapter_class, "BAAI/bge-m3"), layers)
+    finally:
+        reset_sessions()
 
 
 @_ADAPTERS
