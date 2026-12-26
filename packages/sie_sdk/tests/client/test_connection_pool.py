@@ -4,7 +4,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -164,10 +164,17 @@ def test_a_stream_can_end_in_a_thread_that_is_taking_a_connection(
         return create(**kwargs)
 
     monkeypatch.setattr(module, name, collect_garbage_first)
-    request = threading.Thread(target=clients.post, args=("/",), kwargs={"content": b""}, daemon=True)
-    request.start()
-    request.join(timeout=10)
-    assert not request.is_alive()
+    answer: Future[httpx.Response] = Future()
+
+    def ask() -> None:
+        try:
+            answer.set_result(clients.post("/", content=b""))
+        except BaseException as error:  # noqa: BLE001 - raised again by answer.result()
+            answer.set_exception(error)
+
+    # A daemon, so that a request that hangs cannot block the end of the test run.
+    threading.Thread(target=ask, daemon=True).start()
+    assert answer.result(timeout=10).status_code == 200
     clients.close()
 
 

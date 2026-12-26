@@ -411,7 +411,8 @@ class SIEClient:
         pool: DEPRECATED. Use create_pool() instead. Resource pool spec for isolated
             capacity. Format: {"name": "pool-name", "gpus": {"l4": 2}}.
         max_connections: Optional maximum number of HTTP connections (default:
-            100). Each is kept open for reuse until it was idle for 4 seconds.
+            100). All are kept open for reuse. One that was idle for 4 seconds
+            is not used again; the next request or ``close()`` closes it.
         base_url_headers: Optional additional headers for the configured gateway
             origin. Values are copied at construction and never forwarded to an
             external payload-store reference or redirect target. Same-origin
