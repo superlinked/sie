@@ -212,6 +212,7 @@ from ._shared import (
     websocket_matches_base_url_origin,
 )
 from ._sse import SSECompletion, iter_sse_payloads
+from ._sync_pool import SingleConnectionClients
 from .errors import (
     JobFailedError,
     PoolError,
@@ -257,12 +258,8 @@ _LEASE_RENEWAL_MAX_RETRIES = 5
 
 _DEFAULT_MAX_CONNECTIONS = 100
 
-# Less than the 5 s after which uvicorn and Node.js close an idle connection by
-# default: a request sent at that moment is lost.
-_KEEPALIVE_EXPIRY_S = 4.0
 
-
-def _close_transport(transport: httpx.Client) -> None:
+def _close_transport(transport: httpx.Client | SingleConnectionClients) -> None:
     """Safety net: close httpx transport if SIEClient.close() was not called.
 
     This is a module-level function (not a method) so it does not prevent
@@ -414,7 +411,7 @@ class SIEClient:
         pool: DEPRECATED. Use create_pool() instead. Resource pool spec for isolated
             capacity. Format: {"name": "pool-name", "gpus": {"l4": 2}}.
         max_connections: Optional maximum number of HTTP connections (default:
-            100). All of them are kept open for reuse.
+            100). Each is kept open for reuse until it was idle for 4 seconds.
         base_url_headers: Optional additional headers for the configured gateway
             origin. Values are copied at construction and never forwarded to an
             external payload-store reference or redirect target. Same-origin
@@ -565,17 +562,12 @@ class SIEClient:
             ],
             "response": [_read_body_within_deadline],
         }
-        # A pool that keeps fewer connections than it opens closes the surplus
-        # outside its lock, and so can close one that another thread was just
-        # given: that request reaches the server and its answer is lost.
-        connection_limit = _DEFAULT_MAX_CONNECTIONS if max_connections is None else max_connections
-        client_kwargs["limits"] = httpx.Limits(
-            max_connections=connection_limit,
-            max_keepalive_connections=connection_limit,
-            keepalive_expiry=_KEEPALIVE_EXPIRY_S,
-        )
+        self._client: httpx.Client | SingleConnectionClients
         if http_client is None:
-            self._client = httpx.Client(**client_kwargs)
+            self._client = SingleConnectionClients(
+                max_connections=_DEFAULT_MAX_CONNECTIONS if max_connections is None else max_connections,
+                **client_kwargs,
+            )
         else:
             # The http_client's own base URL would keep the userinfo in every
             # request URL, and its requests could not be confined to the origin.
