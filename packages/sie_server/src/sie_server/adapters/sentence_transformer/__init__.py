@@ -21,7 +21,7 @@ from sie_server.adapters._sentence_transformer_trust import load_sentence_transf
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
 from sie_server.core.inference_output import EncodeOutput, SparseVector
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 
 def _library_max_seq_length(model: Any) -> int | None:
@@ -217,7 +217,7 @@ class SentenceTransformerDenseAdapter(BaseAdapter):
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""
         if item.text is None:
-            raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
+            raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
         return item.text
 
 
@@ -375,5 +375,5 @@ class SentenceTransformerSparseAdapter(BaseAdapter):
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""
         if item.text is None:
-            raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
+            raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
         return item.text

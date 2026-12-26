@@ -52,7 +52,7 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
 from sie_server.core.inference_output import EncodeOutput
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel, PreTrainedTokenizerFast
@@ -587,7 +587,7 @@ def _require_text_only(item: Item) -> str:
     ]
     if media:
         msg = f"PyTorchEmbeddingAdapter encodes text only; the item also carries {', '.join(media)}"
-        raise ValueError(msg)
+        raise InvalidInputError(msg)
     if item.text is None:
-        raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="PyTorchEmbeddingAdapter"))
+        raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="PyTorchEmbeddingAdapter"))
     return item.text

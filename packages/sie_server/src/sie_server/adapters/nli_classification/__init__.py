@@ -16,6 +16,7 @@ from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.core.inference_output import ExtractOutput
+from sie_server.types.inputs import InvalidInputError
 from sie_server.types.responses import Classification
 
 if TYPE_CHECKING:
@@ -131,7 +132,7 @@ class NLIClassificationAdapter(BaseAdapter):
         """
         if not item.text:
             msg = "Item must have text for classification"
-            raise ValueError(msg)
+            raise InvalidInputError(msg)
         return item.text
 
     def extract(

@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
+from sie_server.adapters._utils import extract_text, extract_texts
 from sie_server.adapters.gliner2.adapter import GLiNER2Adapter
 from sie_server.adapters.laya.adapter import LayaAdapter
 from sie_server.config.model import (
@@ -24,7 +25,7 @@ from sie_server.config.model import (
 )
 from sie_server.core.batcher import BatchConfig
 from sie_server.core.extract_cost import MAX_EXTRACT_LABELS
-from sie_server.core.inference_output import ExtractOutput, ScoreOutput
+from sie_server.core.inference_output import EncodeOutput, ExtractOutput, ScoreOutput
 from sie_server.core.loader import expand_profile_variants, load_model_config
 from sie_server.core.registry import ModelRegistry
 from sie_server.core.timing import RequestTiming
@@ -748,6 +749,33 @@ class TestProcessEncodeBatch:
         assert len(mock_encode.await_args.kwargs["items"]) == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [{"id": "no-text"}, {"images": [{"data": b"image-bytes"}]}])
+    async def test_item_without_text_fails_alone_on_a_text_model(self, bad: dict) -> None:
+        def encode(items, output_types, **kwargs) -> EncodeOutput:
+            texts = extract_texts(items, None, is_query=False, query_template=None, doc_template=None)
+            return EncodeOutput(dense=np.zeros((len(texts), 768), dtype=np.float32), batch_size=len(texts))
+
+        reg = _make_registry()
+        reg.get.return_value.encode.side_effect = encode
+        reg.preprocessor_registry.has_preprocessor.return_value = False
+        reg.postprocessor_registry.transform_sync.return_value = 0.0
+
+        outcome = await QueueExecutor(reg).process_encode_batch(
+            ProcessEncodeBatchRequest(
+                model_id="test/model",
+                items=[
+                    _encode_item(wiid="ok.0", output_types=["dense"]),
+                    _encode_item(wiid="bad.0", item=bad, output_types=["dense"]),
+                ],
+            )
+        )
+
+        by_id = {item.work_item_id: item for item in outcome.outcomes}
+        assert by_id["ok.0"].disposition == "publish_and_ack"
+        assert by_id["bad.0"].disposition == "publish_error_and_ack"
+        assert by_id["bad.0"].error_code == "INVALID_INPUT"
+
+    @pytest.mark.asyncio
     async def test_item_over_the_text_cap_is_isolated_as_invalid_input(self) -> None:
         """An item over the per-item text bound fails alone with INVALID_INPUT,
         naming its place in the request, before anything tokenizes it. A sibling
@@ -1452,6 +1480,36 @@ class TestProcessScoreBatch:
         selections = [call.args[0] for call in adapter.set_active_lora.call_args_list]
         assert "untrusted" not in selections
         assert selections == (["profile-lora", "request-lora", None] if supports_lora else [])
+
+    @pytest.mark.asyncio
+    async def test_item_without_text_fails_alone(self) -> None:
+        reg = _make_registry()
+        adapter = MagicMock()
+        adapter.max_concurrent_dispatch.return_value = 1
+
+        def score_pairs(queries, items, **kwargs) -> ScoreOutput:
+            for item in items:
+                extract_text(item)
+            return ScoreOutput(scores=np.zeros(len(items), dtype=np.float32))
+
+        adapter.score_pairs.side_effect = score_pairs
+        reg.get.return_value = adapter
+        worker = ModelWorker(adapter)
+        reg.start_worker = AsyncMock(return_value=worker)
+        bad = _score_item(wiid="bad.0")
+        bad.score_items = [{"id": "no-text"}]
+        await worker.start()
+        try:
+            outcome = await QueueExecutor(reg).process_score_batch(
+                ProcessScoreBatchRequest(model_id="test/model", items=[_score_item(wiid="ok.0"), bad])
+            )
+        finally:
+            await worker.stop()
+
+        by_id = {item.work_item_id: item for item in outcome.outcomes}
+        assert by_id["ok.0"].disposition == "publish_and_ack"
+        assert by_id["bad.0"].disposition == "publish_error_and_ack"
+        assert by_id["bad.0"].error_code == "INVALID_INPUT"
 
     @pytest.mark.asyncio
     async def test_single_item_publish_and_ack(self) -> None:

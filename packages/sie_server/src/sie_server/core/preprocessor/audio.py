@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 import numpy as np
 
 from sie_server.core.prepared import AudioPayload, PreparedBatch, PreparedItem
-from sie_server.types.inputs import media_bytes
+from sie_server.types.inputs import InvalidInputError, media_bytes
 
 if TYPE_CHECKING:
     from sie_server.config.model import ModelConfig
     from sie_server.types.inputs import Item
+
+_ERR_NO_AUDIO = "audio extract items must include audio"
 
 
 class _AudioPrepModule(Protocol):
@@ -66,8 +68,7 @@ class AudioPreprocessor:
 
         for index, item in enumerate(items):
             if item.audio is None:
-                msg = "audio extract items must include audio"
-                raise ValueError(msg)
+                raise InvalidInputError(_ERR_NO_AUDIO)
             audio = item.audio
             encoded = media_bytes(audio, kind="audio")
             declared_format = audio.get("format")
@@ -128,9 +129,11 @@ def audio_payloads(items: list[Item], prepared_items: list[Any] | None, *, adapt
         msg = f"{adapter} requires one Rust-prepared audio payload per item"
         raise ValueError(msg)
     payloads = []
-    for prepared in prepared_items:
+    for item, prepared in zip(items, prepared_items, strict=True):
         payload = getattr(prepared, "payload", None)
         if not isinstance(payload, AudioPayload):
+            if item.audio is None:
+                raise InvalidInputError(_ERR_NO_AUDIO)
             msg = f"{adapter} received a non-audio prepared item"
             raise TypeError(msg)
         payloads.append(payload)

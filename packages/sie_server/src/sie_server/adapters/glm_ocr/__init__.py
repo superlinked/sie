@@ -11,7 +11,7 @@ from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
 from sie_server.core import gc_heap
 from sie_server.core.inference_output import EncodeOutput, ExtractOutput
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 from sie_server.types.responses import Entity
 
 if TYPE_CHECKING:
@@ -357,7 +357,7 @@ class GlmOcrAdapter(ModelAdapter):
         """
         images = item.images
         if not images or len(images) == 0:
-            raise ValueError(_ERR_NO_IMAGES)
+            raise InvalidInputError(_ERR_NO_IMAGES)
 
         # decode_image raises InvalidMediaError (-> 400 INVALID_INPUT) on
         # non-bytes or undecodable payloads.

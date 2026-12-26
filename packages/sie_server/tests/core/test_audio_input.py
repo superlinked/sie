@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from sie_server.core.prepared import AudioPayload
 from sie_server.core.preprocessor.audio import PauseWindows, audio_payloads, float_waveform, length_chunks
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import AudioInput, InvalidInputError, Item
 
 _ADAPTERS = Path(__file__).resolve().parents[2] / "src" / "sie_server" / "adapters"
 _SPEECH_ADAPTERS = ("granite_speech/adapter.py", "parakeet/adapter.py", "whisper/adapter.py")
@@ -53,8 +53,15 @@ def test_audio_payloads_need_one_prepared_item_per_item(prepared: list | None) -
 
 
 def test_audio_payloads_reject_a_non_audio_item() -> None:
+    item = Item(audio=AudioInput(data=b"wav"))
     with pytest.raises(TypeError, match="Speech received a non-audio prepared item"):
-        audio_payloads([Item()], [SimpleNamespace(payload=b"")], adapter="Speech")
+        audio_payloads([item], [SimpleNamespace(payload=b"")], adapter="Speech")
+
+
+def test_audio_payloads_report_an_item_without_audio_as_invalid_input() -> None:
+    prepared = [SimpleNamespace(payload=_payload([0, 1])), SimpleNamespace(payload=b"")]
+    with pytest.raises(InvalidInputError, match="must include audio"):
+        audio_payloads([Item(audio=AudioInput(data=b"wav")), Item(text="hello")], prepared, adapter="Speech")
 
 
 def test_float_waveform_scales_int16_to_the_unit_range() -> None:

@@ -17,7 +17,7 @@ from sie_server.adapters.base import ModelAdapter, ModelCapabilities, ModelDims
 from sie_server.core import gc_heap
 from sie_server.core.inference_output import ExtractOutput, ScoreOutput
 from sie_server.core.preprocessor import CharCountPreprocessor
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.responses import Entity
 
 logger = logging.getLogger(__name__)
@@ -507,7 +507,7 @@ class StablebridgePrunerAdapter(ModelAdapter):
 
     def _extract_text(self, item: Item) -> str:
         if item.text is None:
-            raise ValueError(_ERR_REQUIRES_TEXT)
+            raise InvalidInputError(_ERR_REQUIRES_TEXT)
         return item.text
 
     def get_preprocessor(self) -> CharCountPreprocessor:

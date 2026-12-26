@@ -16,7 +16,7 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters._vision_patch_embed import rebind_vision_patch_embed
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.video_frames import extract_frames
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -284,7 +284,7 @@ class Qwen3VLEmbeddingAdapter(BaseAdapter):
         has_video = item.video is not None
 
         if not has_text and not has_images and not has_video:
-            raise ValueError(_ERR_NO_INPUT)
+            raise InvalidInputError(_ERR_NO_INPUT)
 
         # Load images (all of them, not just the first)
         pil_images: list[Image.Image] | None = None

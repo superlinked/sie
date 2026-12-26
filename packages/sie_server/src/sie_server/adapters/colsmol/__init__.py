@@ -46,7 +46,7 @@ from sie_server.adapters._types import ComputePrecision
 from sie_server.adapters.peft_lora_mixin import tolerate_incompatible_torchao
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 
 if TYPE_CHECKING:
     from PIL import Image as PILImage
@@ -273,7 +273,7 @@ class ColSmolAdapter(BaseAdapter):
             multivector_list: list[np.ndarray] = []
             for idx, item in enumerate(items):
                 if item.text is None:
-                    raise ValueError(_ERR_NO_INPUT)
+                    raise InvalidInputError(_ERR_NO_INPUT)
                 multivector, fdes[idx] = self._encode_text(item.text, is_query=True, muvera=muvera)
                 multivector_list.append(multivector)
             output = EncodeOutput(
@@ -305,7 +305,7 @@ class ColSmolAdapter(BaseAdapter):
             elif item.text is not None:
                 results[idx], fdes[idx] = self._encode_text(item.text, is_query=False, muvera=muvera)
             else:
-                raise ValueError(_ERR_NO_INPUT)
+                raise InvalidInputError(_ERR_NO_INPUT)
 
         if all_images:
             per_image_mvs, per_image_fdes = self._encode_images(all_images, muvera=muvera)
