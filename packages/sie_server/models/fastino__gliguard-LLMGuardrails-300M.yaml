@@ -1,4 +1,5 @@
 sie_id: fastino/gliguard-LLMGuardrails-300M
+license: apache-2.0
 hf_id: fastino/gliguard-LLMGuardrails-300M
 hf_revision: 4c03acfe6fcef7bb806d0ae721742d593ddba387
 inputs:

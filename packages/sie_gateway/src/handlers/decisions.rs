@@ -19,7 +19,9 @@ use crate::server::AppState;
 
 use super::model_suggestions::shown_model;
 use super::proxy::{is_valid_compat_model_id, request_body_error, worker_error_http_status};
-use super::reentry::{is_openai_compat_forwarded_header, InnerRequest, InnerRoute};
+use super::reentry::{
+    is_openai_compat_forwarded_header, read_inner_answer, InnerRequest, InnerRoute, UnreadAnswer,
+};
 use super::systemone::{self, MAX_SCORE_LEVELS};
 use super::worker_outcome::LORA_LOADING_ERROR_CODE;
 
@@ -999,13 +1001,14 @@ async fn translate_response(response: Response, questions: &[Value]) -> Response
         );
         return copy_response_parts(parts, output);
     }
-    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => return translation_fault(parts, "read_decisions_response"),
-    };
-    let parsed: Value = match serde_json::from_slice(&bytes) {
+    let parsed = match read_inner_answer(body).await {
         Ok(value) => value,
-        Err(_) => return translation_fault(parts, "decode_decisions_response"),
+        Err(UnreadAnswer::NotJson(_)) => {
+            return translation_fault(parts, "decode_decisions_response")
+        }
+        Err(UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable) => {
+            return translation_fault(parts, "read_decisions_response")
+        }
     };
     match response_from_systemone(&parsed, questions) {
         Ok(body) => copy_response_parts(parts, Json(body).into_response()),
@@ -1300,10 +1303,12 @@ pub async fn proxy_decisions(State(state): State<Arc<AppState>>, req: Request) -
         .and_then(Value::as_str)
         .filter(|model| is_valid_compat_model_id(model));
     let labels = match model {
-        Some(model) => match systemone::fixed_question_labels(&state, model, &parts.extensions) {
-            Ok(labels) => labels,
-            Err(refusal) => return refusal,
-        },
+        Some(model) => {
+            match systemone::fixed_question_labels(&state, model, &parts.extensions).await {
+                Ok(labels) => labels,
+                Err(refusal) => return refusal,
+            }
+        }
         None => None,
     };
     if let Some((target, labels, resolved)) = labels {
@@ -1845,6 +1850,7 @@ profiles:
         let none = axum::http::Extensions::new();
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/policy-classifier", &none)
+                .await
                 .ok()
                 .flatten(),
             None
@@ -2062,6 +2068,7 @@ profiles:
         let none = axum::http::Extensions::new();
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "pinned", &none)
+                .await
                 .ok()
                 .flatten()
                 .map(|(target, _, _)| target),
@@ -2069,6 +2076,7 @@ profiles:
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "policy", &none)
+                .await
                 .ok()
                 .flatten()
                 .map(|(target, labels, _)| (target, labels)),
@@ -2083,12 +2091,14 @@ profiles:
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/decide", &none)
+                .await
                 .ok()
                 .flatten(),
             None
         );
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/missing", &none)
+                .await
                 .ok()
                 .flatten(),
             None
@@ -2176,6 +2186,7 @@ profiles:
         gateway.install_policy(Arc::new(RequireCaller));
         assert_eq!(
             systemone::fixed_question_labels(&gateway.state, "acme/policy", &none)
+                .await
                 .ok()
                 .flatten(),
             None
@@ -2239,6 +2250,7 @@ profiles:
         let none = axum::http::Extensions::new();
         let (_, labels, _) =
             systemone::fixed_question_labels(&gateway.state, "acme/policy:alternate", &none)
+                .await
                 .ok()
                 .flatten()
                 .unwrap();
@@ -3015,7 +3027,21 @@ profiles:
             (Body::from("not JSON"), "decode_decisions_response"),
             (Body::from("{}"), "format_decisions"),
             (
-                Body::from(vec![b'x'; MAX_BODY_BYTES + 1]),
+                Body::from(vec![b'x'; (16 << 20) + 1]),
+                "read_decisions_response",
+            ),
+            // Over the bound, without a length.
+            (
+                Body::from_stream(futures_util::stream::iter(
+                    (0..17).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1 << 20])),
+                )),
+                "read_decisions_response",
+            ),
+            (
+                Body::from_stream(futures_util::stream::iter([
+                    Ok(b"{".to_vec()),
+                    Err(std::io::Error::other("reset")),
+                ])),
                 "read_decisions_response",
             ),
         ] {
@@ -3080,3 +3106,6 @@ profiles:
 
 #[cfg(test)]
 mod echo_tests;
+
+#[cfg(test)]
+mod sealed_tests;

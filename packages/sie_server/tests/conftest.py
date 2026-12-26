@@ -25,6 +25,19 @@ import pytest
 from sie_sdk import SIEClient
 from sie_sdk.client.async_ import SIEAsyncClient
 
+# starlette's TestClient is an httpx2 client when httpx2 is installed, which the
+# workspace is through a development dependency. These tests pass the TestClient
+# to the SIE and OpenAI SDKs, which use httpx, so load it without httpx2.
+_httpx2 = sys.modules.get("httpx2")
+sys.modules["httpx2"] = None  # type: ignore[assignment]
+try:
+    import starlette.testclient  # noqa: F401
+finally:
+    if _httpx2 is None:
+        del sys.modules["httpx2"]
+    else:
+        sys.modules["httpx2"] = _httpx2
+
 logger = logging.getLogger(__name__)
 
 # Project root (for finding models directory, Dockerfiles, etc.)
@@ -495,7 +508,10 @@ def sie_docker_server() -> Generator[str]:
             str(hf_cache): {"bind": "/app/.cache/huggingface/hub", "mode": "rw"},
         },
         "environment": {
+            "SIE_AUTH_MODE": "none",
             "HF_HOME": "/app/.cache/huggingface",
+            # The mounted cache is the developer's own: the image must not delete from it.
+            "SIE_DISK_CACHE_ENABLED": "false",
             # Propagate the deployment-env tag from the host (set to "ci" by
             # the GH workflow, "development" by `mise run serve`) into the
             # container so heartbeats from the dockerised sie-server don't
@@ -788,6 +804,7 @@ def sie_docker_gateway() -> Generator[str]:
             "--host",
             "0.0.0.0",  # noqa: S104
         ],
+        "environment": {"SIE_AUTH_MODE": "none"},
         "remove": True,
     }
 

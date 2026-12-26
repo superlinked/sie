@@ -1,4 +1,5 @@
 sie_id: BAAI/bge-reranker-v2-m3
+license: apache-2.0
 hf_id: BAAI/bge-reranker-v2-m3
 hf_revision: 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e
 inputs:

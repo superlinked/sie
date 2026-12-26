@@ -2,6 +2,7 @@ use super::*;
 use crate::handlers::reentry::is_openai_compat_inner_request_header;
 use crate::handlers::responses::proxy_responses;
 use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE, REMOTE_LANE};
+use crate::http_error::GatewayOwnedFault;
 use axum::http::Method;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1904,6 +1905,112 @@ async fn request_body_error_compat_handlers_preserve_envelopes() {
             }
         }
     }
+}
+
+async fn truncation_gateway() -> TestGateway {
+    let gateway = TestGateway::new(&[crate::handlers::test_support::LOCAL_ENCODE_MODEL]).await;
+    gateway
+        .add_verified_worker("local-1", LOCAL_LANE, &["acme/local"])
+        .await;
+    gateway
+}
+
+#[tokio::test]
+async fn native_encode_passes_through_the_truncated_item_flag() {
+    let gateway = truncation_gateway().await;
+    gateway.dispatcher.return_encode_items(vec![
+        json!({"dense": [0.5, 0.25]}),
+        json!({"dense": [0.5, 0.25], "truncated": true}),
+    ]);
+    let response = proxy_encode(
+        State(Arc::clone(&gateway.state)),
+        json_request(
+            "/v1/encode/acme/local",
+            json!({"items": [{"text": "short"}, {"text": "long"}]}),
+        ),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body["items"][0].get("truncated").is_none());
+    assert_eq!(body["items"][1]["truncated"], true);
+
+    let mut request = json_request(
+        "/v1/encode/acme/local",
+        json!({"items": [{"text": "short"}, {"text": "long"}]}),
+    );
+    request.headers_mut().insert(
+        axum::http::header::ACCEPT,
+        HeaderValue::from_static("application/msgpack"),
+    );
+    let response = proxy_encode(State(Arc::clone(&gateway.state)), request)
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = rmp_serde::from_slice(&bytes).unwrap();
+    assert!(body["items"][0].get("truncated").is_none());
+    assert_eq!(body["items"][1]["truncated"], true);
+}
+
+#[tokio::test]
+async fn embeddings_report_a_truncated_input_in_a_header_only() {
+    let gateway = truncation_gateway().await;
+    gateway.dispatcher.return_encode_items(vec![
+        json!({"dense": [0.5, 0.25]}),
+        json!({"dense": [0.5, 0.25], "truncated": true}),
+    ]);
+    let response = proxy_openai_embeddings(
+        State(Arc::clone(&gateway.state)),
+        json_request(
+            "/v1/embeddings",
+            json!({"model": "acme/local", "input": ["short", "long"]}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("x-sie-input-truncated").unwrap(),
+        "true"
+    );
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    for item in body["data"].as_array().unwrap() {
+        let mut keys: Vec<_> = item.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["embedding", "index", "object"]);
+    }
+}
+
+#[tokio::test]
+async fn embeddings_without_truncation_carry_no_truncation_header() {
+    let gateway = truncation_gateway().await;
+    let response = proxy_openai_embeddings(
+        State(Arc::clone(&gateway.state)),
+        json_request(
+            "/v1/embeddings",
+            json!({"model": "acme/local", "input": ["short", "also short"]}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("x-sie-input-truncated").is_none());
+}
+
+#[test]
+fn encode_items_report_truncation_only_for_a_true_flag() {
+    assert!(!encode_items_report_truncation(&[]));
+    assert!(!encode_items_report_truncation(&[json!({"dense": [1.0]})]));
+    assert!(!encode_items_report_truncation(&[
+        json!({"truncated": false}),
+        json!({"truncated": "true"}),
+    ]));
+    assert!(encode_items_report_truncation(&[
+        json!({}),
+        json!({"truncated": true}),
+    ]));
 }
 
 #[tokio::test]
@@ -15469,10 +15576,9 @@ async fn a_broken_stream_stays_unreadable_rather_than_too_large() {
 ///
 /// This drives the two SHARED constructors the arms return through, which is
 /// what makes marking a property of the constructor rather than of each call
-/// site. It does NOT drive the handlers end to end — that needs a live queue
-/// — so the guarantee that every arm uses these constructors rather than
-/// building a bare response is held by
-/// `no_post_dispatch_arm_builds_an_unmarked_response` below, not by this.
+/// site. That `embeddings_answer` and `rerank_answer` use them is held by the
+/// `Undelivered` type they return. `reentry_tests.rs` drives the handlers end
+/// to end.
 #[test]
 fn every_post_dispatch_fault_is_marked_gateway_owned() {
     let too_large = compat_translation_fault(
@@ -15543,54 +15649,6 @@ fn every_post_dispatch_fault_is_marked_gateway_owned() {
             response.extensions().get::<GatewayOwnedFault>(),
             Some(&GatewayOwnedFault::new(stage)),
             "{stage}: zero rerank results delivered must mean nothing billed",
-        );
-    }
-}
-
-/// No post-dispatch arm builds a bare response instead of going through a
-/// marked constructor.
-///
-/// The constructors above are only load-bearing if every arm actually uses
-/// one. This reads the two handlers' own source between the point the worker
-/// reply is in hand and the success return, and fails on any early return
-/// that is not routed through its marking constructor — which is exactly how
-/// the three embeddings arms and all three rerank arms went unmarked while
-/// their siblings were fixed. The one sanctioned unmarked arm is an input
-/// that the worker failed, built by `failed_input_response`.
-#[test]
-fn no_post_dispatch_arm_builds_an_unmarked_response() {
-    let source = include_str!("../proxy.rs");
-    for (marker, end, constructors) in [
-        (
-            "// From here the worker has already run and reported its units, so EVERY",
-            "let usage = embeddings_usage(&enc, token_count);",
-            &[
-                "return compat_translation_fault(",
-                "return failed_input_response(",
-            ][..],
-        ),
-        (
-            "// From here the worker has already run and reported its units, so every",
-            "let mut output = (StatusCode::OK, Json(output)).into_response();",
-            &["return rerank_translation_fault("][..],
-        ),
-    ] {
-        let start = source
-            .find(marker)
-            .unwrap_or_else(|| panic!("post-dispatch region marker not found: {marker}"));
-        let stop = source[start..]
-            .find(end)
-            .unwrap_or_else(|| panic!("post-dispatch region end not found: {end}"));
-        let region = &source[start..start + stop];
-        let unmarked: Vec<&str> = region
-            .lines()
-            .filter(|line| line.trim_start().starts_with("return "))
-            .filter(|line| !constructors.iter().any(|allowed| line.contains(allowed)))
-            .collect();
-        assert!(
-            unmarked.is_empty(),
-            "post-dispatch arm builds a response outside a marking constructor, so it \
-                 bills in full for an undelivered result: {unmarked:?}",
         );
     }
 }

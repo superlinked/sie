@@ -138,8 +138,12 @@ def _normalize_pinned(pinned: Iterable[str] | None) -> frozenset[str]:
 
 
 def _model_config_semantic_hash(config: ModelConfig) -> str:
-    """Stable hash for config equality that ignores Pydantic private attrs."""
-    payload = json.dumps(config.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    """Stable hash for config equality that ignores Pydantic private attrs.
+
+    ``license`` is left out: a changed config unloads the model, and the licence
+    does not affect serving.
+    """
+    payload = json.dumps(config.model_dump(mode="json", exclude={"license"}), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -358,11 +362,11 @@ class ModelRegistry:
 
         # Disk cache management
         self._disk_cache_manager: ModelDiskCacheManager | None = None
-        if engine_config is None or engine_config.disk_cache_enabled:
+        if engine_config is not None and engine_config.disk_cache_enabled:
             from sie_sdk.cache import get_cache_config
 
             cache_config = get_cache_config()
-            threshold = engine_config.disk_pressure_threshold_percent / 100.0 if engine_config else 0.85
+            threshold = engine_config.disk_pressure_threshold_percent / 100.0
             self._disk_cache_manager = ModelDiskCacheManager(
                 DiskCacheConfig(
                     cache_dir=cache_config.local_cache,

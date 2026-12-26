@@ -1,4 +1,5 @@
 sie_id: "zai-org/GLM-5.3-Flash"
+license: mit
 hf_id: "zai-org/GLM-5.3-Flash"
 hf_revision: eb9eb208eb0d988989d07a6a12d0fdeb5f52574a
 # Glm5NextForConditionalGeneration: 321B parameters in a 305.8 GiB blockwise

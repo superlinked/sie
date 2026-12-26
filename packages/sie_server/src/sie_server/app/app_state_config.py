@@ -67,7 +67,7 @@ class AppStateConfig:
     """Resolved auth mode. ``token`` requires a token on every route except the probes."""
 
     bind_host: str | None = None
-    """Address the server binds. With auth off on a loopback bind, only loopback Host headers are answered."""
+    """Address the server binds. With auth off on a loopback bind, the Host and Origin of a request are checked."""
 
     def __post_init__(self) -> None:
         """Keep scalar and concrete device settings in the same device family."""
@@ -164,7 +164,7 @@ class AppStateConfig:
         pool_name = os.environ.get(ENV_POOL) or None
         upstreams_file = os.environ.get(ENV_UPSTREAMS_FILE) or None
         remote_serving = remote_serving_from_env(os.environ.get(ENV_REMOTE_SERVING))
-        # The bind address is not known here, so an unresolved ``auto`` requires a token.
+        # The bind address is not known here, so an unresolved mode requires a token.
         auth_mode = resolve_auth_mode(
             requested_mode(os.environ),
             has_tokens=bool(configured_tokens(os.environ)),

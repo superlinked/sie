@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from copy import deepcopy
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -54,6 +55,10 @@ def execution(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def identity(model: ModelConfig, profile: str = "default", *, device: str = "cpu") -> str | None:
     return profile_identity.local_profile_identity(model, profile, device=device)
+
+
+def observe_libraries(monkeypatch: pytest.MonkeyPatch, info: Callable[[], list[dict]]) -> None:
+    monkeypatch.setattr(profile_identity, "_LIBRARIES_LOADED_AT_IMPORT", SimpleNamespace(info=info))
 
 
 def test_alias_and_inheritance_preserve_resolved_identity() -> None:
@@ -397,7 +402,7 @@ def test_numpy_blas_kernel_and_threads_change_identity(monkeypatch: pytest.Monke
         "threading_layer": "pthreads",
         "filepath": NUMPY_LIBRARY,
     }
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: [library])
+    observe_libraries(monkeypatch, lambda: [library])
     first = identity(config())
     assert first is not None
     library["architecture"] = "SkylakeX"
@@ -420,7 +425,7 @@ def test_library_paths_do_not_enter_identity(monkeypatch: pytest.MonkeyPatch) ->
         "threading_layer": "pthreads",
         "num_threads": 1,
     }
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: [library])
+    observe_libraries(monkeypatch, lambda: [library])
     first = identity(config())
     assert first is not None
     library["filepath"] = str(Path(NUMPY_LIBRARY).with_name("libscipy_openblas64_-other.so"))
@@ -432,7 +437,7 @@ def test_library_paths_do_not_enter_identity(monkeypatch: pytest.MonkeyPatch) ->
     [[], [{"user_api": "blas", "internal_api": "openblas", "version": None, "filepath": NUMPY_LIBRARY}]],
 )
 def test_unknown_numerical_libraries_refuse_identity(monkeypatch: pytest.MonkeyPatch, libraries: list[dict]) -> None:
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: libraries)
+    observe_libraries(monkeypatch, lambda: libraries)
     monkeypatch.setattr(profile_identity.platform, "system", lambda: "Linux")
     monkeypatch.setattr(profile_identity, "_execution_hardware", lambda device: {"cpu": "test CPU"})
     assert identity(config()) is None
@@ -454,7 +459,7 @@ def test_accelerate_identity_binds_installed_os_version(monkeypatch: pytest.Monk
         if other_blas
         else []
     )
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: libraries)
+    observe_libraries(monkeypatch, lambda: libraries)
     monkeypatch.setattr(profile_identity.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(
         profile_identity.np, "show_config", lambda **kwargs: {"Build Dependencies": {"blas": {"name": "accelerate"}}}
@@ -479,7 +484,7 @@ def test_unobserved_kernel_dispatch_never_claims_identity(monkeypatch: pytest.Mo
         "current_backend": "OPENBLAS",
         "filepath": NUMPY_LIBRARY,
     }
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: [library])
+    observe_libraries(monkeypatch, lambda: [library])
     assert identity(config()) is None
     library["current_backend"] = "MKL"
     assert identity(config()) is None
@@ -496,7 +501,7 @@ def test_unrelated_blas_cannot_authorize_numpy_backend(monkeypatch: pytest.Monke
         "architecture": "Haswell",
         "filepath": NUMPY_LIBRARY,
     }
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: [library])
+    observe_libraries(monkeypatch, lambda: [library])
     monkeypatch.setattr(
         profile_identity.np, "show_config", lambda **kwargs: {"Build Dependencies": {"blas": {"name": build}}}
     )
@@ -516,7 +521,7 @@ def test_numpy_build_requires_its_own_blas(monkeypatch: pytest.MonkeyPatch) -> N
         "architecture": "Haswell",
         "filepath": OTHER_LIBRARY,
     }
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: [library])
+    observe_libraries(monkeypatch, lambda: [library])
     assert identity(config()) is None
 
 
@@ -534,7 +539,7 @@ def test_libraries_other_packages_load_do_not_change_identity(monkeypatch: pytes
         "filepath": NUMPY_LIBRARY,
     }
     loaded = [numpy_blas]
-    monkeypatch.setattr(profile_identity, "threadpool_info", lambda: list(loaded))
+    observe_libraries(monkeypatch, lambda: list(loaded))
     first = identity(config())
     assert first is not None
     loaded.append({**numpy_blas, "architecture": "SkylakeX", "filepath": OTHER_LIBRARY})
@@ -562,6 +567,40 @@ def test_identity_is_the_same_before_and_after_the_model_stack_is_imported() -> 
     before, after = json.loads(result.stdout.strip().splitlines()[-1])
     assert before is not None
     assert before == after
+
+
+_STARTUP_PROBE = """
+import json, threading
+from threadpoolctl import ThreadpoolController
+walks = []
+find_libraries = ThreadpoolController.__init__
+def record(self):
+    walks.append([threading.current_thread() is threading.main_thread(), threading.active_count()])
+    find_libraries(self)
+ThreadpoolController.__init__ = record
+import sie_server.cli
+from sie_server.config.model import ModelConfig
+from sie_server.core.profile_identity import local_profile_identity
+at_startup = list(walks)
+identity = local_profile_identity(ModelConfig.model_validate_json(%r), "default", device="cpu")
+print(json.dumps([at_startup, walks, identity]))
+"""
+
+
+def test_loaded_libraries_are_walked_only_at_startup_while_no_other_thread_runs() -> None:
+    """A walk beside a thread that imports an extension module can deadlock the process.
+
+    The walk holds the dynamic loader's lock and waits for the GIL. The import
+    holds the GIL and waits for the loader's lock.
+    """
+    script = _STARTUP_PROBE % config().model_dump_json()
+    result = subprocess.run(  # noqa: S603 - executes the fixed local interpreter
+        [sys.executable, "-c", script], capture_output=True, check=True, text=True, timeout=300
+    )
+    at_startup, walks, observed = json.loads(result.stdout.strip().splitlines()[-1])
+    assert at_startup == [[True, 1]]
+    assert walks == at_startup
+    assert observed is not None
 
 
 def flash_config(**profiles: object) -> ModelConfig:

@@ -34,6 +34,9 @@ CONFIG_SERVICE = "sie-sie-cluster-config/config"
 GATEWAY = "sie-sie-cluster-gateway/gateway"
 CONFIG_CONSUMERS = (GATEWAY, "sie-sie-cluster-worker-l4-default/worker-sidecar")
 L4_POOL = {"workers": {"pools": {"l4": {"enabled": True}}}}
+# The access-control defaults before 0.14.0.
+OPEN_GATEWAY = {"auth": {"mode": "none", "generateToken": False}}
+OPEN_L4_WORKERS = {"auth": {"enabled": False}, "networkPolicy": {"enabled": False}, **L4_POOL["workers"]}
 
 
 YAML_UNSAFE_CHARACTERS = re.compile("[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]")
@@ -774,7 +777,7 @@ def test_non_production_config_service_may_opt_out_of_the_token(tmp_path: Path, 
 @pytest.mark.parametrize(
     ("telemetry", "expected"),
     [
-        ({}, {"SIE_TELEMETRY_ENABLED": "1"}),
+        ({}, {"SIE_TELEMETRY_DISABLED": "1"}),
         ({"enabled": True}, {"SIE_TELEMETRY_ENABLED": "1"}),
         ({"enabled": False}, {"SIE_TELEMETRY_DISABLED": "1"}),
         ({"enabled": None}, {}),
@@ -879,12 +882,18 @@ def render_error(tmp_path: Path, values: dict, overlays: tuple[str, ...] = ()) -
 
 @pytest.mark.parametrize("preset", CLOUD_PRESETS)
 def test_enabling_an_ingress_on_a_preset_requires_authentication(tmp_path: Path, preset: str) -> None:
-    assert AUTH_GUARD in render_error(tmp_path, ingress_values(), (preset,))
+    assert AUTH_GUARD in render_error(tmp_path, ingress_values(gateway=OPEN_GATEWAY), (preset,))
+
+
+@pytest.mark.parametrize("preset", CLOUD_PRESETS)
+def test_an_ingress_on_a_preset_needs_only_tls_with_the_default_gateway_token(tmp_path: Path, preset: str) -> None:
+    assert TLS_GUARD in render_error(tmp_path, ingress_values(), (preset,))
+    assert len(gateway_ingresses(rendered_documents(tmp_path, ingress_values(SCOPED_TLS), (preset,)))) == 1
 
 
 @pytest.mark.parametrize("ingress", [{}, SCOPED_TLS, UPSTREAM_TLS, {"allowPlaintext": True}])
 def test_unauthenticated_ingress_fails_whatever_its_host_and_tls(tmp_path: Path, ingress: dict) -> None:
-    stderr = render_error(tmp_path, ingress_values(ingress))
+    stderr = render_error(tmp_path, ingress_values(ingress, gateway=OPEN_GATEWAY))
     assert AUTH_GUARD in stderr
     assert "A hostname or TLS is not access control" in stderr
     assert "ingress.allowUnauthenticated=true" in stderr
@@ -953,9 +962,37 @@ def test_offline_render_credits_the_oauth2_edge_only_for_class_nginx(tmp_path: P
 
 
 def test_oauth2_edge_on_ingress_nginx_counts_as_authentication(tmp_path: Path) -> None:
-    values = ingress_values({"className": "nginx", **SCOPED_TLS}, auth=OAUTH2_EDGE)
+    values = ingress_values({"className": "nginx", **SCOPED_TLS}, auth=OAUTH2_EDGE, gateway=OPEN_GATEWAY)
     (ingress,) = gateway_ingresses(rendered_documents(tmp_path, values))
     assert "nginx.ingress.kubernetes.io/auth-url" in ingress["metadata"]["annotations"]
+
+
+@pytest.mark.parametrize(
+    ("auth", "annotations", "refused"),
+    [
+        ({}, {}, True),
+        ({"ingress": {"authResponseHeaders": ["X-Auth-Request-User", "authorization"]}}, {}, True),
+        ({"ingress": {"authResponseHeaders": ["X-Auth-Request-User"]}}, {}, False),
+        ({"oauth2Proxy": {**OAUTH2_EDGE["oauth2Proxy"], "setAuthorizationHeader": False}}, {}, False),
+        ({}, {"nginx.ingress.kubernetes.io/auth-response-headers": "X-Auth-Request-User"}, False),
+        (
+            {"ingress": {"authResponseHeaders": ["X-Auth-Request-User"]}},
+            {"nginx.ingress.kubernetes.io/auth-response-headers": "X-Auth-Request-User, Authorization"},
+            True,
+        ),
+    ],
+)
+def test_the_oauth2_edge_must_not_replace_the_token_the_gateway_requires(
+    tmp_path: Path, auth: dict, annotations: dict, refused: bool
+) -> None:
+    ingress = {"className": "nginx", "annotations": annotations, **SCOPED_TLS}
+    values = ingress_values(ingress, auth={**OAUTH2_EDGE, **auth})
+    if refused:
+        error = render_error(tmp_path, values)
+        assert "both the oauth2-proxy edge and gateway token auth" in error
+        assert "nginx.ingress.kubernetes.io/auth-response-headers" in error
+    else:
+        assert len(gateway_ingresses(rendered_documents(tmp_path, values))) == 1
 
 
 @pytest.mark.parametrize(
@@ -975,28 +1012,38 @@ def test_extra_env_auth_mode_enabling_auth_is_credited(tmp_path: Path) -> None:
         {"name": "SIE_AUTH_MODE", "value": "token"},
         {"name": "SIE_AUTH_TOKENS", "valueFrom": {"secretKeyRef": {"name": "gateway-auth", "key": "tokens"}}},
     ]
-    values = ingress_values(SCOPED_TLS, gateway={"extraEnv": extra_env})
+    assert "gateway.extraEnv must not override chart-owned variable SIE_AUTH_TOKENS" in render_error(
+        tmp_path, ingress_values(SCOPED_TLS, gateway={"extraEnv": extra_env})
+    )
+    gateway = {"auth": {"generateToken": False}, "extraEnv": extra_env}
+    values = ingress_values(SCOPED_TLS, gateway=gateway)
     assert len(gateway_ingresses(rendered_documents(tmp_path, values))) == 1
 
 
-@pytest.mark.parametrize("mode", ["Static", "static ", "bearer"])
+@pytest.mark.parametrize("mode", ["", "Static", "static ", "bearer"])
 def test_unsupported_gateway_auth_mode_fails(tmp_path: Path, mode: str) -> None:
     stderr = render_error(tmp_path, {"gateway": {"auth": {"mode": mode, "tokenSecretName": "sie-gateway-auth"}}})
     assert "is not supported" in stderr
 
 
+@pytest.mark.parametrize("auth", [None, {"mode": None}], ids=["no-auth-values", "blank-mode"])
+def test_a_missing_gateway_auth_mode_fails(tmp_path: Path, auth: dict | None) -> None:
+    assert 'gateway auth mode "" is not supported' in render_error(tmp_path, {"gateway": {"auth": auth}})
+
+
 @pytest.mark.parametrize("mode", ["static", "token"])
 def test_gateway_token_auth_needs_a_token_source(tmp_path: Path, mode: str) -> None:
-    assert "needs tokens" in render_error(tmp_path, {"gateway": {"auth": {"mode": mode}}})
+    assert "needs tokens" in render_error(tmp_path, {"gateway": {"auth": {"mode": mode, "generateToken": False}}})
 
 
 @pytest.mark.parametrize("service_type", ["LoadBalancer", "NodePort"])
 def test_external_gateway_service_requires_auth_or_opt_in(tmp_path: Path, service_type: str) -> None:
-    stderr = render_error(tmp_path, {"gateway": {"service": {"type": service_type, "allowPlaintext": True}}})
-    assert f"Refusing to render gateway.service.type={service_type} without gateway auth" in stderr
     service = {"type": service_type, "allowPlaintext": True}
+    stderr = render_error(tmp_path, {"gateway": {**OPEN_GATEWAY, "service": service}})
+    assert f"Refusing to render gateway.service.type={service_type} without gateway auth" in stderr
+    rendered_documents(tmp_path, {"gateway": {"service": service}})
     rendered_documents(tmp_path, {"gateway": {**GATEWAY_AUTH, "service": service}})
-    rendered_documents(tmp_path, {"gateway": {"service": {**service, "allowUnauthenticated": True}}})
+    rendered_documents(tmp_path, {"gateway": {**OPEN_GATEWAY, "service": {**service, "allowUnauthenticated": True}}})
 
 
 @pytest.mark.parametrize("service_type", ["LoadBalancer", "NodePort"])
@@ -1026,7 +1073,11 @@ def test_ip_only_self_signed_certificate_is_not_ingress_tls(tmp_path: Path) -> N
     assert "IP-only self-signed certificate is not supported" in stderr
 
 
-MCP_EDGE = {"enabled": True, "ingress": {"enabled": True, "host": "mcp.example.com"}}
+MCP_EDGE = {
+    "enabled": True,
+    "clusterApiKey": {"existingSecretName": "mcp-key"},
+    "ingress": {"enabled": True, "host": "mcp.example.com"},
+}
 
 
 def mcp_edge_ingresses(documents: list[dict]) -> list[dict]:
@@ -1074,14 +1125,15 @@ def test_config_service_must_stay_cluster_ip(tmp_path: Path, service_type: str) 
     assert f"config.service.type={service_type} is not supported" in stderr
 
 
-def test_worker_network_policy_is_off_by_default(tmp_path: Path) -> None:
-    assert (
-        worker_network_policies(rendered_documents(tmp_path, {"workers": {"pools": {"l4": {"enabled": True}}}})) == []
-    )
+def test_worker_network_policy_is_on_by_default_and_can_be_turned_off(tmp_path: Path) -> None:
+    (policy,) = worker_network_policies(rendered_documents(tmp_path, L4_POOL))
+    assert policy["spec"]["policyTypes"] == ["Ingress"]
+    workers = {"networkPolicy": {"enabled": False}, **L4_POOL["workers"]}
+    assert worker_network_policies(rendered_documents(tmp_path, {"workers": workers})) == []
 
 
 def test_ha_overlay_admits_only_gateway_pods_to_every_worker_port(tmp_path: Path) -> None:
-    values = {"workers": {"pools": {"l4": {"enabled": True, "gpu": {"count": 2}}}}}
+    values = {"workers": {"auth": {"enabled": False}, "pools": {"l4": {"enabled": True, "gpu": {"count": 2}}}}}
     documents = rendered_documents(tmp_path, values, ("values-aws.yaml", "values-ha.yaml"))
     (policy,) = worker_network_policies(documents)
     (gateway,) = [
@@ -1277,7 +1329,7 @@ def test_oauth2_edge_accepts_ingress_classes_with_an_accepted_controller(
     tmp_path: Path, class_name: str, classes: list[dict], accepted: list[str] | None
 ) -> None:
     auth = {**OAUTH2_EDGE, **({"ingress": {"acceptedControllers": accepted}} if accepted else {})}
-    values = ingress_values({"className": class_name, **SCOPED_TLS}, auth=auth)
+    values = ingress_values({"className": class_name, **SCOPED_TLS}, auth=auth, gateway=OPEN_GATEWAY)
     result = render_with_ingress_classes(tmp_path, values, classes)
     assert result.returncode == 0, result.stderr
     assert len(gateway_ingresses([doc for doc in yaml.safe_load_all(result.stdout) if doc])) == 1
@@ -1423,7 +1475,9 @@ def role_writes(role: dict, resource: str) -> bool:
 @pytest.mark.parametrize("overlays", [(), ("values-ha.yaml",)])
 def test_only_gateway_pods_hold_a_token_that_can_write_configmaps(tmp_path: Path, overlays: tuple[str, ...]) -> None:
     overlay_args = [arg for overlay in overlays for arg in ("-f", str(helm.CHART_DIR / overlay))]
-    docs = nats_documents(tmp_path, {**NATS_L4_POOL, "mcpEdge": {"enabled": True}}, *overlay_args)
+    workers = {**NATS_L4_POOL["workers"], **({} if overlays else {"networkPolicy": {"enabled": False}})}
+    mcp_edge = {"enabled": True, "clusterApiKey": {"existingSecretName": "mcp-key"}}
+    docs = nats_documents(tmp_path, {"workers": workers, "mcpEdge": mcp_edge}, *overlay_args)
     assert bool(overlays) == any(
         doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"].endswith("-worker") for doc in docs
     )
@@ -1938,7 +1992,7 @@ def test_remote_lanes_do_not_inherit_the_common_runtime_class(tmp_path: Path) ->
 
 def test_the_worker_network_policy_admits_only_the_gateway_to_the_remote_lane(tmp_path: Path) -> None:
     values = remote_pool_values()
-    values["workers"]["remote"] = {"networkPolicy": {"enabled": False}}
+    values["workers"].update({"auth": {"enabled": False}, "remote": {"networkPolicy": {"enabled": False}}})
     docs = rendered_documents(tmp_path, values)
     remote_labels = next(
         doc["spec"]["template"]["metadata"]["labels"]
@@ -2528,7 +2582,9 @@ def public_rule(policy: dict) -> dict:
 
 
 def test_the_remote_network_policy_admits_only_the_gateway_and_selects_only_remote_lanes(tmp_path: Path) -> None:
-    docs = rendered_documents(tmp_path, remote_pool_values(l4={"enabled": True}, cpu={"enabled": True}))
+    values = remote_pool_values(l4={"enabled": True}, cpu={"enabled": True})
+    values["workers"]["auth"] = {"enabled": False}
+    docs = rendered_documents(tmp_path, values)
 
     policy = remote_network_policy(docs)
 
@@ -2548,7 +2604,7 @@ def test_no_other_policy_admits_extra_sources_to_the_remote_lane(tmp_path: Path)
         "ports": [{"port": 8080, "protocol": "TCP"}],
     }
     values = remote_pool_values(l4={"enabled": True})
-    values["workers"]["networkPolicy"] = {"enabled": True, "extraIngress": [extra]}
+    values["workers"].update({"auth": {"enabled": False}, "networkPolicy": {"enabled": True, "extraIngress": [extra]}})
     docs = rendered_documents(tmp_path, values)
     lanes = {doc["metadata"]["name"]: pod_labels(doc) for doc, _ in pod_specs(docs) if doc["kind"] == "StatefulSet"}
 
@@ -3147,8 +3203,8 @@ L4_SIDECAR = "sie-sie-cluster-worker-l4-default/worker-sidecar"
 # Values as `helm upgrade --reuse-values` sees them from a release that predates
 # these keys: null removes the chart default.
 PREDATING_GATEWAY_AND_WORKER_TOKEN_KEYS = {
-    "gateway": {"auth": {"generateToken": None}},
-    "workers": {"auth": None, **L4_POOL["workers"]},
+    "gateway": {"auth": {"mode": "none", "generateToken": None}},
+    "workers": {**OPEN_L4_WORKERS, "auth": None},
 }
 
 
@@ -3162,9 +3218,24 @@ def generated_token(docs: list[dict], name: str, component: str) -> str:
     return secret_token(secret, "SIE_AUTH_TOKEN")
 
 
-@pytest.mark.parametrize("values", [L4_POOL, PREDATING_GATEWAY_AND_WORKER_TOKEN_KEYS])
-def test_gateway_and_worker_tokens_are_off_by_default(tmp_path: Path, values: dict) -> None:
+def test_the_gateway_and_the_workers_require_generated_tokens_by_default(tmp_path: Path) -> None:
+    docs = rendered_documents(tmp_path, L4_POOL)
+    generated_token(docs, GATEWAY_TOKEN_SECRET, "gateway")
+    generated_token(docs, WORKER_TOKEN_SECRET, "worker")
+    assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: "token", L4_WORKER: "token"}
+    assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: GENERATED_GATEWAY_TOKEN, L4_WORKER: GENERATED_WORKER_TOKEN}
+    assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {L4_SIDECAR: GENERATED_GATEWAY_TOKEN}
+    assert env_entries(docs, "SIE_WORKER_AUTH_TOKEN") == {GATEWAY: GENERATED_WORKER_TOKEN}
+
+
+@pytest.mark.parametrize(
+    "values",
+    [{"gateway": OPEN_GATEWAY, "workers": OPEN_L4_WORKERS}, PREDATING_GATEWAY_AND_WORKER_TOKEN_KEYS],
+    ids=["old-defaults-set-explicitly", "predating"],
+)
+def test_the_old_defaults_leave_the_gateway_and_the_workers_open(tmp_path: Path, values: dict) -> None:
     docs = rendered_documents(tmp_path, values)
+    assert worker_network_policies(docs) == []
     assert {GATEWAY_TOKEN_SECRET, WORKER_TOKEN_SECRET}.isdisjoint(secret_names(docs))
     assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: "none", L4_WORKER: "none"}
     for name in ("SIE_AUTH_TOKEN", "SIE_AUTH_TOKENS", "SIE_GATEWAY_API_KEY", "SIE_WORKER_AUTH_TOKEN"):
@@ -3172,7 +3243,8 @@ def test_gateway_and_worker_tokens_are_off_by_default(tmp_path: Path, values: di
 
 
 def test_generated_gateway_token_with_auth_mode_none_reaches_only_the_worker_sidecars(tmp_path: Path) -> None:
-    docs = rendered_documents(tmp_path, {**L4_POOL, "gateway": {"auth": {"generateToken": True}}})
+    gateway = {"auth": {"mode": "none", "generateToken": True}}
+    docs = rendered_documents(tmp_path, {"gateway": gateway, "workers": OPEN_L4_WORKERS})
     generated_token(docs, GATEWAY_TOKEN_SECRET, "gateway")
     assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: "none", L4_WORKER: "none"}
     assert env_entries(docs, "SIE_AUTH_TOKEN") == {}
@@ -3182,7 +3254,7 @@ def test_generated_gateway_token_with_auth_mode_none_reaches_only_the_worker_sid
 @pytest.mark.parametrize("mode", ["token", "static"])
 def test_generated_gateway_token_is_wired_to_every_consumer_with_token_auth(tmp_path: Path, mode: str) -> None:
     gateway = {"auth": {"mode": mode, "generateToken": True}}
-    docs = rendered_documents(tmp_path, ingress_values(SCOPED_TLS, gateway=gateway, workers=L4_POOL["workers"]))
+    docs = rendered_documents(tmp_path, ingress_values(SCOPED_TLS, gateway=gateway, workers=OPEN_L4_WORKERS))
     generated_token(docs, GATEWAY_TOKEN_SECRET, "gateway")
     assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: mode, L4_WORKER: "none"}
     assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: GENERATED_GATEWAY_TOKEN}
@@ -3192,7 +3264,7 @@ def test_generated_gateway_token_is_wired_to_every_consumer_with_token_auth(tmp_
 
 def test_operator_gateway_token_secret_keeps_its_extra_env_token_override(tmp_path: Path) -> None:
     extra_env = [{"name": "SIE_AUTH_TOKENS", "value": "override"}]
-    values = {**L4_POOL, "gateway": {**GATEWAY_AUTH, "extraEnv": extra_env}}
+    values = {"gateway": {**GATEWAY_AUTH, "extraEnv": extra_env}, "workers": OPEN_L4_WORKERS}
     docs = rendered_documents(tmp_path, values)
     assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: {"name": "sie-gateway-auth", "key": "SIE_AUTH_TOKEN"}}
     assert env_entries(docs, "SIE_AUTH_TOKENS") == {GATEWAY: "override"}
@@ -3201,7 +3273,8 @@ def test_operator_gateway_token_secret_keeps_its_extra_env_token_override(tmp_pa
 @pytest.mark.parametrize("generate", [False, True])
 def test_operator_gateway_token_secret_is_used_unchanged(tmp_path: Path, generate: bool) -> None:
     auth = {"mode": "static", "tokenSecretName": "sie-gateway-auth", "tokenSecretKey": "tokens"}
-    docs = rendered_documents(tmp_path, {**L4_POOL, "gateway": {"auth": {**auth, "generateToken": generate}}})
+    gateway = {"auth": {**auth, "generateToken": generate}}
+    docs = rendered_documents(tmp_path, {"gateway": gateway, "workers": OPEN_L4_WORKERS})
     assert GATEWAY_TOKEN_SECRET not in secret_names(docs)
     operator = {"name": "sie-gateway-auth", "key": "tokens"}
     assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: operator}
@@ -3216,7 +3289,7 @@ def test_worker_auth_requires_the_token_on_every_container_that_serves_the_worke
             "bundles": {"candle": {"engine": "candle", "minReplicas": 0, "maxReplicas": 1}},
         },
     }
-    docs = rendered_documents(tmp_path, {"workers": {"auth": {"enabled": True}, "pools": pools}})
+    docs = rendered_documents(tmp_path, {"gateway": OPEN_GATEWAY, "workers": {"pools": pools}})
     generated_token(docs, WORKER_TOKEN_SECRET, "worker")
     servers = [
         "sie-sie-cluster-worker-l4-default/worker-0",
@@ -3238,7 +3311,7 @@ def test_worker_auth_covers_the_remote_lane(tmp_path: Path) -> None:
 
 def test_worker_auth_upgrade_aid_gives_the_token_only_to_the_gateway(tmp_path: Path) -> None:
     auth = {"enabled": True, "allowUnauthenticated": True}
-    docs = rendered_documents(tmp_path, {"workers": {"auth": auth, **L4_POOL["workers"]}})
+    docs = rendered_documents(tmp_path, {"gateway": OPEN_GATEWAY, "workers": {"auth": auth, **L4_POOL["workers"]}})
     generated_token(docs, WORKER_TOKEN_SECRET, "worker")
     assert env_entries(docs, "SIE_WORKER_AUTH_TOKEN") == {GATEWAY: GENERATED_WORKER_TOKEN}
     assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: "none", L4_WORKER: "none"}
@@ -3247,7 +3320,7 @@ def test_worker_auth_upgrade_aid_gives_the_token_only_to_the_gateway(tmp_path: P
 
 def test_operator_worker_token_secret_is_used_unchanged(tmp_path: Path) -> None:
     auth = {"enabled": True, "tokenSecretName": "sie-worker-auth", "tokenSecretKey": "token"}
-    docs = rendered_documents(tmp_path, {"workers": {"auth": auth, **L4_POOL["workers"]}})
+    docs = rendered_documents(tmp_path, {"gateway": OPEN_GATEWAY, "workers": {"auth": auth, **L4_POOL["workers"]}})
     assert WORKER_TOKEN_SECRET not in secret_names(docs)
     operator = {"name": "sie-worker-auth", "key": "token"}
     assert env_entries(docs, "SIE_WORKER_AUTH_TOKEN") == {GATEWAY: operator}
@@ -3267,7 +3340,7 @@ def test_worker_network_policy_admits_the_gateway_with_worker_auth(tmp_path: Pat
     ("values", "error"),
     [
         (
-            {"workers": {"auth": {"allowUnauthenticated": True}}},
+            {"workers": {"auth": {"enabled": False, "allowUnauthenticated": True}}},
             "workers.auth.allowUnauthenticated=true needs workers.auth.enabled=true",
         ),
         (
@@ -3631,7 +3704,7 @@ def test_an_upstream_key_cannot_be_a_gateway_extra_env_token(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     "workers",
     [
-        L4_POOL["workers"],
+        OPEN_L4_WORKERS,
         {"auth": {"enabled": True, "allowUnauthenticated": True}, **L4_POOL["workers"]},
     ],
 )
@@ -3640,7 +3713,7 @@ def test_workers_that_do_not_require_the_token_are_explicitly_open(tmp_path: Pat
         **workers["pools"],
         "cpu": {"enabled": True, "bundles": {"candle": {"engine": "candle", "minReplicas": 0, "maxReplicas": 1}}},
     }
-    docs = rendered_documents(tmp_path, {"workers": {**workers, "pools": pools}})
+    docs = rendered_documents(tmp_path, {"gateway": OPEN_GATEWAY, "workers": {**workers, "pools": pools}})
     assert "sie-sie-cluster-worker-cpu-candle/worker" in env_entries(docs, "SIE_BUNDLE")
     cpu_worker = "sie-sie-cluster-worker-cpu-default/worker"
     assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: "none", L4_WORKER: "none", cpu_worker: "none"}
@@ -3649,7 +3722,11 @@ def test_workers_that_do_not_require_the_token_are_explicitly_open(tmp_path: Pat
 
 def test_an_operator_worker_token_in_extra_env_is_not_overridden(tmp_path: Path) -> None:
     extra_env = [{"name": "SIE_AUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "own-worker", "key": "token"}}}]
-    docs = rendered_documents(tmp_path, {"workers": {"common": {"extraEnv": extra_env}, **L4_POOL["workers"]}})
+    common = {"common": {"extraEnv": extra_env}}
+    assert "workers.common.extraEnv must not override chart-owned variable SIE_AUTH_TOKEN" in render_error(
+        tmp_path, {"workers": {**common, **L4_POOL["workers"]}}
+    )
+    docs = rendered_documents(tmp_path, {"gateway": OPEN_GATEWAY, "workers": {**common, **OPEN_L4_WORKERS}})
     assert env_entries(docs, "SIE_AUTH_MODE") == {GATEWAY: "none"}
     assert env_entries(docs, "SIE_AUTH_TOKEN") == {L4_WORKER: {"name": "own-worker", "key": "token"}}
 
@@ -3668,9 +3745,9 @@ def test_worker_auth_variables_are_reserved_in_the_upgrade_step(tmp_path: Path, 
 def test_the_sidecar_gateway_key_is_reserved_while_the_chart_wires_it(tmp_path: Path) -> None:
     sidecar = {"workerSidecar": {"extraEnv": [{"name": "SIE_GATEWAY_API_KEY", "value": "override"}]}}
     workers = {"common": sidecar, **L4_POOL["workers"]}
-    error = render_error(tmp_path, {"gateway": {"auth": {"generateToken": True}}, "workers": workers})
+    error = render_error(tmp_path, {"workers": workers})
     assert "workers.common.workerSidecar.extraEnv must not override chart-owned variable SIE_GATEWAY_API_KEY" in error
-    docs = rendered_documents(tmp_path, {"workers": workers})
+    docs = rendered_documents(tmp_path, {"gateway": OPEN_GATEWAY, "workers": workers})
     assert env_entries(docs, "SIE_GATEWAY_API_KEY") == {L4_SIDECAR: "override"}
 
 
@@ -3681,7 +3758,8 @@ GATEWAY_TOKEN_LIST_AUTH = {"auth": {"mode": "token", "tokenSecretName": "gateway
 def sidecar_token_values(token: object, **sidecar: object) -> dict:
     common = {"workerSidecar": {"gatewayToken": token, **sidecar}}
     pools = {"l4": {"enabled": True}, "cpu": {"enabled": True}}
-    return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": {"common": common, "pools": pools}}
+    workers = {"auth": {"enabled": False}, "common": common, "pools": pools}
+    return {"gateway": GATEWAY_TOKEN_LIST_AUTH, "workers": workers}
 
 
 @pytest.mark.parametrize("token", [None, {}], ids=["predating", "default"])
@@ -3821,7 +3899,7 @@ HF_TOKEN_USERS = {
     "gateway-extra-env": (
         {
             "gateway": {
-                "auth": {"mode": "token"},
+                "auth": {"mode": "token", "generateToken": False},
                 "extraEnv": [{"name": "SIE_AUTH_TOKENS", "valueFrom": {"secretKeyRef": HF_TOKEN_REF}}],
             }
         },
@@ -3976,16 +4054,102 @@ def rendered_notes(tmp_path: Path, values: dict) -> str:
 def test_the_notes_say_when_the_gateway_mode_is_known_only_at_run_time(tmp_path: Path) -> None:
     notes = rendered_notes(tmp_path, {**L4_POOL, "gateway": RUNTIME_GATEWAY_MODE})
     assert "known only at run time" in notes
-    assert "does not require this token yet" not in notes
-    assert "does not require this token yet (gateway auth mode none)" in rendered_notes(
-        tmp_path / "none", {**L4_POOL, "gateway": {"auth": {"generateToken": True}}}
+    assert "does not require this token" not in notes
+    assert "does not require this token (gateway auth mode none)" in rendered_notes(
+        tmp_path / "none", {**L4_POOL, "gateway": {"auth": {"mode": "none"}}}
     )
+
+
+def test_the_notes_do_not_suggest_token_auth_behind_the_oauth2_edge(tmp_path: Path) -> None:
+    values = ingress_values({"className": "nginx", **SCOPED_TLS}, gateway={"auth": {"mode": "none"}}, auth=OAUTH2_EDGE)
+    notes = rendered_notes(tmp_path, values)
+    assert "the oauth2-proxy edge authenticates" in notes
+    assert "gateway.auth.mode=token" not in notes
+
+
+GATEWAY_OPEN_WARNING = "WARNING: the gateway requires no token"
+WORKERS_OPEN_WARNING = "WARNING: workers.auth.enabled is not true"
+WORKER_NETWORK_WARNING = "WARNING: workers.networkPolicy.enabled is not true"
+
+
+@pytest.mark.parametrize(
+    ("values", "warnings"),
+    [
+        (L4_POOL, set()),
+        ({**L4_POOL, "gateway": OPEN_GATEWAY}, {GATEWAY_OPEN_WARNING}),
+        ({**L4_POOL, "gateway": {"auth": {"mode": "none"}}}, set()),
+        ({"workers": {"auth": {"enabled": False}, **L4_POOL["workers"]}}, {WORKERS_OPEN_WARNING}),
+        ({"workers": {"auth": {"enabled": None}, **L4_POOL["workers"]}}, {WORKERS_OPEN_WARNING}),
+        ({"workers": {"auth": None, **L4_POOL["workers"]}}, {WORKERS_OPEN_WARNING}),
+        ({"workers": {"networkPolicy": {"enabled": False}, **L4_POOL["workers"]}}, {WORKER_NETWORK_WARNING}),
+        ({"workers": {"networkPolicy": {"enabled": None}, **L4_POOL["workers"]}}, {WORKER_NETWORK_WARNING}),
+        ({"workers": {"networkPolicy": None, **L4_POOL["workers"]}}, {WORKER_NETWORK_WARNING}),
+        (
+            {"gateway": OPEN_GATEWAY, "workers": OPEN_L4_WORKERS},
+            {GATEWAY_OPEN_WARNING, WORKERS_OPEN_WARNING, WORKER_NETWORK_WARNING},
+        ),
+    ],
+    ids=[
+        "defaults",
+        "gateway-open",
+        "gateway-open-with-a-generated-token",
+        "worker-auth-off",
+        "worker-auth-enabled-null",
+        "worker-auth-null",
+        "worker-policy-off",
+        "worker-policy-enabled-null",
+        "worker-policy-null",
+        "old-defaults",
+    ],
+)
+def test_the_notes_warn_about_each_access_control_that_is_off(tmp_path: Path, values: dict, warnings: set[str]) -> None:
+    notes = rendered_notes(tmp_path, values)
+    every = {GATEWAY_OPEN_WARNING, WORKERS_OPEN_WARNING, WORKER_NETWORK_WARNING}
+    assert {warning for warning in every if warning in notes} == warnings
+
+
+@pytest.mark.parametrize("generate", [True, False])
+def test_the_notes_name_an_extra_env_entry_that_keeps_the_gateway_open(tmp_path: Path, generate: bool) -> None:
+    entry = {"name": "SIE_AUTH_MODE", "value": "none"}
+    auth = {"mode": "token", "generateToken": generate}
+    notes = rendered_notes(tmp_path / "set", {**L4_POOL, "gateway": {"auth": auth, "extraEnv": [entry]}})
+    assert "gateway.auth.mode=token" in notes
+    assert notes.count("gateway.extraEnv sets SIE_AUTH_MODE") == 1
+    unset = rendered_notes(tmp_path / "unset", {**L4_POOL, "gateway": {"auth": {**auth, "mode": "none"}}})
+    assert "gateway.auth.mode=token" in unset
+    assert "gateway.extraEnv" not in unset
+
+
+@pytest.mark.parametrize("generate", [True, False])
+def test_the_notes_warn_that_a_mode_known_only_at_run_time_may_be_none(tmp_path: Path, generate: bool) -> None:
+    gateway = {**RUNTIME_GATEWAY_MODE, "auth": {"mode": "token", "generateToken": generate}}
+    notes = rendered_notes(tmp_path, {**L4_POOL, "gateway": gateway})
+    assert "WARNING: gateway.extraEnv sets SIE_AUTH_MODE from a source that the chart cannot read" in notes
+    assert "remove that entry" in notes
+    assert GATEWAY_OPEN_WARNING not in notes
+
+
+def test_the_notes_say_what_the_oauth2_edge_leaves_open(tmp_path: Path) -> None:
+    values = ingress_values({"className": "nginx", **SCOPED_TLS}, gateway=OPEN_GATEWAY, auth=OAUTH2_EDGE)
+    notes = rendered_notes(tmp_path, values)
+    assert GATEWAY_OPEN_WARNING in notes
+    assert "only the requests that come through the Ingress" in notes
+    assert "create, change and delete pools" in notes
+    assert "gateway.auth.mode=token" not in notes
+
+
+def test_the_notes_say_how_clients_send_the_token_with_the_default_values(tmp_path: Path) -> None:
+    notes = rendered_notes(tmp_path, L4_POOL)
+    assert f"kubectl get secret -n sie {GATEWAY_TOKEN_SECRET}" in notes
+    assert 'it as "Authorization: Bearer <token>"' in notes
+    assert "does not require this token" not in notes
+    assert "Telemetry:" not in notes
 
 
 @pytest.mark.parametrize(
     "values",
     [
-        {"gateway": {"auth": {"generateToken": True}}, "mcpEdge": {"enabled": True}},
+        {"gateway": {"auth": {"mode": "none", "generateToken": True}}, "mcpEdge": {"enabled": True}},
         {**MCP_TOKEN_AUTH, "mcpEdge": {"enabled": True, "clusterBaseUrl": "https://gateway.example.com"}},
         {
             **MCP_TOKEN_AUTH,
@@ -4037,7 +4201,8 @@ def test_the_mcp_edge_reads_the_trimmed_api_key_secret_key(tmp_path: Path) -> No
 
 def test_a_gateway_mode_from_value_from_gets_the_generated_token(tmp_path: Path) -> None:
     mode = {"name": "SIE_AUTH_MODE", "valueFrom": {"configMapKeyRef": {"name": "gateway-auth", "key": "mode"}}}
-    docs = rendered_documents(tmp_path, {**L4_POOL, "gateway": {"auth": {"generateToken": True}, "extraEnv": [mode]}})
+    gateway = {"auth": {"generateToken": True}, "extraEnv": [mode]}
+    docs = rendered_documents(tmp_path, {"gateway": gateway, "workers": OPEN_L4_WORKERS})
     assert env_entries(docs, "SIE_AUTH_TOKEN") == {GATEWAY: GENERATED_GATEWAY_TOKEN}
 
 
@@ -4087,7 +4252,7 @@ def test_the_worker_auth_test_job_is_kept_and_ends_well_before_its_deadline(tmp_
 
 @pytest.mark.parametrize(
     "workers",
-    [L4_POOL["workers"], {"auth": {"enabled": True, "allowUnauthenticated": True}, **L4_POOL["workers"]}],
+    [OPEN_L4_WORKERS, {"auth": {"enabled": True, "allowUnauthenticated": True}, **L4_POOL["workers"]}],
 )
 def test_there_is_no_worker_auth_test_while_workers_do_not_require_the_token(tmp_path: Path, workers: dict) -> None:
     assert WORKER_AUTH_TEST_JOB not in hook_jobs(rendered_documents(tmp_path, {"workers": workers}))
@@ -4133,7 +4298,7 @@ def ingress_peers(docs: list[dict], policy_name: str) -> list[dict]:
 
 @pytest.mark.parametrize(
     ("auth", "admitted"),
-    [({"enabled": True}, True), ({"enabled": True, "allowUnauthenticated": True}, False), ({}, False)],
+    [({}, True), ({"enabled": True, "allowUnauthenticated": True}, False), ({"enabled": False}, False)],
 )
 def test_worker_policies_admit_the_auth_test_only_while_workers_require_the_token(
     tmp_path: Path, auth: dict, admitted: bool
@@ -4356,12 +4521,13 @@ def worker_auth_requirements(docs: list[dict]) -> dict[str, list[str]]:
 @pytest.mark.parametrize(
     ("auth", "tag"),
     [
-        ({"enabled": True}, None),
+        ({}, None),
+        ({}, "older"),
         ({"enabled": True}, "same"),
         ({"enabled": True}, "v99.0.0"),
         ({"enabled": True}, "main"),
         ({"enabled": True}, "older"),
-        ({}, "older"),
+        ({"enabled": False}, "older"),
     ],
 )
 def test_worker_auth_requires_runtime_capability_independently_of_image_tag(
@@ -4371,7 +4537,7 @@ def test_worker_auth_requires_runtime_capability_independently_of_image_tag(
     tags = {"same": version, "older": older_version(version)}
     common = {"image": {"tag": tags.get(tag, tag)}} if tag else {}
     docs = rendered_documents(tmp_path, {"workers": {"auth": auth, "common": common, **L4_POOL["workers"]}})
-    expected = {L4_WORKER: ["--require-auth-mode=token"]} if auth.get("enabled") else {}
+    expected = {L4_WORKER: ["--require-auth-mode=token"]} if auth.get("enabled", True) else {}
     assert worker_auth_requirements(docs) == expected
 
 
@@ -4437,8 +4603,10 @@ def test_worker_auth_hook_failure_recommends_the_required_capability(tmp_path: P
 
 
 @pytest.mark.parametrize("tag", [None, "v0.10.1"], ids=["default-image", "explicit-v0.10.1"])
-@pytest.mark.parametrize("auth", [{}, {"enabled": False}], ids=["default-auth", "explicit-auth-off"])
-def test_worker_auth_off_preserves_existing_image_compatibility(tmp_path: Path, tag: str | None, auth: dict) -> None:
+@pytest.mark.parametrize("auth", [None, {"enabled": False}], ids=["predating", "explicit-auth-off"])
+def test_worker_auth_off_preserves_existing_image_compatibility(
+    tmp_path: Path, tag: str | None, auth: dict | None
+) -> None:
     common = {"image": {"tag": tag}} if tag is not None else {}
     docs = rendered_documents(tmp_path, {"workers": {"auth": auth, "common": common, **L4_POOL["workers"]}})
     env = container_env(docs, "sie-sie-cluster-worker-l4-default", "worker")
@@ -4758,7 +4926,7 @@ def plan_envelopes(overlay: dict, plan: dict) -> dict:
 
 
 def applier_layers(*extra: dict, **applier: object) -> list[dict]:
-    overlay = json.loads(PLACEMENT_VALUES.read_text(encoding="utf-8"))
+    overlay = {"gateway": OPEN_GATEWAY, **json.loads(PLACEMENT_VALUES.read_text(encoding="utf-8"))}
     plan = placement_plan()
     settings = {"enabled": True, "image": APPLIER_IMAGE, "plan": plan, **applier}
     return [AUTOSCALING_VALUES, overlay, plan_envelopes(overlay, plan), *extra, {"placementApplier": settings}]

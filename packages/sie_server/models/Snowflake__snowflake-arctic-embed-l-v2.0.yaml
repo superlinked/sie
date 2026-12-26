@@ -1,4 +1,5 @@
 sie_id: Snowflake/snowflake-arctic-embed-l-v2.0
+license: apache-2.0
 hf_id: Snowflake/snowflake-arctic-embed-l-v2.0
 hf_revision: ac6544c8a46e00af67e330e85a9028c66b8cfd9a
 inputs:

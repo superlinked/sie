@@ -27,10 +27,9 @@ use serde_json::Value;
 pub use error::anthropic_error_envelope;
 
 use crate::handlers::proxy::{
-    buffer_compat_response_body, chat_completions_dispatch_inputs, is_length_limit_error,
-    proxy_chat, CompatResponseBody, MAX_JSON_BODY_BYTES,
+    chat_completions_dispatch_inputs, is_length_limit_error, proxy_chat, MAX_JSON_BODY_BYTES,
 };
-use crate::handlers::reentry::{InnerRequest, InnerRoute};
+use crate::handlers::reentry::{read_inner_answer, InnerRequest, InnerRoute, UnreadAnswer};
 use crate::http_error::GatewayOwnedFault;
 use crate::queue::publisher;
 use crate::server::AppState;
@@ -147,10 +146,11 @@ pub async fn proxy_messages(State(state): State<Arc<AppState>>, request: Request
     if translation.stream {
         let (mut parts, body) = answer.into_parts();
         parts.headers.remove(header::CONTENT_LENGTH);
+        let conversion = parts.extensions.remove().unwrap_or_default();
         let machine = stream::StreamMachine::new(message_id, translation.model);
         let mut response = Response::from_parts(
             parts,
-            stream::stream_body(body, machine, stream::PING_INTERVAL),
+            stream::stream_body(body, machine, conversion, stream::PING_INTERVAL),
         );
         stamp_request_id(&mut response, &request_id);
         return response;
@@ -165,15 +165,13 @@ fn translation_fault(stage: &'static str, message: &str) -> Response {
 
 async fn buffered_message(answer: Response, model: &str, request_id: &str) -> Response {
     let (parts, body) = answer.into_parts();
-    let bytes = match buffer_compat_response_body(body).await {
-        CompatResponseBody::Buffered(bytes) => bytes,
-        CompatResponseBody::TooLarge { .. } | CompatResponseBody::Unreadable => {
+    let message = match read_inner_answer(body).await {
+        Ok(chat) => response::chat_completion_to_message(&chat, model, request_id),
+        Err(UnreadAnswer::NotJson(_)) => Err("the chat completion is not valid JSON".to_string()),
+        Err(UnreadAnswer::TooLarge { .. } | UnreadAnswer::Unreadable) => {
             return translation_fault("read_chat_response", "failed to read the chat completion")
         }
     };
-    let message = serde_json::from_slice::<Value>(&bytes)
-        .map_err(|_| "the chat completion is not valid JSON".to_string())
-        .and_then(|chat| response::chat_completion_to_message(&chat, model, request_id));
     let message = match message {
         Ok(message) => message,
         Err(reason) => return translation_fault("translate_chat_response", &reason),

@@ -32,7 +32,7 @@
 ## Measured, losses included
 
 - **A worker killed under load.** Behind SIE's queue, 0 of 38,440 requests were lost while one of two workers was killed three times. A round-robin with health checks failed 26. The queue cost about 8% of capacity, and the slowest request waited 30 s. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/kill_a_worker_under_load)
-- **Two SGLang models on one L4.** At SGLang's defaults the second server runs out of memory. SIE started both on the first try in an environment built from SIE's source, with memory sized from the model files. The published v0.11.1 SGLang image refuses the embedder in this setup, because SGLang embedders are in a bundle with no published image yet. Sharing the card, they kept 66% and 64% of their throughput alone, short of the 80% bar the recipe set. SGLang with memory set by hand kept 64% and 47% and did about the same work in total. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/share_one_gpu_between_two_sglang_models)
+- **Two SGLang models on one L4.** At SGLang's defaults the second server runs out of memory. SIE started both on the first try in an environment built from SIE's source, with memory sized from the model files. The published v0.11.1 SGLang image refuses the embedder in this setup; SGLang embedders now have a separate published image, `ghcr.io/superlinked/sie-server:v0.13.0-cuda12-sglang-embedding`. Sharing the card, they kept 66% and 64% of their throughput alone, short of the 80% bar the recipe set. SGLang with memory set by hand kept 64% and 47% and did about the same work in total. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/share_one_gpu_between_two_sglang_models)
 - **More models than fit on one GPU.** With unloading set to start at half of a 24 GB card, ten small models shared it with no unloads, and requests to a loaded model answered in a median 17 ms. With sixteen, SIE unloaded about 1,740 models an hour, a request whose model had to load waited a median 10.5 s, 0.8% of requests failed, and the pinned model's slowest 1% went from 34 ms to 2.1 s. [Recipe](https://github.com/superlinked/cookbook/tree/main/why_sie/serve_more_models_than_fit)
 
 Each recipe starts its own servers and prints its own numbers. These ran on SIE v0.11.1 on 16/11/2026. [All comparisons](https://github.com/superlinked/cookbook/tree/main/why_sie), including the ones SIE loses.
@@ -41,11 +41,12 @@ Each recipe starts its own servers and prints its own numbers. These ran on SIE 
 
 SIE is an open-source inference engine that runs the models behind every agent task through one API: search and retrieval, document-to-markdown conversion, structured output, content safety, the agent loop itself, and the translation, transcription, and vision calls around it. It replaces the patchwork of a separate model server per task with one system that serves 100+ models, loading each on demand.
 
-- OpenAI-compatible API for drop-in migration: `/v1/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`
+- OpenAI-compatible API for drop-in migration: `/v1/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/decisions`, `/v1/moderations`
+- Anthropic Messages-compatible API: `/v1/messages`
 - Pre-configured model catalog: Stella, SPLADE, Qwen3, GLiNER, SigLIP, and more; embedding and retrieval models benchmarked on MTEB
 - Serves multiple models simultaneously with on-demand loading and LRU eviction
 - Ships Kubernetes and Helm deployment configs for the load-balancing gateway, KEDA autoscaling, and Grafana dashboards
-- Integrates with LangChain, LlamaIndex, Haystack, DSPy, CrewAI, Chroma, Qdrant, Weaviate, and LanceDB
+- Integrates with LangChain, LlamaIndex, Haystack, DSPy, CrewAI, Chroma, Qdrant, Weaviate, LanceDB, and [Cognee](integrations/README.md)
 
 ## Tasks
 
@@ -65,6 +66,8 @@ One SIE cluster runs the inference behind a whole agent. Each task is a handful 
 | **Transcribe audio** | Speech to text. | [`whisper-large-v3-turbo`](packages/sie_server/models/openai__whisper-large-v3-turbo.yaml) |
 | **Speak text** | Text to speech, in English. | [`kokoro-82m`](packages/sie_server/models/hexgrad__Kokoro-82M.yaml) |
 
+Each model has its own licence, and some do not allow commercial use. See [model licences](docs/model-licences.md).
+
 ## Quickstart
 
 The quickstart uses the smallest model in each family so the first run is fast on a laptop. Swap in any model from the table above for production quality.
@@ -74,30 +77,37 @@ If you would rather not run a server, [SIE Serverless](https://superlinked.com/s
 **1. Start the server**
 
 ```bash
-# macOS (Apple Silicon) or Linux, native (requires Python 3.12 or 3.13)
-# For the default Linux GPU bundle, use Python 3.12. On 3.13, use sie-server resolve-deps -b default --cpu.
+# macOS (Apple Silicon) or Linux, native (requires Python 3.12)
 pip install "sie-server[local]" && sie-server serve
 
+# Docker: the server requires a token. Create one, then run one of the commands below in the same terminal.
+export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY=$(openssl rand -hex 24)
+
 # Linux, NVIDIA GPU
-docker run --gpus all -p 8080:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-default
 
 # Linux, NVIDIA GPU: Transformers 5 models (`:transformers` OCR profiles, GLiNER2.5-Decide, and TopK-Embed-V1)
-docker run --gpus all -p 8080:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-transformers5
 
 # Linux, NVIDIA GPU — SGLang vision OCR (default profiles of LightOnOCR-3, LightOnOCR-2, GLM-OCR, PaddleOCR-VL)
-docker run --gpus all -p 8080:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang-vision-extract
 
-# Linux, CPU
-docker run -p 8080:8080 \
+# Linux, CPU (latest-cpu-default is amd64 only as of v0.13.0)
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
+
+A native server listens on this machine only and needs no token. From 0.14.0, an image started without
+`SIE_AUTH_TOKEN` generates a token; read it with `docker exec <container> cat /app/.cache/sie/auth-token`.
+`-e SIE_AUTH_TOKEN` without a value passes the variable from the environment, which keeps the token off the
+`docker` command line.
 
 Docker images are bundle-specific so dependency-incompatible model families stay isolated. Use the
 `sglang-vision-extract` image for LightOnOCR-3, LightOnOCR-2, GLM-OCR, and PaddleOCR-VL, or the `transformers5` image for
@@ -117,13 +127,16 @@ Pass a comma-separated list to `-m` for several models, or `-b <bundle>` for a w
 
 ```bash
 # in a second terminal
+# Docker: first set the same token here (`echo $SIE_API_KEY` in the first terminal prints it):
+#   export SIE_BASE_URL=http://localhost:8080 SIE_API_KEY="<token>"
 curl http://localhost:8080/readyz   # expect: ok
 ```
 
-The server speaks the OpenAI API out of the box, embeddings and generation alike (the cluster gateway serves `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`). Your first call needs nothing but curl:
+The server speaks the OpenAI API out of the box, embeddings and generation alike (the cluster gateway serves `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`). Your first call needs nothing but curl (a server without a token ignores the `Authorization` header):
 
 ```bash
 curl http://localhost:8080/v1/embeddings \
+  -H "Authorization: Bearer $SIE_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"model": "sentence-transformers/all-MiniLM-L6-v2", "input": "Hello world"}'
 # {"object": "list", "data": [{"object": "embedding", "embedding": [-0.0344, 0.0310, ...
@@ -140,6 +153,9 @@ npm install @superlinked/sie-sdk   # TypeScript (pnpm and yarn work too)
 ```
 
 **3. Generate embeddings, rerank, and extract entities**
+
+The SDKs send `SIE_API_KEY` only to the server that `SIE_BASE_URL` names, so run this in a terminal with both
+variables from step 1. A native server needs neither.
 
 ```python
 from sie_sdk import SIEClient
@@ -232,11 +248,11 @@ print(result["data"]["intent"])  # values are illustrative and rounded
 #  'probabilities': {'room_change': 0.871, 'maintenance': 0.085, 'checkout': 0.045}, 'confidence': 0.57}
 ```
 
-Text generation runs on the GPU generation image; stop the first server, then start this one on the same port:
+Text generation runs on the GPU generation image; stop the first server, then start this one on the same port, with the `SIE_API_KEY` from step 1:
 
 ```bash
 # Linux, NVIDIA GPU (for generation on Apple Silicon via MLX, see the docs below)
-docker run --gpus all -p 8080:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang
 ```
@@ -261,7 +277,7 @@ The same code works against a production cluster. SIE ships a load-balancing gat
 
 ```bash
 # pick one values overlay: values-ack.yaml / values-aws.yaml / values-aks.yaml / values-gke.yaml
-# (pin a chart version for reproducible installs, e.g. --version 0.7.3)
+# (pin a chart version for reproducible installs, e.g. --version 0.13.0)
 helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --namespace sie --create-namespace \
   --set hfToken.create=true \
@@ -269,11 +285,13 @@ helm upgrade --install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster 
   -f https://raw.githubusercontent.com/superlinked/sie/main/deploy/helm/sie-cluster/values-gke.yaml
 ```
 
+From 0.14.0 the gateway requires a token. The chart generates one in the Secret `<fullname>-gateway-token`, under the key `SIE_AUTH_TOKEN`, and the install notes print the command that reads it. Clients take it as `SIE_API_KEY`, with `SIE_BASE_URL` set to the gateway's URL.
+
 See the [deployment guide](https://superlinked.com/docs/deployment/). To run one cluster per AWS region for region-local inference, see [multi-region deployment on AWS](docs/multi-region-aws.md).
 
 ### Telemetry
 
-`sie-server` sends anonymous usage telemetry so the maintainers can see which versions, platforms, and GPUs are in use. It is on by default in releases before 0.13.0. **From 0.13.0 it is off unless `SIE_TELEMETRY_ENABLED=1` is set.** Until then, a server that sends it only because of the default logs a notice at startup.
+`sie-server` can send anonymous usage telemetry so the maintainers can see which versions, platforms, and GPUs are in use. **From 0.14.0 it is off unless `SIE_TELEMETRY_ENABLED=1` is set.** Up to 0.13.0 it is on by default.
 
 Each event is a JSON `POST` to `https://telemetry.superlinked.com/api/telemetry` (`SIE_TELEMETRY_URL` overrides the endpoint) with these fields:
 
@@ -296,7 +314,7 @@ The receiver derives country, region, and city from the request's source IP addr
 - Opt out: `SIE_TELEMETRY_DISABLED=1` or `DO_NOT_TRACK=1`, which always win, or `SIE_TELEMETRY_ENABLED=0`.
 - `SIE_TELEMETRY_ENABLED` and `SIE_TELEMETRY_DISABLED` accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, in any case. Any other value of either turns telemetry off with a warning.
 
-Every start logs the state and where it came from, for example `telemetry: on (default)` or `telemetry: off (DO_NOT_TRACK)`. The Helm chart's `telemetry.enabled` default also changes to `false` in 0.13.0; see the [chart README](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#telemetry). Policy: [superlinked.com/policies/telemetry](https://superlinked.com/policies/telemetry).
+Every start logs the state and where it came from, for example `telemetry: off (default)` or `telemetry: off (DO_NOT_TRACK)`. The Helm chart's `telemetry.enabled` is `false` by default from 0.14.0; see the [chart README](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#telemetry). Policy: [superlinked.com/policies/telemetry](https://superlinked.com/policies/telemetry).
 
 ---
 
@@ -304,7 +322,7 @@ Every start logs the state and where it came from, for example `telemetry: on (d
 
 [**Model catalog**](https://superlinked.com/models): every model is a config in [`packages/sie_server/models/`](https://github.com/superlinked/sie/tree/main/packages/sie_server/models); pass its `sie_id` to the SDK.
 
-[**Integrations**](https://superlinked.com/docs/integrations/): setup guides for all nine framework and vector-store integrations, in Python and TypeScript.
+[**Integrations**](https://superlinked.com/docs/integrations/): setup guides for framework and vector-store integrations, including [Cognee](integrations/README.md), in Python and TypeScript.
 
 [**Examples**](examples/): An end-to-end project gallery.
 

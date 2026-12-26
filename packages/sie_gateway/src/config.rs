@@ -882,19 +882,15 @@ pub fn auth_mode_is_set() -> bool {
     env::var("SIE_AUTH_MODE").is_ok_and(|value| !value.is_empty())
 }
 
-/// The startup warning for a gateway that serves other machines without
-/// authentication only because `SIE_AUTH_MODE` is unset. A configuration
-/// [`Config::auth_config_error`] refuses serves nobody, so it gets none.
-pub fn unset_auth_mode_warning(config: &Config, auth_mode_set: bool) -> Option<String> {
-    let host = config.host.as_str();
-    if auth_mode_set
-        || config.auth_config_error().is_some()
-        || host_is_loopback(host.trim_start_matches('[').trim_end_matches(']'))
-    {
+/// Why a gateway that other machines can reach must not start: `SIE_AUTH_MODE`
+/// is unset, so nobody chose whether requests need a token. An explicit
+/// `SIE_AUTH_MODE=none` keeps the gateway open.
+pub fn unset_auth_mode_error(host: &str, auth_mode_set: bool) -> Option<String> {
+    if auth_mode_set || host_is_loopback(host.trim_start_matches('[').trim_end_matches(']')) {
         return None;
     }
     Some(format!(
-        "SIE_AUTH_MODE is unset and the gateway listens on {host}, so every client that can reach it is served without authentication. From 0.13.0 the gateway refuses to start this way. Set SIE_AUTH_MODE=token with SIE_AUTH_TOKEN, or set SIE_AUTH_MODE=none to keep it open."
+        "SIE_AUTH_MODE is unset and the gateway would listen on {host}, where other machines can reach it. Set SIE_AUTH_MODE=token with SIE_AUTH_TOKEN to require a token, or SIE_AUTH_MODE=none to serve every client without authentication."
     ))
 }
 
@@ -2594,32 +2590,16 @@ mod tests {
         }
     }
 
-    fn cfg_on_host(host: &str, mode: &str, tokens: Vec<&str>) -> Config {
-        let mut cfg = cfg_with_auth(mode, tokens, "", false);
-        cfg.host = host.to_string();
-        cfg
-    }
-
     #[test]
-    fn unset_auth_mode_warning_covers_only_an_exposed_unset_mode() {
-        let warning =
-            unset_auth_mode_warning(&cfg_on_host("0.0.0.0", "none", vec![]), false).unwrap();
-        assert!(warning.contains("0.13.0"), "{warning}");
-        assert!(unset_auth_mode_warning(&cfg_on_host("::", "none", vec![]), false).is_some());
-        assert!(unset_auth_mode_warning(&cfg_on_host("10.0.0.5", "none", vec![]), false).is_some());
-        assert!(unset_auth_mode_warning(&cfg_on_host("0.0.0.0", "none", vec![]), true).is_none());
-        for host in ["127.0.0.1", "::1", "[::1]", "localhost"] {
-            assert!(
-                unset_auth_mode_warning(&cfg_on_host(host, "none", vec![]), false).is_none(),
-                "{host}"
-            );
+    fn an_exposed_gateway_needs_an_explicit_auth_mode() {
+        for host in ["0.0.0.0", "::", "[::]", "10.0.0.5", "gateway.internal", ""] {
+            let error = unset_auth_mode_error(host, false).expect(host);
+            assert!(error.contains("SIE_AUTH_MODE=token"), "{error}");
+            assert!(error.contains("SIE_AUTH_MODE=none"), "{error}");
+            assert_eq!(unset_auth_mode_error(host, true), None, "{host}");
         }
-    }
-
-    #[test]
-    fn unset_auth_mode_warning_stays_quiet_when_the_gateway_refuses_every_request() {
-        let refusing = cfg_on_host("0.0.0.0", "none", vec!["t1"]);
-        assert!(refusing.auth_config_error().is_some());
-        assert!(unset_auth_mode_warning(&refusing, false).is_none());
+        for host in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"] {
+            assert_eq!(unset_auth_mode_error(host, false), None, "{host}");
+        }
     }
 }

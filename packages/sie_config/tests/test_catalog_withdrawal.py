@@ -147,8 +147,8 @@ def test_the_withdrawal_survives_a_restart(tmp_path):
 
     # Replay the restore loop exactly as app_factory does at startup.
     reloaded = ModelRegistry(h.bundles, h.models)
-    for cfg in stored.values():
-        reloaded.add_model_config(cfg)
+    for model in stored.values():
+        reloaded.restore_model_config(model.config, replaces_built_in=model.replaces_built_in)
     assert reloaded.model_exists("acme/enc") is False
 
 
@@ -185,7 +185,7 @@ def test_a_withdrawn_name_can_be_registered_again(tmp_path):
     h.withdraw("acme/enc")
     h.add("acme/enc")
     assert h.registry.model_exists("acme/enc")
-    assert h.store.load_all_models()["acme/enc"]["profiles"]
+    assert h.store.load_all_models()["acme/enc"].config["profiles"]
 
 
 def test_withdrawal_requires_admin_auth(monkeypatch, tmp_path):

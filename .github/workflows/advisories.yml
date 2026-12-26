@@ -34,3 +34,14 @@ jobs:
           cache_key_prefix: mise-rust
           cache: true
       - run: bash tools/ci/rust_advisories.bash
+
+  python:
+    name: Advisories / Python
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      # Standard library only: uv.lock and the server image locks against OSV.
+      - run: python3 -I tools/ci/python_advisories.py

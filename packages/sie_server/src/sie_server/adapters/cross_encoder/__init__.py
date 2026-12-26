@@ -25,6 +25,7 @@ import torch
 from sentence_transformers import CrossEncoder
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._sentence_transformer_input import text_pairs
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, AttnImplementation, ComputePrecision
@@ -200,7 +201,7 @@ class CrossEncoderAdapter(BaseAdapter):
         # single-threaded, so predicts are already serial — the guard adds no GPU
         # throughput cost, it only holds off the concurrent metering re-tokenize.
         with torch.inference_mode(), self._tokenizer_guard():
-            scores = self._model.predict(pairs)
+            scores = self._model.predict(text_pairs(self._model, pairs))
 
         # Convert to Python floats
         return [float(s) for s in scores]
@@ -252,7 +253,7 @@ class CrossEncoderAdapter(BaseAdapter):
         # (separate ``with`` blocks); the lock is non-reentrant, so they must not
         # nest.
         with torch.inference_mode(), self._tokenizer_guard():
-            scores = self._model.predict(pairs)
+            scores = self._model.predict(text_pairs(self._model, pairs))
 
         # Convert to float32 numpy array and wrap in ScoreOutput
         import numpy as np

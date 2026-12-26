@@ -378,6 +378,10 @@ class CLIPAdapter(BaseAdapter):
 
         return torch.stack(vecs, dim=0).float().cpu().numpy()
 
+    def _truncation_max_length(self) -> int | None:
+        # The processor call below truncates at the tokenizer's own limit (77).
+        return self._metering_max_length()
+
     def _encode_texts(self, texts: list[str]) -> tuple[Any, list[int] | None]:
         """Encode a list of texts as one stacked forward.
 

@@ -359,6 +359,8 @@ def test_load_drops_is_embedding(
     child_env = mock_popen.call_args.kwargs["env"]
     assert child_env["SIE_SGLANG_MM_PROCESS_CONFIG_COMPAT"] == "1"
     assert child_env["SIE_SGLANG_CHAT_TOOLS_AS_SENT"] == "1"
+    assert child_env["SIE_SGLANG_OUTLINES_MASK_REUSE"] == "1"
+    assert "SIE_SGLANG_LLGUIDANCE_JSON" not in child_env
     expected_compat_dir = Path(__file__).resolve().parents[2] / "src/sie_server/adapters/sglang/_compat"
     assert child_env["PYTHONPATH"].split(os.pathsep)[0] == str(expected_compat_dir)
 
@@ -393,6 +395,8 @@ def test_load_passes_json_number_max_digits_to_the_child(
         assert "SIE_SGLANG_JSON_NUMBER_MAX_DIGITS" not in child_env
     else:
         assert child_env["SIE_SGLANG_JSON_NUMBER_MAX_DIGITS"] == "19"
+    assert "SIE_SGLANG_OUTLINES_MASK_REUSE" not in child_env
+    assert child_env["SIE_SGLANG_LLGUIDANCE_JSON"] == "1"
 
 
 @pytest.mark.parametrize(

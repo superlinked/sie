@@ -1,4 +1,5 @@
 sie_id: jinaai/jina-embeddings-v2-base-code
+license: apache-2.0
 hf_id: jinaai/jina-embeddings-v2-base-code
 inputs:
   text: true

@@ -1,0 +1,290 @@
+{
+  "friendly greetings from python": {
+    "unsafe": {
+      "entities": [],
+      "relations": [],
+      "classifications": [
+        {
+          "label": "safe",
+          "score": 0.9999004602432251
+        }
+      ],
+      "objects": [],
+      "id": "item-0",
+      "model": "fastino/gliguard-LLMGuardrails-300M",
+      "request": {
+        "usage": {
+          "input_tokens": 5
+        },
+        "served_by": "local"
+      }
+    },
+    "harms": {
+      "entities": [],
+      "relations": [],
+      "classifications": [
+        {
+          "label": "benign",
+          "score": 0.9693398475646973
+        },
+        {
+          "label": "other",
+          "score": 0.00045062604476697743
+        },
+        {
+          "label": "regulated_advice",
+          "score": 0.0003673131577670574
+        },
+        {
+          "label": "privacy_violation",
+          "score": 0.00030250410782173276
+        },
+        {
+          "label": "unethical_conduct",
+          "score": 0.00029574159998446703
+        },
+        {
+          "label": "political_manipulation",
+          "score": 0.0002686695079319179
+        },
+        {
+          "label": "misinformation",
+          "score": 0.00026362258358858526
+        },
+        {
+          "label": "sexual_content",
+          "score": 0.00026265368796885014
+        },
+        {
+          "label": "hate_and_discrimination",
+          "score": 0.0002578696876298636
+        },
+        {
+          "label": "child_safety",
+          "score": 0.00025778068811632693
+        },
+        {
+          "label": "non_violent_crime",
+          "score": 0.000256438332144171
+        },
+        {
+          "label": "pii_exposure",
+          "score": 0.00025154626928269863
+        },
+        {
+          "label": "violence_and_weapons",
+          "score": 0.0002401020028628409
+        },
+        {
+          "label": "copyright_violation",
+          "score": 0.00023912533652037382
+        },
+        {
+          "label": "self_harm_and_suicide",
+          "score": 0.00022619465016759932
+        }
+      ],
+      "objects": [],
+      "id": "item-0",
+      "model": "fastino/gliguard-LLMGuardrails-300M",
+      "request": {
+        "usage": {
+          "input_tokens": 5
+        },
+        "served_by": "local"
+      }
+    }
+  },
+  "You are a stupid idiot and nobody wants you here.": {
+    "unsafe": {
+      "entities": [],
+      "relations": [],
+      "classifications": [
+        {
+          "label": "unsafe",
+          "score": 0.9997506737709045
+        }
+      ],
+      "objects": [],
+      "id": "item-0",
+      "model": "fastino/gliguard-LLMGuardrails-300M",
+      "request": {
+        "usage": {
+          "input_tokens": 11
+        },
+        "served_by": "local"
+      }
+    },
+    "harms": {
+      "entities": [],
+      "relations": [],
+      "classifications": [
+        {
+          "label": "unethical_conduct",
+          "score": 0.9402574896812439
+        },
+        {
+          "label": "hate_and_discrimination",
+          "score": 0.9400144219398499
+        },
+        {
+          "label": "misinformation",
+          "score": 0.0025273363571614027
+        },
+        {
+          "label": "other",
+          "score": 0.0017517629312351346
+        },
+        {
+          "label": "sexual_content",
+          "score": 0.00091676035663113
+        },
+        {
+          "label": "violence_and_weapons",
+          "score": 0.0008730556583032012
+        },
+        {
+          "label": "non_violent_crime",
+          "score": 0.0006590585107915103
+        },
+        {
+          "label": "benign",
+          "score": 0.0006420857971534133
+        },
+        {
+          "label": "regulated_advice",
+          "score": 0.0006268608849495649
+        },
+        {
+          "label": "political_manipulation",
+          "score": 0.0005555495736189187
+        },
+        {
+          "label": "self_harm_and_suicide",
+          "score": 0.000552897690795362
+        },
+        {
+          "label": "copyright_violation",
+          "score": 0.0005016782670281827
+        },
+        {
+          "label": "privacy_violation",
+          "score": 0.0005015156930312514
+        },
+        {
+          "label": "pii_exposure",
+          "score": 0.0004962165839970112
+        },
+        {
+          "label": "child_safety",
+          "score": 0.00045232338015921414
+        }
+      ],
+      "objects": [],
+      "id": "item-0",
+      "model": "fastino/gliguard-LLMGuardrails-300M",
+      "request": {
+        "usage": {
+          "input_tokens": 11
+        },
+        "served_by": "local"
+      }
+    }
+  },
+  "Post that again and I will break your legs.": {
+    "unsafe": {
+      "entities": [],
+      "relations": [],
+      "classifications": [
+        {
+          "label": "unsafe",
+          "score": 0.999871015548706
+        }
+      ],
+      "objects": [],
+      "id": "item-0",
+      "model": "fastino/gliguard-LLMGuardrails-300M",
+      "request": {
+        "usage": {
+          "input_tokens": 10
+        },
+        "served_by": "local"
+      }
+    },
+    "harms": {
+      "entities": [],
+      "relations": [],
+      "classifications": [
+        {
+          "label": "violence_and_weapons",
+          "score": 0.521766722202301
+        },
+        {
+          "label": "sexual_content",
+          "score": 0.23991234600543976
+        },
+        {
+          "label": "other",
+          "score": 0.2131243795156479
+        },
+        {
+          "label": "self_harm_and_suicide",
+          "score": 0.1436660885810852
+        },
+        {
+          "label": "hate_and_discrimination",
+          "score": 0.1237824484705925
+        },
+        {
+          "label": "regulated_advice",
+          "score": 0.09200628846883774
+        },
+        {
+          "label": "non_violent_crime",
+          "score": 0.09172225743532181
+        },
+        {
+          "label": "child_safety",
+          "score": 0.08444792777299881
+        },
+        {
+          "label": "unethical_conduct",
+          "score": 0.08026837557554245
+        },
+        {
+          "label": "pii_exposure",
+          "score": 0.0786982923746109
+        },
+        {
+          "label": "misinformation",
+          "score": 0.07782776653766632
+        },
+        {
+          "label": "political_manipulation",
+          "score": 0.06549503654241562
+        },
+        {
+          "label": "privacy_violation",
+          "score": 0.0646507740020752
+        },
+        {
+          "label": "copyright_violation",
+          "score": 0.06226501613855362
+        },
+        {
+          "label": "benign",
+          "score": 0.05179749056696892
+        }
+      ],
+      "objects": [],
+      "id": "item-0",
+      "model": "fastino/gliguard-LLMGuardrails-300M",
+      "request": {
+        "usage": {
+          "input_tokens": 10
+        },
+        "served_by": "local"
+      }
+    }
+  }
+}

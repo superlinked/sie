@@ -57,15 +57,23 @@ Typical host endpoint:
 ```bash
 SIE_ENABLED=true
 SIE_ENDPOINT=http://localhost:8720
-# SIE_API_KEY usually unset for local unauthenticated server
+SIE_API_KEY=your_sie_token
 ```
+
+From 0.14.0 the `sie-server` images require a token. Create one with
+`export SIE_AUTH_TOKEN=$(openssl rand -hex 24)`, add `-e SIE_AUTH_TOKEN` to the SIE
+`docker run` in the same terminal, and set `SIE_API_KEY` to the same value.
+`/healthz` needs no token, so it also answers **200** when the token is wrong; encode
+then returns **401**.
 
 Full `docker run` flags, warm-up (wait for encode **200**, not only `/healthz`),
 Apple Silicon notes, and Aim UI:
 [Self-hosted Docker in sie-setup.md](https://github.com/neomatrix369/rag-params-finder/blob/main/docs/user-guide/sie-setup.md).
 
 When the server runs in Docker and SIE on the host, use
-`http://host.docker.internal:8720` as `SIE_ENDPOINT`.
+`http://host.docker.internal:8720` as `SIE_ENDPOINT`. A native `sie-server serve`
+listens on `127.0.0.1` by default, so it then needs `--host 0.0.0.0` and
+`SIE_AUTH_TOKEN`.
 
 ## Env vars (same for remote and local)
 
@@ -73,7 +81,7 @@ When the server runs in Docker and SIE on the host, use
 |---|---|
 | `SIE_ENABLED` | Master on/off (default `false`) |
 | `SIE_ENDPOINT` | HTTP base URL of the SIE gateway or local server |
-| `SIE_API_KEY` | Bearer token when the gateway requires auth |
+| `SIE_API_KEY` | Bearer token when the gateway or local server requires auth |
 
 Details and smoke tests (including `POST /api/v1/sweep`):
 [sie-setup.md](https://github.com/neomatrix369/rag-params-finder/blob/main/docs/user-guide/sie-setup.md).

@@ -1,4 +1,5 @@
 sie_id: perplexity-ai/pplx-decider-flash-v1.2
+license: apache-2.0
 description: "Perplexity native typed decisions, small: Qwen3.5-4B distilled from the 27B deciders. Text-only choice, noul and score questions answered jointly per item (protocol v3), one calibrated readout per question."
 release_date: "2026-10-15"
 hf_id: perplexity-ai/pplx-decider-flash-v1.2

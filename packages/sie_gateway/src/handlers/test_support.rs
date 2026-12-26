@@ -183,12 +183,15 @@ pub(crate) struct RecordingDispatcher {
     extract_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     extract_undecodable: Mutex<Option<u32>>,
     extract_results: Mutex<Option<Vec<serde_json::Value>>>,
+    encode_items: Mutex<Option<Vec<serde_json::Value>>>,
     encode_item_failures: Mutex<Vec<(u32, &'static str, &'static str)>>,
     units: Mutex<Option<UnitCounts>>,
     stream_error: AtomicBool,
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
     stream_reasoning: Mutex<Option<&'static str>>,
+    stream_nameless_call: AtomicBool,
+    stream_ends: Mutex<Vec<&'static str>>,
     remote_refusal: Mutex<Option<(&'static str, Option<u32>)>>,
     remote_failure_reason: Mutex<Option<&'static str>>,
     remote_silence: Mutex<Option<bool>>,
@@ -422,6 +425,12 @@ impl RecordingDispatcher {
             .push((index, code, message));
     }
 
+    /// Answer encode work with these per-item result payloads, by item index,
+    /// instead of the default dense vector.
+    pub(crate) fn return_encode_items(&self, items: Vec<serde_json::Value>) {
+        *self.encode_items.lock().unwrap() = Some(items);
+    }
+
     /// Fail the encode item at `index`. The other items succeed.
     pub(crate) fn fail_encode_item(&self, index: u32, code: &'static str, message: &'static str) {
         self.encode_item_failures
@@ -442,6 +451,23 @@ impl RecordingDispatcher {
 
     pub(crate) fn fail_stream_terminal(&self, reason: &'static str) {
         *self.stream_terminal_failure.lock().unwrap() = Some(reason);
+    }
+
+    /// Stream a tool call without its id and name, which no route can convert,
+    /// and nothing after it.
+    pub(crate) fn stream_nameless_call(&self) {
+        self.stream_nameless_call.store(true, Ordering::SeqCst);
+    }
+
+    /// The calls that ended a stream, in order, once there are `count`.
+    pub(crate) async fn stream_ends(&self, count: usize) -> Vec<&'static str> {
+        for _ in 0..500 {
+            if self.stream_ends.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.stream_ends.lock().unwrap().clone()
     }
 
     /// Stream `reasoning` as a `reasoning_delta` chunk before the answer, as
@@ -763,6 +789,7 @@ impl WorkDispatcher for RecordingDispatcher {
                 )
                 .collect()
         } else {
+            let encode_items = self.encode_items.lock().unwrap().clone();
             let item_failures = self.encode_item_failures.lock().unwrap().clone();
             (0..items.len() as u32)
                 .map(
@@ -771,7 +798,11 @@ impl WorkDispatcher for RecordingDispatcher {
                             failed_result(&request_id, index, code, message)
                         }
                         None => {
-                            successful_result(&request_id, index, json!({"dense": [0.5, 0.25]}))
+                            let payload = encode_items
+                                .as_ref()
+                                .and_then(|payloads| payloads.get(index as usize).cloned())
+                                .unwrap_or_else(|| json!({"dense": [0.5, 0.25]}));
+                            successful_result(&request_id, index, payload)
                         }
                     },
                 )
@@ -872,6 +903,26 @@ impl WorkDispatcher for RecordingDispatcher {
         if self.remote_lane_starting.load(Ordering::SeqCst) && target.bundle() == REMOTE_LANE.2 {
             return Err("no consumers ready: the lane is starting".into());
         }
+        if self.stream_nameless_call.load(Ordering::SeqCst) {
+            let (tx, rx) = oneshot::channel();
+            let mut collector =
+                StreamCollector::new(tx, display_model.to_string(), "default".to_string());
+            let tap = collector.install_chunk_tap();
+            let call = serde_json::from_value(json!({
+                "kind":"chunk", "request_id":"request-1", "attempt_id":"attempt-1", "seq":0,
+                "text_delta":"", "done":false, "is_first":true,
+                "tool_calls":[{"index":0, "type":"function", "function":{"arguments":"{"}}],
+            }))
+            .unwrap();
+            assert_eq!(collector.apply(call), ChunkApplied::Delta);
+            self.keep_unanswered(collector);
+            return Ok((
+                "request-1".to_string(),
+                rx,
+                tap,
+                DispatchDurability::accepted(),
+            ));
+        }
         let error = match self.remote_answer(&target) {
             RemoteAnswer::Refused(refusal) => Some(self.remote_generation_error(refusal)),
             RemoteAnswer::Withheld => {
@@ -908,7 +959,9 @@ impl WorkDispatcher for RecordingDispatcher {
         ))
     }
 
-    async fn publish_cancel(&self, _request_id: &str) {}
+    async fn publish_cancel(&self, _request_id: &str) {
+        self.stream_ends.lock().unwrap().push("cancel");
+    }
 
     fn begin_work_abandonment(&self, _request_id: &str) -> bool {
         true
@@ -932,7 +985,13 @@ impl WorkDispatcher for RecordingDispatcher {
         Ok(false)
     }
 
-    fn drop_pending_stream(&self, _request_id: &str) {}
+    fn drop_pending_stream(&self, _request_id: &str) {
+        self.stream_ends.lock().unwrap().push("drop");
+    }
+
+    fn drop_pending_stream_client_disconnect(&self, _request_id: &str) {
+        self.stream_ends.lock().unwrap().push("client left");
+    }
 
     fn pending_generation_snapshot(&self) -> PendingGenerationSnapshot {
         PendingGenerationSnapshot::default()
@@ -1586,6 +1645,35 @@ pub(crate) async fn with_inner_bodies<F: std::future::Future>(
         .scope(std::cell::RefCell::new(Vec::new()), async {
             let output = call.await;
             (output, INNER_BODIES.with(std::cell::RefCell::take))
+        })
+        .await
+}
+
+tokio::task_local! {
+    static INNER_ANSWER: std::cell::RefCell<Option<axum::response::Response>>;
+}
+
+/// The answer planted by [`with_inner_answer`], for the first route the
+/// handler re-enters.
+pub(crate) fn planted_inner_answer() -> Option<axum::response::Response> {
+    INNER_ANSWER
+        .try_with(|answer| answer.borrow_mut().take())
+        .ok()
+        .flatten()
+}
+
+/// Run `call` with `answer` as what the route it re-enters answers, so a test
+/// can hand a dialect handler an answer the gateway itself does not build.
+pub(crate) async fn with_inner_answer<F: std::future::Future>(
+    answer: axum::response::Response,
+    call: F,
+) -> F::Output {
+    INNER_ANSWER
+        .scope(std::cell::RefCell::new(Some(answer)), async {
+            let output = call.await;
+            let unused = planted_inner_answer();
+            assert!(unused.is_none(), "the handler must re-enter the gateway");
+            output
         })
         .await
 }

@@ -16,6 +16,8 @@ Short FAQ for gallery readers. Full tables and recovery steps:
 - Gateway auth: set `SIE_API_KEY` and use `Authorization: Bearer …` on `/healthz`
 - Local Docker: SIE not running, still warming up, or server-in-Docker needs
   `host.docker.internal:8720`
+- Encode returning **401**: `SIE_API_KEY` differs from the SIE container's
+  `SIE_AUTH_TOKEN`, which its images require from 0.14.0
 - Encode still returning **503** during model load — wait until encode returns **200**
 
 ## Sweep with `provider: sie` fails immediately

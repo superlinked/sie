@@ -1,4 +1,5 @@
 sie_id: PelaAI/KnowLine-4B-Gen5.5
+license: apache-2.0
 pool: decision
 hf_id: PelaAI/KnowLine-4B-Gen5.5
 hf_revision: 890ecc3765a16c8e22b884807e19827fa695eb9a
@@ -15,11 +16,13 @@ max_sequence_length: 8192
 profiles:
   default:
     max_batch_tokens: 8192
+    bounded_batch_progress: true
     compute_precision: bfloat16
     adapter_path: sie_server.adapters.sglang.decision:SGLangDecisionAdapter
     adapter_options:
       loadtime:
         max_forward_tokens: 8192
+        max_concurrent_dispatch: 64
         structured_noul: false
         mem_fraction_static: 0.72
         extra_launch_args:

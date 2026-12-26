@@ -10,7 +10,7 @@ use sie_server_rust::ipc::{IpcServer, IpcServerConfig};
 use sie_server_rust::ipc_types::SetPinnedModelsRequest;
 use sie_server_rust::native_backend::NativeBackend;
 use sie_server_rust::observability::{init_observability, shutdown_observability};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 #[derive(Debug, Parser)]
 #[command(author, version, name = "sie-server-rust")]
@@ -116,10 +116,10 @@ async fn run() -> anyhow::Result<()> {
 
 fn http_host(configured: Option<String>) -> String {
     configured.unwrap_or_else(|| {
-        warn!(
-            "neither --host nor SIE_SERVER_HOST is set, so the health server listens on 0.0.0.0. From 0.13.0 the default is 127.0.0.1; set SIE_SERVER_HOST=0.0.0.0 to keep listening on every interface"
+        info!(
+            "neither --host nor SIE_SERVER_HOST is set, so the health server listens on 127.0.0.1; set SIE_SERVER_HOST=0.0.0.0 to listen on every interface"
         );
-        "0.0.0.0".to_string()
+        "127.0.0.1".to_string()
     })
 }
 
@@ -160,9 +160,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_host_keeps_every_interface_by_default() {
-        assert_eq!(http_host(None), "0.0.0.0");
-        assert_eq!(http_host(Some("127.0.0.1".to_string())), "127.0.0.1");
+    fn http_host_is_loopback_unless_configured() {
+        assert_eq!(http_host(None), "127.0.0.1");
+        assert_eq!(http_host(Some("0.0.0.0".to_string())), "0.0.0.0");
     }
 
     #[test]

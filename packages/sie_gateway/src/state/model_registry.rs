@@ -569,6 +569,18 @@ impl ModelRegistry {
             .is_some_and(|surfaces| surfaces.iter().any(|s| s == surface))
     }
 
+    /// [`Self::adapter_answers`] for the adapter of a model the registry does
+    /// not hold. The installed surfaces cover only the classes registered
+    /// models name, so the compiled-in manifest answers for any other class.
+    pub fn unregistered_adapter_answers(&self, adapter_path: &str, surface: &str) -> bool {
+        let snapshot = self.snapshot.load();
+        snapshot
+            .adapter_surfaces
+            .get(adapter_path)
+            .or_else(|| compiled_adapter_surfaces().get(adapter_path))
+            .is_some_and(|surfaces| surfaces.iter().any(|s| s == surface))
+    }
+
     fn load_bundle_file(path: &Path) -> Result<BundleInfo, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
         let data: serde_json::Value = serde_saphyr::from_str(&content)?;
@@ -6782,6 +6794,37 @@ adapters:
         assert!(registry.get_model_info("test/model").is_some());
         assert!(registry.get_model_info("test/other").is_none());
         assert_eq!(registry.model_aliases().len(), 1);
+    }
+
+    /// An export installs the surfaces of the classes its models name only, so
+    /// a class no exported model runs on is answered by the compiled-in
+    /// manifest, and an installed answer still wins over it.
+    #[test]
+    fn an_adapter_no_registered_model_names_answers_from_the_compiled_manifest() {
+        let decider = "sie_server.adapters.gliner2.decide:GLiNER2DecideAdapter";
+        let classifier =
+            "sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter";
+        let temp = TempDir::new().unwrap();
+        let registry = ModelRegistry::new(temp.path(), temp.path(), false);
+        registry
+            .replace_authoritative_surface_if_current(
+                &registry.capture_generation(),
+                vec![BundleInfo {
+                    name: "default".into(),
+                    priority: 10,
+                    adapters: vec!["sie_server.adapters.gliner2.decide".into()],
+                    engine: DEFAULT_ENGINE.into(),
+                }],
+                vec![cfg_for_test_model(decider, 4096)],
+                AuthoritativeHashes::default(),
+                HashMap::new(),
+                AdapterSurfaces::from([(decider.to_string(), Vec::new())]),
+            )
+            .unwrap();
+        assert!(!registry.adapter_answers(classifier, SURFACE_FIXED_QUESTIONS));
+        assert!(registry.unregistered_adapter_answers(classifier, SURFACE_FIXED_QUESTIONS));
+        assert!(!registry.unregistered_adapter_answers(decider, SURFACE_DECISIONS));
+        assert!(!registry.unregistered_adapter_answers("custom:Adapter", SURFACE_DECISIONS));
     }
 
     /// A delta whose surfaces differ from the installed ones clears the hash

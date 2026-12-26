@@ -1,6 +1,6 @@
 {
   "name": "@superlinked/sie-langchain",
-  "version": "0.13.0",
+  "version": "0.14.1",
   "description": "SIE embeddings integration for LangChain.js",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -35,7 +35,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
-    "@langchain/core": "^0.3.80",
+    "@langchain/core": "^1.2.0",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^5.0.0"

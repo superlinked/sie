@@ -68,8 +68,8 @@ def config_models(config_url: str, token: str) -> set[str]:
         return {model["model_id"] for model in json.load(response)["models"]}
 
 
-def config_status(config_url: str, path: str, token: str | None = None, body: bytes | None = None) -> int:
-    request = urllib.request.Request(f"{config_url}{path}", data=body, method="GET" if body is None else "POST")
+def http_status(base_url: str, path: str, token: str | None = None, body: bytes | None = None) -> int:
+    request = urllib.request.Request(f"{base_url}{path}", data=body, method="GET" if body is None else "POST")
     if token is not None:
         request.add_header("Authorization", f"Bearer {token}")
     try:
@@ -82,10 +82,10 @@ def config_status(config_url: str, path: str, token: str | None = None, body: by
 def require_read_scoped_catalog(config_url: str, read_token: str) -> set[str]:
     write = b"sie_id: ci/read-token-probe\nprofiles:\n  default:\n    adapter_path: a:B\n    max_batch_tokens: 1\n"
     checks = {
-        "unauthenticated catalog read": (config_status(config_url, "/v1/configs/models"), 401),
-        "read-token epoch": (config_status(config_url, "/v1/configs/epoch", read_token), 200),
-        "read-token export": (config_status(config_url, "/v1/configs/export", read_token), 200),
-        "read-token write": (config_status(config_url, "/v1/configs/models", read_token, write), 403),
+        "unauthenticated catalog read": (http_status(config_url, "/v1/configs/models"), 401),
+        "read-token epoch": (http_status(config_url, "/v1/configs/epoch", read_token), 200),
+        "read-token export": (http_status(config_url, "/v1/configs/export", read_token), 200),
+        "read-token write": (http_status(config_url, "/v1/configs/models", read_token, write), 403),
     }
     wrong = {name: status for name, (status, expected) in checks.items() if status != expected}
     if wrong:
@@ -95,6 +95,25 @@ def require_read_scoped_catalog(config_url: str, read_token: str) -> set[str]:
         raise RuntimeError("sie-config returned an empty model catalog")
     print("sie-config serves the epoch, export and catalog to the read token and refuses its write.")
     return catalog
+
+
+GENERATED_TOKEN_PATH = "/app/.cache/sie/auth-token"  # noqa: S105 - a file path
+
+
+def require_token_by_default(server_url: str, container: str) -> None:
+    """The image as published, with no auth setting, answers only requests that carry its generated token."""
+    token = docker("exec", container, "cat", GENERATED_TOKEN_PATH)
+    if token in docker("logs", container):
+        raise RuntimeError("sie-server wrote its generated token to the container log")
+    checks = {
+        "no token": (http_status(server_url, "/v1/models"), 401),
+        "wrong token": (http_status(server_url, "/v1/models", "wrong"), 401),
+        "generated token": (http_status(server_url, "/v1/models", token), 200),
+    }
+    wrong = {name: status for name, (status, expected) in checks.items() if status != expected}
+    if wrong:
+        raise RuntimeError(f"sie-server without SIE_AUTH_MODE does not require its token: {wrong}")
+    print("sie-server started without SIE_AUTH_MODE answers 401 unless a request carries its generated token.")
 
 
 RECONCILE_RESULTS = (
@@ -175,7 +194,7 @@ def rollout_model_yaml(sie_id: str, dim: int, pool: str | None, loras: dict[str,
 def require_model_rollouts(config_url: str, admin_token: str, gateway_url: str) -> None:
     for sie_id, (dim, pool, loras) in ROLLOUT_MODELS.items():
         body = rollout_model_yaml(sie_id, dim, pool, loras)
-        status = config_status(config_url, "/v1/configs/models", admin_token, body)
+        status = http_status(config_url, "/v1/configs/models", admin_token, body)
         if status not in (200, 201):
             raise RuntimeError(f"sie-config refused {sie_id}: {status}")
     wanted = set(ROLLOUT_MODELS)
@@ -324,7 +343,18 @@ def main() -> None:
             config_url = start("config", image("sie-config"), env=config_env, port=8080)
             wait_health(f"{config_url}/readyz")
             catalog = require_read_scoped_catalog(config_url, read_token)
+            # No command and no auth setting: the image's own defaults decide.
+            secured_url = start(
+                "server-secured",
+                f"{registry}/sie-server:v0.0.0-cpu-default",
+                env={"SIE_TELEMETRY_DISABLED": "1", "HF_HUB_OFFLINE": "1"},
+                port=8080,
+            )
+            wait_health(f"{secured_url}/healthz")
+            require_token_by_default(secured_url, f"{network}-server-secured")
+            docker("stop", f"{network}-server-secured")
             worker_env = {
+                "SIE_AUTH_MODE": "none",
                 "SIE_POOL": "default",
                 "SIE_BUNDLE": "fake",
                 "SIE_MACHINE_PROFILE": "cpu",
@@ -356,6 +386,7 @@ def main() -> None:
             wait_health(f"{surge_url}/healthz")
             gateway_env = {
                 **nats_client_env("gateway"),
+                "SIE_AUTH_MODE": "none",
                 "SIE_CONFIG_SERVICE_URL": "http://config:8080",
                 "SIE_CONFIG_SERVICE_TOKEN": read_token,
                 "SIE_GATEWAY_HEALTH_MODE": "nats",

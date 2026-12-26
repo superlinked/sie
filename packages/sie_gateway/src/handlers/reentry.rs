@@ -3,10 +3,18 @@
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, Uri, Version};
+use axum::http::{
+    header, Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version,
+};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{Map, Value};
 
-use super::proxy::CompatibilityRoute;
+use super::proxy::{
+    buffer_compat_response_body, failed_input_response, CompatResponseBody, CompatibilityRoute,
+};
 use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt};
+use crate::http_error::GatewayOwnedFault;
 
 pub(crate) fn is_openai_compat_forwarded_header(name: &str) -> bool {
     [
@@ -139,4 +147,101 @@ pub(crate) fn defer_fallback_finish(inner: &mut Request) -> FallbackAttempt {
     let fallback = FallbackAttempt::install(inner);
     inner.extensions_mut().insert(DeferredFallbackFinish);
     fallback
+}
+
+/// Why the body of an inner `200` is not JSON the handler can translate. It is
+/// not a response, so each dialect must say what it answers.
+pub(crate) enum UnreadAnswer {
+    /// Over the bound of [`buffer_compat_response_body`], with the size if the
+    /// body announced one.
+    TooLarge {
+        observed: Option<u64>,
+    },
+    Unreadable,
+    NotJson(serde_json::Error),
+}
+
+/// Buffer the body of an inner `200`, up to the bound, and decode it.
+pub(crate) async fn read_inner_answer(body: Body) -> Result<Value, UnreadAnswer> {
+    match buffer_compat_response_body(body).await {
+        CompatResponseBody::Buffered(bytes) => {
+            serde_json::from_slice(&bytes).map_err(UnreadAnswer::NotJson)
+        }
+        CompatResponseBody::TooLarge { observed } => Err(UnreadAnswer::TooLarge { observed }),
+        CompatResponseBody::Unreadable => Err(UnreadAnswer::Unreadable),
+    }
+}
+
+/// `X-SIE-Input-Truncated: true` on a `/v1/embeddings` answer means at least
+/// one input was longer than the model's input window and was cut to fit. The
+/// OpenAI body has no field for it. The native encode answer reports the same
+/// fact per item as `truncated: true`.
+const INPUT_TRUNCATED_HEADER: HeaderName = HeaderName::from_static("x-sie-input-truncated");
+
+/// An inner `200` translated for the client. It is always a `200` and carries
+/// only the forwarded headers and, when set, [`INPUT_TRUNCATED_HEADER`].
+pub(crate) struct Delivered {
+    headers: HeaderMap,
+    body: Value,
+}
+
+impl Delivered {
+    /// `body` with the forwarded headers of the inner answer.
+    pub(crate) fn new(inner_headers: &HeaderMap, body: Value) -> Self {
+        let mut headers = HeaderMap::new();
+        copy_native_response_headers(inner_headers, &mut headers);
+        Self { headers, body }
+    }
+
+    /// Report that at least one input was cut to the model's input window.
+    pub(crate) fn with_input_truncated(mut self) -> Self {
+        self.headers
+            .insert(INPUT_TRUNCATED_HEADER, HeaderValue::from_static("true"));
+        self
+    }
+}
+
+impl IntoResponse for Delivered {
+    fn into_response(self) -> Response {
+        (StatusCode::OK, self.headers, Json(self.body)).into_response()
+    }
+}
+
+/// The refusal a client gets in place of an inner `200`.
+///
+/// The worker has run and its units are metered, so a refusal without
+/// [`GatewayOwnedFault`] charges the caller in full for a result it never got.
+/// The response is private and only the two constructors build one.
+/// `gateway_fault` always adds the marker.
+pub(crate) struct Undelivered(Box<Response>);
+
+impl Undelivered {
+    /// The gateway could not read or translate the answer. `refusal` is marked
+    /// with `stage`.
+    pub(crate) fn gateway_fault(stage: &'static str, refusal: Response) -> Self {
+        Self(Box::new(GatewayOwnedFault::new(stage).mark(refusal)))
+    }
+
+    /// The worker itself failed the input `param`, with the item's `error`.
+    /// This is the one refusal without the marker, so `error` must come from
+    /// `failed_input` in `proxy.rs`, which passes over items the worker
+    /// delivered and the gateway could not decode.
+    pub(crate) fn failed_input(param: &str, error: &Map<String, Value>) -> Self {
+        Self(Box::new(failed_input_response(param, error)))
+    }
+}
+
+/// Read access only: a refusal cannot lose its marker.
+impl std::ops::Deref for Undelivered {
+    type Target = Response;
+
+    fn deref(&self) -> &Response {
+        &self.0
+    }
+}
+
+impl IntoResponse for Undelivered {
+    fn into_response(self) -> Response {
+        *self.0
+    }
 }

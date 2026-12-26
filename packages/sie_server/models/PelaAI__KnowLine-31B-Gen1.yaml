@@ -1,4 +1,5 @@
 sie_id: PelaAI/KnowLine-31B-Gen1
+license: apache-2.0
 pool: decision
 hf_id: PelaAI/KnowLine-31B-Gen1
 hf_revision: a45b64060e1d6928e7e20bdffd2c482e4ebf7de6
@@ -15,11 +16,13 @@ max_sequence_length: 8192
 profiles:
   default:
     max_batch_tokens: 8192
+    bounded_batch_progress: true
     compute_precision: bfloat16
     adapter_path: sie_server.adapters.sglang.decision:SGLangDecisionAdapter
     adapter_options:
       loadtime:
         max_forward_tokens: 8192
+        max_concurrent_dispatch: 64
         structured_noul: true
         temperatures:
           score: 0.6944

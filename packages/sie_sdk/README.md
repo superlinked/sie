@@ -350,7 +350,11 @@ With `tool_choice` `"none"` the model is not shown the tools.
 
 ## Connecting to SIE Serverless or a managed gateway
 
-The examples above target a local server. Given an API key and no base URL,
+The examples above target a local server. A native `sie-server serve` needs no
+key. The `sie-server` images require a token from 0.14.0: pass it as `api_key`,
+or set `SIE_BASE_URL=http://localhost:8080` and `SIE_API_KEY`.
+
+Given an API key and no base URL,
 the client connects to SIE Serverless at `https://api.superlinked.com`:
 
 ```python
@@ -416,6 +420,15 @@ and subtracting them from client latency does not isolate network latency.
 Direct Python servers can emit the worker-named headers for their own stage
 timings without publish/wait headers. Those values are preserved too; header
 presence alone does not identify the serving path.
+
+## Truncated encode inputs
+
+An `encode()` result carries `truncated: True` when its text was longer than the
+model's input window and was cut to fit. A missing key does not prove that the
+input fit: some backends never set it, such as the Candle worker and embeddings
+served through SGLang. A cut made only because of a shorter query limit, a lower
+per-request limit, or an added prefix, template or instruction is not reported
+either.
 
 ## Encode trace correlation
 

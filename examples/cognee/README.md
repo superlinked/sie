@@ -65,7 +65,7 @@ uv run fetch.py
 cp .env.example .env
 ```
 
-The lock installs Cognee 1.6.7 and the integration/SDK from their relative paths
+The lock installs Cognee 1.6.18 and the integration/SDK from their relative paths
 in this checkout.
 
 `fetch.py` anonymously downloads six inputs from

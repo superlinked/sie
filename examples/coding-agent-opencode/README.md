@@ -88,7 +88,8 @@ On a Linux machine with one 80 GB NVIDIA GPU, start the server with
 Qwen3.8-27B-FP8 loaded:
 
 ```sh
-docker run --gpus all -p 127.0.0.1:8080:8080 \
+export SIE_API_KEY=$(openssl rand -hex 24)
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   -v sie-kernel-cache:/app/.cache/sie-kernels \
   ghcr.io/superlinked/sie-server:latest-cuda13-sglang-cu130 \
@@ -96,7 +97,7 @@ docker run --gpus all -p 127.0.0.1:8080:8080 \
   --preload Qwen/Qwen3.8-27B-FP8:h100-256k-batch
 ```
 
-Then, from this directory:
+Then, from this directory, with the same `SIE_API_KEY` set:
 
 ```sh
 uv sync
@@ -107,10 +108,14 @@ uv run python session_load.py --model Qwen/Qwen3.8-27B-FP8:h100-256k-batch --ses
 
 and point OpenCode at it with `recipes/gpu/opencode.json`.
 
-- `-p 127.0.0.1:8080:8080` publishes the port on this machine only.
-  `sie-server` checks no key, and a coding agent sends it your source code, so
-  the recipe keeps it off the network. To share one GPU with a team, serve it
-  through the cluster gateway, which checks keys (the cluster recipe below).
+- `-p 127.0.0.1:8080:8080` publishes the port on this machine only. A coding
+  agent sends the server your source code, so the recipe keeps it off the
+  network. To share one GPU with a team, serve it through the cluster gateway
+  (the cluster recipe below).
+- The server requires the token in `SIE_AUTH_TOKEN`. `conformance.py`,
+  `session_load.py` and the recipe read it from `SIE_API_KEY`, so set that in
+  the terminal that runs OpenCode too. For a server without a token, set it to
+  any value.
 - The two named volumes keep the weights and the compiled kernels across
   restarts. The first start downloads about 30 GB of weights.
 - `--preload` loads the model before the server answers, so OpenCode's first
@@ -990,8 +995,8 @@ What runs anywhere, and in this repository's CI, is the test suite:
   `PYTEST_PLUGINS` that would deselect the failing tests, the step budget
   handed to the build agent, a run that outlives its deadline, with and
   without a child that ignores TERM, two runs started in the same second, and
-  the key check, which applies only to a recipe that reads `SIE_BASE_URL` and
-  `SIE_API_KEY`.
+  the check for `SIE_BASE_URL` and `SIE_API_KEY`, which requires only the ones
+  the recipe reads.
 - `tests/test_openrouter_recipe.py` starts this repository's `sie-server`
   with the OpenRouter recipe's `models/` directory and a copy of its
   `upstreams.yaml` pointed at a scripted stand-in for OpenRouter on

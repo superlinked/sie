@@ -1,4 +1,5 @@
 sie_id: urchade/gliner_medium-v2.1
+license: apache-2.0
 hf_id: urchade/gliner_medium-v2.1
 hf_revision: 40ec419335d09393f298636f471328b722c6da9e
 hf_tokenizer_dependencies:

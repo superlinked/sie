@@ -1,6 +1,7 @@
 # SIE server. The Qwen3.5-4B answer model runs on SIE's generation bundle (GPU),
 # so use a CUDA image locally:
-#   docker run --gpus all -p 8080:8080 ghcr.io/superlinked/sie-server:latest-cuda12-default
+#   export SIE_API_KEY=$(openssl rand -hex 24)   # set the same value where the example runs
+#   SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cuda12-default
 # or override with SIE_CLUSTER_URL / SIE_API_KEY to target a managed GPU cluster.
 cluster:
   url: "http://localhost:8080"

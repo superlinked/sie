@@ -127,10 +127,13 @@ from `SIE_API_KEY` and never printed.
 
 ### On your own server
 
-Hy-MT2 runs on the GPU generation image:
+Hy-MT2 runs on the GPU generation image. The server requires the token created
+here, which replaces a Serverless key in this terminal:
 
 ```sh
-if docker run -d --name sie-translation --gpus all -p 8080:8080 \
+export SIE_API_KEY=$(openssl rand -hex 24)
+if SIE_AUTH_TOKEN=$SIE_API_KEY docker run -d --name sie-translation --gpus all -p 8080:8080 \
+  -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang; then
   # Wait up to five minutes for the server; stop early if the container exits.
@@ -147,7 +150,8 @@ if docker run -d --name sie-translation --gpus all -p 8080:8080 \
 fi
 ```
 
-The server keeps running for further calls. `docker rm -f sie-translation`
+The server keeps running for further calls, which need the same `SIE_API_KEY`
+and `SIE_BASE_URL`. `docker rm -f sie-translation`
 stops and removes it, which a second `docker run` under that name needs first.
 
 SIE's [model config](../../packages/sie_server/models/tencent__Hy-MT2-1.8B.yaml)

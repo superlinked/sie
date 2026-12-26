@@ -1,4 +1,5 @@
 sie_id: nvidia/parakeet-tdt-0.6b-v3
+license: cc-by-4.0
 hf_id: nvidia/parakeet-tdt-0.6b-v3
 hf_revision: 541d1f99c6b0c3cd0b11a95167540bb8edefd82b
 inputs:

@@ -10,6 +10,12 @@
 //! releases, with a changelog entry. The modules that define the items are
 //! private, so no other path compiles outside the crate.
 //!
+//! A composition binds its own listener, so it decides whether an unset
+//! `SIE_AUTH_MODE` may serve requests: `Config::load` reads it as `none`, and
+//! only the `sie-gateway` command refuses to start. The core router refuses a
+//! repeated `Authorization` header whose values disagree, but
+//! [`middleware::extract_bearer_token`] reads the first value only.
+//!
 //! It only re-exports: each item is defined and documented in the module it
 //! comes from. The submodules follow the areas of the crate. To support
 //! another item, add it here and to `tests/composition_contract/composition.rs`,
@@ -116,7 +122,7 @@ pub mod server {
     pub use crate::server::{
         create_router_core, spawn_keda_capacity_reconciler, AppState, AuditPlacement,
         GenerationRequestIntent, GenerationRoutePolicy, GovernedGenerationRoute, LaneBacklogMode,
-        ModelAccessPolicy, RemoteRouteReason, SealedRoute,
+        ModelAccessPolicy, RemoteRouteReason, SealedAdapter, SealedAdapterFuture, SealedRoute,
     };
 }
 

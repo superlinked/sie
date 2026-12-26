@@ -10,12 +10,6 @@ the pipeline run again with that one identifier swapped. The CPU compose
 serves all three stages from the default image. The GPU compose is a separate
 recognition path for LightOnOCR and GLM-OCR.
 
-<!-- Drop screenshots or a GIF here. Suggested:
-     docs/cover.png  (the browser UI mid-run)
-     docs/run.gif    (a sample to typed fields end to end)        -->
-
-![document-ocr](docs/cover.png)
-
 > Built on [SIE](https://github.com/superlinked/sie), the open-source inference
 > engine from Superlinked. Apache 2.0. Run it locally with `docker compose up`,
 > or open the hosted Space linked below.
@@ -86,9 +80,14 @@ There are two ways to try this demo:
 ```bash
 git clone https://github.com/superlinked/sie
 cd sie/examples/document-ocr
+cp .env.example .env
+echo "SIE_API_KEY=$(openssl rand -hex 24)" >> .env   # the token the server requires
 npm install
 npm start
 ```
+
+Docker Compose and the Node server both read `.env`, so the server requires the token
+that the app sends. A `SIE_API_KEY` set in your shell takes precedence over the file.
 
 `npm start` runs `docker compose up -d` (boots `ghcr.io/superlinked/sie-server:latest-cpu-default`,
 preloads `PaddlePaddle/PaddleOCR-VL-1.5:transformers`, Donut on CORD, Donut on DocVQA, and
@@ -245,6 +244,7 @@ web/
   server.ts          Node http server, /api/run SSE endpoint, static assets
   public/            index.html, style.css, app.js (vanilla, no build step)
 
+.env.example         SIE URL, UI port, and how to add the server's token
 compose.yml          CPU compose (local docker compose up)
 compose.gpu.yml      CUDA compose with NVIDIA device reservations
 ```

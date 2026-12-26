@@ -1,7 +1,8 @@
 //! What each dialect handler hands to the request it re-enters the gateway
 //! with: the method, URI, version, every header, and every extension.
+//! And what it answers when it cannot use the inner answer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -9,6 +10,7 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
+use tracing::instrument::WithSubscriber;
 
 use super::audio::proxy_openai_transcription;
 use super::decisions::proxy_decisions;
@@ -23,7 +25,7 @@ use super::serving_disclosure::{DeferredFallbackFinish, FallbackAttempt, Serving
 use super::speech::proxy_openai_speech;
 use super::systemone::proxy_systemone;
 use super::test_support::{
-    with_entered_requests, with_inner_bodies, Caller, CallerOnly, TestGateway,
+    with_entered_requests, with_inner_answer, with_inner_bodies, Caller, CallerOnly, TestGateway,
     HYBRID_EXTRACT_MODEL, HYBRID_GENERATE_MODEL, LOCAL_DECISION_MODEL, LOCAL_ENCODE_MODEL,
     LOCAL_LANE,
 };
@@ -946,5 +948,482 @@ async fn an_unreadable_rerank_or_moderations_answer_is_the_gateways_fault() {
             Some(&GatewayOwnedFault::new(stage)),
             "{dialect:?}"
         );
+    }
+}
+
+/// The bound on an inner answer that a dialect handler buffers.
+const ANSWER_CAP: usize = 16 * 1024 * 1024;
+
+/// An inner `200` with a header each dialect forwards and two it never copies
+/// from a success.
+fn native_answer(body: Body) -> Response {
+    Response::builder()
+        .header("x-sie-worker", "worker-1")
+        .header(header::RETRY_AFTER, "7")
+        .header(header::SET_COOKIE, "private=true")
+        .body(body)
+        .unwrap()
+}
+
+/// Call the handler with `body` as the inner answer.
+async fn answered_with(gateway: &TestGateway, call: (Dialect, &Value), body: Body) -> Response {
+    let (dialect, request) = call;
+    let request = Request::post("/caller")
+        .body(Body::from(request.to_string()))
+        .unwrap();
+    with_inner_answer(native_answer(body), handle(gateway, dialect, request)).await
+}
+
+/// What a refusal must carry. `headers` are all of them but `Content-Type`.
+struct Refusal {
+    status: StatusCode,
+    /// The stage of the [`GatewayOwnedFault`], or `None` for no marker.
+    stage: Option<&'static str>,
+    headers: &'static [(&'static str, &'static str)],
+    body: Value,
+}
+
+impl Refusal {
+    /// A marked `500`.
+    fn fault(
+        stage: &'static str,
+        headers: &'static [(&'static str, &'static str)],
+        body: Value,
+    ) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            stage: Some(stage),
+            headers,
+            body,
+        }
+    }
+
+    async fn assert(self, response: Response, case: &str) {
+        assert_eq!(response.status(), self.status, "{case}");
+        assert_eq!(
+            response.extensions().get::<GatewayOwnedFault>(),
+            self.stage.map(GatewayOwnedFault::new).as_ref(),
+            "{case}"
+        );
+        assert_eq!(sent(&response), self.headers, "{case}");
+        assert_eq!(answer(response).await, self.body, "{case}");
+    }
+}
+
+/// The headers of a dialect response other than `Content-Type`.
+fn sent(response: &Response) -> Vec<(&str, &str)> {
+    let mut sent: Vec<_> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| *name != header::CONTENT_TYPE)
+        .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+        .collect();
+    sent.sort();
+    sent
+}
+
+fn openai_fault(code: &str, message: &str) -> Value {
+    json!({"error": {
+        "message": message, "type": "server_error", "param": null, "code": code,
+    }})
+}
+
+/// An answer that is too large, with or without a length, breaks off, or is
+/// not JSON.
+#[derive(Clone, Copy, Debug)]
+enum Unusable {
+    TooLarge,
+    TooLargeUnannounced,
+    Broken,
+    NotJson,
+}
+
+impl Unusable {
+    fn body(self) -> Body {
+        match self {
+            Self::TooLarge => Body::from(vec![b' '; ANSWER_CAP + 2]),
+            Self::TooLargeUnannounced => Body::from_stream(futures_util::stream::iter(
+                (0..=ANSWER_CAP >> 20).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1 << 20])),
+            )),
+            Self::Broken => Body::from_stream(futures_util::stream::iter([
+                Ok(b"{".to_vec()),
+                Err(std::io::Error::other("reset")),
+            ])),
+            Self::NotJson => Body::from("not JSON"),
+        }
+    }
+
+    /// What `dialect` answers. Only embeddings tell the caller about the size,
+    /// because only there do fewer inputs make the answer fit.
+    fn refusal(self, dialect: Dialect) -> Refusal {
+        let decoded = matches!(self, Self::NotJson);
+        let reason = "expected ident at line 1 column 2";
+        match dialect {
+            Dialect::Embeddings => {
+                let size = match self {
+                    Self::TooLarge => "is 16777218 bytes, over",
+                    Self::TooLargeUnannounced => "exceeds",
+                    Self::Broken => {
+                        let message = "failed to read encode response body";
+                        let body = openai_fault("transport_failure", message);
+                        return Refusal::fault("read_encode_response", &[], body);
+                    }
+                    Self::NotJson => {
+                        let message = format!("encode JSON: {reason}");
+                        let body = openai_fault("transport_failure", &message);
+                        return Refusal::fault("decode_encode_response", &[], body);
+                    }
+                };
+                let message = format!(
+                    "the embedding response for this request {size} the 16777216-byte limit; \
+                     send fewer inputs per request"
+                );
+                Refusal {
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    stage: Some("read_encode_response_too_large"),
+                    headers: &[],
+                    body: json!({"error": {
+                        "message": message,
+                        "type": "invalid_request_error",
+                        "param": "input",
+                        "code": "payload_too_large",
+                    }}),
+                }
+            }
+            Dialect::Rerank | Dialect::RerankV2 if decoded => Refusal::fault(
+                "decode_score_response",
+                &[],
+                json!({"message": format!("score response is not valid JSON: {reason}")}),
+            ),
+            Dialect::Rerank | Dialect::RerankV2 => Refusal::fault(
+                "read_score_response",
+                &[],
+                json!({"message": "failed to read score response body"}),
+            ),
+            Dialect::Moderations => Refusal::fault(
+                "format_moderations",
+                &[("x-sie-worker", "worker-1")],
+                openai_fault(
+                    "transport_failure",
+                    "the model did not return one score for every input",
+                ),
+            ),
+            Dialect::SystemOne => {
+                let (stage, message) = if decoded {
+                    let message = format!("extract response is not valid JSON: {reason}");
+                    ("decode_extract_response", message)
+                } else {
+                    let message = "failed to read extract response body".to_string();
+                    ("read_extract_response", message)
+                };
+                let body = json!({"detail": {
+                    "error_type": "api_error", "message": message, "code": "INTERNAL_ERROR",
+                }});
+                Refusal::fault(stage, &[], body)
+            }
+            Dialect::Messages | Dialect::Responses => {
+                let (stage, message) = if decoded {
+                    let message = "the chat completion is not valid JSON";
+                    ("translate_chat_response", message)
+                } else {
+                    ("read_chat_response", "failed to read the chat completion")
+                };
+                if matches!(dialect, Dialect::Responses) {
+                    let body = openai_fault("malformed_worker_response", message);
+                    return Refusal::fault(stage, &[("x-sie-worker", "worker-1")], body);
+                }
+                let body = json!({
+                    "type": "error",
+                    "error": {"type": "api_error", "message": message},
+                    "request_id": null,
+                });
+                let headers = &[("x-sie-error-code", "INTERNAL_SERVER_ERROR")];
+                Refusal::fault(stage, headers, body)
+            }
+            _ => unreachable!("{dialect:?} is not in the table"),
+        }
+    }
+}
+
+/// The worker ran, and the gateway cannot read its answer. Each dialect
+/// refuses in its own words, marks the fault, and sends no `Retry-After`.
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_is_the_gateways_fault() {
+    let gateway = gateway().await;
+    let rerank = json!({"model": "acme/rerank", "query": "q", "documents": ["d"]});
+    for (dialect, request) in [
+        (
+            Dialect::Embeddings,
+            json!({"model": "acme/local", "input": "hi"}),
+        ),
+        (Dialect::Rerank, rerank.clone()),
+        (Dialect::RerankV2, rerank),
+        (
+            Dialect::Moderations,
+            json!({"model": GUARD_ID, "input": "hi"}),
+        ),
+        (
+            Dialect::SystemOne,
+            json!({"model": "acme/decide", "state": "hi", "questions": {"q": {"type": "noul"}}}),
+        ),
+        (
+            Dialect::Messages,
+            json!({
+                "model": "acme/chat",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        ),
+        (
+            Dialect::Responses,
+            json!({"model": "acme/chat", "input": "hi"}),
+        ),
+    ] {
+        for unusable in [
+            Unusable::TooLarge,
+            Unusable::TooLargeUnannounced,
+            Unusable::Broken,
+            Unusable::NotJson,
+        ] {
+            let response = answered_with(&gateway, (dialect, &request), unusable.body()).await;
+            let case = format!("{dialect:?}: {unusable:?}");
+            unusable.refusal(dialect).assert(response, &case).await;
+        }
+    }
+}
+
+/// An answer of exactly the bound is read.
+#[tokio::test]
+async fn an_answer_of_exactly_the_bound_is_delivered() {
+    let gateway = gateway().await;
+    let embeddings = json!({"model": "acme/local", "input": "hi"});
+    let rerank = json!({"model": "acme/rerank", "query": "q", "documents": ["d"]});
+    for (dialect, request, native) in [
+        (
+            Dialect::Embeddings,
+            embeddings,
+            json!({"items": [{"dense": [0.5]}]}),
+        ),
+        (
+            Dialect::Rerank,
+            rerank,
+            json!({"model": "m", "scores": [{"item_id": "0", "score": 0.5}]}),
+        ),
+    ] {
+        let mut body = native.to_string();
+        body.push_str(&" ".repeat(ANSWER_CAP - body.len()));
+        let response = answered_with(&gateway, (dialect, &request), Body::from(body)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{dialect:?}");
+    }
+}
+
+/// The worker ran, and its answer is JSON that does not answer this request.
+#[tokio::test]
+async fn an_embeddings_or_rerank_answer_of_the_wrong_shape_is_the_gateways_fault() {
+    let gateway = gateway().await;
+    let embeddings = json!({"model": "acme/local", "input": ["a", "b"]});
+    let one = json!({"dense": [0.5]});
+    // The worker answered this input, and the gateway could not decode it.
+    let undecoded = json!({"error": {"code": "RESULT_DECODE_FAILED", "message": "bad"}});
+    for (native, stage, message) in [
+        (
+            json!({}),
+            "encode_response_shape",
+            "encode response missing items",
+        ),
+        (
+            json!({"items": {}}),
+            "encode_response_shape",
+            "encode response missing items",
+        ),
+        (
+            json!({"items": [one]}),
+            "format_embeddings",
+            "encode response item count mismatch: expected 2, got 1",
+        ),
+        (
+            json!({"items": [one, {}]}),
+            "format_embeddings",
+            "item 1 missing dense embedding",
+        ),
+        (
+            json!({"items": [one, undecoded]}),
+            "format_embeddings",
+            "item 1 missing dense embedding",
+        ),
+    ] {
+        let body = Body::from(native.to_string());
+        let response = answered_with(&gateway, (Dialect::Embeddings, &embeddings), body).await;
+        let refusal = openai_fault("transport_failure", message);
+        Refusal::fault(stage, &[], refusal)
+            .assert(response, &native.to_string())
+            .await;
+    }
+
+    let rerank = json!({"model": "acme/rerank", "query": "q", "documents": ["d"]});
+    let scores = json!([{"item_id": "0", "score": 0.5}]);
+    for (native, message) in [
+        // The model is checked before the scores.
+        (json!({}), "score response missing model"),
+        (json!({"model": "m"}), "score response missing scores"),
+        (
+            json!({"model": "m", "scores": []}),
+            "score response item count mismatch: expected 1, got 0",
+        ),
+        (
+            json!({"model": "m", "scores": scores, "usage": 1}),
+            "score response usage is not an object",
+        ),
+    ] {
+        for dialect in [Dialect::Rerank, Dialect::RerankV2] {
+            let body = Body::from(native.to_string());
+            let response = answered_with(&gateway, (dialect, &rerank), body).await;
+            Refusal::fault("format_rerank", &[], json!({"message": message}))
+                .assert(response, &format!("{dialect:?}: {native}"))
+                .await;
+        }
+    }
+}
+
+/// An input that the worker failed is the one refusal without the marker.
+#[tokio::test]
+async fn a_failed_embeddings_input_is_not_the_gateways_fault() {
+    let gateway = gateway().await;
+    let one = json!({"dense": [0.5]});
+    let failed = json!({"error": {"code": "INVALID_INPUT", "message": "the text is empty"}});
+    let full =
+        json!({"error": {"code": "RESOURCE_EXHAUSTED", "message": "full", "retry_after_s": 9}});
+    for (input, items, status, headers, body) in [
+        (
+            json!("a"),
+            json!([failed]),
+            StatusCode::BAD_REQUEST,
+            &[("x-sie-error-code", "INVALID_INPUT")][..],
+            json!({"error": {
+                "message": "input was not processed: the text is empty",
+                "type": "invalid_request_error",
+                "param": "input",
+                "code": "invalid_request",
+            }}),
+        ),
+        (
+            json!(["a", "b"]),
+            json!([one, full]),
+            StatusCode::SERVICE_UNAVAILABLE,
+            &[
+                ("retry-after", "9"),
+                ("x-sie-error-code", "RESOURCE_EXHAUSTED"),
+            ][..],
+            json!({"error": {
+                "message": "input[1] was not processed: full",
+                "type": "server_error",
+                "param": "input[1]",
+                "code": "RESOURCE_EXHAUSTED",
+            }}),
+        ),
+    ] {
+        let request = json!({"model": "acme/local", "input": input});
+        let native = Body::from(json!({"items": items}).to_string());
+        let response = answered_with(&gateway, (Dialect::Embeddings, &request), native).await;
+        let refusal = Refusal {
+            status,
+            stage: None,
+            headers,
+            body,
+        };
+        refusal.assert(response, &request.to_string()).await;
+    }
+}
+
+/// A delivered answer carries the forwarded headers of the inner one, and no
+/// other.
+#[tokio::test]
+async fn a_delivered_embeddings_or_rerank_answer_forwards_the_allowed_headers() {
+    let gateway = gateway().await;
+    let embeddings = json!({"model": "acme/local", "input": "hi"});
+    let rerank = json!({"model": "acme/rerank", "query": "q", "documents": ["d"]});
+    let encoded = json!({"items": [{"dense": [0.5]}], "usage": {"input_tokens": 3}});
+    let scored = json!({"model": "m", "scores": [{"item_id": "0", "score": 0.5}]});
+    let vectors = json!({
+        "object": "list",
+        "data": [{"object": "embedding", "embedding": [0.5], "index": 0}],
+        "model": "acme/local",
+        "usage": {"prompt_tokens": 3, "total_tokens": 3, "sie_token_source": "worker"},
+    });
+    let ranked = json!({"model": "m", "results": [{"index": 0, "relevance_score": 0.5}]});
+    for (dialect, request, native, expected) in [
+        (Dialect::Embeddings, &embeddings, &encoded, vectors),
+        (Dialect::Rerank, &rerank, &scored, ranked.clone()),
+        (Dialect::RerankV2, &rerank, &scored, ranked),
+    ] {
+        let body = Body::from(native.to_string());
+        let response = answered_with(&gateway, (dialect, request), body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{dialect:?}");
+        assert!(response.extensions().get::<GatewayOwnedFault>().is_none());
+        assert_eq!(sent(&response), [("x-sie-worker", "worker-1")]);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(answer(response).await, expected, "{dialect:?}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An embeddings answer over the bound is logged, with its size if known. One
+/// that breaks off is not.
+#[tokio::test]
+async fn an_embeddings_answer_over_the_bound_is_logged_with_its_size() {
+    let gateway = gateway().await;
+    let request = json!({"model": "acme/local", "input": "hi"});
+    // Reach the log line once before a subscriber exists. `tracing` caches it as
+    // disabled if another test's thread is the first to reach it during a capture.
+    let body = Unusable::TooLarge.body();
+    answered_with(&gateway, (Dialect::Embeddings, &request), body).await;
+    for (unusable, expected) in [
+        (
+            Unusable::TooLarge,
+            Some(json!({"limit": 16777216, "observed_bytes": 16777218})),
+        ),
+        (
+            Unusable::TooLargeUnannounced,
+            Some(json!({"limit": 16777216})),
+        ),
+        (Unusable::Broken, None),
+    ] {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        answered_with(&gateway, (Dialect::Embeddings, &request), unusable.body())
+            .with_subscriber(subscriber)
+            .await;
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let logged: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["level"] == "WARN")
+            .map(|mut record| record["fields"].take())
+            .collect();
+        let expected: Vec<Value> = expected
+            .into_iter()
+            .map(|mut fields| {
+                fields["message"] = json!("encode response exceeds the compat response cap");
+                fields
+            })
+            .collect();
+        assert_eq!(logged, expected, "{unusable:?}");
     }
 }

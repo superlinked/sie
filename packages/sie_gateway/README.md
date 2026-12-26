@@ -33,13 +33,16 @@ mise run gateway-build -- -r
 # Direct cargo equivalent from this package directory
 cargo build --release
 
-# Run with static workers
+# Run with static workers. The gateway listens on every interface by default and
+# then needs an auth mode: a token here, or SIE_AUTH_MODE=none to serve openly.
+SIE_AUTH_MODE=token SIE_AUTH_TOKEN=<token> \
 SIE_NATS_URL=nats://localhost:4222 \
 ./target/release/sie-gateway serve \
   -w http://worker1:8080 \
   -w http://worker2:8080
 
 # Run with Kubernetes discovery
+SIE_AUTH_MODE=token SIE_AUTH_TOKEN=<token> \
 SIE_NATS_URL=nats://localhost:4222 \
 ./target/release/sie-gateway serve \
   --kubernetes \
@@ -92,8 +95,8 @@ Each `--flag` above has a matching `SIE_*` environment variable (see next sectio
 | `SIE_NATS_URL` | | NATS server URL. The process can start without it, but inference requests will return `503` until a usable client exists. Credentials in the URL are not used; logs show the URL with any userinfo redacted |
 | `SIE_NATS_USER` | | NATS user (Helm sets `sie-gateway`). Set together with `SIE_NATS_PASSWORD`; setting only one fails startup |
 | `SIE_NATS_PASSWORD` | | NATS password of `SIE_NATS_USER`. Redacted in `Config` debug output |
-| `SIE_AUTH_MODE` | `none` | Auth mode for inbound requests: `none` disables, `token` (alias `static`) enforces. Values are case-sensitive. An unknown value, including `sie-server`'s `auto`, refuses every request with `500` except the probes and the API description (`/healthz`, `/readyz`, `/openapi.json`, `/docs`), and `main` logs a startup error naming the bad value. While it is unset on a non-loopback bind and the configuration is otherwise valid, `main` logs a warning: from 0.13.0 the gateway refuses to start that way |
-| `SIE_AUTH_TOKENS` | | CSV of valid tokens for inference and pool/config read endpoints, presented as `Authorization: Bearer <token>` or `x-api-key: <token>` (the first `Authorization` value decides when it carries a token, and `x-api-key` is then ignored; when that value is empty or blank, `x-api-key` decides; an unreadable first value is refused, and `Bearer` alone counts as the token `Bearer`). Later `Authorization` values are ignored, as before. A request that passes authentication with a repeated `Authorization` header whose values carry different tokens, include one the gateway cannot read, or carry a token only after the first value logs a warning once per process (a refused request never logs it); from 0.13.0 such a request gets `401`. Repeated `x-api-key` values that carry different tokens get `401`. If unset, the singular `SIE_AUTH_TOKEN` is used as a fallback. When auth is enabled and this list is empty, non-probe requests return `500` |
+| `SIE_AUTH_MODE` | required beyond loopback, else `none` | Auth mode for inbound requests: `none` disables, `token` (alias `static`) enforces. Values are case-sensitive. An unknown value, including `sie-server`'s `auto`, refuses every request with `500` except the probes and the API description (`/healthz`, `/readyz`, `/openapi.json`, `/docs`), and `main` logs a startup error naming the bad value. While it is unset, the gateway starts only on a loopback bind; on any other bind, including the default `0.0.0.0`, it exits with an error that names both choices |
+| `SIE_AUTH_TOKENS` | | CSV of valid tokens for inference and pool/config read endpoints, presented as `Authorization: Bearer <token>` or `x-api-key: <token>` (the first `Authorization` value decides when it carries a token, and `x-api-key` is then ignored; when that value is empty or blank, `x-api-key` decides; an unreadable first value is refused, and `Bearer` alone counts as the token `Bearer`). A repeated `Authorization` header whose values carry different tokens, include one the gateway cannot read, or carry a token only after the first value gets `401`. Repeated `x-api-key` values that carry different tokens get `401`. If unset, the singular `SIE_AUTH_TOKEN` is used as a fallback. When auth is enabled and this list is empty, non-probe requests return `500` |
 | `SIE_AUTH_TOKEN` | | Singular alias for `SIE_AUTH_TOKENS` (fallback only; prefer the plural form) |
 | `SIE_ADMIN_TOKEN` | | Admin bearer token the gateway requires inbound for admin-gated mutations: `POST/PUT/DELETE` on `/v1/configs/*`, `/v1/admin/*`, `/v1/pools/*`. If empty and an inbound request targets one of those paths, the middleware fails closed with `403`. Sent to `sie-config` only when `SIE_CONFIG_SERVICE_TOKEN` is unset (deprecated fallback) |
 | `SIE_CONFIG_SERVICE_TOKEN` | | Bearer token the gateway presents **as a client** on its `sie-config` reads (`/v1/configs/bundles`, `/export`, `/epoch`): `sie-config`'s read-scoped `SIE_CONFIG_READ_TOKEN`. When set, it decides and a blank value sends no token; when unset, the gateway falls back to `SIE_ADMIN_TOKEN` and logs a deprecation warning |
@@ -174,6 +177,7 @@ Common behaviors:
 - `503` + `Retry-After` for no-consumer or backpressure publish failures
 - `504` + `X-SIE-Error-Code: GATEWAY_TIMEOUT` + `Retry-After: 5` on non-generation queue routes when a queued request was published but no worker result reached the gateway before `SIE_GATEWAY_REQUEST_TIMEOUT`. Generation routes use their own streaming/direct-dispatch timeout contract. Worker-emitted `MODEL_LOADING` remains a separate retryable `503 MODEL_LOADING` signal.
 - `X-SIE-Served-By` (`local` or `remote`) on every successful response and every `5xx`, once the request has resolved to a model and profile, and `X-SIE-Upstream` with the upstream's name when that profile is remote. The value comes from the dispatched profile's configuration, as on the single server: a profile whose adapter is a remote adapter is served remotely. Client errors carry neither header. The OpenAI-compatible routes forward both from the native route they wrap.
+- An `/v1/encode` item whose text was longer than the model's input window, and was cut to fit, carries `"truncated": true`. `/v1/embeddings` reports the same with `X-SIE-Input-Truncated: true` when at least one input was cut. A missing field or header does not prove that the input fit: some backends never report it, such as the Candle worker and embeddings served through SGLang. A cut made only because of a shorter query limit, a lower per-request limit, or an added prefix, template or instruction is not reported either.
 - When every item in a batch fails with the same retryable code (`RESOURCE_EXHAUSTED`, `MODEL_LOADING`, `LORA_LOADING`, or `QUEUE_FULL`), the gateway returns `503` with `X-SIE-Error-Code: <retryable code>` and `Retry-After`. It uses the longest worker hint that is an integer in `1..=60` seconds; other hints are ignored. If none qualify, it uses a five-second default compiled into the gateway. The SDK auto-retries with bounded exponential backoff. Mixed batches keep returning `500 all_items_failed` with per-item `code` fields in the response body so callers can see which items hit which failure mode.
 
 The same gateway-owned OpenAPI contract is available at runtime via `GET /openapi.json` and as a committed static artifact at `packages/sie_gateway/openapi.json`. Regenerate it with `mise run openapi` before committing API-surface changes.

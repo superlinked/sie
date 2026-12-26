@@ -1,4 +1,5 @@
 sie_id: microsoft/Florence-2-base
+license: mit
 hf_id: microsoft/Florence-2-base
 hf_revision: 5ca5edf5bd017b9919c05d08aebef5e4c7ac3bac
 inputs:

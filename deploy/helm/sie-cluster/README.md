@@ -10,8 +10,10 @@ helm install sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --create-namespace
 ```
 
-With the defaults, the chart generates the sie-config admin and read tokens
-(see [sie-config tokens](#sie-config-tokens)) and installs without a
+With the defaults, the gateway requires a token that the chart generates; the
+install notes print the command that reads it (see
+[Gateway token](#gateway-token)). The chart also generates the sie-config admin
+and read tokens (see [sie-config tokens](#sie-config-tokens)) and installs without a
 payload store, so work items larger than 1MB fail until one is configured (see
 [Payload store](#payload-store)). All worker pools are disabled by default;
 enable the pools you need (see [Configuration](#configuration)).
@@ -648,8 +650,14 @@ helm upgrade <RELEASE> oci://ghcr.io/superlinked/charts/sie-cluster \
   --set placementApplier.enabled=true \
   --set placementApplier.image.repository=<IMAGE> \
   --set placementApplier.image.tag=<TAG> \
+  --set placementApplier.clientToken.existingSecretName=<FULLNAME>-gateway-token \
+  --set placementApplier.clientToken.secretKey=SIE_AUTH_TOKEN \
   --set-json "placementApplier.plan=$(cat plan.json)"
 ```
+
+The two `clientToken` settings name the [gateway token](#gateway-token) that the
+chart generates by default. With your own `gateway.auth.tokenSecretName`, name a
+key that holds one of its tokens. With `gateway.auth.mode=none`, leave them out.
 
 Every 60 seconds the applier reads each plan lane's series from the Prometheus
 that KEDA queries, scoped to this release's collector target, reads the lane's
@@ -1814,15 +1822,16 @@ different tokens as they restart: worker sidecars get `403` when they
 reconcile, new gateway pods stay at `503`, and every component fails once
 sie-config restarts with a token the others do not hold.
 
-- **Recommended:** create both Secrets outside the chart, for example with an
-  external secret manager, and set `config.auth.adminTokenSecretName` and
-  `config.auth.readTokenSecretName`.
+- **Recommended:** create the Secrets outside the chart, for example with an
+  external secret manager, and set `config.auth.adminTokenSecretName`,
+  `config.auth.readTokenSecretName`, `gateway.auth.tokenSecretName` and
+  `workers.auth.tokenSecretName`.
 - **Argo CD with generated tokens:** have Argo CD keep the live tokens by
   ignoring the Secrets' data both when diffing and when syncing. The example
   names the Quick Start release's Secrets. With a bundled cloud overlay, name
-  `sie-config-admin-token` and `sie-config-read-token` instead, and otherwise
-  `<fullname>-config-admin-token` and `<fullname>-config-read-token` (see
-  [sie-config tokens](#sie-config-tokens)):
+  `sie-config-admin-token`, `sie-config-read-token`, `sie-gateway-token` and
+  `sie-worker-token` instead, and otherwise put your release's fullname in
+  place of `sie-cluster`:
 
   ```yaml
   spec:
@@ -1834,6 +1843,16 @@ sie-config restarts with a token the others do not hold.
           - /data
       - kind: Secret
         name: sie-cluster-config-read-token
+        namespace: sie
+        jsonPointers:
+          - /data
+      - kind: Secret
+        name: sie-cluster-gateway-token
+        namespace: sie
+        jsonPointers:
+          - /data
+      - kind: Secret
+        name: sie-cluster-worker-token
         namespace: sie
         jsonPointers:
           - /data
@@ -1905,57 +1924,158 @@ contain the generated tokens.
 
 ## Securing the cluster
 
-By default the gateway and the workers accept requests without a token, and
-no NetworkPolicy limits who reaches the workers. The settings below close
-that, and each can be turned on now. 0.13.0 changes their defaults:
+By default the gateway and the workers require a token, only the gateway reaches
+the worker ports, and the workers send no telemetry. 0.14.0 introduced these
+defaults; 0.13.0 and earlier shipped with the old ones:
 
-| Setting | Default now | Default from 0.13.0 |
+| Setting | Default | Default before 0.14.0 |
 | --- | --- | --- |
-| `gateway.auth.mode` | `none` | `token` |
-| `gateway.auth.generateToken` | `false` | `true` |
-| `workers.auth.enabled` | `false` | `true` |
-| `workers.networkPolicy.enabled` | `false` | `true` |
-| `telemetry.enabled` | `true` | `false` |
+| `gateway.auth.mode` | `token` | `none` |
+| `gateway.auth.generateToken` | `true` | `false` |
+| `workers.auth.enabled` | `true` | `false` |
+| `workers.networkPolicy.enabled` | `true` | `false` |
+| `telemetry.enabled` | `false` | `true` |
 
-To keep the current behavior after 0.13.0, set the "Default now" values
-explicitly. To adopt the 0.13.0 defaults now, which together are the secure
-combination, set:
+To restore the old behavior, set the old defaults explicitly:
 
 ```yaml
 gateway:
   auth:
-    mode: token
-    generateToken: true
+    mode: none
+    generateToken: false
 workers:
   auth:
-    enabled: true
+    enabled: false
   networkPolicy:
-    enabled: true
+    enabled: false
 telemetry:
-  enabled: false
+  enabled: true
 ```
+
+### Upgrading from 0.13.0 or earlier
+
+`helm upgrade` with your own values file adopts the new defaults for every
+setting the file leaves out. `--reuse-values` keeps the old ones, because it
+starts from the values of the installed release.
+
+Once the new gateway pods run, a client without a token gets `401`. To give
+clients the token first, upgrade twice. With `gateway.healthMode=ws`, do that in any
+case: in a single upgrade, the restarted workers refuse the gateway pods that are
+not replaced yet, and those pods answer `503` until the gateway rollout ends.
+
+**1. Prepare `values.yaml`.** It must hold every setting that you want to keep.
+The commands below drop what you passed earlier only with `--set`. Without your
+`gateway.auth.tokenSecretName`, for example, the chart generates a new token and
+your clients get `401`. Go through the [checks](#checks-before-the-upgrade), and
+remove what would keep the gateway and the workers open after the last step:
+`workers.auth.allowUnauthenticated=true`, and `gateway.auth.mode=none` unless you
+use the oauth2-proxy edge, which needs it.
+
+If `gateway.extraEnv` sets `SIE_AUTH_MODE` to `none`, directly or through
+`valueFrom`, remove that entry as well and run the command in step 2 twice. The
+first run makes Helm delete the variable from the live Deployment; the old gateway
+pods keep serving, and the second run restores it. Leave out `--wait` and
+`--atomic` in the first run, because the new gateway pods cannot start before the
+second. Do not change the entry's value instead: Helm then refuses the upgrade.
+
+**2. Create the tokens.** The workers accept requests with and without the
+worker token, and the gateway requires nothing yet:
+
+```bash
+helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
+  --namespace sie -f values.yaml \
+  --set gateway.auth.mode=none \
+  --set workers.auth.allowUnauthenticated=true
+```
+
+Leave out a setting that does not fit your release:
+
+- `gateway.auth.mode=none`, if your gateway already requires tokens. It would turn
+  authentication off, and the render refuses it together with
+  `gateway.auth.tokenSecretName`.
+- `workers.auth.allowUnauthenticated=true`, if your workers already require the
+  worker token, because it would stop them from requiring it. Leave it out too if
+  you keep worker auth off with `workers.auth.enabled=false`; the render refuses
+  the two together.
+
+**3. Require the tokens.** Wait for the gateway and worker rollouts to finish and
+give the [gateway token](#gateway-token) to your clients. Then upgrade again
+without the two settings:
+
+```bash
+helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
+  --namespace sie -f values.yaml
+```
+
+**4. Check that the gateway requires the token.** When the rollouts have
+finished, forward a port in one terminal:
+
+```bash
+kubectl port-forward -n sie svc/sie-cluster-gateway 8080:8080
+```
+
+A request without a token must print `401`. With the oauth2-proxy edge the
+gateway requires none, so it prints `200`:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/v1/models
+```
+
+#### Checks before the upgrade
+
+- **Pool requests.** With token auth, creating, renewing and deleting a pool
+  needs the [gateway admin token](#gateway-admin-token). Without
+  `gateway.auth.adminTokenSecretName` those requests get `403`.
+- **Auth set through `extraEnv`.** The render fails when `gateway.extraEnv` sets
+  `SIE_AUTH_TOKEN` or `SIE_AUTH_TOKENS`, or
+  `workers.common.workerSidecar.extraEnv` sets `SIE_GATEWAY_API_KEY`, while the
+  chart generates a gateway token. Set `gateway.auth.generateToken=false` to
+  keep your own settings, or
+  [move them out of `extraEnv`](#moving-gateway-auth-out-of-extraenv). The
+  render also fails when a worker `extraEnv` sets one of the worker's auth
+  variables while `workers.auth.enabled` is on; set `workers.auth.enabled=false`
+  to keep that.
+- **MCP edge.** With `mcpEdge.enabled` and the in-cluster gateway, the render
+  fails until the edge has a gateway token. For the generated one, set
+  `mcpEdge.clusterApiKey.existingSecretName=<FULLNAME>-gateway-token` and
+  `mcpEdge.clusterApiKey.secretKey=SIE_AUTH_TOKEN`.
+- **Placement applier.** With `placementApplier.enabled`, the render fails until
+  `placementApplier.clientToken` names a gateway token in the same way. Apply
+  mode also needs `gateway.auth.adminTokenSecretName`.
+- **oauth2-proxy edge.** With `auth.enabled` and the Ingress, the edge replaces
+  each request's `Authorization` header with its OIDC token, which the gateway
+  would refuse, so the render fails. Set `gateway.auth.mode=none` to let the
+  edge alone authenticate, as before. Callers inside the cluster then need no
+  token, not even to change pools.
+- **Pinned images.** Worker auth needs `sie-server` and `sie-gateway` images from
+  0.11.0 or later. An older worker image exits at startup. Remove the old image
+  tag from your values, or set `workers.auth.enabled=false`.
+- **`helm template` and GitOps.** These renders cannot keep a generated token.
+  Name your own Secrets, as [GitOps and `helm template`](#gitops-and-helm-template)
+  says.
+- **Callers that reach workers directly.** Admit them with
+  `workers.networkPolicy.extraIngress` and give them the
+  [worker token](#worker-token).
 
 An Ingress or a `LoadBalancer`/`NodePort` gateway Service also needs TLS; see
 [Authentication and TLS requirements](#authentication-and-tls-requirements).
 
 ### Gateway token
 
-With `gateway.auth.mode` set to `token` (or `static`, which the gateway treats
-the same), the gateway requires a token on every request except its probes and
-API description. Clients send it as `Authorization: Bearer <token>` or
+With `gateway.auth.mode` set to `token`, the default (or `static`, which the
+gateway treats the same), the gateway requires a token on every request except
+its probes and API description. Clients send it as `Authorization: Bearer <token>` or
 `x-api-key: <token>`. The first `Authorization` value decides when it
 carries a token, and the gateway then ignores `x-api-key`. When that value is
 empty or blank, `x-api-key` decides. An unreadable first value is refused, and
-`Bearer` alone counts as the token `Bearer`. Later `Authorization` values are
-ignored. Until 0.13.0, a request that passes authentication with a repeated
-`Authorization` header whose values carry different tokens, include one the
-gateway cannot read, or carry a token only after the first value logs a
-warning, once per process; a refused request never logs it. From 0.13.0 such a
-request gets `401`. SDK clients pass the token as `api_key`/`apiKey`, or read
-it from `SIE_API_KEY` when their base URL comes from `SIE_BASE_URL`. The tokens
-come from one Secret, generated or managed by the operator:
+`Bearer` alone counts as the token `Bearer`. A repeated `Authorization` header
+whose values carry different tokens, include one the gateway cannot read, or
+carry a token only after the first value gets `401`. SDK clients pass the token
+as `api_key`/`apiKey`, or read it from `SIE_API_KEY` when their base URL comes
+from `SIE_BASE_URL`. The tokens come from one Secret, generated or managed by
+the operator:
 
-- **Generated.** With `gateway.auth.tokenSecretName` empty and
+- **Generated (default).** With `gateway.auth.tokenSecretName` empty and
   `gateway.auth.generateToken=true`, the chart creates the Secret
   `<fullname>-gateway-token` holding a random 64-character token under
   `gateway.auth.tokenSecretKey` (`SIE_AUTH_TOKEN`). Like the
@@ -2061,14 +2181,15 @@ unknown at render time. The gateway then receives the generated token, as it
 receives an operator-managed Secret, so a mode that resolves to `none` at run
 time is refused as a misconfiguration.
 
-To turn the generated token on for an existing release without locking out
-clients, upgrade twice. Pass your values as on every upgrade. First create the
-token; the gateway does not require it yet:
+To turn token auth on for an existing release without locking out clients,
+upgrade twice. Pass your values as on every upgrade. First create the token; the
+gateway does not require it yet:
 
 ```bash
 helm upgrade sie-cluster oci://ghcr.io/superlinked/charts/sie-cluster \
   --namespace sie -f values.yaml \
-  --set gateway.auth.generateToken=true
+  --set gateway.auth.generateToken=true \
+  --set gateway.auth.mode=none
 ```
 
 This step rolls the worker StatefulSets, whose sidecars receive the token.
@@ -2130,7 +2251,8 @@ needs a key of its own too, as above. Then start at step 1.
 When `gateway.extraEnv` repeats a variable that the chart also sets, removing the
 entry can make Helm delete both from the live Deployment. Without
 `SIE_AUTH_TOKEN` the gateway refuses every API request. Without `SIE_AUTH_MODE`
-as well, it runs without authentication.
+as well, a gateway image before 0.14.0 runs without authentication, and a later
+one does not start.
 
 These steps are for a release that already runs chart 0.11.0 or later. Worker
 sidecars of older charts present the whole Secret key, so the gateway refuses their
@@ -2259,9 +2381,9 @@ prepare the gateway's Secret as for
 ### Worker token
 
 The workers serve an HTTP API that the gateway calls. With
-`workers.auth.enabled=true`, every worker container that serves it receives
-`SIE_AUTH_MODE=token` and `SIE_AUTH_TOKEN` and requires the token on every
-route except `/healthz`, `/livez`, and `/readyz`, which the kubelet probes
+`workers.auth.enabled=true`, the default, every worker container that serves it
+receives `SIE_AUTH_MODE=token` and `SIE_AUTH_TOKEN` and requires the token on
+every route except `/healthz`, `/livez`, and `/readyz`, which the kubelet probes
 call without credentials. The gateway receives the same token as
 `SIE_WORKER_AUTH_TOKEN` and presents it (the first one, when the Secret key
 lists several comma-separated tokens) when it opens a worker's `/ws/status`
@@ -2281,12 +2403,9 @@ environment. Older worker CLIs reject the unknown option before serving,
 including when a lane starts after scaling from zero. Auth-disabled workers
 do not receive this option.
 
-An image tag, including this chart's default `appVersion`, does not establish
-these capabilities. The published v0.10.1 images predate worker auth; use
-images built from source containing the required worker assertion and gateway
-token forwarding before enabling it. A worker without the assertion will fail
-startup, and a gateway without token forwarding cannot establish WebSocket
-health against enforcing workers. No released minimum version is asserted.
+The published images have both since 0.11.0. The chart does not check the image
+tags. A worker without the assertion will fail startup, and a gateway without
+token forwarding cannot establish WebSocket health against enforcing workers.
 
 A post-install and post-upgrade hook Job,
 `<fullname>-worker-auth-test-<revision>`, additionally checks enforcement
@@ -2376,9 +2495,9 @@ time:
 
 ### NetworkPolicy
 
-`workers.networkPolicy.enabled=true` admits this release's gateway pods to the
-worker HTTP ports (see [Worker NetworkPolicy](#worker-networkpolicy)). While
-the workers require the token, it also admits pods labelled
+`workers.networkPolicy.enabled=true`, the default, admits this release's gateway
+pods to the worker HTTP ports (see
+[Worker NetworkPolicy](#worker-networkpolicy)). While the workers require the token, it also admits pods labelled
 `{app.kubernetes.io/name: sie-health-test, app.kubernetes.io/component: worker-auth, app.kubernetes.io/instance: <release>}`,
 the label of the release-time worker token test; any pod created with that
 label in the namespace is admitted, as for the gateway's labels. A
@@ -2428,7 +2547,7 @@ callers in other VPCs or regions, see
 
 ### Authentication and TLS requirements
 
-The gateway authenticates nothing by default (`gateway.auth.mode: none`). The
+The gateway requires a token by default (`gateway.auth.mode: token`). The
 chart refuses to render a gateway Ingress unless something authenticates its
 requests, because an Ingress publishes the inference API and the pool API,
 which keeps GPU workers warm, to anyone who can reach the ingress controller.
@@ -2436,10 +2555,9 @@ A hostname or a certificate is not access control: hostnames are public DNS and
 certificates appear in Certificate Transparency logs. One of the following must
 hold:
 
-- the gateway requires a token: `gateway.auth.mode=static` with
-  `gateway.auth.tokenSecretName` naming a Secret of comma-separated tokens, or
-  with `gateway.auth.generateToken=true` (see
-  [Securing the cluster](#securing-the-cluster)). SDK clients pass one as
+- the gateway requires a token, generated or from the Secret that
+  `gateway.auth.tokenSecretName` names (see
+  [Gateway token](#gateway-token)). SDK clients pass one as
   `api_key`/`apiKey`, or read it from `SIE_API_KEY` when their base URL comes
   from `SIE_BASE_URL`;
 - the oauth2-proxy edge is enabled (`auth.enabled=true`). It works through the
@@ -2457,7 +2575,18 @@ hold:
   IngressClasses, so it accepts only `ingress.className=nginx` and cannot tell
   the two controllers apart; use gateway token auth there if the class name
   differs. The default `auth.oauth2Proxy.emailDomain: "*"` admits any account
-  the configured OIDC issuer authenticates; narrow it for a shared issuer;
+  the configured OIDC issuer authenticates; narrow it for a shared issuer. Set
+  `gateway.auth.mode=none` with it: the edge replaces the `Authorization` header
+  with its OIDC token, which a gateway that requires its own token refuses, so
+  the chart refuses to render the two together. Callers inside the cluster then
+  need no token, not even to create, change or delete pools, and
+  `gateway.auth.adminTokenSecretName` does not change that. To require both,
+  remove `Authorization` from
+  `auth.ingress.authResponseHeaders` (and from an `ingress.annotations` entry
+  `nginx.ingress.kubernetes.io/auth-response-headers`, which overrides the list)
+  and have clients send the edge's session cookie and the gateway token as
+  `x-api-key`. A client that signs in to the edge with an OIDC bearer token
+  gets `401` then, because the gateway reads `Authorization` first;
 - `ingress.allowUnauthenticated=true` explicitly accepts an unauthenticated
   Ingress, for example behind a private ingress controller.
 
@@ -2533,8 +2662,8 @@ Tune them with `SIE_GATEWAY_POOL_MAX_MINIMUM_WORKER_COUNT`,
 
 ### Worker NetworkPolicy
 
-Worker pods serve an HTTP API that requires no token unless
-`workers.auth.enabled` is set (see [Worker token](#worker-token)); the gateway
+Worker pods serve an HTTP API that requires the
+[worker token](#worker-token) unless `workers.auth.enabled=false`; the gateway
 is the only in-chart caller of the worker API, apart from the release-time
 worker token test. `workers.networkPolicy.enabled=true` renders an ingress
 `NetworkPolicy` whose default rule admits this release's gateway pods to every
@@ -2544,7 +2673,7 @@ of the same pod are unaffected. It requires a CNI that enforces NetworkPolicy.
 NetworkPolicies are additive: if another policy selects the worker pods and
 admits more sources, those sources keep access, so it restricts worker ingress
 only when no other policy grants broader access. Check for overlapping policies
-in the namespace. It is off by default and on in `values-ha.yaml`. Add
+in the namespace. It is on by default from 0.14.0. Add
 `workers.networkPolicy.extraIngress` rules for any caller outside the chart that
 must reach workers directly, and list the worker ports (`workers.common.port`,
 plus one port per additional child container on multi-GPU pools) so the rule
@@ -2865,16 +2994,16 @@ docker run -e HF_TOKEN=hf_your_token_here \
 
 ## Telemetry
 
-The `sie-server` worker containers send anonymous usage telemetry so the maintainers can see which versions, platforms, and GPUs are in use. Workers with `engine: candle` send none.
+With telemetry on, the `sie-server` worker containers send anonymous usage telemetry so the maintainers can see which versions, platforms, and GPUs are in use. Workers with `engine: candle` send none.
 
-`telemetry.enabled` is `true` by default. **The chart default changes to `false` in 0.13.0**, and so does the `sie-server` default.
+Telemetry is off by default. Set `telemetry.enabled=true` to send it. Before 0.14.0 the chart and `sie-server` sent it by default.
 
 | `telemetry.enabled` | Worker environment |
 | --- | --- |
-| `true` (default) | `SIE_TELEMETRY_ENABLED=1` |
-| `false` | `SIE_TELEMETRY_DISABLED=1` |
+| `true` | `SIE_TELEMETRY_ENABLED=1` |
+| `false` (default) | `SIE_TELEMETRY_DISABLED=1` |
 
-Because the chart sets the variable explicitly, workers do not log the `sie-server` default-on notice; the install notes print the 0.13.0 change instead. Each worker logs `telemetry: on (SIE_TELEMETRY_ENABLED)` or `telemetry: off (SIE_TELEMETRY_DISABLED)` at startup.
+Each worker logs `telemetry: on (SIE_TELEMETRY_ENABLED)` or `telemetry: off (SIE_TELEMETRY_DISABLED)` at startup.
 
 Each event is a JSON `POST` to `https://telemetry.superlinked.com/api/telemetry` (`telemetry.url` overrides it) with these fields:
 

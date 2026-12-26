@@ -310,13 +310,15 @@ Build from the repo root:
 docker build -t sie-mcp:local -f packages/sie_mcp/Dockerfile .
 ```
 
-Run the container:
+Run the container with `SIE_BASE_URL`, `SIE_API_KEY` and `SIE_MCP_CONNECTOR_SECRETS`
+exported as above. Without a value, `-e` passes each one from your environment, so the
+secrets do not appear on the command line:
 
 ```bash
 docker run --rm -p 8088:8088 \
-  -e SIE_BASE_URL="$SIE_BASE_URL" \
-  -e SIE_API_KEY="$SIE_API_KEY" \
-  -e SIE_MCP_CONNECTOR_SECRETS="local-dev-secret:local-dev" \
+  -e SIE_BASE_URL \
+  -e SIE_API_KEY \
+  -e SIE_MCP_CONNECTOR_SECRETS \
   sie-mcp:local
 ```
 
@@ -338,13 +340,33 @@ kubectl -n sie create secret generic sie-mcp-connector-secrets \
   --from-literal=connector-secrets="local-dev-secret:local-dev"
 ```
 
-If the edge calls an external gateway that requires a cluster API key, create a
-separate secret for that server-side key:
+The edge also needs a token for the gateway it calls. From 0.14.0 the in-cluster
+gateway requires one by default, and the chart does not render an edge without
+it. Copy the token that the chart generated in the Secret
+`<release fullname>-gateway-token`. For the release `sie` used here, the fullname is
+`sie-sie-cluster`, or `sie` when you installed with a bundled cloud overlay
+(`values-aws.yaml`, `values-gke.yaml`, `values-aks.yaml` or `values-ack.yaml`), which
+sets `fullnameOverride`. `helm get notes sie -n sie` prints the command with the
+rendered name:
 
 ```bash
-kubectl -n sie create secret generic sie-mcp-cluster-api-key \
-  --from-literal=api-key='replace-with-cluster-api-key'
+FULLNAME=sie-sie-cluster   # sie with a bundled cloud overlay
+TOKEN=$(kubectl -n sie get secret "${FULLNAME}-gateway-token" \
+  -o jsonpath='{.data.SIE_AUTH_TOKEN}' | base64 -d)
+[ -n "$TOKEN" ] && kubectl -n sie create secret generic sie-mcp-cluster-api-key \
+  --from-literal=api-key="$TOKEN"
 ```
+
+A release installed with chart 0.13.0 or earlier has no such Secret, so these commands
+create nothing. Upgrade it first, as the chart README describes under
+[Upgrading from 0.13.0 or earlier](https://github.com/superlinked/sie/blob/main/deploy/helm/sie-cluster/README.md#upgrading-from-0130-or-earlier).
+
+If you set `gateway.auth.tokenSecretName`, use one token from that Secret instead.
+The edge sends the whole value, so it must be a single token.
+
+This Secret is a copy. When you replace the gateway token, delete
+`sie-mcp-cluster-api-key`, create it again with the new token and restart the edge,
+which reads it only at start.
 
 Enable the edge:
 
@@ -361,6 +383,7 @@ helm upgrade sie deploy/helm/sie-cluster -n sie --reuse-values \
   --set mcpEdge.image.repository=ghcr.io/superlinked/sie-mcp \
   --set mcpEdge.image.tag=v0.7.1 \
   --set mcpEdge.existingSecretName=sie-mcp-connector-secrets \
+  --set mcpEdge.clusterApiKey.existingSecretName=sie-mcp-cluster-api-key \
   --set mcpEdge.publicUrl=https://mcp.example.com \
   --set mcpEdge.ingress.enabled=true \
   --set mcpEdge.ingress.host=mcp.example.com \
@@ -370,17 +393,17 @@ helm upgrade sie deploy/helm/sie-cluster -n sie --reuse-values \
 ```
 
 To use a certificate you manage instead, create a `kubernetes.io/tls` Secret
-named `<release fullname>-mcp-tls` (for example `sie-mcp-tls`) and set only
-`ingress.tlsConfig.enabled=true`. When TLS terminates in front of the Ingress,
+named `<release fullname>-mcp-tls` (here `sie-sie-cluster-mcp-tls`, or `sie-mcp-tls` with
+a bundled cloud overlay) and set only `ingress.tlsConfig.enabled=true`. When TLS terminates in front of the Ingress,
 set `ingress.tlsConfig.mode=disabled`. `mcpEdge.ingress.allowPlaintext=true`
 serves the edge over plain HTTP, which exposes connector secrets and OAuth
 tokens on the network; use it only on a private network.
 
-For an external gateway instead of the in-cluster gateway, add:
+For an external gateway instead of the in-cluster gateway, put that gateway's API
+key in `sie-mcp-cluster-api-key` and add:
 
 ```bash
---set mcpEdge.clusterBaseUrl=https://gateway.example.com \
---set mcpEdge.clusterApiKey.existingSecretName=sie-mcp-cluster-api-key
+--set mcpEdge.clusterBaseUrl=https://gateway.example.com
 ```
 
 Verify:

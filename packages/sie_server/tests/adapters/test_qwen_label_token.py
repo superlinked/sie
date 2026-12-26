@@ -957,6 +957,30 @@ def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
     assert bucket.fits([[0]])
 
 
+@pytest.mark.parametrize("prefix", [16, 40, 157, 708])
+def test_filler_rows_run_a_long_shared_prefix_at_most_about_once_per_token(prefix):
+    bucket = fast.Bucket(2048, 2048 // 3 + 8, 1024, torch.device("cpu"), prefix=prefix)
+    rows = [[0] * 100] * 3
+    assert bucket.fits(rows)
+
+    spare = 2048 - 300
+    fillers = -(-spare // bucket.filler)
+
+    assert fillers * prefix <= spare + prefix
+
+
+def test_filler_rows_stay_within_the_longest_row_of_a_bucket():
+    bucket = fast.Bucket(256, 256 // 3 + 8, 24, torch.device("cpu"), prefix=157)
+
+    assert bucket.filler == 24
+    assert bucket.fits([[0]])
+
+
+@pytest.mark.parametrize("prefix", [0, 2, 15])
+def test_filler_rows_fit_the_smallest_delta_rule_group_behind_a_short_prefix(prefix):
+    assert fast.Bucket(256, 256 // 3 + 8, 64, torch.device("cpu"), prefix=prefix).filler + prefix == fast.GROUPS[0]
+
+
 def test_softmax_margins_keep_their_precision_far_from_the_boundary():
     calibration = {"spam": {"scale": 0.1, "bias": -1.8}}
     config = qwen_label_token.LabelConfig(TEMPLATE, LABELS, " NONE", "softmax", calibration)

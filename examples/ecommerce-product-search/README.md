@@ -26,15 +26,17 @@ Each query flows through the full pipeline: `encode()` the query, vector search 
 
 ## Run it locally (5 minutes)
 
-You need Docker, Python 3.12, and roughly 3 GB of disk for the model weights. No API keys, no signup, no cluster.
+You need Docker, Python 3.12, and roughly 3 GB of disk for the model weights. No signup, no cluster.
 
 ```bash
 # 1. Start a local SIE server on CPU.
-docker run -p 8080:8080 ghcr.io/superlinked/sie-server:latest-cpu-default
+export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cpu-default
 #   With an NVIDIA GPU:
-#   docker run --gpus all -p 8080:8080 ghcr.io/superlinked/sie-server:latest-cuda12-default
+#   SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cuda12-default
 
-# 2. In another terminal: clone, install, fetch data.
+# 2. In another terminal: set the same token, clone, install, fetch data.
+export SIE_API_KEY="<token>"   # the value `echo $SIE_API_KEY` prints in the first terminal
 git clone https://github.com/superlinked/sie
 cd sie/examples/ecommerce-product-search
 
@@ -59,7 +61,7 @@ export SIE_CLUSTER_URL="https://your-cluster-url"
 export SIE_API_KEY="your-api-key"
 ```
 
-Everything else stays identical. The defaults in `config.yaml` point at `http://localhost:8080` so env vars are only needed when you are hitting something remote.
+Everything else stays identical. The defaults in `config.yaml` point at `http://localhost:8080`, so `SIE_CLUSTER_URL` is only needed when you are hitting something remote.
 
 ### Prefer TypeScript?
 
@@ -141,6 +143,7 @@ Returns index size, embedding dims, and the three model names.
 | Symptom | Fix |
 |---|---|
 | `Connection refused` on port 8080 | `docker run` is not running or crashed. Check `docker ps`. |
+| `401` from SIE | `SIE_API_KEY` is not set in this terminal, or differs from the container's `SIE_AUTH_TOKEN`. |
 | Ingest seems stuck | First run is downloading ~3 GB of model weights. Check `docker logs` for progress. |
 | Port 8888 already in use | Pick another: `uvicorn --app-dir python server:app --port 9000` |
 | Filter returns 0 matches | Server logs a warning and falls back to unfiltered top-k so the UI still shows something. |
@@ -148,7 +151,7 @@ Returns index size, embedding dims, and the three model names.
 
 ## Customize
 
-Both implementations read the same `config.yaml`. The defaults work out of the box for local Docker. Tune only when you need to.
+Both implementations read the same `config.yaml`. The defaults work for local Docker with `SIE_API_KEY` set. Tune only when you need to.
 
 <details>
 <summary><b>Show full config</b></summary>

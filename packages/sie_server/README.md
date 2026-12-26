@@ -137,6 +137,67 @@ Use a GPU with enough memory for the approximately 52 GB BF16 checkpoint plus
 inference activations. This model uses native forward passes, not generation,
 and has no runtime LoRA or image support in this adapter.
 
+### Clef typed decisions
+
+`Cloudflare/clef-flash` answers `noul`, `choice` and `score` questions through
+`extract` with typed `output_schema` questions, `/v1/systemone` and the
+OpenAI-compatible `/v1/decisions` route, in the `transformers5` bundle. It is a
+Qwen3.5-9B backbone with a joint head. This adapter takes text only: images and
+videos, which the checkpoint can read, are refused.
+
+One forward reads the state and every question of an item, and the head scores
+all options together. The questions of an item are therefore not independent:
+adding, removing or rewording one can change the probabilities of the others.
+Question and option ids are part of the prompt. `/v1/decisions` has no ids and
+sends its own (`question_0`, `option_0`), with each choice's value in the
+option's description. On the 2,000 questions of the public
+`LocalLLaMA/typed-decisions` test set that gave the same accuracy as the
+dataset's own ids (0.705 and 0.704), with probabilities slightly further from
+the reference ones (KL divergence 0.217 and 0.209).
+
+An item may hold at most 16,384 tokens with all its questions. A longer one
+returns `INPUT_TOO_LONG`; the published code cuts the state instead.
+
+On CUDA the backbone runs packed rows in bf16. `linear: fp8_triton` under
+`adapter_options.loadtime` runs it in FP8, which is faster but moves single
+probabilities, so set thresholds on scores that FP8 produced. Measured on an RTX
+PRO 6000 with messages of 150 tokens on average:
+
+| Questions | `linear` | Median, one message | Messages per second, busy |
+|---:|---|---:|---:|
+| 8 | `bf16` | 66 ms | 21 |
+| 8 | `fp8_triton` | 44 ms | 32 |
+| 32 | `bf16` | 228 ms | 6 |
+| 32 | `fp8_triton` | 160 ms | 9 |
+
+Every question adds its instruction and options to the prompt, about 100 tokens
+each here, so the time grows with the number of questions. In bf16 the average
+precision of six questions on 1,986 comments stays within 0.001 of the published
+code, and no probability moves by more than 0.03. In FP8 the largest move is
+0.24, and no average precision falls by more than 0.001.
+
+The first FP8 load on a machine also tunes and compiles its kernels, which took
+6.5 minutes. Later loads took 12 seconds. To keep the result when the container
+goes away, point `SIE_KERNEL_CACHE_ROOT` at a volume that only this worker uses.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "Cloudflare/clef-flash",
+    ["The customer was charged twice and wants a refund today."],
+    output_schema={
+        "intent": {
+            "type": "choice",
+            "instructions": "Which team should handle this message?",
+            "criteria": {"billing": "Payments and refunds", "support": "Technical problems"},
+        },
+        "urgent": {"type": "noul", "instructions": "Does the customer ask for a fast answer?"},
+    },
+)
+```
+
 ### Label-token decisions (fixed-question models)
 
 `sie_server.adapters.sglang.label_token:SGLangLabelTokenAdapter` serves a causal
@@ -211,7 +272,11 @@ questions above that. When the checkpoint carries a scoring config with a
 one answers without `version`, and so does a batch whose inputs were all refused
 before reaching the model); for `inputs` the response has one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
-request with its server status. These models read text, not
+request with its server status.
+SGLang can score a text slightly differently in a batch than alone: on an L40S,
+scores moved by up to 0.093 with the batch. The
+[in-process adapter](#qwen35-label-token-decisions-in-process) does not depend on
+the batch size. These models read text, not
 message lists. Other decision models
 refuse `segment` and `inputs` and keep requiring `instructions`.
 
@@ -921,8 +986,8 @@ every item, rule and LoRA in a batch share forwards. A prompt longer than
 so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
 classification `labels` and segments are refused. The template needs some text
 between its two slots. A `version` in `decision_config.json` is returned by
-`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
-no version. Everything else, including LoRA slots and graphs, is as above.
+`/v1/decisions`, `/v1/systemone` and `extract`. Everything else, including LoRA
+slots and graphs, is as above.
 
 `QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
 not read `instructions`.
@@ -1110,6 +1175,7 @@ rather than JSON, so OpenAI clients work by changing their base URL:
 
 ```bash
 curl http://localhost:8080/v1/audio/speech \
+  -H "Authorization: Bearer $SIE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "hexgrad/Kokoro-82M", "input": "Plants turn light into sugar.", "voice": "af_heart", "response_format": "wav"}' \
   --output speech.wav
@@ -1513,18 +1579,23 @@ as a profile an operator chooses.
 
 | Env var | Default | Effect |
 |--|--|--|
-| `SIE_SERVER_HOST` | `0.0.0.0` | Address `sie-server serve` binds, same as `--host`. `127.0.0.1` accepts connections from this machine only. The default becomes `127.0.0.1` in 0.13.0. |
-| `SIE_AUTH_MODE` | unset | `token` (alias `static`) requires a token on every route of the HTTP port except `/healthz`, `/livez` and `/readyz`, including `/ws/status`. `none` turns authentication off. `auto` requires a token when the bind address is not loopback; it is a `sie-server` value, which the gateway refuses. Unset behaves as `none`, or as `token` when a token is configured. Values are lowercase and case-sensitive, as on the gateway; any other value stops startup. |
+| `SIE_SERVER_HOST` | `127.0.0.1` | Address `sie-server serve` binds, same as `--host`. The default accepts connections from this machine only; `0.0.0.0` listens on every interface, as the images do. Before 0.14.0 the default was `0.0.0.0`. |
+| `SIE_AUTH_MODE` | unset | `token` (alias `static`) requires a token on every route of the HTTP port except `/healthz`, `/livez` and `/readyz`, including `/ws/status`. `none` turns authentication off. `auto` requires a token when the bind address is not loopback; it is a `sie-server` value, which the gateway refuses. Unset behaves as `auto`, or as `token` when a token is configured, so a server that other machines can reach needs `SIE_AUTH_MODE=none` to answer without a token. Values are lowercase and case-sensitive, as on the gateway; any other value stops startup. |
 | `SIE_AUTH_TOKENS` | unset | Comma-separated accepted tokens. `SIE_AUTH_TOKEN` is read when it is unset. Setting a token with `SIE_AUTH_MODE=none` stops startup, and so does a token variable that is set but holds no token, unless `SIE_AUTH_MODE=none`. |
+| `SIE_ALLOWED_HOSTS` | unset | Comma-separated host names or addresses that a loopback server without authentication answers in addition to its own (see below). No scheme, port or wildcard; a value that is not a host name stops startup. It has no effect on other servers. |
 | `SIE_DATA_DIR` | `$XDG_DATA_HOME/sie`, else `~/.local/share/sie` | Holds the generated token (`auth-token`, mode `0600`) and the telemetry worker id. Images set `/app/.cache/sie`. |
 
 Clients send the token as `Authorization: Bearer <token>` or `x-api-key: <token>`;
 when both carry a token, `Authorization` is used and `x-api-key` is ignored, as on
-the gateway. The SDKs send `SIE_API_KEY`
-as a Bearer token. Repeated headers differ from the gateway until 0.13.0: the
-server reads every value of a repeated header, skips empty ones, and refuses
-values that carry different tokens, while the gateway reads only the first
-`Authorization` value and uses `x-api-key` when that value is empty or blank.
+the gateway. Both read an `Authorization: Basic` header as a wrong token and
+refuse the request, even next to a right `x-api-key`, so a reverse proxy with
+basic authentication must replace that header with the token, or remove it and
+send `x-api-key`. The SDKs send `SIE_API_KEY` as a Bearer token, to the server
+that `SIE_BASE_URL` names. The server and the gateway both refuse a repeated
+header whose values carry different tokens. They differ when the first
+`Authorization` value is empty or blank: the server skips empty values, while
+the gateway uses `x-api-key`, or refuses the request when a later value carries
+a token.
 
 A refused request gets `401` with `WWW-Authenticate: Bearer` and the code
 `UNAUTHORIZED`, on the server and the gateway alike. On the OpenAI-compatible
@@ -1547,7 +1618,8 @@ When token auth is on and no token is configured, the server generates one on
 first start and saves it in `SIE_DATA_DIR`. When stderr is a terminal it prints
 the token once; otherwise, as in a container without a terminal or under a
 service manager whose output is kept in logs, it prints only the file's path
-and the command that reads it. Later starts reuse the token and print only its
+and the command that reads it, which for a container is
+`docker exec <container> cat /app/.cache/sie/auth-token`. Later starts reuse the token and print only its
 path. They only read it, so a read-only directory or volume works once it holds
 the token. A container started with a terminal (`docker run -t`, Compose
 `tty: true`, or a Kubernetes container with `tty: true`) counts as a terminal,
@@ -1563,25 +1635,32 @@ accepted. To rotate a generated token, delete `auth-token` from
 containers with a volume:
 
 ```bash
-docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_MODE=token \
+docker run -p 127.0.0.1:8080:8080 \
   -v sie-data:/app/.cache/sie \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
 
-A server that listens beyond loopback without authentication logs a warning on
-every start. From 0.13.0 such a server requires a token unless
-`SIE_AUTH_MODE=none` is set explicitly.
+A server that listens beyond loopback, as the images do, requires a token.
+`SIE_AUTH_MODE=none` turns that off, and the server then logs a warning on every
+start. Before 0.14.0 such a server answered without a token.
 
 A server bound to loopback (`127.0.0.0/8`, `::1` or `localhost`) with
-authentication off checks that the `Host` header names this machine:
-`localhost`, `127.0.0.1`, `[::1]` or the bind address, with any port. A web
-page that rebinds its own domain to `127.0.0.1` sends another `Host`. Until
-0.13.0 such a request is still answered, and the server logs a warning once for
-each such `Host`. From 0.13.0 it gets `400`. That also affects a reverse proxy
-on the same machine that passes the client's `Host` on, and a container that
-reaches the server as `host.docker.internal`: have them send one of the names
-above, or turn on token authentication.
+authentication off checks the `Host` and `Origin` headers of every request. The
+`Host` header must name `localhost`, `127.0.0.1`, `[::1]` or the bind address,
+with any port, because a web page that rebinds its own domain to `127.0.0.1`
+sends another `Host`. An `Origin` header must name one of the same hosts, with
+any scheme and port; `Origin: null` is refused. A refused request gets `400`.
+Browsers send no `Origin` with a plain `GET`, such as an image or a link, so a
+page can still cause one, but it cannot read the answer.
+That also affects a reverse proxy on the same machine that passes the client's
+`Host` on, a container that reaches the server as `host.docker.internal`, and a
+browser app served from another host: add the name to `SIE_ALLOWED_HOSTS`, or
+turn on token authentication, which replaces this check. A container started with
+`SIE_AUTH_MODE=none` listens beyond loopback, so it has no such check, even when
+its port is published on `127.0.0.1` only: a web page open on the same machine can
+then use it. Before 0.14.0 the server logged a warning for another `Host` and did
+not check `Origin`.
 
 ### Memory & OOM resilience
 
@@ -1608,6 +1687,12 @@ automatically sized embedding profile must hold two full batches
 (`2 * max_batch_tokens`), which the model configuration tests enforce. A
 vision-extraction profile that runs many full pages at once can set an explicit
 fraction instead.
+
+`lightonai/LightOnOCR-2-1B:fast` keeps 32,768 tokens in flight instead of the
+default's 16,384. On an L4 it reads 11% to 15% more pages per second with 4 pages
+in flight and 31% more with 64. It reserves about 8.5 GiB instead of 6.8 GiB,
+more than an 8 GB GPU has. More pages run together, so the text of a page varies
+more between runs.
 
 To dedicate most of a GPU to one model, explicitly set a fraction:
 
@@ -1646,6 +1731,26 @@ When OOM recovery is exhausted on a request, the server returns
 `HTTP 503 RESOURCE_EXHAUSTED` with `Retry-After`. The Python SDK
 auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 
+### Model weights on disk
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DISK_CACHE_ENABLED` | `false`; the images set `true` | Before a model load, delete the least recently used models from the Hugging Face cache until its disk is below the threshold. In 0.14.0 and earlier the default was `true` everywhere. |
+| `SIE_DISK_PRESSURE_THRESHOLD_PERCENT` | `85` | Disk use, 50 to 99 percent, above which that eviction starts. It counts everything on the disk, not only models. |
+
+The Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`)
+is shared by every program that downloads from the Hub, and the server cannot
+tell which program downloaded a model. Eviction can therefore delete any model
+in it, except the one being loaded and pinned models. Turn it on only for a cache
+that nothing else uses. With it off, the server deletes no model weights, and a
+download that does not fit on the disk fails.
+
+The images keep their cache in the container or in a volume of its own, so they
+evict. If you mount the Hugging Face cache of the host into a container, add
+`-e SIE_DISK_CACHE_ENABLED=false`. If you build your own image or run the server
+on a machine where it owns the cache, set `SIE_DISK_CACHE_ENABLED=true` to keep
+the eviction.
+
 ### Batching & request handling
 
 | Env var | Default | Effect |
@@ -1653,6 +1758,7 @@ auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 | `SIE_MAX_BATCH_REQUESTS` | `64` | Maximum number of items per batched inference call. |
 | `SIE_MAX_BATCH_WAIT_MS` | `15.0` | Initial value for the adaptive first-request batch timeout. At runtime the PI batching controller steers it between `SIE_ADAPTIVE_BATCHING__MIN_WAIT_MS` and `SIE_ADAPTIVE_BATCHING__MAX_WAIT_MS`, so it is a starting point rather than a fixed wait. |
 | `SIE_MAX_CONCURRENT_REQUESTS` | `512` | Per-worker queue size; admission control returns `QUEUE_FULL` above this. |
+| `SIE_SWITCHINTERVAL_MS` | `0.5` | Python thread switch interval in milliseconds. A short interval lets the inference thread start the next batch while the previous one is still being answered. `0` keeps the interpreter's own default (5 ms); try it when an adapter does much CPU work on worker threads. |
 | `SIE_MAX_LORAS_PER_MODEL` | `10` | Maximum concurrent LoRA adapters per base model. A request loads or selects only the adapters its selected profile declares. `options.lora` or `options.lora_id` naming any other is rejected with HTTP 400: `INVALID_INPUT` from this server, and `INVALID_REQUEST` from the gateway (code `unknown_lora_adapter` where it answers in the OpenAI error envelope). |
 | `SIE_MAX_ITEM_TEXT_BYTES` | `2097152` (2 MiB) | Most bytes of UTF-8 one encode, score, or extract item may carry in its `text` and `metadata` together. A larger item is rejected with `INVALID_INPUT` (HTTP 400) before it is tokenized. Generation prompts are not items and are not affected. |
 

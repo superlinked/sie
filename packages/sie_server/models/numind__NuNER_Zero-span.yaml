@@ -1,4 +1,5 @@
 sie_id: numind/NuNER_Zero-span
+license: mit
 hf_id: numind/NuNER_Zero-span
 hf_revision: 063b4dec1aaf626058e7c071657b15d52abffca0
 hf_tokenizer_dependencies:

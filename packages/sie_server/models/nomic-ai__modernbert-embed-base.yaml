@@ -1,4 +1,5 @@
 sie_id: nomic-ai/modernbert-embed-base
+license: apache-2.0
 hf_id: nomic-ai/modernbert-embed-base
 hf_revision: d556a88e332558790b210f7bdbe87da2fa94a8d8
 inputs:

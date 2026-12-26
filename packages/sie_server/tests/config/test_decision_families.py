@@ -15,6 +15,7 @@ MODELS = (
     ("baselabs/elephant-1", "14537f08b0374edf9867ed0a4d2bd8df59e0400c", "transformers5"),
     ("baselabs/joey-1", "9efbe485efbed9598dfca5294cbbe8da00e21908", "transformers5"),
     ("baselabs/mammoth-1", "9d1962f193e48a68cf0f3598dc7fb4462fd23ad9", "transformers5"),
+    ("Cloudflare/clef-flash", "22b75507981345858dd152fbd9a6f8c0c4068b0a", "transformers5"),
     ("perplexity-ai/pplx-decider-v1.2", "cce0f3f80033e9d89d80831d5281fd72124aacce", "transformers5"),
     ("perplexity-ai/pplx-decider-v1.3", "1e8da83870a39a7213293b152d895c69ca8182e1", "transformers5"),
     ("perplexity-ai/pplx-decider-flash-v1.3", "3df8d577c17facbdc995536bfb65785f1582a1e6", "transformers5"),

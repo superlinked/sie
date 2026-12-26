@@ -1,4 +1,5 @@
 sie_id: tencent/R3-rerank-0.6b
+license: apache-2.0
 hf_id: tencent/R3-rerank-0.6b
 hf_revision: 6d0c3e486b8653578fd3f0e3c8e7871a0ce01953
 inputs:

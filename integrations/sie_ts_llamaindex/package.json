@@ -1,6 +1,6 @@
 {
   "name": "@superlinked/sie-llamaindex",
-  "version": "0.13.0",
+  "version": "0.14.1",
   "description": "SIE embeddings integration for LlamaIndex.TS",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -35,7 +35,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
-    "llamaindex": "^0.8.37",
+    "llamaindex": "^0.12.1",
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "vitest": "^5.0.0"

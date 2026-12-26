@@ -71,11 +71,14 @@ You need Python 3.12 and a **GPU-backed SIE deployment**. The generative models 
 
 ```bash
 # 1. SIE on a local NVIDIA GPU, or point SIE_CLUSTER_URL / SIE_API_KEY at a managed GPU cluster.
-docker run --gpus all -p 8080:8080 -v sie-hf-cache:/app/.cache/huggingface \
+export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN \
+  -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-default
 
+# In another terminal, export the same SIE_API_KEY or set it in .env.
 cd examples/contract-review-agent
-cp .env.example .env          # edit SIE_CLUSTER_URL / SIE_API_KEY if not localhost
+cp .env.example .env          # edit SIE_CLUSTER_URL if not localhost
 uv sync --frozen
 
 # 2. Fetch a handful of real contracts from CUAD (CC BY 4.0). Downloads a ~18 MB archive once.

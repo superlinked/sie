@@ -1,4 +1,5 @@
 sie_id: WhereIsAI/UAE-Large-V1
+license: mit
 hf_id: WhereIsAI/UAE-Large-V1
 inputs:
   text: true

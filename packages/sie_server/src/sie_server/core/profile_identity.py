@@ -25,7 +25,7 @@ import numpy as np
 import sie_sdk
 import torch
 from huggingface_hub.utils import HFValidationError, validate_repo_id
-from threadpoolctl import threadpool_info
+from threadpoolctl import ThreadpoolController
 
 import sie_server
 from sie_server.config.engine import EngineConfig
@@ -51,6 +51,15 @@ _INFERENCE_DISTRIBUTIONS = (
 )
 
 _RUNTIME_NONCE = uuid4().hex
+
+# Finding the loaded libraries must never run beside a model load. On Linux
+# threadpoolctl calls dl_iterate_phdr with a Python callback, which holds the
+# dynamic loader's lock while it waits for the GIL. An import of an extension
+# module in another thread holds the GIL while its dlopen waits for the loader's
+# lock, so the two stop each other and the whole process for good. The server
+# imports this module on its main thread before it starts any other, and NumPy's
+# BLAS is loaded by the import above. Reading a found library takes no walk.
+_LIBRARIES_LOADED_AT_IMPORT = ThreadpoolController()
 
 
 def runtime_instance_id() -> str:
@@ -315,12 +324,13 @@ def _numerical_libraries() -> dict[str, Any]:
 
     Only libraries loaded from NumPy's installation are observed. A library that
     another package loads later must not change the identity: a process reports
-    the same identity before and after it loads a model.
+    the same identity before and after it loads a model. The libraries are found
+    once, at import, and their thread counts are read on every call.
     """
     keys = ("user_api", "internal_api", "prefix", "version", "num_threads", "threading_layer", "architecture")
     blas = [
         {key: library.get(key) for key in keys}
-        for library in threadpool_info()
+        for library in _LIBRARIES_LOADED_AT_IMPORT.info()
         if library.get("user_api") == "blas" and _from_numpy_installation(library.get("filepath"))
     ]
     if any(

@@ -1,4 +1,5 @@
 sie_id: vllm-sr/d3-ultra
+license: apache-2.0
 hf_id: vllm-sr/d3-ultra
 hf_revision: 37fee01926f3de396620e794201b074fb427ac2d
 inputs:

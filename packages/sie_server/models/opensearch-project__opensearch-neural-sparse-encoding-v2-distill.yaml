@@ -1,4 +1,5 @@
 sie_id: opensearch-project/opensearch-neural-sparse-encoding-v2-distill
+license: apache-2.0
 hf_id: opensearch-project/opensearch-neural-sparse-encoding-v2-distill
 hf_revision: 269e6638b2c4f648996691f6d751495285d8f330
 inputs:

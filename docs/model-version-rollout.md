@@ -70,20 +70,23 @@ existing model.
 - Leave `SIE_IDLE_EVICT_S` unset on `v1`'s workers, or longer than the window
   in which you may roll back, so an idle `v1` stays loaded.
 
-The examples use these variables:
+From 0.14.0 the gateway and the workers require a token by default. The chart README
+shows how to read the [gateway token](../deploy/helm/sie-cluster/README.md#gateway-token)
+and the [worker token](../deploy/helm/sie-cluster/README.md#worker-token). Export them
+first, as `SIE_API_KEY` and `WORKER_TOKEN`; the Python examples read them too. Then set
+the variables that the examples use:
 
 ```bash
 CONFIG_URL=http://sie-config:8080   # sie-config, for example through kubectl port-forward
 GATEWAY_URL=http://sie-gateway:8080
 ADMIN="Authorization: Bearer $SIE_ADMIN_TOKEN"
+CLIENT="Authorization: Bearer $SIE_API_KEY"      # a gateway client token
 WORKER_URL=http://localhost:8081    # one worker: kubectl port-forward pod/<worker pod> 8081:8080
+WORKER="Authorization: Bearer $WORKER_TOKEN"     # the worker token
 ```
 
 Some steps ask one worker directly. Forward a port to each worker's pod in turn.
-With `workers.auth.enabled`, these requests need the
-[worker token](../deploy/helm/sie-cluster/README.md#worker-token): pass it as
-`api_key` to the client, or with `curl` add
-`-H "Authorization: Bearer $WORKER_TOKEN"`.
+These requests need the worker token, not the gateway token.
 
 A pod with several worker containers (`worker-0`, `worker-1` and so on) is
 different: its sidecar chooses the container that gets a model, and a direct request
@@ -176,12 +179,14 @@ Send requests to the new version by its id. The first one loads the weights;
 the SDK waits while the model loads:
 
 ```python
+import os
+
 from sie_sdk import SIEClient
 
 GATEWAY_URL = "http://sie-gateway:8080"
 NEW_VERSION = "acme/classifier-v2"
 
-with SIEClient(GATEWAY_URL) as client:
+with SIEClient(GATEWAY_URL, api_key=os.environ["SIE_API_KEY"]) as client:
     client.encode(NEW_VERSION, {"text": "warm-up"}, provision_timeout_s=900)
     assert client.get_model(NEW_VERSION)["loaded"]
 ```
@@ -193,13 +198,13 @@ the workers of all pools, and `name` is the name of the worker's pod, so when `v
 has a pool of its own, look only at the pods of that pool:
 
 ```bash
-curl -fsS "$GATEWAY_URL/health" | jq '[.workers[] | {name, loaded: (.loaded_models | index("acme/classifier-v2") != null)}]'
+curl -fsS "$GATEWAY_URL/health" -H "$CLIENT" | jq '[.workers[] | {name, loaded: (.loaded_models | index("acme/classifier-v2") != null)}]'
 ```
 
-Warm a worker that is still missing directly, with `SIEClient(WORKER_URL)` and the
-same request, or pin the model as below. More requests through the gateway may never
-reach it: the gateway sends text generation to workers that already have the model
-loaded.
+Warm a worker that is still missing directly, with
+`SIEClient(WORKER_URL, api_key=os.environ["WORKER_TOKEN"])` and the same request,
+or pin the model as below. More requests through the gateway may never reach it: the
+gateway sends text generation to workers that already have the model loaded.
 
 Compare the new version's outputs with what you expect before you move any
 traffic. Clients of `acme/classifier` still reach `v1` throughout.
@@ -233,7 +238,7 @@ If a warm-up request fails with `MODEL_LOAD_FAILED`, ask the worker itself for t
 reason. The gateway reports every load failure as permanent:
 
 ```bash
-curl -fsS "$WORKER_URL/v1/models/acme/classifier-v2" | jq '{state, last_error}'
+curl -fsS "$WORKER_URL/v1/models/acme/classifier-v2" -H "$WORKER" | jq '{state, last_error}'
 ```
 
 - `state` is `failed` and `last_error.permanent` is `false`: the worker refuses the
@@ -263,7 +268,7 @@ The response names the previous target, so record it for the rollback:
 A gateway has applied the switch when it lists the alias on the new version:
 
 ```python
-with SIEClient(GATEWAY_URL) as client:
+with SIEClient(GATEWAY_URL, api_key=os.environ["SIE_API_KEY"]) as client:
     assert "acme/classifier" in client.get_model("acme/classifier-v2")["aliases"]
 ```
 
@@ -364,12 +369,14 @@ target it finds there.
    is still cold on the next:
 
    ```python
+   import os
+
    from sie_sdk import SIEClient
 
    MODEL = "acme/policy"
    WORKER_URL = "http://localhost:8081"
 
-   with SIEClient(WORKER_URL) as client:
+   with SIEClient(WORKER_URL, api_key=os.environ["WORKER_TOKEN"]) as client:
        client.extract(
            MODEL,
            {"text": "warm-up"},
@@ -394,7 +401,7 @@ target it finds there.
    which returns the resident names in `lora_adapters`:
 
    ```bash
-   curl -fsS "$WORKER_URL/v1/models/acme/policy" | jq '.lora_adapters'
+   curl -fsS "$WORKER_URL/v1/models/acme/policy" -H "$WORKER" | jq '.lora_adapters'
    ```
 
    Repeat this step on a worker that restarted, also for the version you would roll
@@ -426,7 +433,7 @@ target it finds there.
    `alias_loras`:
 
    ```python
-   with SIEClient("http://sie-gateway:8080") as client:
+   with SIEClient("http://sie-gateway:8080", api_key=os.environ["SIE_API_KEY"]) as client:
        assert client.get_model(MODEL)["alias_loras"]["acme/classifier"] == "policy-v8"
    ```
 

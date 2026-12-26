@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliner-pii-edge-v1.0
+license: apache-2.0
 hf_id: knowledgator/gliner-pii-edge-v1.0
 hf_revision: 9b7f39b0a2da971a5beea78d35f1539d4009c891
 inputs:

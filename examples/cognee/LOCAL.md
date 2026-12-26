@@ -9,12 +9,22 @@ supports the selected models and has enough memory to run them.
 The commands below start SIE Local services on the machine where they run.
 For model workers in your cloud, follow the [SIE Cluster section](#sie-cluster).
 
+From 0.14.0 a server in Docker requires a token. Create one for all the
+containers below, and set the same value in every terminal that starts one:
+
+```sh
+export SIE_API_KEY=$(openssl rand -hex 24)
+```
+
+The native servers under [Apple Silicon](#apple-silicon) listen on this machine
+only and need no token.
+
 ## Linux CPU
 
 The default CPU bundle provides supported embedding/reranking models:
 
 ```sh
-docker run -p 127.0.0.1:8080:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 127.0.0.1:8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
 ```
@@ -51,7 +61,7 @@ Use separate bundle images for incompatible model runtimes:
 For example, the generation service:
 
 ```sh
-docker run --gpus all -p 127.0.0.1:8081:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 127.0.0.1:8081:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang
 ```
@@ -67,7 +77,7 @@ override, replace the CUDA 12 generation service above with this service.
 Stop the previous generation container before reusing host port 8081:
 
 ```sh
-docker run --gpus all -p 127.0.0.1:8081:8080 \
+SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 127.0.0.1:8081:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda13-sglang-cu130
 ```
@@ -76,6 +86,7 @@ Set the generation endpoint and model in the example's `.env`:
 
 ```dotenv
 SIE_LLM_BASE_URL=http://localhost:8081
+SIE_LLM_API_KEY=<token>
 SIE_LLM_MODEL=Qwen/Qwen3.8-27B-FP8
 ```
 
@@ -87,14 +98,21 @@ Once each role is served, set these values in the example's `.env`:
 
 ```dotenv
 SIE_BASE_URL=http://localhost:8080
-SIE_API_KEY=
+SIE_API_KEY=<token>
 SIE_EMBEDDING_BASE_URL=http://localhost:8080
 SIE_RERANK_BASE_URL=http://localhost:8080
 SIE_LLM_BASE_URL=http://localhost:8081
+SIE_LLM_API_KEY=<token>
 SIE_OCR_BASE_URL=http://localhost:8082
+SIE_OCR_API_KEY=<token>
 SIE_DECISION_BASE_URL=http://localhost:8083
+SIE_DECISION_API_KEY=<token>
 SIE_COGNEE_NAMESPACE=local-example-v1
 ```
+
+Replace `<token>` with the value that `echo $SIE_API_KEY` prints. A role on
+another port than `SIE_BASE_URL` does not use `SIE_API_KEY`, so it has its own
+key. Leave the key empty for a native server without a token.
 
 Remove conflicting exported shell values; they take precedence over `.env`.
 If a model has a different served ID, set its `SIE_<ROLE>_MODEL` override.

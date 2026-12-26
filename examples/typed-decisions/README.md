@@ -266,6 +266,11 @@ the backend:
 - The LLMs need a server built with SGLang (the
   `sie-server:latest-cuda12-sglang` image).
 
+From 0.14.0 a server in Docker requires a token. Run
+`export SIE_API_KEY=$(openssl rand -hex 24)`, start the server with
+`SIE_AUTH_TOKEN=$SIE_API_KEY docker run -e SIE_AUTH_TOKEN ...`, and set the same
+`SIE_API_KEY` in the terminal that runs the commands below.
+
 The steps are the ones PREREGISTRATION.md fixes: every phrasing on dev, then
 the tuned configuration on dev, then the test slice once.
 `gliclass-large-v1-one-call` takes `gliclass-large-v1`'s settings and is
@@ -279,7 +284,8 @@ uv run python build_inputs.py                  # rebuilds data/inputs/<set>/case
 BACKENDS="laya laya-typed-decisions gliformer-large gliclass-instruct-large-grouped gliclass-instruct-large
           gliclass gliclass-large-v1 gliclass-base-v1 gliclass-small-v1 gliner2-base gliner2-large nli-modernbert-base
           gliner2.5-decide gliner2.5-multi-decide gliner2.5-decide-1b"
-URL=http://localhost:8080
+export SIE_BASE_URL=http://localhost:8080   # multitask.py sends SIE_API_KEY only to this server
+URL=$SIE_BASE_URL
 SIE_COMMIT=d41ba7fb828cedb6a08f4c4028c6ce621385168f   # the SIE commit your server runs
 
 # 1. Dev, every phrasing the plan gives each backend, then choose the phrasing per question
@@ -319,8 +325,8 @@ python3 run.py --merge run-output/*--*.json --server-commit "$SIE_COMMIT"   # ca
 ```
 
 Rebuilt inputs can differ from the published ones, because NVD records keep
-changing after publication. Set `SIE_BASE_URL` (or pass `--url`) to point the
-backends at another server, and `SIE_API_KEY` when that server needs one.
+changing after publication. Change `SIE_BASE_URL` to point the backends at
+another server, and set `SIE_API_KEY` when that server needs one.
 `--limit N` records the first N cases for a quick look and marks the recording
 incomplete.
 

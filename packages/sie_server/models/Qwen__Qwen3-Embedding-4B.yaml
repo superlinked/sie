@@ -1,4 +1,5 @@
 sie_id: Qwen/Qwen3-Embedding-4B
+license: apache-2.0
 hf_id: Qwen/Qwen3-Embedding-4B
 hf_revision: 5cf2132abc99cad020ac570b19d031efec650f2b
 inputs:

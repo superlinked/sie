@@ -4,6 +4,8 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +49,24 @@ pub struct SealedRoute {
     /// Synthetic machine profile; the middle segment of the dispatch lane string.
     pub machine_profile: String,
 }
+
+/// The adapter a sealed model runs on, for the routes that answer from it.
+///
+/// A sealed model has no catalog entry, so [`ModelAccessPolicy::sealed_adapter`]
+/// supplies what `/v1/decisions` and `/v1/systemone` read from the entry of a
+/// catalog model.
+pub struct SealedAdapter {
+    /// The adapter class, `module:Class`.
+    pub adapter_path: String,
+    /// The names in the profile's `loadtime.labels`, in answer order. Empty
+    /// when it configures none.
+    pub labels: Vec<String>,
+}
+
+/// The answer of [`ModelAccessPolicy::sealed_adapter`].
+pub type SealedAdapterFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<Option<SealedAdapter>, axum::response::Response>> + Send + 'a>,
+>;
 
 /// A deployment hook to keep certain models visible/servable only to authorized
 /// callers, decided on the RESOLVED model id and the request extensions (which
@@ -117,6 +137,22 @@ pub trait ModelAccessPolicy: Send + Sync {
         _ext: &axum::http::Extensions,
     ) -> Option<SealedRoute> {
         None
+    }
+
+    /// The adapter of a model [`Self::sealed_route`] serves, or `None` when the
+    /// deployment does not know it; the model then answers no decisions.
+    ///
+    /// Asked once or twice per decision request, only after [`Self::visible`]
+    /// and [`Self::serving_refusal`] have passed for the caller and
+    /// [`Self::sealed_route`] has returned a route. An implementation MUST NOT
+    /// re-derive ownership here. `Err` is the finished response to a lookup
+    /// that failed, in the shape [`Self::serving_refusal`] uses.
+    fn sealed_adapter<'a>(
+        &'a self,
+        _resolved_model: &'a str,
+        _ext: &'a axum::http::Extensions,
+    ) -> SealedAdapterFuture<'a> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     fn generation_route_policy(&self) -> Option<&dyn GenerationRoutePolicy> {

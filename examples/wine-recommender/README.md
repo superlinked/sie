@@ -72,8 +72,21 @@ flowchart TD;
 
 In order to run this demo, you will need to start the SIE server. Please refer to the [SIE quickstart page](https://superlinked.com/docs/quickstart) for detailed instructions
 
-The app needs `CLUSTER_URL` so it knows where SIE is running. `API_KEY`
-is optional and should stay blank for a local unauthenticated SIE server.
+The app needs `CLUSTER_URL` so it knows where SIE is running, and `API_KEY`,
+the token SIE requires. The backend runs in a container, so SIE must listen beyond
+`127.0.0.1`, and from 0.14.0 such a server requires a token. Create one:
+
+```bash
+export SIE_API_KEY=$(openssl rand -hex 24)
+echo $SIE_API_KEY   # the value for API_KEY in .env
+```
+
+Then start SIE in the same terminal, with one of these:
+
+- Docker: run `export SIE_AUTH_TOKEN=$SIE_API_KEY`, then add `-e SIE_AUTH_TOKEN` to the
+  quickstart's `docker run`.
+- Native: `SIE_AUTH_TOKEN=$SIE_API_KEY sie-server serve --host 0.0.0.0`. Without
+  `--host`, the server listens on `127.0.0.1` and the backend cannot use it.
 
 ## Running the full Demo
 
@@ -87,6 +100,7 @@ From the repo root:
 ```bash
 cd examples/wine-recommender
 cp .env.example .env
+# Set API_KEY in .env to the token you started SIE with.
 # If SIE is not running on your host at port 8080, edit CLUSTER_URL in .env.
 docker compose up --build
 ```
@@ -111,7 +125,7 @@ docker compose down
 - The duplicated setup is intentional so both subprojects can be run individually
 
 If you are running the full demo, put the required backend keys in the root `.env`.
-For local/self-hosted SIE without auth, leave `API_KEY=` blank.
+Leave `API_KEY=` blank only for an SIE server that requires no token.
 
 ## What To Try
 

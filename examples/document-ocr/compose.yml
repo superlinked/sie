@@ -14,11 +14,15 @@ services:
       - "8080"
       - --preload
       - naver-clova-ix/donut-base-finetuned-cord-v2,naver-clova-ix/donut-base-finetuned-docvqa,urchade/gliner_multi-v2.1,PaddlePaddle/PaddleOCR-VL-1.5:transformers
+    # The server requires this token and web/server.ts sends it. Both read
+    # SIE_API_KEY from .env, or from the shell, which takes precedence.
+    environment:
+      SIE_AUTH_TOKEN: "${SIE_API_KEY:?Set SIE_API_KEY in .env, see the README}"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
+    # The image defines the check. Only its timings are set here, for the preload.
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
       interval: 5s
       timeout: 3s
       retries: 90

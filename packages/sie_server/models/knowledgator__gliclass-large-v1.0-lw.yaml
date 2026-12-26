@@ -1,4 +1,5 @@
 sie_id: knowledgator/gliclass-large-v1.0-lw
+license: apache-2.0
 hf_id: knowledgator/gliclass-large-v1.0-lw
 hf_revision: 49fbe372310aae9f9fe6e07b4dafe355047ad92d
 inputs:

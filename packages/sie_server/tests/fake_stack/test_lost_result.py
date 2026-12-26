@@ -112,6 +112,7 @@ def queue_stack() -> Iterator[QueueStack]:
             volumes=common_volumes,
             environment={
                 **worker_env,
+                "SIE_AUTH_MODE": "none",
                 "SIE_FAKE_MEMORY_BUDGET": "4GiB",
                 # The lost-result fault: rerank dispatches block on a latch
                 # that is never released (timeout far above the gateway's).
@@ -148,6 +149,7 @@ def queue_stack() -> Iterator[QueueStack]:
             _image("SIE_GATEWAY_IMAGE", "sie-gateway:test"),
             ports={"8080/tcp": gateway_port},
             environment={
+                "SIE_AUTH_MODE": "none",
                 "SIE_GATEWAY_HEALTH_MODE": "nats",
                 "SIE_NATS_URL": f"nats://sie-fake-nats-{run_id}:4222",
                 "SIE_GATEWAY_REQUEST_TIMEOUT": str(GATEWAY_TIMEOUT_S),

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,13 +20,14 @@ def action_steps() -> list[dict]:
     return yaml.safe_load(ACTION.read_text())["runs"]["steps"]
 
 
-def run_step(step: dict, directory: Path) -> subprocess.CompletedProcess[str]:
+def run_step(step: dict, directory: Path, **inputs: str) -> subprocess.CompletedProcess[str]:
     values = {
-        "EVIDENCE": "",
+        "PATTERN": "",
         "DIRECTORY": str(directory),
         "KIND": "docker",
         "VERSION": IDENTITY["version"],
         "SHA": IDENTITY["source_revision"],
+        **inputs,
     }
     assert set(step["env"]) <= set(values)
     return subprocess.run(  # noqa: S603 - execute the checked-in action script
@@ -58,6 +61,26 @@ def test_download_check_rejects_missing_files_and_clears_them(tmp_path, missing)
         assert not directory.exists()
 
 
+@pytest.mark.parametrize("damage", [None, "missing", "truncated"])
+def test_download_check_rejects_an_incomplete_set_of_image_sboms(tmp_path, damage):
+    command = [sys.executable, "tools/mise_tasks/docker_task.py", "expected", "--registry", "ghcr.io/superlinked"]
+    images = subprocess.check_output([*command, "--version", IDENTITY["version"]], cwd=ROOT, text=True).split()  # noqa: S603
+    assert len(images) > 1
+    for image in images:
+        name = image.rpartition("/")[2].replace(":", "-")
+        directory = tmp_path / f"sbom-image-{name}"
+        directory.mkdir()
+        (directory / f"{name}.spdx.json").write_text("{}")
+        (directory / f"{name}.notices.txt").write_text("notices")
+        artifact.create_manifest(directory, kind="sbom-image", **IDENTITY)
+    if damage == "missing":
+        shutil.rmtree(directory)
+    elif damage == "truncated":
+        (directory / f"{name}.notices.txt").write_text("not")
+    result = run_step(action_steps()[1], tmp_path, PATTERN="sbom-image-*", KIND="sbom-image")
+    assert (result.returncode == 0) is (damage is None), result.stderr
+
+
 def test_failed_check_downloads_the_same_artifact_once_more():
     first, check, remove, second = action_steps()
     assert first["uses"] == second["uses"]
@@ -88,7 +111,9 @@ def test_release_workflows_download_only_through_the_checked_action():
         ("publish-docker.yml", "alias"),
         ("publish-helm.yml", "publish"),
         ("publish-native.yml", "publish"),
+        ("publish-sbom.yml", "publish"),
         ("release-native.yml", "build"),
+        ("release-sbom.yml", "build"),
         ("release.yml", "python-publish"),
         ("release.yml", "npm-publish"),
     }
