@@ -3762,9 +3762,14 @@ class ModelRegistry:
                 )
 
         except asyncio.CancelledError:
-            # A cancelled load must still release the staged source, then propagate.
+            # A cancelled load must release the staged source and the reservations it took, then propagate:
+            # leaving the placeholder behind would make every later request wait for a load that is gone.
             if loaded_model is not None and (capability := loaded_model.adapter.lora_capability()) is not None:
                 capability.discard_lora_source(lora)
+            if loaded_model is not None and self._loaded.get(model) is loaded_model:
+                loaded_model.loras.pop(lora, None)
+                if victim is not None and (victim_state := loaded_model.loras.get(victim)) is not None:
+                    victim_state.unloading = False
             raise
         except Exception as error:
             logger.exception("Error loading LoRA '%s' for model '%s'", lora, model)
