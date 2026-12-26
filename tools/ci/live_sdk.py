@@ -18,7 +18,7 @@ MODEL = "sie-fake"
 
 
 def wait_for_url(log: Path, process: subprocess.Popen, timeout: float = 300) -> str:
-    """Return the URL that a server started with ``-p 0`` writes to its log once it listens.
+    """Return the URL that a server started with ``-p 0 --log-level info`` writes to its log once it listens.
 
     The server picks its port itself: a port picked here could be taken before the server binds it.
     """
@@ -102,6 +102,8 @@ def main() -> None:
                 "127.0.0.1",
                 "-p",
                 "0",
+                "--log-level",
+                "info",
                 "-d",
                 "cpu",
                 "-b",

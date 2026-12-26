@@ -204,6 +204,8 @@ def server_command(models: Sequence[str]) -> list[str]:
         "127.0.0.1",
         "-p",
         "0",
+        "--log-level",
+        "info",
         "-d",
         "cpu",
         "-m",

@@ -110,9 +110,13 @@ def main() -> int:
         }
         for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "SIE_API_KEY", "SIE_GATEWAY_URL", "SIE_NATS_URL"):
             env.pop(key, None)
-        serve = ["-m", "sie_server.cli", "serve", "--host", "127.0.0.1", "-p", "0", "-d", "cpu", "-b", "fake"]
+        serve = ["-m", "sie_server.cli", "serve", "--host", "127.0.0.1", "-p", "0", "--log-level", "info"]
         process = subprocess.Popen(
-            [sys.executable, *serve], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+            [sys.executable, *serve, "-d", "cpu", "-b", "fake"],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         try:
             url = wait_for_url(LOGS / "latest-clients.log", process)

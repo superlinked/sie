@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import json
 import os
@@ -1689,14 +1688,19 @@ def route_ports() -> Iterator[list[int]]:
     They are below the range that the system assigns to other connections. The port before them stays bound,
     so that no other test run takes the same ones.
     """
-    with socket.socket() as claim:
-        for first in range(19_000, 20_000, 4):
-            with contextlib.suppress(OSError):
+    for first in range(19_000, 20_000, 4):
+        ports = [first + 1, first + 2, first + 3]
+        with socket.socket() as claim:
+            try:
                 claim.bind(("127.0.0.1", first))
-                break
-        else:
-            pytest.fail("no free ports for the NATS routes")
-        yield [first + 1, first + 2, first + 3]
+                for port in ports:
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            yield ports
+            return
+    pytest.fail("no free ports for the NATS routes")
 
 
 def _route_count(monitor_url: str) -> int:
