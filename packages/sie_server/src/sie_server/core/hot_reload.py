@@ -126,10 +126,6 @@ class HotReloader:
         self._reload_task: asyncio.Task[None] | None = None
         self._running = False
 
-        # Config files whose model the bundle or model filter left out at start.
-        # An edit must not add it.
-        self._left_out_files: set[str] = set()
-
         # Track models being reloaded (for request draining)
         self._reloading: set[str] = set()
         self._reload_lock = asyncio.Lock()
@@ -172,8 +168,6 @@ class HotReloader:
             return
 
         logger.info("Starting hot reloader on %s", self._models_dir)
-
-        self._note_left_out_files()
 
         # Register callback and start watcher
         self._watcher.on_change(self._on_file_change)
@@ -304,11 +298,6 @@ class HotReloader:
                     error=str(e),
                 )
 
-    def _note_left_out_files(self) -> None:
-        self._left_out_files = {
-            path.name for path in self._models_dir.glob("*.yaml") if self._served_model_id(path.stem) is None
-        }
-
     def _config_path(self, change: ModelChange) -> Path:
         """Return the model's own file. ``adapter.py`` lives in a folder named like it.
 
@@ -329,14 +318,16 @@ class HotReloader:
         config_path = self._config_path(change)
         if not config_path.exists():
             return False
-        return (
-            change.change_type == ChangeType.DELETED
-            or config_path.name in self._left_out_files
-            or self._served_model_id(config_path.stem) is not None
-        )
+        return change.change_type == ChangeType.DELETED or self._served_model_id(config_path.stem) is not None
 
-    def _is_served(self, model_id: str) -> bool:
-        return any(name == model_id or name.startswith(f"{model_id}:") for name in self._registry.model_names)
+    @staticmethod
+    def _left_out(model_name: str, change: ModelChange) -> ReloadResult:
+        return ReloadResult(
+            model_name=model_name,
+            status=ReloadStatus.SKIPPED,
+            change_type=change.change_type,
+            error="this server does not serve the model; restart it with the model selected",
+        )
 
     def _served_model_id(self, file_name: str) -> str | None:
         """Return the served model whose file or folder is ``file_name``.
@@ -383,7 +374,8 @@ class HotReloader:
             )
 
         model_name = config.sie_id
-        await self._registry.add_config_async(config, self._models_dir)
+        if not await self._registry.add_config_async(config, self._models_dir, keep_startup_filter=True):
+            return self._left_out(model_name, change)
 
         logger.info("Added new model: %s", model_name)
         return ReloadResult(
@@ -432,14 +424,6 @@ class HotReloader:
             )
 
         model_name = config.sie_id
-        if config_path.name in self._left_out_files and not self._is_served(model_name):
-            return ReloadResult(
-                model_name=model_name,
-                status=ReloadStatus.SKIPPED,
-                change_type=change.change_type,
-                error="this server does not serve the model; restart it with the model selected",
-            )
-
         was_loaded = self._registry.is_loaded(model_name)
 
         if was_loaded:
@@ -459,7 +443,8 @@ class HotReloader:
             finally:
                 self._reloading.discard(model_name)
 
-        await self._registry.add_config_async(config, self._models_dir)
+        if not await self._registry.add_config_async(config, self._models_dir, keep_startup_filter=True):
+            return self._left_out(model_name, change)
 
         # Reload model if it was loaded before
         if was_loaded and self._registry.has_model(model_name):
@@ -492,7 +477,6 @@ class HotReloader:
         Returns:
             Result of the operation.
         """
-        self._left_out_files.discard(self._config_path(change).name)
         model_name = self._served_model_id(change.model_name) or change.model_name
 
         # The registry owns config mutation and drains any loaded base/profile

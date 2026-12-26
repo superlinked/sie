@@ -21,6 +21,7 @@ from sie_server.core.hot_reload import (
     ReloadResult,
     ReloadStatus,
 )
+from sie_server.core.loader import load_model_config
 from sie_server.core.registry import ModelRegistry
 from sie_server.core.watcher import ChangeType, ModelChange
 
@@ -414,7 +415,7 @@ class TestSlashInModelName:
     """A real registry and real files, for the names the catalog uses."""
 
     @staticmethod
-    def _write(models_dir: Path, model_id: str, max_sequence_length: int, *, profile: str = "default") -> Path:
+    def _write(models_dir: Path, model_id: str, max_sequence_length: int, *profiles: str) -> Path:
         path = models_dir / f"{model_id.replace('/', '__')}.yaml"
         path.write_text(
             yaml.safe_dump(
@@ -428,6 +429,7 @@ class TestSlashInModelName:
                             "max_batch_tokens": 1024,
                             "adapter_path": "sie_server.adapters.fake.adapter:FakeAdapter",
                         }
+                        for profile in profiles or ("default",)
                     },
                 }
             )
@@ -439,9 +441,7 @@ class TestSlashInModelName:
         models_dir: Path, model_filter: list[str] | None = None, pool_name: str | None = None
     ) -> tuple[HotReloader, ModelRegistry]:
         registry = ModelRegistry(models_dir=models_dir, device="cpu", model_filter=model_filter, pool_name=pool_name)
-        reloader = HotReloader(registry, models_dir)
-        reloader._note_left_out_files()
-        return reloader, registry
+        return HotReloader(registry, models_dir), registry
 
     @staticmethod
     async def _change(reloader: HotReloader, path: Path, change_type: ChangeType) -> ReloadResult:
@@ -476,9 +476,9 @@ class TestSlashInModelName:
 
     @pytest.mark.asyncio
     async def test_a_config_without_a_default_profile_is_applied(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "org/model", 128, profile="fast")
+        path = self._write(tmp_path, "org/model", 128, "fast")
         reloader, registry = self._reloader(tmp_path)
-        self._write(tmp_path, "org/model", 256, profile="fast")
+        self._write(tmp_path, "org/model", 256, "fast")
 
         result = await self._change(reloader, path, ChangeType.MODIFIED)
 
@@ -558,9 +558,12 @@ class TestSlashInModelName:
         assert registry.model_names == ["org/new"]
 
     @pytest.mark.asyncio
-    async def test_a_model_moved_to_another_pool_can_come_back(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("model_filter", [None, ["org/model"]])
+    async def test_a_model_moved_to_another_pool_can_come_back(
+        self, tmp_path: Path, model_filter: list[str] | None
+    ) -> None:
         path = self._write(tmp_path, "org/model", 128)
-        reloader, registry = self._reloader(tmp_path, pool_name="default")
+        reloader, registry = self._reloader(tmp_path, model_filter, pool_name="default")
         original = path.read_text()
         path.write_text(original + "pool: elsewhere\n")
         await self._change(reloader, path, ChangeType.MODIFIED)
@@ -580,6 +583,9 @@ class TestSlashInModelName:
         self._write(tmp_path, "org/model", 128)
         path = self._write(tmp_path, "org/other", 128)
         reloader, registry = self._reloader(tmp_path, ["org/model"])
+        self._write(tmp_path, "org/other", 256, "default", "new")
+        # The lease would hold up requests, and nothing changes here.
+        registry._config_mutation_lease = MagicMock(side_effect=AssertionError)  # type: ignore[method-assign]
 
         with caplog.at_level("INFO", logger="sie_server.core.hot_reload"):
             result = await self._change(reloader, path, change_type)
@@ -587,7 +593,74 @@ class TestSlashInModelName:
 
         assert result.status == ReloadStatus.SKIPPED
         assert registry.model_names == ["org/model"]
-        assert "Reload skipped: modified org/other - this server does not serve the model" in caplog.text
+        assert f"Reload skipped: {change_type.value} org/other - this server does not serve the model" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change_type", [ChangeType.ADDED, ChangeType.MODIFIED])
+    @pytest.mark.parametrize("model_id", ["model", "org/model"])
+    @pytest.mark.parametrize("profile", ["", ":fast"])
+    async def test_an_edit_does_not_serve_a_profile_that_was_filtered_out(
+        self, tmp_path: Path, change_type: ChangeType, model_id: str, profile: str
+    ) -> None:
+        served = f"{model_id}{profile}"
+        path = self._write(tmp_path, model_id, 128, "default", "fast", "slow")
+        reloader, registry = self._reloader(tmp_path, [served])
+        self._write(tmp_path, model_id, 256, "default", "fast", "slow", "new")
+
+        result = await self._change(reloader, path, change_type)
+
+        assert result.status == ReloadStatus.SUCCESS
+        assert set(registry.model_names) == {served, f"{model_id}:new"}
+        assert registry.get_config(served).max_sequence_length == 256
+
+    @pytest.mark.asyncio
+    async def test_a_renamed_profile_is_served_under_its_new_name(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "org/model", 128, "default", "fast")
+        reloader, registry = self._reloader(tmp_path, ["org/model:fast"])
+        self._write(tmp_path, "org/model", 128, "default", "renamed")
+
+        await self._change(reloader, path, ChangeType.MODIFIED)
+
+        assert registry.model_names == ["org/model:renamed"]
+
+    @pytest.mark.asyncio
+    async def test_a_model_added_while_running_can_be_deleted_and_written_again(self, tmp_path: Path) -> None:
+        self._write(tmp_path, "org/model", 128)
+        reloader, registry = self._reloader(tmp_path, ["org/model"])
+        path = self._write(tmp_path, "org/new", 128)
+        await self._change(reloader, path, ChangeType.ADDED)
+        registry.rescan_configs()
+        path.unlink()
+        await self._change(reloader, path, ChangeType.DELETED)
+        assert registry.model_names == ["org/model"]
+        self._write(tmp_path, "org/new", 128)
+
+        await self._change(reloader, path, ChangeType.ADDED)
+
+        assert set(registry.model_names) == {"org/model", "org/new"}
+
+    @pytest.mark.asyncio
+    async def test_without_a_filter_an_edit_adds_a_new_profile(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "org/model", 128)
+        reloader, registry = self._reloader(tmp_path)
+        self._write(tmp_path, "org/model", 128, "default", "new")
+
+        await self._change(reloader, path, ChangeType.MODIFIED)
+
+        assert set(registry.model_names) == {"org/model", "org/model:new"}
+
+    @pytest.mark.asyncio
+    async def test_an_edit_keeps_a_profile_that_was_added_while_running(self, tmp_path: Path) -> None:
+        path = self._write(tmp_path, "org/model", 128, "default", "fast")
+        reloader, registry = self._reloader(tmp_path, ["org/model"])
+        await registry.add_config_async(load_model_config(path))
+        assert set(registry.model_names) == {"org/model", "org/model:fast"}
+        self._write(tmp_path, "org/model", 256, "default", "fast")
+
+        await self._change(reloader, path, ChangeType.MODIFIED)
+
+        assert set(registry.model_names) == {"org/model", "org/model:fast"}
+        assert registry.get_config("org/model:fast").max_sequence_length == 256
 
     @pytest.mark.asyncio
     async def test_a_new_file_is_served_when_its_events_end_in_an_edit(self, tmp_path: Path) -> None:
