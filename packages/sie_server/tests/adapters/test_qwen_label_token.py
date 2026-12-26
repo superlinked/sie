@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import math
 import shutil
 import threading
 import time
@@ -16,6 +17,7 @@ import msgpack
 import pytest
 import safetensors
 import torch
+import yaml
 from fastapi import FastAPI
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -38,6 +40,7 @@ from sie_server.types.responses import ErrorCode
 from tokenizers import Tokenizer, models, pre_tokenizers
 from torch.utils._python_dispatch import TorchDispatchMode
 
+MODELS = Path(__file__).resolve().parents[2] / "models"
 TEMPLATE = "Message: {text}\nLabel:"
 LABELS = {"spam": " SPAM", "harassment": " HARASS"}
 WORDS = ["Message", ":", "Label", "x", "buy", "cheap", "watches", "now", "you", "are", "awful", "hello", "fine"]
@@ -1845,9 +1848,9 @@ def test_a_profile_that_declares_more_adapters_than_the_engines_limit_does_not_l
 
 
 @contextlib.asynccontextmanager
-async def served(adapter, sources, monkeypatch):
+async def served(adapter, sources, monkeypatch, config=None):
     """The adapter behind its worker, as ``/v1/decisions`` and the queue executor reach it."""
-    config = ModelConfig.model_validate(
+    config = config or ModelConfig.model_validate(
         {
             "sie_id": "acme/policy",
             "hf_id": "acme/policy",
@@ -1971,3 +1974,59 @@ async def test_queued_items_carry_the_version_of_their_slot_into_the_conflict_ch
         with pytest.raises(decisions.ItemFailedError) as conflict:
             decisions.response_from_extract(answered, request, 0)
         assert conflict.value.code == decisions.VERSION_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_the_shipped_policy_vector_answers_every_policy_with_its_preloaded_adapter(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    """The catalog entry through its own load: requests name no adapter and get the adapter's version and calibration."""
+    name = "superlinked/policy-vector-v3"
+    config = ModelConfig.model_validate(yaml.safe_load((MODELS / f"{name.replace('/', '__')}.yaml").read_text()))
+    loadtime = config.resolve_profile("default").loadtime
+    letters = tmp_path / "checkpoint"
+    shutil.copytree(checkpoint, letters)
+    vocab = ["[UNK]", *WORDS, *(token.strip() for token in (*loadtime["labels"].values(), loadtime["none_label"]))]
+    tokenizer = Tokenizer(models.WordLevel({word: index for index, word in enumerate(vocab)}, "[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.save(str(letters / "tokenizer.json"))
+    monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", lambda *args, **kwargs: letters)
+    weights, fetched = tmp_path / "adapter", []
+    weights.mkdir()
+    with_weights(weights)
+    base = {"base_model_name_or_path": config.hf_id, "revision": config.hf_revision}
+    (weights / "adapter_config.json").write_text(json.dumps(base))
+    scoring_config(weights, "adapter-version", calibration={"insult": {"scale": 1.0, "bias": 3.0}})
+    monkeypatch.setattr(
+        qwen_label_token,
+        "resolve_lora_source",
+        lambda source, revision, **kwargs: fetched.append((source, revision)) or weights,
+    )
+    monkeypatch.setattr(QwenLabelTokenAdapter, "warmup", lambda self: None)
+    registry = ModelRegistry(engine_config=EngineConfig())
+    adapter = registry._loader.instantiate_adapter(name, config, Path(), "cuda:0")
+    registry._loader.load_and_register(name, "cuda:0", adapter, config)
+    pin = loadtime["lora_paths"][name.partition("/")[2]]
+
+    async with served(adapter, {}, monkeypatch, config) as server:
+        everything = await server.client.post("/v1/decisions", json={"model": name, "input": "hello"})
+        one = await server.client.post(
+            "/v1/decisions",
+            json={"model": name, "input": "hello", "questions": [{"type": "predicate", "name": "insult"}]},
+        )
+        # "Message", ":", "Label" and ":" are the other four tokens of the prompt.
+        longest, too_long = [
+            await server.client.post("/v1/decisions", json={"model": name, "input": " ".join(["hello"] * words)})
+            for words in (config.max_sequence_length - 4, config.max_sequence_length - 3)
+        ]
+
+    assert longest.status_code == 200
+    assert (too_long.status_code, too_long.json()["error"]["code"]) == (400, "INPUT_TOO_LONG")
+    assert fetched == [(pin["id"], pin["revision"])]
+    assert (everything.status_code, one.status_code) == (200, 200)
+    assert everything.json()["version"] == one.json()["version"] == "adapter-version"
+    assert [answer["name"] for answer in everything.json()["answers"]] == list(loadtime["labels"])
+    (insult,) = one.json()["answers"]
+    raw = adapter._engine.run_exact([adapter._ids[adapter._config.render("hello")]], [0])
+    margin = float(raw[0, 1] - raw[0, -1])
+    assert insult["probability"] == pytest.approx(1 / (1 + math.exp(-(margin + 3.0))), abs=1e-6)

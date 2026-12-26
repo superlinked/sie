@@ -29,7 +29,7 @@ import {
   denseEmbedding,
   sparseEmbedding,
 } from "@superlinked/sie-sdk";
-import { BaseEmbedding } from "llamaindex";
+import { BaseEmbedding, type MessageContentDetail } from "llamaindex";
 
 /**
  * Configuration options for SIEEmbedding.
@@ -182,11 +182,28 @@ export class SIEEmbedding extends BaseEmbedding {
    * @returns Embedding vector as array of numbers.
    */
   async getTextEmbedding(text: string): Promise<number[]> {
+    return this.embedText(text, false);
+  }
+
+  /**
+   * Get embedding for a query. BaseEmbedding would embed it like a document.
+   *
+   * @param query - Query content to embed.
+   * @returns Embedding vector as array of numbers, or null if the query has no text.
+   */
+  override async getQueryEmbedding(query: MessageContentDetail): Promise<number[] | null> {
+    if (query.type !== "text" || !query.text) {
+      return null;
+    }
+    return this.embedText(query.text, true);
+  }
+
+  private async embedText(text: string, isQuery: boolean): Promise<number[]> {
     const options: EncodeOptions = {
       outputTypes: ["dense"],
       instruction: this.instruction,
       outputDtype: this.outputDtype,
-      isQuery: false,
+      isQuery,
     };
 
     const result = await this.client.encode(this.modelName, { text }, options);
@@ -234,12 +251,11 @@ export interface SIESparseEmbeddingFunctionOptions {
 /**
  * Sparse embedding function for LlamaIndex hybrid search.
  *
- * Compatible with LlamaIndex vector stores that support hybrid search,
- * such as QdrantVectorStore with enableHybrid: true.
+ * The vector stores of LlamaIndex.TS take no sparse embedding function, so pass
+ * the vectors to the vector database yourself.
  *
  * @example
  * ```typescript
- * import { QdrantVectorStore } from "llamaindex";
  * import { SIESparseEmbeddingFunction } from "@superlinked/sie-llamaindex";
  *
  * const sparseEmbedFn = new SIESparseEmbeddingFunction({
@@ -247,11 +263,11 @@ export interface SIESparseEmbeddingFunctionOptions {
  *   modelName: "BAAI/bge-m3",
  * });
  *
- * const vectorStore = new QdrantVectorStore({
- *   client: qdrantClient,
- *   collectionName: "hybrid_docs",
- *   enableHybrid: true,
- *   sparseEmbeddingFunction: sparseEmbedFn,
+ * const [indices, values] = await sparseEmbedFn.encodeQueries([query]);
+ * const { points } = await qdrantClient.query("hybrid_docs", {
+ *   query: { indices: indices[0], values: values[0] },
+ *   using: "sparse",
+ *   limit: 10,
  * });
  * ```
  */

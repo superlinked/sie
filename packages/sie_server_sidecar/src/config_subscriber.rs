@@ -8,7 +8,7 @@
 //! model registry changes in the process that serves inference.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_nats::Client;
@@ -52,6 +52,8 @@ pub struct ConfigApplyState {
     loading_models: SharedLoadedModels,
     /// Signature of the export the backend holds unmodified.
     applied_export: Mutex<Option<blake3::Hash>>,
+    /// The first config export was requested, and its outcome is still open.
+    awaits_startup_export: AtomicBool,
     /// Config mutation is exclusive while inference takes a shared guard.
     /// This binds each execution to one stable backend registry revision.
     execution_barrier: AsyncRwLock<()>,
@@ -66,6 +68,7 @@ impl ConfigApplyState {
             loaded_models: Arc::new(RwLock::new(Vec::new())),
             loading_models: Arc::new(RwLock::new(Vec::new())),
             applied_export: Mutex::new(None),
+            awaits_startup_export: AtomicBool::new(false),
             execution_barrier: AsyncRwLock::new(()),
         }
     }
@@ -134,6 +137,14 @@ impl ConfigApplyState {
             .applied_export
             .lock()
             .expect("applied export lock poisoned") = signature;
+    }
+
+    pub(crate) fn set_awaits_startup_export(&self, awaits: bool) {
+        self.awaits_startup_export.store(awaits, Ordering::Release);
+    }
+
+    pub(crate) fn awaits_startup_export(&self) -> bool {
+        self.awaits_startup_export.load(Ordering::Acquire)
     }
 
     pub(crate) fn holds_export(&self, signature: blake3::Hash) -> bool {
@@ -936,7 +947,7 @@ async fn apply_notification(runtime: &SubscriberRuntime, notification: ConfigNot
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
@@ -1011,7 +1022,7 @@ mod tests {
 
     /// Fake backend that records every config request body and answers config
     /// applies with `reply`.
-    fn spawn_recording_apply_server(
+    pub(crate) fn spawn_recording_apply_server(
         listener: UnixListener,
         requests: Arc<Mutex<Vec<serde_json::Value>>>,
         reply: serde_json::Value,

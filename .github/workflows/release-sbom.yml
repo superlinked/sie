@@ -1,0 +1,82 @@
+name: Release SBOM and third-party notices
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      tag_name:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
+        with:
+          version: 2026.5.5
+          install_args: --jobs=1
+          cache: ${{ github.event_name != 'release' }}
+      - name: Validate exact release identity
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          RELEASE_SHA: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$RELEASE_TAG" = "v$RELEASE_VERSION"
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+      # The licence texts are read from the installed packages.
+      - name: Let pnpm build native addons instead of downloading them
+        run: bash tools/ci/pnpm_native_deps.bash
+      - name: Install the locked Python and npm dependencies
+        run: |
+          set -euo pipefail
+          mise exec -- uv sync --frozen --project . --all-packages
+          mise exec -- pnpm install --frozen-lockfile --ignore-scripts
+      - name: Write the SBOM and third-party notices of each package
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: >-
+          mise exec -- uv run --frozen --project . --no-sync
+          python tools/ci/sbom.py packages --version "$RELEASE_VERSION" --out sbom
+      - uses: ./.github/actions/download-release-artifact
+        with:
+          pattern: sbom-image-*-${{ inputs.version }}
+          path: sbom/images
+          kind: sbom-image
+          version: ${{ inputs.version }}
+          sha: ${{ inputs.sha }}
+      - name: Require every image and package, and pack one archive
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mise run docker -- expected --registry ghcr.io/superlinked --version "$RELEASE_VERSION" > images.txt
+          mise exec -- python tools/ci/sbom.py bundle --input sbom --images images.txt \
+            --version "$RELEASE_VERSION" --out artifact
+          tar -tzf "artifact/sie-sbom-v$RELEASE_VERSION.tar.gz"
+      - name: Record exact SBOM archive and original run provenance
+        run: >-
+          mise exec -- python -m tools.ci.release_artifact stamp
+          --directory artifact --kind sbom --version '${{ inputs.version }}' --tag-name '${{ inputs.tag_name }}'
+          --source-revision '${{ inputs.sha }}' --run-id '${{ github.run_id }}'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sbom-${{ inputs.version }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'release' && 30 || 5 }}

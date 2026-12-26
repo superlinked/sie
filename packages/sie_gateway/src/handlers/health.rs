@@ -12,6 +12,26 @@ use crate::server::AppState;
 
 mod caller_view;
 
+/// The status page needs its own inline style and nothing else.
+const STATUS_PAGE_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
+/// `text` for the content of an HTML element.
+fn escape_html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 /// Static HTML status page
 #[utoipa::path(
     get,
@@ -39,10 +59,10 @@ pub async fn status_page(State(state): State<Arc<AppState>>, req: Request) -> im
         .map(|w| {
             format!(
                 "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                w.name,
-                w.url,
-                w.gpu,
-                w.bundle,
+                escape_html(&w.name),
+                escape_html(&w.url),
+                escape_html(&w.gpu),
+                escape_html(&w.bundle),
                 if w.healthy { "healthy" } else { "unhealthy" },
                 w.queue_depth,
             )
@@ -75,12 +95,21 @@ pub async fn status_page(State(state): State<Arc<AppState>>, req: Request) -> im
         models_html = cluster
             .models
             .iter()
-            .map(|m| format!("<li>{} ({} workers)</li>", m.name, m.worker_count))
+            .map(|m| {
+                format!(
+                    "<li>{} ({} workers)</li>",
+                    escape_html(&m.name),
+                    m.worker_count
+                )
+            })
             .collect::<Vec<_>>()
             .join(""),
     );
 
-    Html(html)
+    (
+        [(header::CONTENT_SECURITY_POLICY, STATUS_PAGE_CSP)],
+        Html(html),
+    )
 }
 
 #[utoipa::path(
@@ -255,6 +284,7 @@ mod tests {
     use crate::state::model_registry::ModelRegistry;
     use crate::state::pool_manager::PoolManager;
     use crate::state::worker_registry::WorkerRegistry;
+    use crate::types::worker::WorkerStatusMessage;
 
     fn test_config(
         bundles_dir: &str,
@@ -393,6 +423,35 @@ mod tests {
         )
         .await
         .is_ok()
+    }
+
+    #[tokio::test]
+    async fn the_status_page_shows_what_a_worker_reports_as_text() {
+        let (app, state, _temp) = gateway(None);
+        let reported = r#"<b title="a">'&'</b>"#;
+        let message = WorkerStatusMessage {
+            ready: true,
+            name: reported.to_string(),
+            machine_profile: reported.to_string(),
+            bundle: reported.to_string(),
+            loaded_models: vec![reported.to_string()],
+            ..Default::default()
+        };
+        state.registry.update_worker(reported, message).await;
+
+        let response = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+        );
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let page = String::from_utf8(body.to_vec()).unwrap();
+        let shown = "&lt;b title=&quot;a&quot;&gt;&#39;&amp;&#39;&lt;/b&gt;";
+        assert_eq!(page.matches(shown).count(), 5, "{page}");
+        assert!(!page.contains("<b "), "{page}");
     }
 
     #[tokio::test]

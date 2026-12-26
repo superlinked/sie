@@ -1,0 +1,63 @@
+sie_id: superlinked/policy-vector-v3
+license: apache-2.0
+hf_id: Qwen/Qwen3.5-9B
+hf_revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: {}
+# A longer prompt is refused. max_prompt_tokens would drop the end of the message and answer without it.
+max_sequence_length: 1024
+profiles:
+  default:
+    max_batch_tokens: 2048
+    adapter_path: sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter
+    adapter_options:
+      loadtime:
+        prompt_template: "Message: {text}\nLabel:"
+        labels:
+          toxicity: " B"
+          insult: " C"
+          profanity: " D"
+          harassment: " E"
+          identity_attack: " F"
+          hate: " G"
+          hate_threatening: " H"
+          threat: " I"
+          violence: " J"
+          violence_graphic: " K"
+          sexual: " L"
+          sexual_minors: " M"
+          self_harm: " N"
+          weapons: " O"
+          drugs: " P"
+          crime: " Q"
+          fraud: " R"
+          privacy: " S"
+          malware: " T"
+          misinformation: " U"
+          professional_advice: " V"
+          spam: " W"
+          extremism: " X"
+          dehumanisation: " Y"
+        none_label: " A"
+        scoring: sigmoid
+        linear: fp8_triton
+        reuse_prefix: true
+        graph_tokens: [16, 32, 64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2048]
+        max_forward_tokens: 2048
+        # The calibration comes with the adapter, in its decision_config.json, so this profile sets none.
+        lora_paths:
+          policy-vector-v3: {id: superlinked/policy-vector-v3, revision: "64f43c88221cf5e53327f1dedf96de6a97ed8cd9"}
+        preload_loras: [policy-vector-v3]
+        max_loaded_loras: 1
+        lora_rank: 8
+      runtime:
+        lora: policy-vector-v3
+description: Content policies in one pass. One forward over a message gives a probability for each of 24 fixed policies,
+  from a rank 8 LoRA adapter on Qwen3.5-9B. Seven of the policies have no quality measurement; see the server README.

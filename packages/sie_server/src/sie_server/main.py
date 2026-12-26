@@ -8,6 +8,8 @@ import os
 
 os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
+# Same default as in ``cli.py``: no background copy of a ``pytorch_model.bin``.
+os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
 
 import uvicorn
 from fastapi import FastAPI

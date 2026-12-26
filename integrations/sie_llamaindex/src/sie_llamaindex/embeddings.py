@@ -20,6 +20,14 @@ from sie_sdk.encoding import dense_embedding, sparse_embedding
 from sie_sdk.types import Item
 
 
+def _reject_unknown_arguments(cls: type[BaseEmbedding], arguments: dict[str, Any]) -> None:
+    """Refuse an argument the base class would drop, such as ``model`` instead of ``model_name``."""
+    unknown = sorted(arguments.keys() - cls.model_fields.keys())
+    if unknown:
+        msg = f"{cls.__name__} got unexpected arguments: {', '.join(unknown)}"
+        raise TypeError(msg)
+
+
 class SIEEmbedding(BaseEmbedding):
     """LlamaIndex BaseEmbedding implementation using SIE.
 
@@ -74,6 +82,7 @@ class SIEEmbedding(BaseEmbedding):
         **kwargs: Any,
     ) -> None:
         """Initialize SIE embedding model."""
+        _reject_unknown_arguments(type(self), kwargs)
         super().__init__(
             base_url=base_url,
             model_name=model_name,
@@ -268,6 +277,7 @@ class SIEMultiModalEmbedding(MultiModalEmbedding):
         **kwargs: Any,
     ) -> None:
         """Initialize SIE multimodal embedding model."""
+        _reject_unknown_arguments(type(self), kwargs)
         super().__init__(
             base_url=base_url,
             model_name=model_name,
@@ -450,7 +460,8 @@ class SIESparseEmbeddingFunction:
         ...     client=qdrant_client,
         ...     collection_name="hybrid_docs",
         ...     enable_hybrid=True,
-        ...     sparse_embedding_function=sparse_embed_fn,
+        ...     sparse_doc_fn=sparse_embed_fn.encode_documents,
+        ...     sparse_query_fn=sparse_embed_fn.encode_queries,
         ... )
 
     Args:

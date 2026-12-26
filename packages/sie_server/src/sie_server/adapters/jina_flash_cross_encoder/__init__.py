@@ -31,7 +31,8 @@ class JinaFlashCrossEncoderAdapter(FlashBaseAdapter):
     """
 
     fallback_adapter_path: ClassVar[str | None] = "cross_encoder:CrossEncoderAdapter"
-    fallback_kwargs_overrides: ClassVar[dict[str, Any]] = {"attn_implementation": "sdpa"}
+    # The checkpoint's own model code refuses "sdpa".
+    fallback_kwargs_overrides: ClassVar[dict[str, Any]] = {"attn_implementation": "eager"}
 
     spec = AdapterSpec(
         inputs=("text",),

@@ -73,9 +73,9 @@ def test_default_bundle_ranges_pin_to_uv_lock_versions() -> None:
     original = _bundle_requirements("default")
     merged = merge_locked_requirements(original, locked)
 
-    assert "gliner>=0.2.26,<1" in original
+    assert "gliner>=0.2.26,<0.2.30" in original
     assert f"gliner=={locked['gliner']}" in merged
-    assert "gliner>=0.2.26,<1" not in merged
+    assert "gliner>=0.2.26,<0.2.30" not in merged
     assert f"torch=={locked['torch']}" in merged
     assert f"requests=={locked['requests']}" in merged
 
@@ -172,6 +172,8 @@ def test_default_bundle_constraints_pin_transitive_deps_and_name_the_downgrade()
     # Exact bundle pins stay requirements, not constraints.
     assert not any(line.startswith("sentence-transformers==") for line in constraints)
     assert not any(line.startswith("transformers==") for line in constraints)
+    # The root lock overrides docling's pillow cap; a plain install cannot.
+    assert "# pillow skipped: uv.lock overrides what other packages require of it" in constraints
     assert not any(line.startswith("pillow==") for line in constraints)
     assert not any(line.startswith("gliformer==") for line in constraints)
     assert all("[" not in line for line in constraints)

@@ -390,6 +390,14 @@ chat recipe (Qwen3.8 uses temperature 0.7 and presence penalty 1.5) that makes
 extracted values change between identical calls; set `temperature` explicitly
 to sample a constrained request.
 
+A grammar backend can accept a JSON Schema keyword without enforcing it while
+the model writes. XGrammar and Outlines do not reliably enforce `uniqueItems`,
+`not`, `contains`, `dependentRequired`, or a `oneOf` whose branches overlap;
+Outlines also ignores `minimum` and `maximum`. Set `strict: true` on the
+`json_schema` to check the finished output against the whole schema: a
+violation then fails with `MODEL_OUTPUT_PARSE_ERROR` instead of returning an
+answer that breaks the schema.
+
 The worker renders the selected model's template and applies served template
 settings with operator configuration taking precedence over request kwargs.
 Granite Guardian's shipped risk dimension is `harm`; prose requesting a
@@ -448,6 +456,13 @@ base URL with the same origin as `SIE_BASE_URL`, or as SIE Serverless while
 and integrations that construct a client without credentials use a gateway
 with token auth. An explicit argument always wins; `api_key=""` sends no
 credential and does not select SIE Serverless.
+
+Both clients read the proxy variables `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
+and `NO_PROXY`. Set them before you create a client and leave them as they are:
+`SIEAsyncClient` reads them once, `SIEClient` for each new connection. Add the
+plain host name of a gateway that the proxy cannot reach to `NO_PROXY`. For a
+SOCKS proxy, `SIEClient` needs `httpx[socks]`. `SIEAsyncClient` cannot use one:
+it logs a warning and connects directly. `watch()` always connects directly.
 
 ## Encode timing evidence
 
@@ -624,9 +639,10 @@ connection (`max_connections`) only within the connect timeout, and is not
 sent if none frees. Its answer then has one read timeout, counted from the
 later of the end of the budget and the end of those waits. In the sync
 client its body also has one read timeout after its headers arrive. An
-earlier attempt's answer has until the later of the end of the budget and
-one read timeout, counted from when the request is sent in the async client
-and from when the headers arrive in the sync client. In the async client an
+earlier attempt's answer has until the end of the budget or, if the call
+sets a longer `read_timeout_s`, for that time after the request is sent. In
+the sync client its body has until the later of the end of the budget and
+one read timeout after its headers arrive. In the async client an
 earlier attempt also waits for a concurrency slot without a limit. These
 limits cover the whole response, so a server that sends it a little at a
 time cannot keep it open indefinitely. The sync client checks them as each
@@ -647,9 +663,10 @@ inference call retries them within `provision_timeout_s`, honouring
 `429 RATE_LIMIT`, `503 QUEUE_FULL`, `503 BILLING_CAPACITY_UNAVAILABLE`,
 the gateway's queue backpressure, a `503 QUEUE_UNAVAILABLE` that
 carries `Retry-After`, and a `503 KEY_STATE_UNAVAILABLE` that carries
-`Retry-After`. Either code without `Retry-After` is terminal. On SIE
-Cloud, `429 RATE_LIMIT` means the API key or its account has reached its
-limit on requests in flight or per second,
+`Retry-After`. Either code without `Retry-After` is terminal. After a
+`Retry-After` below 0.1 s, such as `0` or a date in the past, the SDK
+waits about 0.1 s. On SIE Cloud, `429 RATE_LIMIT` means the API key or its
+account has reached its limit on requests in flight or per second,
 `503 BILLING_CAPACITY_UNAVAILABLE` means the gateway could not reserve
 billing capacity for the request in time, and
 `503 KEY_STATE_UNAVAILABLE` means the gateway has not yet decided whether
@@ -698,10 +715,11 @@ generations.
 
 ### Partial batches
 
-When a batch response carries fewer items than were sent, `encode` and
-`extract` raise `IncompleteBatchError`. Its `results` attribute holds the
-items that did come back (match them by `id`), and `missing_ids` names
-the dropped items when every submitted item carried an `id`.
+When a batch response carries fewer items than were sent, `encode`, `score`
+and `extract` raise `IncompleteBatchError`. Its `results` attribute holds the
+items that did come back (match them by `id`, scores by `item_id`), and
+`missing_ids` names the dropped items when every submitted item carried an
+`id`.
 
 Two generation-specific errors are terminal and never retried:
 

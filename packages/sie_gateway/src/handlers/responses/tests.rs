@@ -19,6 +19,7 @@ use super::stream::{stream_body, Frame, FrameParser, StreamMachine};
 use crate::handlers::proxy::{
     chat_completions_dispatch_inputs, compat_request_body_limit, responses_dispatch_inputs,
 };
+use crate::handlers::sse::StreamConversion;
 use crate::handlers::test_support::{
     add_reentry_headers, assert_inner_request_headers, with_inner_requests, Caller, CallerOnly,
     TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE,
@@ -281,9 +282,12 @@ async fn stream_vectors_survive_the_sse_body_split_at_any_byte() {
             &case["request"],
             case["request_id"].as_str().unwrap(),
         ));
-        let collected = to_bytes(stream_body(inner, machine), usize::MAX)
-            .await
-            .unwrap();
+        let collected = to_bytes(
+            stream_body(inner, machine, StreamConversion::default()),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
         let (events, comments) = parse_events(&collected);
         assert_eq!(&Value::Array(events), &case["events"], "{name}");
         assert!(comments >= 1, "{name}: heartbeats pass through");
@@ -639,6 +643,7 @@ fn plain_shell() -> ResponseShell {
 
 #[tokio::test]
 async fn a_failed_event_ends_the_body_and_drops_the_chat_body() {
+    let conversion = StreamConversion::default();
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let malformed = futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from_static(
@@ -653,6 +658,7 @@ async fn a_failed_event_ends_the_body_and_drops_the_chat_body() {
     let body = stream_body(
         Body::from_stream(inner_stream.boxed()),
         StreamMachine::new(plain_shell()),
+        conversion.clone(),
     );
     let collected = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, usize::MAX))
         .await
@@ -671,6 +677,7 @@ async fn a_failed_event_ends_the_body_and_drops_the_chat_body() {
         events[2]["data"]["response"]["error"],
         json!({"code": "server_error", "message": "the generation stream sent a malformed chunk"})
     );
+    assert!(conversion.failed());
     assert!(dropped.load(Ordering::SeqCst));
 }
 
@@ -776,7 +783,11 @@ async fn a_broken_chat_stream_fails_the_response() {
         )),
         Err(std::io::Error::other("reset")),
     ]);
-    let body = stream_body(Body::from_stream(broken), StreamMachine::new(plain_shell()));
+    let body = stream_body(
+        Body::from_stream(broken),
+        StreamMachine::new(plain_shell()),
+        StreamConversion::default(),
+    );
     let events = parse_events(&to_bytes(body, usize::MAX).await.unwrap()).0;
     let last = events.last().unwrap();
     assert_eq!(last["event"], "response.failed");
@@ -788,6 +799,7 @@ async fn a_broken_chat_stream_fails_the_response() {
 
 #[tokio::test]
 async fn dropping_the_responses_body_drops_the_chat_body() {
+    let conversion = StreamConversion::default();
     let dropped = Arc::new(AtomicBool::new(false));
     let flag = DropFlag(Arc::clone(&dropped));
     let inner_stream =
@@ -798,12 +810,14 @@ async fn dropping_the_responses_body_drops_the_chat_body() {
     let body = stream_body(
         Body::from_stream(inner_stream.boxed()),
         StreamMachine::new(plain_shell()),
+        conversion.clone(),
     );
     let mut data = body.into_data_stream();
     let first = data.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&first).starts_with("event: response.created"));
     assert!(!dropped.load(Ordering::SeqCst));
     drop(data);
+    assert!(!conversion.failed());
     assert!(dropped.load(Ordering::SeqCst));
 }
 
@@ -876,6 +890,28 @@ async fn a_buffered_response_is_served_by_the_chat_route() {
     assert_eq!(dispatched.len(), 1);
     assert_eq!(dispatched[0].endpoint, "generate");
     assert_eq!(dispatched[0].model, "acme/chat");
+}
+
+/// The driver of the chat stream sees only that its body was dropped.
+#[tokio::test]
+async fn a_chunk_that_cannot_be_converted_ends_the_generation_as_a_server_failure() {
+    let gateway = chat_gateway(&[HYBRID_GENERATE_MODEL], &["acme/chat"]).await;
+    gateway.dispatcher.stream_nameless_call();
+    let response = proxy_responses(
+        State(Arc::clone(&gateway.state)),
+        responses_request(json!({"model": "acme/chat", "input": "hi", "stream": true})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut read = String::new();
+    while !read.contains("response.failed") {
+        let bytes = body.next().await.expect("a failure event").unwrap();
+        read.push_str(&String::from_utf8_lossy(&bytes));
+    }
+
+    // The client still holds the answer open.
+    assert_eq!(gateway.dispatcher.stream_ends(2).await, ["drop", "cancel"]);
 }
 
 #[tokio::test]

@@ -104,11 +104,14 @@ fi
 
 # FlashInfer publishes its prebuilt JIT modules only on its own per-CUDA wheel page.
 if grep -Eq '^flashinfer-jit-cache[^A-Za-z0-9_.-]' "$REQS_FILE"; then
-    FLASHINFER_CUDA=cu129
     if [[ "${BUNDLE_PLATFORM:-}" == "cuda13" ]]; then
-        FLASHINFER_CUDA=cu130
+        # Since 0.7.4 it installs one wheel per GPU generation, each on its own page.
+        for FLASHINFER_PAGE in "" -sm80 -sm89 -sm90a -sm100a -sm103a -sm110a -sm120f -sm121a; do
+            UV_BUNDLE_ARGS+=(--find-links "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache$FLASHINFER_PAGE/")
+        done
+    else
+        UV_BUNDLE_ARGS+=(--find-links "https://flashinfer.ai/whl/cu129/flashinfer-jit-cache/")
     fi
-    UV_BUNDLE_ARGS+=(--find-links "https://flashinfer.ai/whl/$FLASHINFER_CUDA/flashinfer-jit-cache/")
 fi
 
 # Run with extra deps if any were resolved
