@@ -1,6 +1,7 @@
-//! Hints for the `MODEL_NOT_FOUND` response: "was retired" or "Did you mean".
+//! Models that a refusal suggests instead: the `MODEL_NOT_FOUND` hints "was
+//! retired" and "Did you mean", and the chat models that read images.
 //!
-//! The hint is a function of exactly three inputs: the string the caller sent,
+//! The `MODEL_NOT_FOUND` hint is a function of exactly three inputs: the string the caller sent,
 //! the operator's retired-model map, and the model ids that caller may list.
 //! Nothing resolved from the request (an alias target, a canonical id, a
 //! governed route) takes part, and the lookup never asks whether the requested
@@ -17,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::config::RetiredModel;
+use crate::handlers::proxy::{generation_has_route, without_admission_outcome};
 use crate::server::AppState;
 
 /// Most ids one response suggests.
@@ -338,6 +340,51 @@ fn name_part(normalized: &str) -> &str {
     normalized
         .rsplit_once('/')
         .map_or(normalized, |(_, name)| name)
+}
+
+/// The refusal of an image for `model`, which does not read images, naming the
+/// models `readers`.
+pub(crate) fn image_input_refusal(model: &str, readers: &[String]) -> String {
+    let refusal = format!("Model '{model}' does not support image input");
+    match readers {
+        [] => refusal,
+        [only] => format!("{refusal}. A model that does: '{only}'."),
+        many => format!("{refusal}. Models that do: '{}'.", many.join("', '")),
+    }
+}
+
+/// Up to [`MAX_SUGGESTIONS`] chat models that read images and that the caller
+/// in `ext` can use, in byte order of their ids.
+pub(crate) async fn image_chat_models(
+    state: &AppState,
+    ext: &axum::http::Extensions,
+) -> Vec<String> {
+    // Asking about models the caller did not name must not record a refusal.
+    let ext = without_admission_outcome(ext);
+    let policy = state.model_access_policy.as_ref();
+    let mut readers: Vec<String> = Vec::new();
+    // The registry lists a base id before its `model:profile` variants, so the
+    // first usable id of a model stands for the others.
+    for id in state.model_registry.list_models() {
+        if !readers
+            .iter()
+            .any(|known| model_part(known) == model_part(&id))
+            && state
+                .model_registry
+                .get_model_info(&id)
+                .is_some_and(|info| info.info_extras.supports_vision_generation())
+            && policy.is_none_or(|policy| {
+                policy.visible(&id, &ext) && policy.serving_refusal(&id, &ext).is_none()
+            })
+            && generation_has_route(state, &id).await
+        {
+            readers.push(id);
+            if readers.len() == MAX_SUGGESTIONS {
+                break;
+            }
+        }
+    }
+    readers
 }
 
 /// Levenshtein distance over bytes; inputs are ASCII after [`normalize`].
