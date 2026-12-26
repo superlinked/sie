@@ -62,9 +62,10 @@ class SIEEmbeddingFunction(TextEmbeddingFunction):
     options: dict[str, Any] | None = None
     gpu: str | None = None
     timeout_s: float = 180.0
-    # LanceDB repeats a call after any error, for up to half an hour in all. The
-    # SIE client already repeats what can still succeed, so nothing is left to it.
-    max_retries: int = 0
+    # LanceDB repeats a call after any error, a final one too, and its own default
+    # of 7 takes half an hour or more. Two repeats take at most 20 seconds and pass
+    # over a short fault that the SIE client reports at once, such as a 502.
+    max_retries: int = 2
 
     _sie_client: Any = PrivateAttr(default=None)
     _ndims: int | None = PrivateAttr(default=None)
@@ -194,9 +195,10 @@ class SIEMultiVectorEmbeddingFunction(EmbeddingFunction):
     options: dict[str, Any] | None = None
     gpu: str | None = None
     timeout_s: float = 180.0
-    # LanceDB repeats a call after any error, for up to half an hour in all. The
-    # SIE client already repeats what can still succeed, so nothing is left to it.
-    max_retries: int = 0
+    # LanceDB repeats a call after any error, a final one too, and its own default
+    # of 7 takes half an hour or more. Two repeats take at most 20 seconds and pass
+    # over a short fault that the SIE client reports at once, such as a 502.
+    max_retries: int = 2
 
     _sie_client: Any = PrivateAttr(default=None)
     _ndims: int | None = PrivateAttr(default=None)

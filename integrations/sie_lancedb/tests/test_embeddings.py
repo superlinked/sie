@@ -8,7 +8,7 @@ import pytest
 from lancedb.embeddings import get_registry
 from lancedb.pydantic import LanceModel, Vector
 from sie_lancedb import SIEEmbeddingFunction, SIEMultiVectorEmbeddingFunction
-from sie_sdk import RequestError
+from sie_sdk import RequestError, ServerError
 
 
 @pytest.fixture
@@ -132,10 +132,10 @@ class TestSIEEmbeddingFunction:
         call_kwargs = mock_sie_client.encode.call_args.kwargs
         assert call_kwargs.get("output_dtype") == "float16"
 
-    def test_final_error_is_not_repeated_by_lancedb(
+    def test_an_error_is_repeated_for_seconds_only(
         self, mock_sie_client: object, db, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """LanceDB's own retry would sleep for about half an hour before it reports the error."""
+        """LanceDB's own default would sleep for half an hour or more before it reports the error."""
         slept: list[float] = []
         monkeypatch.setattr(lancedb.embeddings.utils.time, "sleep", slept.append)
         monkeypatch.setattr(SIEEmbeddingFunction, "client", mock_sie_client)
@@ -151,8 +151,34 @@ class TestSIEEmbeddingFunction:
         with pytest.raises(Exception, match="text too long"):
             table.add([{"text": "Machine learning"}])
 
-        assert mock_sie_client.encode.call_count == 1
-        assert slept == []
+        assert mock_sie_client.encode.call_count == 3
+        assert sum(slept) <= 20
+
+    def test_one_bad_gateway_does_not_end_an_add(
+        self, mock_sie_client: object, db, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The SIE client reports a 502 at once."""
+        monkeypatch.setattr(lancedb.embeddings.utils.time, "sleep", lambda _seconds: None)
+        monkeypatch.setattr(SIEEmbeddingFunction, "client", mock_sie_client)
+        func = SIEEmbeddingFunction.create(model="test-model")
+
+        class Documents(LanceModel):
+            text: str = func.SourceField()
+            vector: Vector(func.ndims()) = func.VectorField()
+
+        table = db.create_table("bad_gateway", schema=Documents)
+        answer = mock_sie_client.encode.side_effect
+        replies = iter([ServerError("bad gateway", status_code=502)])
+
+        def encode(*args: object, **kwargs: object) -> object:
+            for error in replies:
+                raise error
+            return answer(*args, **kwargs)
+
+        mock_sie_client.encode.side_effect = encode
+        table.add([{"text": "Machine learning"}])
+
+        assert table.count_rows() == 1
 
     def test_table_search_encodes_the_query_as_a_query(
         self, mock_sie_client: object, db, monkeypatch: pytest.MonkeyPatch

@@ -147,13 +147,16 @@ class TestSIESparseTextEmbedder:
         assert isinstance(embedding, SparseEmbedding)
         assert len(embedding.indices) == len(embedding.values) > 0
 
-    def test_sparse_embedding_still_reads_like_a_dict(self, mock_sie_client: object) -> None:
+    def test_parts_of_a_sparse_embedding_can_be_read_by_name(self, mock_sie_client: object) -> None:
         embedder = SIESparseTextEmbedder(model="test-model")
         embedder._client = mock_sie_client
 
         embedding = embedder.run(text="Hello world")["sparse_embedding"]
 
         assert embedding["indices"] == embedding.indices
+        assert "indices" in embedding
+        assert "dense" not in embedding
+        assert dict(embedding) == {"indices": embedding.indices, "values": embedding.values}
         assert SparseEmbedding(**embedding).to_dict() == embedding.to_dict()
 
     def test_connects_to_a_hybrid_retriever(self, mock_sie_client: object) -> None:

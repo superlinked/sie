@@ -11,6 +11,7 @@ Provides embedder components following Haystack's conventions:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 from haystack import Document, component
@@ -21,10 +22,13 @@ from sie_sdk.types import Item
 
 
 class _SparseEmbedding(SparseEmbedding):
-    """A sparse embedding that also reads like the ``indices``/``values`` dict returned before it."""
+    """A sparse embedding whose two parts can also be read by name, as in the dict returned before it."""
 
     def keys(self) -> tuple[str, str]:
         return ("indices", "values")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys())
 
     def __getitem__(self, key: str) -> list:
         if key in self.keys():
