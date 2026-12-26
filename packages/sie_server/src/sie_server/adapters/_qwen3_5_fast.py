@@ -18,9 +18,11 @@ template's) run once, and every row starts from their state.
 filler sequences up to the bucket size, then empty slots, so every kernel's grid is fixed and no step reads
 lengths on the host.
 
-With LoRA slots (``Model.enable_lora``), every FP8 projection also adds ``x @ A[slot].T @ B[slot].T`` per row
-(``_lora_triton``), so rows of different adapters share one forward; a row's result does not depend on the other
+With LoRA slots (``Model.enable_lora``), every projection also adds ``x @ A[slot].T @ B[slot].T`` per row (in FP8 by
+``_lora_triton``), so rows of different adapters share one forward; a row's result does not depend on the other
 rows of its batch.
+
+A device without CUDA runs the same eager forward in bf16 with the plain PyTorch kernels of ``_qwen3_5_portable``.
 """
 
 from __future__ import annotations
@@ -55,6 +57,13 @@ FILLER = 16
 GROUPS = (16, 32)
 _CONV_BLOCK = 64
 _READ_BYTES = 64 * 2**20
+
+
+def _staged(tensor: torch.Tensor, device: str | torch.device) -> torch.Tensor:
+    """A host tensor ready for a copy to ``device``: pinned for CUDA. Only a pinned tensor may be copied without
+    waiting; elsewhere the copy could read its memory after it was freed.
+    """
+    return tensor.pin_memory() if torch.device(device).type == "cuda" else tensor
 
 
 def group_of(length: int) -> int:
@@ -96,16 +105,22 @@ def to_device(tensor: torch.Tensor, device: str) -> torch.Tensor:
     return out
 
 
+def _cpu_multiplies_bf16() -> bool:
+    """Whether this CPU has bf16 products; without them float32 products of widened weights are several times faster."""
+    return torch.cpu._is_avx512_bf16_supported() or torch.cpu._is_amx_tile_supported()
+
+
 class Linear:
     """``x @ W.T`` in bf16, or FP8 with per-channel weight and per-token activation scales."""
 
     def __init__(self, weight: torch.Tensor, mode: str) -> None:
         self.mode = mode
-        self.out_features = weight.shape[0]
+        self.out_features, self.in_features = weight.shape
         self.lora_a: torch.Tensor | None = None
         self.lora_b: torch.Tensor | None = None
         if mode == "bf16":
             self.weight = weight
+            self.widen = weight.device.type == "cpu" and not _cpu_multiplies_bf16()
             return
         if mode == "fp8_triton" and weight.shape[1] % 128:
             raise ValueError(f"FP8 Triton projections need an input width divisible by 128, not {weight.shape[1]}")
@@ -121,7 +136,19 @@ class Linear:
         if self.mode == "bf16":
             if isinstance(x, tuple):
                 raise TypeError("bf16 projections take bf16 activations")
-            return F.linear(x, self.weight)
+            if self.widen:
+                out = F.linear(x.float(), self.weight.float()).to(torch.bfloat16)
+            else:
+                out = F.linear(x, self.weight)
+            if rows is None or self.lora_a is None or self.lora_b is None:
+                return out
+            # Every slot's A runs on every row, and only the row's own slot is kept, so the shapes stay fixed. In
+            # float32, because a CPU multiplies small bf16 matrices slowly.
+            slots, rank, width = self.lora_a.shape
+            own = rows[:, None] == torch.arange(slots, device=rows.device)
+            h = (x.float() @ self.lora_a.view(-1, width).float().T).view(-1, slots, rank) * own[..., None]
+            b = self.lora_b.float().transpose(0, 1).flatten(1)
+            return (out + h.flatten(1) @ b.T).to(torch.bfloat16)
         from sie_server.adapters import _fp8_triton
 
         xq, xs = x if isinstance(x, tuple) else _fp8_triton.quant_rows(x)
@@ -218,26 +245,26 @@ class Model:
         self.head.copy_(rows.to(self.head.device, torch.float32))
 
     def enable_lora(self, slots: int, rank: int) -> int:
-        """Give every FP8 Triton projection ``slots`` empty LoRA slots of ``rank`` per fused member, and the head
-        ``slots`` label-row sets; returns the bytes one slot takes. A slot is filled in place by ``load_lora``, so
-        recorded graphs keep their buffers.
+        """Give every projection ``slots`` empty LoRA slots of ``rank`` per fused member, and the head ``slots``
+        label-row sets; returns the bytes one slot takes. A slot is filled in place by ``load_lora``, so recorded
+        graphs keep their buffers.
         """
         self.lora_slots, self.lora_rank = slots, rank
         device = self.head.device
         size = 0
         for layer in self.layers:
             for key, linear in list(layer.items()):
-                if not isinstance(linear, Linear) or linear.mode != "fp8_triton":
+                if not isinstance(linear, Linear):
                     continue
                 width = max(16, 1 << (len(layer[key + "_keys"]) * rank - 1).bit_length())
-                linear.lora_a = torch.zeros(slots, width, linear.qweight.shape[1], dtype=torch.bfloat16, device=device)
+                linear.lora_a = torch.zeros(slots, width, linear.in_features, dtype=torch.bfloat16, device=device)
                 linear.lora_b = torch.zeros(slots, linear.out_features, width, dtype=torch.bfloat16, device=device)
                 size += (linear.lora_a[0].numel() + linear.lora_b[0].numel()) * 2
         self.heads = self.head[None].repeat(slots, 1, 1).contiguous()
         return size + self.heads[0].numel() * self.heads.element_size()
 
     def read_lora(self, directory: Path) -> dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]:
-        """Read a PEFT adapter (``adapter_model.safetensors``) into pinned host blocks, one ``(A, B)`` slot image
+        """Read a PEFT adapter (``adapter_model.safetensors``) into host blocks, one ``(A, B)`` slot image
         per projection with ``alpha / r`` folded into B; touches no device state, so it can run while the engine
         serves.
         """
@@ -295,7 +322,8 @@ class Model:
         unpaired = sorted(f"layers.{index}.{module}" for (index, module), seen in halves.items() if len(seen) != 2)
         if unpaired:
             raise ValueError(f"LoRA projections need both lora_A and lora_B: {', '.join(unpaired)}")
-        return {key: (a.pin_memory(), b.pin_memory()) for key, (a, b) in blocks.items()}
+        device = self.head.device
+        return {key: (_staged(a, device), _staged(b, device)) for key, (a, b) in blocks.items()}
 
     def place_lora(
         self,
@@ -308,8 +336,8 @@ class Model:
         """
         for (index, name), (a, b) in blocks.items():
             linear = self.layers[index][name]
-            linear.lora_a[slot].copy_(a, non_blocking=True)
-            linear.lora_b[slot].copy_(b, non_blocking=True)
+            linear.lora_a[slot].copy_(a, non_blocking=a.is_pinned())
+            linear.lora_b[slot].copy_(b, non_blocking=b.is_pinned())
         self.heads[slot].copy_(self.head if head is None else head.to(self.head.device, torch.float32))
         return len(blocks)
 
@@ -351,7 +379,8 @@ class Packed:
             parts["own_index"] = np.arange(tokens, dtype=np.int64) + prefix * (np.repeat(np.arange(slots), lengths) + 1)
             parts["pre_index"] = ((cu[:-1] + prefix * np.arange(slots))[:, None] + np.arange(prefix)).ravel()
             parts["cu_k"] = cu + prefix * np.arange(slots + 1)
-        flat = torch.from_numpy(np.concatenate(list(parts.values()))).pin_memory().to(device, non_blocking=True)
+        flat = _staged(torch.from_numpy(np.concatenate(list(parts.values()))), device)
+        flat = flat.to(device, non_blocking=flat.is_pinned())
         offset = 0
         for name, value in parts.items():
             setattr(self, name, flat[offset : offset + len(value)])
@@ -366,9 +395,18 @@ class Packed:
 
 class Engine:
     def __init__(self, model: Model, block_v: int = 16, warps: int = 1) -> None:
-        from flash_attn import flash_attn_varlen_func  # ty: ignore[unresolved-import]
+        self.m = model
+        self.kernels: Any
+        if model.head.device.type == "cuda":
+            from flash_attn import flash_attn_varlen_func  # ty: ignore[unresolved-import]
 
-        self.m, self.attention = model, flash_attn_varlen_func
+            from sie_server.adapters import _qwen3_5_kernels as kernels
+
+            self.kernels, self.attention = kernels, flash_attn_varlen_func
+        else:
+            from sie_server.adapters import _qwen3_5_portable as portable
+
+            self.kernels, self.attention = portable, portable.attention
         self.block_v, self.warps = block_v, warps
         self.quant = model.linear != "bf16"
         self.lora_rows: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -379,6 +417,8 @@ class Engine:
         """Tune each linear's GEMM for every autotune row bucket up to ``tokens``, so no forward tunes on the
         request path. With a kernel cache, a later process reads the tuning results and the compiled kernels.
         """
+        if not self.quant:
+            return
         from sie_server.adapters import _kernel_cache
         from sie_server.adapters._fp8_triton import _matmul, m_bucket
         from sie_server.adapters._lora_triton import _matmul_lora
@@ -450,9 +490,7 @@ class Engine:
 
     def _forward_fused(self, b: Any, capture: dict[int, Any] | None = None, every_token: bool = False) -> torch.Tensor:
         """Label logits ``[rows, labels]``, or with ``every_token`` the final hidden states ``[tokens, hidden]``."""
-        from sie_server.adapters import _qwen3_5_kernels as kk
-
-        m, quant = self.m, self.quant
+        kk, m, quant = self.kernels, self.m, self.quant
         shared = self._prefix if getattr(b, "prefix", 0) else None
         heads = (m.hk, m.hv, m.dk, m.dv)
         qkv_width, value_width = 2 * m.hk * m.dk + m.hv * m.dv, m.hv * m.dv
@@ -536,9 +574,7 @@ class Engine:
         index_: int = -1,
         capture: dict[int, Any] | None = None,
     ) -> torch.Tensor:
-        from sie_server.adapters import _qwen3_5_kernels as kk
-
-        m = self.m
+        kk, m = self.kernels, self.m
         tok_rows, slot_rows = self.lora_rows if self.lora_rows is not None else (None, None)
         qkv = layer["qkv"](x, tok_rows)
         tokens, width = qkv.shape[0], m.nh * m.hd * 2
