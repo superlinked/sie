@@ -118,6 +118,14 @@ async def test_rejects_oversize_document() -> None:
     assert client.calls == []
 
 
+async def test_metadata_names_the_pages_that_docling_could_not_read() -> None:
+    client = _FakeClient({"markdown": "# Title\n\nbody", "document": {}, "missing_pages": [2, 5]})
+
+    result = await jobs.docs_to_markdown(client, document_base64="", filename="report.pdf")
+
+    assert result["metadata"]["missing_pages"] == [2, 5]
+
+
 async def test_metadata_reports_docling_engine() -> None:
     client = _FakeClient({"markdown": "# Title\n\nbody", "document": {"pages": {"1": {}}}})
 
