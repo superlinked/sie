@@ -14,7 +14,7 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-# The SDK of this checkout: cascade.fit_second_look is newer than sie-sdk 0.14.0.
+# The SDK of this checkout: cascade.fit_second_look is newer than sie-sdk 0.14.1.
 sie-sdk = { path = "../../packages/sie_sdk", editable = true }
 
 [tool.ruff]

@@ -10,7 +10,7 @@ the sample policy to yours.
 | Reader | [Clef Flash](https://huggingface.co/Cloudflare/clef-flash), Apache 2.0, 9B: reads a rule and a message |
 | Classifier | [toxic-bert](https://huggingface.co/unitary/toxic-bert), Apache 2.0, 110M: scores six classes it was trained on |
 | Messages | [Civil Comments](https://huggingface.co/datasets/google/civil_comments), CC0 1.0. Some are hateful or violent; the scripts print line numbers, never the text |
-| Server | `sie-server` 0.14.0, the inference server of this repository, in two images |
+| Server | `sie-server` 0.14.1, the inference server of this repository, in two images |
 
 ## What you need
 
@@ -48,7 +48,7 @@ uv run --frozen decide.py ask "I will find you and break your legs."
 ```text
 Does the message threaten to hurt or kill someone?
 Probability of yes: 0.967
-Answered in 130.96 s
+Answered in 126.48 s
 ```
 
 Most of that time went into the first download of the weights, 19 GB, and loading
@@ -95,9 +95,9 @@ uv run --frozen decide.py flag data/new.jsonl
 ```
 
 ```text
-4000 messages in 284.1 s, 4000 sent to the reader
+4000 messages in 300.8 s, 4000 sent to the reader
 Limits from 4000 messages in limits.json
-500 messages in 3.3 s, 44 sent to the reader
+500 messages in 3.4 s, 44 sent to the reader
 Flagged 6, on line 214, 286, 409, 447, 461, 471
 Every decision in data/new.decisions.jsonl
 ```
@@ -207,21 +207,21 @@ uv run --frozen decide.py check ../tune-a-classifier/data/test.jsonl
 ```
 
 ```text
-1607 messages in 34.9 s, 493 sent to the reader
-Flagged 173, on line 5, 13, 16, 19, 31, 57, 68, 120, 128, 129, …
+1607 messages in 34.9 s, 480 sent to the reader
+Flagged 168, on line 5, 13, 16, 19, 31, 57, 68, 120, 128, 129, …
 Every decision in ../tune-a-classifier/data/test.decisions.jsonl
 172 of 1607 messages are labelled unfair
-Both scores: 173 flagged, 145 of them right
-Classifier alone: 173 flagged, 149 of them right
+Both scores: 168 flagged, 140 of them right
+Classifier alone: 173 flagged, 147 of them right
 ```
 
 This classifier learned from 5,477 labelled sentences, and the reader does not improve
 it. In such a case leave the reader out: ask only the classifier, and flag above the
-`first_limit` in `limits.json`. The numbers change a little with every training run.
-In an earlier one, both scores were right on 141 of 169 and the classifier alone on
-146 of 165. There, the vaguer rule "Is this sentence of a contract unfair to the
-consumer?" brought both scores down to 123 of 151. So say in the rule exactly what
-counts, and check each policy on your own labels.
+`first_limit` in `limits.json`. The numbers change a little with every training run,
+but the classifier alone was ahead in all three that we did. The rule matters too:
+the vaguer "Is this sentence of a contract unfair to the consumer?" brought both
+scores from 141 right of 169 flagged down to 123 of 151 in one of them. So say in the
+rule exactly what counts, and check each policy on your own labels.
 
 ## In your service
 
@@ -229,7 +229,7 @@ counts, and check each policy on your own labels.
 [Python SDK](../../packages/sie_sdk/README.md#two-stage-decisions). The
 [TypeScript SDK](../../packages/sie_ts_sdk/README.md#two-stage-decisions) has both
 too, with the same results; there the limits have names like `firstSpread` for
-`first_spread`. Both SDKs get `fit_second_look` in the release after 0.14.0. Until
+`first_spread`. Both SDKs get `fit_second_look` in the release after 0.14.1. Until
 then, install the Python SDK from this repository:
 
 ```sh
@@ -255,13 +255,13 @@ reader: { url: "http://127.0.0.1:8080", model: fastino/GLiNER2.5-Decide }
 
 ## What this was run on
 
-The outputs above come from a machine with one NVIDIA L4 (24 GB). The images of
-0.14.0 were not published yet, so the servers ran the code of that release inside the
-0.13.0 images. The machine had no Docker, and a script started the two servers of
-`compose.yaml` instead. All steps together took 20 minutes, without the download of
-the images. Docker Compose ran the same commands on a machine without a GPU, with the
-smaller reader, fewer messages and an untrained classifier in step 3. On an NVIDIA
-L40S, `fit` took 90 seconds and `flag` one second.
+The outputs above come from a machine with one NVIDIA L4 (24 GB) and the files of the
+two published 0.14.1 images. That machine had no Docker, so a script started the two
+servers of `compose.yaml` instead. All steps together took 20 minutes, without the
+download of the images. Docker Compose ran the same commands with the 0.14.1 CPU
+images on a machine without a GPU, with the smaller reader, fewer messages and an
+untrained classifier in step 3. On an NVIDIA L40S, with the code of 0.14.0, `fit` took
+90 seconds and `flag` one second.
 
 ## What this does not show
 

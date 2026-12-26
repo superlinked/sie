@@ -11,14 +11,14 @@ services:
   # Reads a rule in words and a message.
   reader:
     <<: *server
-    image: ghcr.io/superlinked/sie-server:v0.14.0-cuda12-transformers5
+    image: ghcr.io/superlinked/sie-server:v0.14.1-cuda12-transformers5
     ports: ["127.0.0.1:8080:8080"]
     volumes: ["reader-weights:/app/.cache/huggingface"]
 
   # Scores a message for the classes it was trained on.
   classifier:
     <<: *server
-    image: ghcr.io/superlinked/sie-server:v0.14.0-cuda12-default
+    image: ghcr.io/superlinked/sie-server:v0.14.1-cuda12-default
     ports: ["127.0.0.1:8081:8080"]
     volumes:
       - classifier-weights:/app/.cache/huggingface
