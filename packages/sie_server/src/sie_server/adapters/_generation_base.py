@@ -494,6 +494,8 @@ class GenerationChunk:
     (``done=False``, ``text_delta`` populated), followed by exactly one
     *terminal* chunk (``done=True``, optional ``text_delta``, mandatory
     ``finish_reason``, optional ``prompt_tokens`` / ``completion_tokens``).
+    A delta chunk may carry the same counts so far: the prompt, and the
+    completion of its own candidate up to and including this chunk.
 
     ``is_first`` marks the first chunk that carries non-empty text — the
     worker uses it to record TTFT (§4.11).
@@ -519,8 +521,8 @@ class GenerationChunk:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     # Prompt tokens the engine served from its prefix cache instead of
-    # prefilling (terminal chunk only). ``None`` when the engine does not
-    # report it; a reported ``0`` means no prefix was reused.
+    # prefilling. ``None`` when the engine does not report it; a reported ``0``
+    # means no prefix was reused.
     cached_tokens: int | None = None
     # Terminal chunk only: the image tokens an upstream reported within its
     # ``prompt_tokens``. ``None`` when it reported none.
