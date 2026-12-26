@@ -12,9 +12,10 @@ _WARNING = "No token is set and sie-config listens on"
 
 
 @pytest.fixture(autouse=True)
-def _no_auth_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for var in ("SIE_ADMIN_TOKEN", "SIE_CONFIG_READ_TOKEN", "SIE_AUTH_TOKEN", "SIE_DEPLOYMENT_ENV", "SIE_ENV"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("SIE_LOG_LEVEL", raising=False)
 
 
 def _start(*args: str) -> str:
