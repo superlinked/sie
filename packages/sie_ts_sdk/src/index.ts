@@ -248,7 +248,7 @@ export type {
   ScoreAnswer,
   ScoreQuestion,
 } from "./decisions.js";
-export { cascadeDecisions } from "./cascade.js";
+export { cascadeDecisions, fitSecondLook } from "./cascade.js";
 export type {
   CascadeAnswer,
   CascadeOptions,
@@ -256,6 +256,9 @@ export type {
   CascadeRequest,
   CascadeResult,
   CascadeStage,
+  CombinedScore,
+  SecondLook,
+  SecondLookShares,
 } from "./cascade.js";
 export { choiceConfidence, scoreConfidence, MAX_SCORE_LEVELS } from "./systemone.js";
 export type {

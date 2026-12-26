@@ -253,10 +253,12 @@ versions during a rollout raises `ServerError` with code
 
 ### Two-stage decisions
 
-`cascade_decisions` scores every input with a cheap fixed-question model and
-asks a second model, which reads `instructions`, only about the inputs the first
-is unsure of. Both stages are `/v1/decisions` calls; nothing is configured on
-the server.
+`cascade_decisions` scores every input with a cheap first model and asks a second
+model only about the inputs the first is unsure of. The first is trained for its
+questions, for example a text classifier, and never sees `instructions`. The
+second reads them, for example `Cloudflare/clef-flash`. For a model trained as a
+LoRA adapter, pass `first_lora_adapter` or `second_lora_adapter`. Both stages are
+`/v1/decisions` calls; nothing is configured on the server.
 
 ```python
 from sie_sdk.cascade import cascade_decisions
@@ -282,6 +284,62 @@ question without `instructions` is never sent on. `stage` is `"none"`, with an
 uncertain input, up to `max_concurrency` at once. Any other failure is raised
 and no partial result is returned. `cascade_decisions_async` takes an
 `SIEAsyncClient`.
+
+#### Decide by both scores
+
+The second answer replaces the first unless the question has `combine`. Then
+each model's log-odds are divided by their spread and added, and the input is
+`flagged` when the sum is over a limit. `fit_second_look` sets the spreads and
+limits from both models' probabilities for the same earlier inputs, without
+labels. A band of `(0, 1)` sends every input to both models and so collects them.
+Collect one question at a time, because a model can score a question differently
+beside others, and a question with `combine` is asked alone:
+
+```python
+from sie_sdk.cascade import cascade_decisions, fit_second_look
+
+models = {"first_model": "acme/policy-classifier", "second_model": "acme/rule-reader"}
+rule = "Does the message threaten someone with violence?"
+
+earlier = cascade_decisions(
+    client, earlier_inputs, questions={"threat": {"band": (0, 1), "instructions": rule}}, **models
+)
+# Leave out an input that one of the models could not score.
+scored = [
+    (threat["first_probability"], threat["answer"]["probability"])
+    for threat in (result["threat"] for result in earlier["results"])
+    if "first_probability" in threat and "probability" in threat.get("answer", {})
+]
+first, second = zip(*scored)
+look = fit_second_look(first, second, read_share=0.08, flag_share=0.01)
+
+outcome = cascade_decisions(
+    client,
+    inputs,
+    questions={"threat": {"instructions": rule, **look}},
+    on_second_error="first",
+    second_client=SIEClient(url, timeout_s=5),
+    second_options={"provision_timeout_s": 5},
+    **models,
+)
+for result in outcome["results"]:
+    print(result["threat"].get("flagged"), result["threat"].get("second_error"))
+```
+
+The second model reads the inputs with the highest first scores, about
+`read_share` of all, and those that the first model could not read. An input
+below that is never flagged. About `flag_share` of all inputs are flagged: leave
+the inputs that break the policy out of `earlier_inputs`, and it is the
+false-alarm rate. `look` is plain data that you can keep as JSON. Fit it again
+when a model's weights or the kind of inputs change.
+
+With `on_second_error="first"` the first model's result stands when the second
+model fails, is down or finds the input too long. `second_error` then holds the
+reason, and with `combine` the first model's own limit decides `flagged`. Give
+the second stage short time limits: by default a call waits up to 900 seconds for
+a model that is not there. `provision_timeout_s` limits the waits and retries,
+and the `timeout_s` of `second_client` limits one attempt. That client can also
+point to another server.
 
 ## Generation prompts and guard verdicts
 

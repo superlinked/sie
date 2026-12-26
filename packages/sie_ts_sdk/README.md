@@ -172,10 +172,12 @@ request again.
 
 ### Two-stage decisions
 
-`cascadeDecisions` scores every input with a cheap fixed-question model and asks
-a second model, which reads `instructions`, only about the inputs the first is
-unsure of. Both stages are `/v1/decisions` calls; nothing is configured on the
-server.
+`cascadeDecisions` scores every input with a cheap first model and asks a second
+model only about the inputs the first is unsure of. The first is trained for its
+questions, for example a text classifier, and never sees `instructions`. The
+second reads them, for example `Cloudflare/clef-flash`. For a model trained as a
+LoRA adapter, pass `firstLoraAdapter` or `secondLoraAdapter`. Both stages are
+`/v1/decisions` calls; nothing is configured on the server.
 
 ```typescript
 import { cascadeDecisions } from "@superlinked/sie-sdk";
@@ -203,6 +205,69 @@ the weights it was measured on, which `first.versions` names. A question without
 neither model could answer. The second model gets one request per uncertain
 input, up to `maxConcurrency` at once. Any other failure rejects and no partial
 result is returned.
+
+#### Decide by both scores
+
+The second answer replaces the first unless the question has `combine`. Then
+each model's log-odds are divided by their spread and added, and the input is
+`flagged` when the sum is over a limit. `fitSecondLook` sets the spreads and
+limits from both models' probabilities for the same earlier inputs, without
+labels. A band of `[0, 1]` sends every input to both models and so collects them.
+Collect one question at a time, because a model can score a question differently
+beside others, and a question with `combine` is asked alone:
+
+```typescript
+import { SIEClient, cascadeDecisions, fitSecondLook } from "@superlinked/sie-sdk";
+
+const models = { firstModel: "acme/policy-classifier", secondModel: "acme/rule-reader" };
+const instructions = "Does the message threaten someone with violence?";
+
+const earlier = await cascadeDecisions(client, {
+  inputs: earlierInputs,
+  questions: { threat: { band: [0, 1], instructions } },
+  ...models,
+});
+// Leave out an input that one of the models could not score.
+const scored = earlier.results.flatMap((result) => {
+  const threat = result.get("threat");
+  return threat?.firstProbability !== undefined && threat.answer?.type === "predicate"
+    ? [{ first: threat.firstProbability, second: threat.answer.probability }]
+    : [];
+});
+const look = fitSecondLook(
+  scored.map(({ first }) => first),
+  scored.map(({ second }) => second),
+  { readShare: 0.08, flagShare: 0.01 },
+);
+
+const { results } = await cascadeDecisions(
+  client,
+  { inputs, questions: { threat: { instructions, ...look } }, ...models },
+  {
+    onSecondError: "first",
+    secondClient: new SIEClient(url, { timeout: 5_000, provisionTimeout: 5_000 }),
+  },
+);
+for (const result of results) {
+  const threat = result.get("threat");
+  console.log(threat?.flagged, threat?.secondError);
+}
+```
+
+The second model reads the inputs with the highest first scores, about
+`readShare` of all, and those that the first model could not read. An input below
+that is never flagged. About `flagShare` of all inputs are flagged: leave the
+inputs that break the policy out of `earlierInputs`, and it is the false-alarm
+rate. `look` is plain data that you can keep as JSON. Fit it again when a model's
+weights or the kind of inputs change.
+
+With `onSecondError: "first"` the first model's result stands when the second
+model fails, is down or finds the input too long. `secondError` then holds the
+reason, and with `combine` the first model's own limit decides `flagged`. Give
+the second stage a client with short time limits: by default a call waits up to
+900 seconds for a model that is not there. `provisionTimeout` limits the waits
+and retries, and `timeout` how long one attempt waits for a reply to begin. That
+client can also point to another server.
 
 ## Generation
 
