@@ -972,14 +972,17 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "superlinked/policy-vector-v3",
-    {"text": "Nobody asked you, idiot."},
-    output_schema={"insult": {"type": "noul"}, "threat": {"type": "noul"}},
+    {"text": "I will find you and hurt you."},
+    output_schema={"threat": {"type": "noul"}, "self_harm": {"type": "noul"}},
 )
 ```
 
 On `/v1/decisions`, a `predicate` question's `name` selects a policy, and a
 request without `questions` returns all 24. The policies are fixed:
 `instructions` do not change them.
+
+On Civil Comments, the model finds clearly fewer toxic comments and insults than
+the best open model we tested. Labels of your own show you how many it misses.
 
 Seven policies have no quality measurement, and their scores are not calibrated:
 `violence_graphic`, `weapons`, `fraud`, `malware`, `misinformation`,
