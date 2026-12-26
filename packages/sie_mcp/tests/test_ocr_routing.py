@@ -244,6 +244,18 @@ def test_render_tiff_skips_smaller_copies_and_masks_of_a_page() -> None:
     assert [image.width for image in images] == [20, 30]
 
 
+def test_render_tiff_skips_a_smaller_copy_before_its_page() -> None:
+    preview, *pages = (Image.new("L", (width, 10), 255) for width in (5, 20, 30))
+    preview.encoderinfo = {"tiffinfo": {254: 1}}
+    data = _image_bytes(preview, "TIFF", save_all=True, append_images=pages)
+    assert [image.width for image in ocr_routing.render_to_images(data)] == [20, 30]
+
+
+def test_render_reads_a_tiff_that_holds_only_a_smaller_copy() -> None:
+    data = _image_bytes(Image.new("L", (5, 10), 255), "TIFF", tiffinfo={254: 1})
+    assert [image.width for image in ocr_routing.render_to_images(data)] == [5]
+
+
 def test_render_caps_tiff_pages_and_total_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ocr_routing, "_MAX_VLOCR_PAGES", 2)
     with pytest.raises(DocsToMarkdownError, match="TIFF has more than 2 pages"):

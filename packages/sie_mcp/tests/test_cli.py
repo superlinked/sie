@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import pickle
 import shutil
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import uvicorn
 from sie_mcp import cli
 from typer.testing import CliRunner, Result
 
@@ -20,23 +22,31 @@ _PACKAGE = Path(__file__).resolve().parents[1]
 def serve(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., tuple[Result, dict[str, Any]]]]:
     """Run ``serve`` with settings and a fake server; return the result and what uvicorn was started with."""
     root = logging.getLogger()
-    handlers, level = root.handlers, root.level
+    loggers = [root, *(logging.getLogger(name) for name in ("uvicorn", "uvicorn.error", "uvicorn.access"))]
+    before = [(logger, logger.handlers, logger.level, logger.propagate) for logger in loggers]
 
     def _serve(run: Callable[[], None] = lambda: None, **env: str) -> tuple[Result, dict[str, Any]]:
         started: dict[str, Any] = {}
 
-        def _run(*_args: object, **kwargs: Any) -> None:
+        def _run(target: str, **kwargs: Any) -> None:
             started.update(kwargs)
+            sent = pickle.dumps(uvicorn.Config(target, **kwargs))
+            # A reload or a second worker starts a process with fresh loggers, which gets only this.
+            for logger in loggers:
+                logger.handlers = []
+            pickle.loads(sent).configure_logging()  # noqa: S301 — made two lines above
             run()
 
         monkeypatch.setattr(cli.uvicorn, "run", _run)
-        root.handlers = []
+        for logger in loggers:
+            logger.handlers = []
         settings = {"SIE_LOG_LEVEL": None, "SIE_LOG_JSON": None, "COLUMNS": "200", **env}
         return CliRunner().invoke(cli.app, ["serve"], env=settings), started
 
     yield _serve
-    root.handlers = handlers
-    root.setLevel(level)
+    for logger, handlers, level, propagate in before:
+        logger.handlers, logger.propagate = handlers, propagate
+        logger.setLevel(level)
 
 
 @pytest.mark.parametrize(
@@ -69,19 +79,31 @@ def test_serve_names_the_log_levels_when_it_refuses_one(serve: Any) -> None:
     assert started == {}
 
 
+def _log() -> None:
+    logging.getLogger("sie_mcp.server").info("ready")
+    logging.getLogger("uvicorn.error").info("started")
+    logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET", "/healthz", "1.1", 200)
+
+
 def test_serve_writes_json_lines_when_asked(serve: Any) -> None:
-    def _log() -> None:
-        logging.getLogger("uvicorn.access").warning('%s - "%s"', "127.0.0.1", "GET /healthz")
+    result, _started = serve(_log, SIE_LOG_JSON="true")
 
-    result, started = serve(_log, SIE_LOG_JSON="true")
+    lines = [json.loads(line) for line in result.output.splitlines()]
+    assert [(line["level"], line["logger"], line["message"]) for line in lines] == [
+        ("INFO", "sie_mcp.server", "ready"),
+        ("INFO", "uvicorn.error", "started"),
+        ("INFO", "uvicorn.access", '127.0.0.1:1 - "GET /healthz HTTP/1.1" 200'),
+    ]
+    assert all(line["timestamp"].endswith("Z") for line in lines)
 
-    # Without a config of its own, uvicorn logs through the root logger.
-    assert started["log_config"] is None
-    line = json.loads(result.output)
-    assert line["level"] == "WARNING"
-    assert line["logger"] == "uvicorn.access"
-    assert line["message"] == '127.0.0.1 - "GET /healthz"'
-    assert line["timestamp"].endswith("Z")
+
+def test_serve_writes_each_record_once_as_text(serve: Any) -> None:
+    result, _started = serve(_log)
+
+    own, started, access = result.output.splitlines()
+    assert own.endswith("INFO sie_mcp.server ready")
+    assert started.split() == ["INFO:", "started"]
+    assert access.split() == ["INFO:", "127.0.0.1:1", "-", '"GET', "/healthz", 'HTTP/1.1"', "200", "OK"]
 
 
 @pytest.mark.parametrize(

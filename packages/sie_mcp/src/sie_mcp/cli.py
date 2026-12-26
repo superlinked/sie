@@ -1,12 +1,13 @@
 """CLI entry point for the SIE MCP edge service."""
 
+import copy
 import json
 import logging
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 import uvicorn
@@ -53,12 +54,18 @@ class _JSONFormatter(logging.Formatter):
         return json.dumps(line, ensure_ascii=False)
 
 
-def _setup_logging(level: str, *, json_logs: bool) -> None:
-    handler = logging.StreamHandler()
-    handler.setFormatter(
-        _JSONFormatter() if json_logs else logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+def _log_config(level: str, *, json_logs: bool) -> dict[str, Any]:
+    """The logging setup that uvicorn applies in this process and in each one it starts."""
+    config: dict[str, Any] = {"version": 1, "disable_existing_loggers": False, "formatters": {}, "handlers": {}}
+    if not json_logs:
+        # As JSON, uvicorn's own records go through the root logger too.
+        config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    config["formatters"]["root"] = (
+        {"()": _JSONFormatter} if json_logs else {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"}
     )
-    logging.basicConfig(level=level.upper(), handlers=[handler])
+    config["handlers"]["root"] = {"class": "logging.StreamHandler", "formatter": "root"}
+    config["root"] = {"level": level.upper(), "handlers": ["root"]}
+    return config
 
 
 @app.command()
@@ -86,9 +93,6 @@ def serve(
     ] = False,
 ) -> None:
     """Start the MCP edge over remote streamable-HTTP."""
-    _setup_logging(log_level, json_logs=json_logs)
-    # Without a log config of its own, uvicorn logs through the root logger, so as JSON too.
-    log_config = None if json_logs else uvicorn.config.LOGGING_CONFIG
     uvicorn.run(
         "sie_mcp.app:build_app",
         host=host,
@@ -96,7 +100,7 @@ def serve(
         factory=True,
         reload=reload,
         log_level=log_level,
-        log_config=log_config,
+        log_config=_log_config(log_level, json_logs=json_logs),
     )
 
 

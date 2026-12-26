@@ -227,20 +227,29 @@ _TIFF_SUBFILE_TYPE = 254
 _TIFF_NOT_A_PAGE = 0b101
 
 
-def _tiff_pages(data: bytes) -> list[Image.Image]:
-    pages: list[Image.Image] = []
-    total_pixels = 0
-    image = TiffImageFile(io.BytesIO(data))
+def _tiff_page_frames(image: TiffImageFile) -> list[int]:
+    """The frames that are pages; the first one when the file marks none as a page."""
+    frames: list[int] = []
     for frame in itertools.count():
         try:
             image.seek(frame)
         except EOFError:
             break
-        if frame and image.tag_v2.get(_TIFF_SUBFILE_TYPE, 0) & _TIFF_NOT_A_PAGE:
+        if image.tag_v2.get(_TIFF_SUBFILE_TYPE, 0) & _TIFF_NOT_A_PAGE:
             continue
-        if len(pages) == _MAX_VLOCR_PAGES:
+        if len(frames) == _MAX_VLOCR_PAGES:
             msg = f"TIFF has more than {_MAX_VLOCR_PAGES} pages, the VL-OCR cap per request. Split the document."
             raise DocsToMarkdownError(msg)
+        frames.append(frame)
+    return frames or [0]
+
+
+def _tiff_pages(data: bytes) -> list[Image.Image]:
+    pages: list[Image.Image] = []
+    total_pixels = 0
+    image = TiffImageFile(io.BytesIO(data))
+    for frame in _tiff_page_frames(image):
+        image.seek(frame)
         page = _image_page(image)
         total_pixels += page.width * page.height
         if total_pixels > _MAX_TOTAL_PIXELS:
