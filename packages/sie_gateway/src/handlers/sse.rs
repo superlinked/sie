@@ -2408,7 +2408,7 @@ mod tests {
                 .with_current_subscriber(),
             );
             assert!(matches!(
-                collector.apply(_delta_chunk(41, "partial")),
+                collector.apply(_delta_chunk(0, "partial")),
                 ChunkApplied::Delta
             ));
             let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
@@ -2419,7 +2419,7 @@ mod tests {
             payloads.push(_event_data(event).await);
 
             let mut terminal = _terminal_chunk("error", None);
-            terminal.seq = 42;
+            terminal.seq = 1;
             terminal.usage = Some(UsageBlock {
                 upstream_usage: None,
                 gpu_second: None,
@@ -2442,12 +2442,12 @@ mod tests {
         } else {
             if !matches!(delivery, WorkerTerminalDelivery::BeforeAnyDelta) {
                 assert!(matches!(
-                    collector.apply(_delta_chunk(41, "partial")),
+                    collector.apply(_delta_chunk(0, "partial")),
                     ChunkApplied::Delta
                 ));
             }
             let mut terminal = _terminal_chunk("error", None);
-            terminal.seq = 42;
+            terminal.seq = 1;
             terminal.usage = Some(UsageBlock {
                 upstream_usage: None,
                 gpu_second: None,
@@ -2547,7 +2547,7 @@ mod tests {
                         assert_eq!(delta["choices"][0]["text"], "partial")
                     }
                     SseEndpoint::Generate => {
-                        assert_eq!(delta["seq"], 41);
+                        assert_eq!(delta["seq"], 0);
                         assert_eq!(delta["text_delta"], "partial");
                     }
                 }
@@ -2564,7 +2564,7 @@ mod tests {
                     }
                     SseEndpoint::Generate => {
                         assert!(error_payload["error"].get("type").is_none());
-                        assert_eq!(error_payload["seq"], 42);
+                        assert_eq!(error_payload["seq"], 1);
                         assert_eq!(error_payload["usage"]["prompt_tokens"], 3);
                         assert_eq!(error_payload["usage"]["completion_tokens"], 2);
                         assert_eq!(error_payload["ttft_ms"], 17.5);
