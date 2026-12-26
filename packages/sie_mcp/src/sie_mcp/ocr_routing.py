@@ -15,6 +15,7 @@ so the gateway and workers remain stateless per request.
 """
 
 import io
+import itertools
 import logging
 import math
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from typing import Any, Literal, Protocol
 
 import pypdfium2 as pdfium
 from PIL import Image
+from PIL.TiffImagePlugin import TiffImageFile
 from sie_sdk import RequestError, SIEError
 
 logger = logging.getLogger(__name__)
@@ -127,6 +129,10 @@ def entities_to_markdown(result: Any) -> str:
     return _PAGE_SEPARATOR.join(parts)
 
 
+def _is_tiff(data: bytes) -> bool:
+    return data[:4] in _TIFF_MAGIC
+
+
 def _is_pdf(data: bytes) -> bool:
     return data[:5] == _PDF_MAGIC
 
@@ -135,7 +141,7 @@ def _is_image(data: bytes) -> bool:
     return (
         data[:8] == _PNG_MAGIC
         or data[:3] == _JPEG_MAGIC
-        or data[:4] in _TIFF_MAGIC
+        or _is_tiff(data)
         or data[:6] in _GIF_MAGIC
         or data[:2] == _BMP_MAGIC
         or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
@@ -172,6 +178,7 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
         msg = f"could not open PDF for VL-OCR rendering: {exc}"
         raise DocsToMarkdownError(msg) from exc
     try:
+        pdf.init_forms()  # Without it, the values of form fields are not drawn.
         n_pages = len(pdf)
         if n_pages > _MAX_VLOCR_PAGES:
             msg = f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. Split the document."
@@ -205,13 +212,78 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
         pdf.close()
 
 
+def _image_page(image: Image.Image) -> Image.Image:
+    """The current frame of ``image`` as an RGB page, on white where it is transparent."""
+    if not image.has_transparency_data:
+        return _downscale_to_budget(image.convert("RGB"))
+    image = _downscale_to_budget(image.convert("RGBA"))
+    page = Image.new("RGB", image.size, "white")
+    page.paste(image, mask=image)
+    return page
+
+
+# The TIFF tag that tells pages from smaller copies (bit 0) and transparency masks (bit 2) of a page.
+_TIFF_SUBFILE_TYPE = 254
+_TIFF_NOT_A_PAGE = 0b101
+
+
+def _tiff_page_frames(image: TiffImageFile) -> list[int]:
+    """The frames that are pages; the first one when the file marks none as a page."""
+    frames: list[int] = []
+    for frame in itertools.count():
+        try:
+            image.seek(frame)
+        except EOFError:
+            break
+        if image.tag_v2.get(_TIFF_SUBFILE_TYPE, 0) & _TIFF_NOT_A_PAGE:
+            continue
+        if len(frames) == _MAX_VLOCR_PAGES:
+            msg = f"TIFF has more than {_MAX_VLOCR_PAGES} pages, the VL-OCR cap per request. Split the document."
+            raise DocsToMarkdownError(msg)
+        frames.append(frame)
+    return frames or [0]
+
+
+def _tiff_pages(data: bytes) -> list[Image.Image]:
+    pages: list[Image.Image] = []
+    total_pixels = 0
+    image = TiffImageFile(io.BytesIO(data))
+    for frame in _tiff_page_frames(image):
+        image.seek(frame)
+        page = _image_page(image)
+        total_pixels += page.width * page.height
+        if total_pixels > _MAX_TOTAL_PIXELS:
+            msg = (
+                f"rendered pixels exceed the {_MAX_TOTAL_PIXELS:,}px VL-OCR budget "
+                f"by page {len(pages) + 1}. Split the document."
+            )
+            raise DocsToMarkdownError(msg)
+        pages.append(page)
+    return pages
+
+
+def _render_tiff(data: bytes) -> list[Image.Image]:
+    """One RGB image per page. Copies and masks of a page are not pages."""
+    try:
+        return _tiff_pages(data)
+    except DocsToMarkdownError:
+        raise
+    except Exception as exc:
+        # PIL has no common error for damaged data: a page can also fail with a
+        # SyntaxError, TypeError, KeyError or DecompressionBombError.
+        msg = f"could not read a TIFF page for VL-OCR rendering: {exc}"
+        raise DocsToMarkdownError(msg) from exc
+
+
 def render_to_images(data: bytes, *, scale: float = _RENDER_SCALE) -> list[Image.Image]:
-    """Rasterize a document to one RGB image per page (PDF) or a single image (PNG/JPEG)."""
+    """Rasterize a document to one RGB image per page (PDF, TIFF) or a single image (PNG/JPEG)."""
     if _is_pdf(data):
         return _render_pdf(data, scale=scale)
+    if _is_tiff(data):
+        return _render_tiff(data)
     if _is_image(data):
         try:
-            return [_downscale_to_budget(Image.open(io.BytesIO(data)).convert("RGB"))]
+            return [_image_page(Image.open(io.BytesIO(data)))]
         except (OSError, ValueError) as exc:
             # PIL's UnidentifiedImageError/truncated-file errors subclass OSError;
             # wrap so a magic-byte false positive degrades cleanly in ``auto``.

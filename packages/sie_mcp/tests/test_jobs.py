@@ -108,6 +108,17 @@ async def test_rejects_invalid_base64() -> None:
         await jobs.docs_to_markdown(client, document_base64="!!not base64!!", filename="a.pdf")
 
 
+async def test_line_breaks_in_the_base64_are_ignored() -> None:
+    client = _FakeClient({"markdown": "x"})
+    document = b"document bytes " * 20
+
+    await jobs.docs_to_markdown(
+        client, document_base64=base64.encodebytes(document).decode(), max_document_bytes=len(document)
+    )
+
+    assert client.calls[0]["items"] == {"document": {"data": document}}
+
+
 async def test_rejects_oversize_document() -> None:
     client = _FakeClient({"markdown": "x"})
     oversize = base64.b64encode(b"a" * 1024).decode()

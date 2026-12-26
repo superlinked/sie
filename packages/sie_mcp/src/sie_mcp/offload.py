@@ -90,12 +90,18 @@ class OffloadError(ValueError):
 
 
 def chunk_text(text: str, chunk_chars: int = SUMMARY_CHUNK_CHARS) -> list[str]:
-    """Split text on paragraph boundaries into chunks of at most ``chunk_chars``."""
+    """Split text on paragraph boundaries into chunks of at most ``chunk_chars``.
+
+    A longer paragraph is cut after the last line break in the second half of the
+    window, else after the last space there, else at ``chunk_chars``. So a short first
+    line stays with the text below it.
+    """
     if chunk_chars <= 0:
         raise OffloadError("chunk_chars must be positive")
     if len(text) <= chunk_chars:
         return [text]
 
+    half = chunk_chars // 2
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
@@ -104,8 +110,13 @@ def chunk_text(text: str, chunk_chars: int = SUMMARY_CHUNK_CHARS) -> list[str]:
             if current:
                 chunks.append("\n\n".join(current))
                 current, current_len = [], 0
-            chunks.append(paragraph[:chunk_chars])
-            paragraph = paragraph[chunk_chars:]
+            cut = (
+                paragraph.rfind("\n", half, chunk_chars) + 1
+                or paragraph.rfind(" ", half, chunk_chars) + 1
+                or chunk_chars
+            )
+            chunks.append(paragraph[:cut])
+            paragraph = paragraph[cut:]
         if current_len + len(paragraph) + 2 > chunk_chars and current:
             chunks.append("\n\n".join(current))
             current, current_len = [], 0
@@ -129,7 +140,12 @@ async def summarize_document(
     gpu: str | None = None,
     max_output_tokens: int = SUMMARY_REDUCE_MAX_TOKENS,
 ) -> dict[str, Any]:
-    """Summarize content on the SIE cluster using a bounded map-reduce flow."""
+    """Summarize content on the SIE cluster using a bounded map-reduce flow.
+
+    A summary cut off at ``max_output_tokens`` is returned with ``truncated`` in the
+    metadata. ``truncated_sections`` counts the notes on parts of a long document that
+    were cut off at their own limit.
+    """
     if not content.strip():
         raise OffloadError("content contains no text to summarize")
 
@@ -138,24 +154,28 @@ async def summarize_document(
     map_tokens = min(SUMMARY_MAP_MAX_TOKENS, reduce_tokens)
     reduce_calls = 0
     reduction_rounds = 0
+    truncated_sections = 0
 
     if len(chunks) == 1:
-        summary = await _complete(
+        summary, truncated = await _complete(
             client, model, _SINGLE_PROMPT.format(text=chunks[0]), max_tokens=reduce_tokens, gpu=gpu
         )
     else:
         summaries: list[str] = []
         for chunk in chunks:
-            summaries.append(
-                await _complete(client, model, _MAP_PROMPT.format(chunk=chunk), max_tokens=map_tokens, gpu=gpu)
-            )
-        summary, reduce_calls, reduction_rounds = await _reduce_summaries(
+            notes, cut = await _complete(client, model, _MAP_PROMPT.format(chunk=chunk), max_tokens=map_tokens, gpu=gpu)
+            summaries.append(notes)
+            truncated_sections += cut
+        summary, reduction_rounds, cuts = await _reduce_summaries(
             client,
             summaries,
             model=model,
             gpu=gpu,
             max_new_tokens=reduce_tokens,
         )
+        reduce_calls = len(cuts)
+        truncated_sections += sum(cuts[:-1])
+        truncated = cuts[-1]
 
     summary = summary.strip()
     if not summary:
@@ -167,6 +187,8 @@ async def summarize_document(
             "input_chars": len(content),
             "summary_chars": len(summary),
             "chunks": len(chunks),
+            "truncated": truncated,
+            "truncated_sections": truncated_sections,
             "reduce_calls": reduce_calls,
             "reduction_rounds": reduction_rounds,
             "token_savings_estimate": estimate_tokens_saved(len(content), len(summary)),
@@ -181,14 +203,18 @@ async def _reduce_summaries(
     model: str,
     gpu: str | None,
     max_new_tokens: int,
-) -> tuple[str, int, int]:
-    """Reduce map summaries recursively so no prompt contains every section."""
+) -> tuple[str, int, list[bool]]:
+    """Reduce map summaries recursively so no prompt contains every section.
+
+    Returns the summary, the number of rounds, and for each call whether its answer was
+    cut off. The last call gives the summary.
+    """
     if not summaries:
         raise OffloadError("no summaries to reduce")
 
     batch_size = max(2, SUMMARY_REDUCE_BATCH_SIZE)
     current = summaries
-    reduce_calls = 0
+    cuts: list[bool] = []
     reduction_rounds = 0
     while len(current) > 1:
         reduction_rounds += 1
@@ -198,22 +224,35 @@ async def _reduce_summaries(
                 next_round.append(batch[0])
                 continue
             parts = "\n\n".join(f"## Section {i}\n{part}" for i, part in enumerate(batch, start=1))
-            next_round.append(
-                await _complete(client, model, _REDUCE_PROMPT.format(parts=parts), max_tokens=max_new_tokens, gpu=gpu)
+            merged, cut = await _complete(
+                client, model, _REDUCE_PROMPT.format(parts=parts), max_tokens=max_new_tokens, gpu=gpu
             )
-            reduce_calls += 1
+            next_round.append(merged)
+            cuts.append(cut)
         if len(next_round) >= len(current):
             raise OffloadError("summary reduction did not make progress")
         current = next_round
-    return current[0], reduce_calls, reduction_rounds
+    return current[0], reduction_rounds, cuts
 
 
 def _batches(items: Sequence[str], batch_size: int) -> list[list[str]]:
     return [list(items[index : index + batch_size]) for index in range(0, len(items), batch_size)]
 
 
-async def _complete(client: Any, model: str, prompt: str, *, max_tokens: int, gpu: str | None) -> str:
-    """Run one summary prompt as a chat completion and return the answer text.
+def answer_was_cut(choice: Any) -> bool:
+    """Whether the answer was cut off at its token limit.
+
+    Raises:
+        OffloadError: The model stopped for another reason than the end of its answer.
+    """
+    reason = choice.get("finish_reason") if isinstance(choice, Mapping) else None
+    if reason not in (None, "stop", "length"):
+        raise OffloadError(f"the model did not finish its answer (finish_reason {reason!r})")
+    return reason == "length"
+
+
+async def _complete(client: Any, model: str, prompt: str, *, max_tokens: int, gpu: str | None) -> tuple[str, bool]:
+    """Run one summary prompt as a chat completion; return the answer text and whether it was cut off.
 
     The chat route renders the model's chat template, so the instruction is a
     user turn and the profile's template settings apply (Qwen3.5's
@@ -235,7 +274,7 @@ async def _complete(client: Any, model: str, prompt: str, *, max_tokens: int, gp
     content = message.get("content") if isinstance(message, Mapping) else None
     if not isinstance(content, str):
         raise OffloadError("generation result did not include text")
-    return content
+    return content, answer_was_cut(first)
 
 
 def _extract_windows(content: str, window_words: int, overlap_words: int) -> list[tuple[int, str]]:

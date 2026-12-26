@@ -23,6 +23,7 @@ from typing import Any, Protocol, TypedDict
 from sie_sdk import RequestError
 
 from sie_mcp.config import DEFAULT_MAX_IMAGE_BYTES
+from sie_mcp.ocr_routing import _item_error
 
 # Florence-2 caption task tokens; the detailed variant yields a longer caption.
 _CAPTION_TASK = "<CAPTION>"
@@ -70,6 +71,7 @@ class DescribeImageResult(TypedDict):
 
 
 def _decode_base64(image_base64: str, *, max_bytes: int) -> bytes:
+    image_base64 = "".join(image_base64.split())
     # Reject oversize payloads from the base64 length before allocating the decoded
     # buffer (decoded size ≈ 3/4 of the encoded length), then enforce the exact bound.
     if (len(image_base64) // 4) * 3 > max_bytes:
@@ -183,6 +185,9 @@ async def describe_image(
         model=caption_model,
         env_var="SIE_MCP_CAPTION_MODEL",
     )
+    if error := _item_error(caption_result):
+        msg = f"model {caption_model!r} could not caption the image: {error}"
+        raise DescribeImageError(msg)
     caption = _caption_text(caption_result)
 
     tags: list[Tag] = []

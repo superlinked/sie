@@ -26,6 +26,7 @@ from typing import Any, Protocol, TypedDict
 from sie_sdk import RequestError
 
 from sie_mcp.chunking import Chunk, chunk_documents
+from sie_mcp.offload import OffloadError, answer_was_cut
 
 _SYSTEM = (
     "You answer the question using ONLY the supplied passages. Ground every "
@@ -120,10 +121,14 @@ class Passage(TypedDict):
 
 
 class Answer(TypedDict):
-    """One question, its grounded answer, and the passages it was grounded in."""
+    """One question, its grounded answer, and the passages it was grounded in.
+
+    ``truncated`` says that the answer was cut off at its token limit.
+    """
 
     question: str
     answer: str
+    truncated: bool
     passages: list[Passage]
 
 
@@ -201,7 +206,8 @@ def _format_passages(passages: Sequence[Passage]) -> str:
     return "\n\n".join(blocks)
 
 
-def _message_content(resp: Any) -> str:
+def _message_content(resp: Any) -> tuple[str, bool]:
+    """The answer text and whether it was cut off at its token limit."""
     choices = resp.get("choices") if isinstance(resp, dict) else None
     if not choices:
         msg = "cluster returned no choices for the answer"
@@ -212,7 +218,10 @@ def _message_content(resp: Any) -> str:
     if not isinstance(content, str):
         msg = "cluster returned no answer content"
         raise AnswerQuestionsError(msg)
-    return content
+    try:
+        return content, answer_was_cut(first)
+    except OffloadError as exc:
+        raise AnswerQuestionsError(str(exc)) from exc
 
 
 def _dense_passages(
@@ -293,7 +302,8 @@ async def _answer_one(
         model=generate_model,
         env_var="SIE_MCP_GENERATE_MODEL",
     )
-    return Answer(question=question, answer=_message_content(response), passages=passages)
+    answer, truncated = _message_content(response)
+    return Answer(question=question, answer=answer, truncated=truncated, passages=passages)
 
 
 async def answer_questions(

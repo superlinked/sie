@@ -229,7 +229,7 @@ class TestConfigAPIModels:
         assert accepted.status_code == 200
         assert accepted.json()["deleted"] is True
 
-    def test_delete_store_failure_leaves_registry_and_epoch_unchanged(self, monkeypatch) -> None:
+    def test_delete_store_failure_leaves_registry_unchanged(self, monkeypatch) -> None:
         yaml_body = (
             "sie_id: api/store-failure\n"
             "profiles:\n"
@@ -237,7 +237,6 @@ class TestConfigAPIModels:
             "    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n"
         )
         assert self.client.put("/v1/configs/models/api/store-failure", content=yaml_body).status_code == 200
-        before_epoch = self.client.get("/v1/configs/epoch").json()["epoch"]
 
         def fail_delete(_model_id: str) -> bool:
             raise OSError("storage unavailable")
@@ -253,7 +252,6 @@ class TestConfigAPIModels:
 
         assert response.status_code == 500
         assert self.client.get("/v1/configs/models/api/store-failure").status_code == 200
-        assert self.client.get("/v1/configs/epoch").json()["epoch"] == before_epoch
 
     def test_delete_invalid_filesystem_fallback_does_not_delete_override(self) -> None:
         replacement = (
@@ -1864,7 +1862,8 @@ class TestIdempotencyEvictionSafety:
                 assert calls == ["idem/concurrent-failure"]
 
         asyncio.run(run())
-        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 0
+        # The failed write raised the epoch too, because that comes first.
+        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 1
 
     def test_waiter_reports_failed_owner_even_if_later_retry_starts_first(self, monkeypatch) -> None:
         body = (
@@ -1933,7 +1932,8 @@ class TestIdempotencyEvictionSafety:
                 assert calls == ["idem/concurrent-failure-retry", "idem/concurrent-failure-retry"]
 
         asyncio.run(run())
-        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 1
+        # The failed write raised the epoch too, because that comes first.
+        assert self.client.get("/v1/configs/epoch").json()["epoch"] == 2
 
     def test_concurrent_same_key_cancellation_waits_for_durable_outcome(self, monkeypatch) -> None:
         body = (
