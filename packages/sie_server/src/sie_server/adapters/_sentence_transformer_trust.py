@@ -16,6 +16,7 @@ import sentence_transformers
 from huggingface_hub import constants
 from sentence_transformers import CrossEncoder, SentenceTransformer, SparseEncoder
 
+from sie_server.adapters._sentence_transformer_input import read_strings_as_text
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 
 _SUPPORTED_VERSIONS = frozenset({"5.4.1", "5.6.0", "5.7.0"})
@@ -147,7 +148,9 @@ def load_sentence_transformer[T: (SentenceTransformer, SparseEncoder, CrossEncod
     if constants.HF_HUB_OFFLINE:
         kwargs["local_files_only"] = True
     if trust_remote_code is True:
-        return model_class(model_name_or_path, trust_remote_code=True, **kwargs)
+        model = model_class(model_name_or_path, trust_remote_code=True, **kwargs)
+        read_strings_as_text(model)
+        return model
     if trust_remote_code is not False and trust_remote_code is not None:
         raise ValueError(_REFUSAL)
     if sentence_transformers.__version__ not in _SUPPORTED_VERSIONS or model_class not in _ROOT_CLASSES:
@@ -172,6 +175,7 @@ def load_sentence_transformer[T: (SentenceTransformer, SparseEncoder, CrossEncod
     object.__setattr__(model, _RESOLVER, MethodType(boundary.resolve_root, model))
     try:
         model_class.__init__(model, model_name_or_path, trust_remote_code=False, **kwargs)
+        read_strings_as_text(model)
         return model
     finally:
         # Remove even if construction/nn.Module initialization failed. Never

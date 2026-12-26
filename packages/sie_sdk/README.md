@@ -329,6 +329,14 @@ chat recipe (Qwen3.8 uses temperature 0.7 and presence penalty 1.5) that makes
 extracted values change between identical calls; set `temperature` explicitly
 to sample a constrained request.
 
+A grammar backend can accept a JSON Schema keyword without enforcing it while
+the model writes. XGrammar and Outlines do not reliably enforce `uniqueItems`,
+`not`, `contains`, `dependentRequired`, or a `oneOf` whose branches overlap;
+Outlines also ignores `minimum` and `maximum`. Set `strict: true` on the
+`json_schema` to check the finished output against the whole schema: a
+violation then fails with `MODEL_OUTPUT_PARSE_ERROR` instead of returning an
+answer that breaks the schema.
+
 The worker renders the selected model's template and applies served template
 settings with operator configuration taking precedence over request kwargs.
 Granite Guardian's shipped risk dimension is `harm`; prose requesting a

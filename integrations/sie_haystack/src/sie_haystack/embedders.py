@@ -9,14 +9,29 @@ Provides embedder components following Haystack's conventions:
 - SIEMultivectorDocumentEmbedder: For multivector (ColBERT) embeddings of documents
 """
 
-from __future__ import annotations
-
+from collections.abc import Iterator
 from typing import Any
 
 from haystack import Document, component
+from haystack.dataclasses import SparseEmbedding
 from sie_sdk import SIEClient
 from sie_sdk.encoding import dense_embedding, multivector_embedding, sparse_embedding
 from sie_sdk.types import Item
+
+
+class _SparseEmbedding(SparseEmbedding):
+    """A sparse embedding whose two parts can also be read by name, as in the dict returned before it."""
+
+    def keys(self) -> tuple[str, str]:
+        return ("indices", "values")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.keys())
+
+    def __getitem__(self, key: str) -> list:
+        if key in self.keys():
+            return getattr(self, key)
+        raise KeyError(key)
 
 
 @component
@@ -49,11 +64,11 @@ class SIETextEmbedder:
             options: Model-specific options. Passed to SDK as default.
             timeout_s: Request timeout in seconds.
         """
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
         self._client: Any = None
 
     @property
@@ -61,10 +76,10 @@ class SIETextEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -83,7 +98,7 @@ class SIETextEmbedder:
             Dictionary with "embedding" key containing the embedding vector.
         """
         result = self.client.encode(
-            self._model,
+            self.model,
             Item(text=text),
             output_types=["dense"],
             options={"is_query": True},
@@ -126,12 +141,12 @@ class SIEDocumentEmbedder:
             timeout_s: Request timeout in seconds.
             meta_fields_to_embed: List of metadata fields to include in embedding.
         """
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
-        self._meta_fields_to_embed = meta_fields_to_embed or []
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
+        self.meta_fields_to_embed = meta_fields_to_embed or []
         self._client: Any = None
 
     @property
@@ -139,10 +154,10 @@ class SIEDocumentEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -169,7 +184,7 @@ class SIEDocumentEmbedder:
 
         # Batch encode
         results = self.client.encode(
-            self._model,
+            self.model,
             items,
             output_types=["dense"],
         )
@@ -185,7 +200,7 @@ class SIEDocumentEmbedder:
 
         Optionally includes metadata fields.
         """
-        parts = [str(doc.meta[field]) for field in self._meta_fields_to_embed if field in doc.meta]
+        parts = [str(doc.meta[field]) for field in self.meta_fields_to_embed if field in doc.meta]
         parts.append(doc.content or "")
         return " ".join(parts)
 
@@ -200,7 +215,7 @@ class SIESparseTextEmbedder:
     Example:
         >>> embedder = SIESparseTextEmbedder(base_url="http://localhost:8080", model="BAAI/bge-m3")
         >>> result = embedder.run(text="What is vector search?")
-        >>> sparse_embedding = result["sparse_embedding"]  # dict with indices/values
+        >>> sparse_embedding = result["sparse_embedding"]  # SparseEmbedding(indices=..., values=...)
     """
 
     def __init__(
@@ -221,11 +236,11 @@ class SIESparseTextEmbedder:
             options: Model-specific options. Passed to SDK as default.
             timeout_s: Request timeout in seconds.
         """
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
         self._client: Any = None
 
     @property
@@ -233,10 +248,10 @@ class SIESparseTextEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -244,23 +259,23 @@ class SIESparseTextEmbedder:
         """Warm up the component by initializing the client."""
         _ = self.client
 
-    @component.output_types(sparse_embedding=dict)
-    def run(self, text: str) -> dict[str, dict[str, list]]:
+    @component.output_types(sparse_embedding=SparseEmbedding)
+    def run(self, text: str) -> dict[str, SparseEmbedding]:
         """Embed a single text string with sparse embeddings.
 
         Args:
             text: The text to embed.
 
         Returns:
-            Dictionary with "sparse_embedding" key containing dict with "indices" and "values" lists.
+            Dictionary with "sparse_embedding" key containing a Haystack SparseEmbedding.
         """
         result = self.client.encode(
-            self._model,
+            self.model,
             Item(text=text),
             output_types=["sparse"],
             options={"is_query": True},
         )
-        return {"sparse_embedding": sparse_embedding(result)}
+        return {"sparse_embedding": _SparseEmbedding(**sparse_embedding(result))}
 
 
 @component
@@ -276,7 +291,7 @@ class SIESparseDocumentEmbedder:
         >>> docs = [Document(content="Python is a programming language.")]
         >>> result = embedder.run(documents=docs)
         >>> embedded_docs = result["documents"]
-        >>> print(embedded_docs[0].meta["_sparse_embedding"])  # dict with indices/values
+        >>> print(embedded_docs[0].sparse_embedding)  # SparseEmbedding(indices=..., values=...)
     """
 
     def __init__(
@@ -299,12 +314,12 @@ class SIESparseDocumentEmbedder:
             timeout_s: Request timeout in seconds.
             meta_fields_to_embed: List of metadata fields to include in embedding.
         """
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
-        self._meta_fields_to_embed = meta_fields_to_embed or []
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
+        self.meta_fields_to_embed = meta_fields_to_embed or []
         self._client: Any = None
 
     @property
@@ -312,10 +327,10 @@ class SIESparseDocumentEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -342,14 +357,15 @@ class SIESparseDocumentEmbedder:
 
         # Batch encode with sparse output
         results = self.client.encode(
-            self._model,
+            self.model,
             items,
             output_types=["sparse"],
         )
 
-        # Store sparse embeddings on documents in meta
         for doc, result in zip(documents, results, strict=True):
-            doc.meta["_sparse_embedding"] = sparse_embedding(result)
+            sparse = sparse_embedding(result)
+            doc.sparse_embedding = SparseEmbedding(**sparse)
+            doc.meta["_sparse_embedding"] = sparse
 
         return {"documents": documents}
 
@@ -358,7 +374,7 @@ class SIESparseDocumentEmbedder:
 
         Optionally includes metadata fields.
         """
-        parts = [str(doc.meta[field]) for field in self._meta_fields_to_embed if field in doc.meta]
+        parts = [str(doc.meta[field]) for field in self.meta_fields_to_embed if field in doc.meta]
         parts.append(doc.content or "")
         return " ".join(parts)
 
@@ -395,11 +411,11 @@ class SIEImageEmbedder:
         options: dict[str, Any] | None = None,
         timeout_s: float = 180.0,
     ) -> None:
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
         self._client: Any = None
 
     @property
@@ -407,10 +423,10 @@ class SIEImageEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -434,7 +450,7 @@ class SIEImageEmbedder:
         items = [Item(images=[img]) for img in images]
 
         results = self.client.encode(
-            self._model,
+            self.model,
             items,
             output_types=["dense"],
         )
@@ -477,11 +493,11 @@ class SIEMultivectorTextEmbedder:
             options: Model-specific options. Passed to SDK as default.
             timeout_s: Request timeout in seconds.
         """
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
         self._client: Any = None
 
     @property
@@ -489,10 +505,10 @@ class SIEMultivectorTextEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -511,7 +527,7 @@ class SIEMultivectorTextEmbedder:
             Dictionary with "multivector_embedding" key containing per-token embeddings.
         """
         result = self.client.encode(
-            self._model,
+            self.model,
             Item(text=text),
             output_types=["multivector"],
             options={"is_query": True},
@@ -559,12 +575,12 @@ class SIEMultivectorDocumentEmbedder:
             timeout_s: Request timeout in seconds.
             meta_fields_to_embed: List of metadata fields to include in embedding.
         """
-        self._base_url = base_url
-        self._model = model
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
-        self._meta_fields_to_embed = meta_fields_to_embed or []
+        self.base_url = base_url
+        self.model = model
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
+        self.meta_fields_to_embed = meta_fields_to_embed or []
         self._client: Any = None
 
     @property
@@ -572,10 +588,10 @@ class SIEMultivectorDocumentEmbedder:
         """Lazily initialize the SIE client."""
         if self._client is None:
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -601,7 +617,7 @@ class SIEMultivectorDocumentEmbedder:
         items = [Item(text=text) for text in texts]
 
         results = self.client.encode(
-            self._model,
+            self.model,
             items,
             output_types=["multivector"],
         )
@@ -613,6 +629,6 @@ class SIEMultivectorDocumentEmbedder:
 
     def _build_text(self, doc: Document) -> str:
         """Build the text to embed for a document, optionally including metadata fields."""
-        parts = [str(doc.meta[field]) for field in self._meta_fields_to_embed if field in doc.meta]
+        parts = [str(doc.meta[field]) for field in self.meta_fields_to_embed if field in doc.meta]
         parts.append(doc.content or "")
         return " ".join(parts)

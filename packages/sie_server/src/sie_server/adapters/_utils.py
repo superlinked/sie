@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import numpy as np
 
 from sie_server.core.inference_output import ScoreOutput
+from sie_server.types.inputs import InvalidInputError
 
 if TYPE_CHECKING:
     import torch
@@ -109,7 +110,7 @@ def extract_texts(
 
     for item in items:
         if item.text is None:
-            raise ValueError(err_msg)
+            raise InvalidInputError(err_msg)
 
         text = item.text
 
@@ -132,7 +133,7 @@ def extract_texts(
 def extract_text(item: Item, *, err_msg: str = "Item must have text") -> str:
     """Extract text from a single item (cross-encoder use)."""
     if item.text is None:
-        raise ValueError(err_msg)
+        raise InvalidInputError(err_msg)
     return item.text
 
 
@@ -230,7 +231,7 @@ def grouped_score_pairs(
     for i, q in enumerate(queries):
         if q.text is None:
             msg = f"grouped_score_pairs requires queries[{i}].text; got None"
-            raise ValueError(msg)
+            raise InvalidInputError(msg)
         key = (q.text, q.id or "", instruction or "")
         groups.setdefault(key, []).append(i)
 

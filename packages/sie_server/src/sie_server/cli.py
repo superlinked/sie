@@ -23,6 +23,11 @@ os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
 if sys.platform == "darwin":
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
+# For a model that ships only ``pytorch_model.bin``, transformers downloads a
+# safetensors conversion of the same weights in a background thread and never
+# loads it. Override by exporting DISABLE_SAFETENSORS_CONVERSION=false.
+os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
+
 import hashlib
 import logging
 import shlex

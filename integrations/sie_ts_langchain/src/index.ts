@@ -242,17 +242,21 @@ export interface SIESparseEncoderOptions {
 /**
  * Sparse encoder for LangChain hybrid search.
  *
- * Compatible with PineconeHybridSearchRetriever's sparse_encoder interface.
+ * LangChain.js has no hybrid retriever that takes a sparse encoder, so pass the
+ * vectors to the vector database yourself.
  *
  * @example
  * ```typescript
  * import { SIEEmbeddings, SIESparseEncoder } from "@superlinked/sie-langchain";
- * import { PineconeHybridSearchRetriever } from "@langchain/pinecone";
  *
- * const retriever = new PineconeHybridSearchRetriever({
- *   embeddings: new SIEEmbeddings({ model: "BAAI/bge-m3" }),
- *   sparseEncoder: new SIESparseEncoder({ model: "BAAI/bge-m3" }),
- *   index: pineconeIndex,
+ * const embeddings = new SIEEmbeddings({ model: "BAAI/bge-m3" });
+ * const sparseEncoder = new SIESparseEncoder({ model: "BAAI/bge-m3" });
+ *
+ * const [sparseVector] = await sparseEncoder.encodeQueries([query]);
+ * const { matches } = await pineconeIndex.query({
+ *   vector: await embeddings.embedQuery(query),
+ *   sparseVector,
+ *   topK: 10,
  * });
  * ```
  */
