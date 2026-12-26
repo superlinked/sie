@@ -52,6 +52,7 @@ class SIEEmbeddingFunction(TextEmbeddingFunction):
         options: Runtime options dict passed to the model adapter.
         gpu: Target GPU type for routing (e.g., "l4", "a100-80gb").
         timeout_s: Request timeout in seconds.
+        max_retries: How often LanceDB repeats a failed call, on top of the SIE client's own retries.
     """
 
     base_url: str = "http://localhost:8080"
@@ -61,6 +62,11 @@ class SIEEmbeddingFunction(TextEmbeddingFunction):
     options: dict[str, Any] | None = None
     gpu: str | None = None
     timeout_s: float = 180.0
+    # LanceDB repeats a call after almost any error, a final one too, and its own
+    # default of 7 usually waits more than half an hour. Two repeats wait at most
+    # 20 seconds between the calls and pass over a short fault that the SIE client
+    # reports at once, such as a 502.
+    max_retries: int = 2
 
     _sie_client: Any = PrivateAttr(default=None)
     _ndims: int | None = PrivateAttr(default=None)
@@ -107,6 +113,21 @@ class SIEEmbeddingFunction(TextEmbeddingFunction):
         Returns:
             List of embedding arrays, one per text.
         """
+        return self._encode(texts, options=None)
+
+    def compute_query_embeddings(
+        self,
+        query: str,
+        *args: Any,  # noqa: ARG002
+        **kwargs: Any,  # noqa: ARG002
+    ) -> list[np.ndarray | None]:
+        """Compute dense embeddings for a search query.
+
+        Passes is_query=True for models that differentiate query/document encoding.
+        """
+        return self._encode(self.sanitize_input(query), options={"is_query": True})
+
+    def _encode(self, texts: list[str] | np.ndarray, *, options: dict[str, Any] | None) -> list[np.ndarray | None]:
         if not len(texts):
             return []
 
@@ -119,6 +140,7 @@ class SIEEmbeddingFunction(TextEmbeddingFunction):
             output_types=["dense"],
             instruction=self.instruction,
             output_dtype=self.output_dtype,
+            options=options,
         )
 
         return [self._extract_dense(result) for result in results]
@@ -165,6 +187,7 @@ class SIEMultiVectorEmbeddingFunction(EmbeddingFunction):
         options: Runtime options dict passed to the model adapter.
         gpu: Target GPU type for routing (e.g., "l4", "a100-80gb").
         timeout_s: Request timeout in seconds.
+        max_retries: How often LanceDB repeats a failed call, on top of the SIE client's own retries.
     """
 
     base_url: str = "http://localhost:8080"
@@ -173,6 +196,11 @@ class SIEMultiVectorEmbeddingFunction(EmbeddingFunction):
     options: dict[str, Any] | None = None
     gpu: str | None = None
     timeout_s: float = 180.0
+    # LanceDB repeats a call after almost any error, a final one too, and its own
+    # default of 7 usually waits more than half an hour. Two repeats wait at most
+    # 20 seconds between the calls and pass over a short fault that the SIE client
+    # reports at once, such as a 502.
+    max_retries: int = 2
 
     _sie_client: Any = PrivateAttr(default=None)
     _ndims: int | None = PrivateAttr(default=None)

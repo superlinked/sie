@@ -9,15 +9,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from chromadb import Documents, EmbeddingFunction, Embeddings
+from chromadb import Documents, EmbeddingFunction, Embeddings, SparseEmbeddingFunction, SparseVector
+from chromadb.utils.embedding_functions import register_embedding_function, register_sparse_embedding_function
 from sie_sdk import SIEClient
 from sie_sdk.encoding import dense_embedding, sparse_embedding_dict
 from sie_sdk.types import Item
 
-# Type alias for sparse embeddings: list of {token_id: weight} dicts
-SparseEmbeddings = list[dict[int, float]]
+SparseEmbeddings = list[SparseVector]
 
 
+@register_embedding_function
 class SIEEmbeddingFunction(EmbeddingFunction[Documents]):
     """Embedding function using SIE for ChromaDB collections.
 
@@ -72,16 +73,36 @@ class SIEEmbeddingFunction(EmbeddingFunction[Documents]):
             )
         return self._client
 
-    def __call__(self, documents: Documents) -> Embeddings:
+    @staticmethod
+    def name() -> str:
+        """Name under which ChromaDB stores this function with a collection."""
+        return "sie"
+
+    def get_config(self) -> dict[str, Any]:
+        """Settings ChromaDB stores with a collection, to rebuild this function when it is opened again."""
+        return {
+            "base_url": self._base_url,
+            "model": self._model,
+            "gpu": self._gpu,
+            "options": self._options,
+            "timeout_s": self._timeout_s,
+        }
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> SIEEmbeddingFunction:
+        """Rebuild the function from :meth:`get_config`."""
+        return SIEEmbeddingFunction(**config)
+
+    def __call__(self, input: Documents) -> Embeddings:
         """Generate embeddings for documents.
 
         Args:
-            documents: List of document texts to embed.
+            input: List of document texts to embed.
 
         Returns:
             List of embedding vectors as numpy arrays (ChromaDB's expected format).
         """
-        return self._encode(documents, options=None)
+        return self._encode(input, options=None)
 
     def embed_query(self, input: Documents) -> Embeddings:
         """Generate embeddings for query texts.
@@ -121,7 +142,8 @@ class SIEEmbeddingFunction(EmbeddingFunction[Documents]):
         return embeddings
 
 
-class SIESparseEmbeddingFunction:
+@register_sparse_embedding_function
+class SIESparseEmbeddingFunction(SparseEmbeddingFunction[Documents]):
     """Sparse embedding function using SIE for ChromaDB Cloud hybrid search.
 
     This class generates sparse embeddings for use with Chroma Cloud's
@@ -187,17 +209,36 @@ class SIESparseEmbeddingFunction:
             )
         return self._client
 
-    def __call__(self, documents: Documents) -> SparseEmbeddings:
+    @staticmethod
+    def name() -> str:
+        """Name under which ChromaDB stores this function with a collection."""
+        return "sie_sparse"
+
+    def get_config(self) -> dict[str, Any]:
+        """Settings ChromaDB stores with a collection, to rebuild this function when it is opened again."""
+        return {
+            "base_url": self._base_url,
+            "model": self._model,
+            "gpu": self._gpu,
+            "options": self._options,
+            "timeout_s": self._timeout_s,
+        }
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> SIESparseEmbeddingFunction:
+        """Rebuild the function from :meth:`get_config`."""
+        return SIESparseEmbeddingFunction(**config)
+
+    def __call__(self, input: Documents) -> SparseEmbeddings:
         """Generate sparse embeddings for documents.
 
         Args:
-            documents: List of document texts to embed.
+            input: List of document texts to embed.
 
         Returns:
-            List of sparse embeddings. Each sparse embedding is a dict
-            mapping token indices (int) to weights (float).
+            List of sparse vectors as ChromaDB's SparseVector.
         """
-        return self._encode(documents, options=None)
+        return self._encode(input, options=None)
 
     def embed_query(self, input: Documents) -> SparseEmbeddings:
         """Generate sparse embeddings for query texts.
@@ -209,8 +250,7 @@ class SIESparseEmbeddingFunction:
             input: List of query texts to embed.
 
         Returns:
-            List of sparse embeddings. Each sparse embedding is a dict
-            mapping token indices (int) to weights (float).
+            List of sparse vectors as ChromaDB's SparseVector.
         """
         return self._encode(input, options={"is_query": True})
 
@@ -227,4 +267,10 @@ class SIESparseEmbeddingFunction:
             options=options,
         )
 
-        return [sparse_embedding_dict(result) for result in results]
+        return [_sparse_vector(sparse_embedding_dict(result)) for result in results]
+
+
+def _sparse_vector(weights: dict[int, float]) -> SparseVector:
+    """``weights`` as a SparseVector, which accepts ascending indices only."""
+    indices = sorted(weights)
+    return SparseVector(indices=indices, values=[weights[index] for index in indices])

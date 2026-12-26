@@ -20,11 +20,13 @@ Hybrid search example:
     >>> from llama_index.vector_stores.qdrant import QdrantVectorStore
     >>> from sie_llamaindex import SIEEmbedding, SIESparseEmbeddingFunction
     >>>
+    >>> sparse_embed_fn = SIESparseEmbeddingFunction(model_name="BAAI/bge-m3")
     >>> vector_store = QdrantVectorStore(
     ...     client=qdrant_client,
     ...     collection_name="hybrid_docs",
     ...     enable_hybrid=True,
-    ...     sparse_embedding_function=SIESparseEmbeddingFunction(model_name="BAAI/bge-m3"),
+    ...     sparse_doc_fn=sparse_embed_fn.encode_documents,
+    ...     sparse_query_fn=sparse_embed_fn.encode_queries,
     ... )
 """
 

@@ -4,14 +4,12 @@ Provides SIEExtractor for extracting entities, relations, classifications,
 and detected objects from text.
 """
 
-from __future__ import annotations
-
 import contextlib
 import math
 import numbers
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional, Union
 
 from haystack import component
 from sie_sdk import RequestError
@@ -125,12 +123,12 @@ class SIEExtractor:
             options: Model-specific options. Passed to SDK as default.
             timeout_s: Request timeout in seconds.
         """
-        self._base_url = base_url
-        self._model = model
-        self._labels = labels or ["person", "organization", "location"]
-        self._gpu = gpu
-        self._options = options
-        self._timeout_s = timeout_s
+        self.base_url = base_url
+        self.model = model
+        self.labels = labels or ["person", "organization", "location"]
+        self.gpu = gpu
+        self.options = options
+        self.timeout_s = timeout_s
         self._client: Any = None
 
     @property
@@ -140,10 +138,10 @@ class SIEExtractor:
             from sie_sdk import SIEClient
 
             self._client = SIEClient(
-                self._base_url,
-                timeout_s=self._timeout_s,
-                gpu=self._gpu,
-                options=self._options,
+                self.base_url,
+                timeout_s=self.timeout_s,
+                gpu=self.gpu,
+                options=self.options,
             )
         return self._client
 
@@ -160,8 +158,9 @@ class SIEExtractor:
     def run(
         self,
         text: str,
-        labels: list[str] | None = None,
-        entities: list[Entity | dict[str, Any]] | None = None,
+        # Haystack before 2.17 connects nothing to ``list[...] | None``.
+        labels: Optional[list[str]] = None,  # noqa: UP045
+        entities: Optional[list[Union[Entity, dict[str, Any]]]] = None,  # noqa: UP007, UP045
     ) -> dict[str, list]:
         """Extract structured information from text.
 
@@ -174,7 +173,7 @@ class SIEExtractor:
         Returns:
             Dictionary with entities, relations, classifications, and objects.
         """
-        effective_labels = labels if labels is not None else self._labels
+        effective_labels = labels if labels is not None else self.labels
         metadata = None
         if entities is not None:
             metadata = {
@@ -193,7 +192,7 @@ class SIEExtractor:
             }
 
         result = self.client.extract(
-            self._model,
+            self.model,
             Item(text=text, metadata=metadata),
             labels=effective_labels,
         )

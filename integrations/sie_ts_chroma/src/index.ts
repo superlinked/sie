@@ -35,7 +35,6 @@ import {
   denseEmbedding,
   sparseEmbedding,
 } from "@superlinked/sie-sdk";
-import type { IEmbeddingFunction } from "chromadb";
 
 /**
  * Configuration options for SIEEmbeddingFunction.
@@ -73,7 +72,7 @@ export interface SIEEmbeddingFunctionOptions {
 /**
  * Embedding function using SIE for ChromaDB collections.
  *
- * This class implements ChromaDB's IEmbeddingFunction interface,
+ * This class implements ChromaDB's embedding function interface,
  * allowing SIE to generate embeddings for document storage and retrieval.
  *
  * @example
@@ -105,7 +104,7 @@ export interface SIEEmbeddingFunctionOptions {
  * });
  * ```
  */
-export class SIEEmbeddingFunction implements IEmbeddingFunction {
+export class SIEEmbeddingFunction {
   private readonly model: string;
   private _client: SIEClient | undefined;
   private readonly baseUrl: string;
@@ -190,11 +189,21 @@ export class SIEEmbeddingFunction implements IEmbeddingFunction {
 }
 
 /**
- * Sparse embedding representation for ChromaDB hybrid search.
+ * Sparse embedding representation for ChromaDB hybrid search. The indices are in ascending order.
  */
 export interface SparseEmbedding {
   indices: number[];
   values: number[];
+}
+
+/** ChromaDB refuses a sparse vector whose indices are not in ascending order. */
+function ascending({ indices, values }: SparseEmbedding): SparseEmbedding {
+  const order = indices.map((_, position) => position);
+  order.sort((a, b) => (indices[a] as number) - (indices[b] as number));
+  return {
+    indices: order.map((position) => indices[position] as number),
+    values: order.map((position) => values[position] as number),
+  };
 }
 
 /**
@@ -311,7 +320,7 @@ export class SIESparseEmbeddingFunction {
     };
 
     const results = await this.client.encode(this.model, items, options);
-    return (results as EncodeResult[]).map((result) => sparseEmbedding(result));
+    return (results as EncodeResult[]).map((result) => ascending(sparseEmbedding(result)));
   }
 
   /**
