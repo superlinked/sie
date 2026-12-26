@@ -1,0 +1,13 @@
+{
+  "model": "fastino/GLiNER2.5-Decide",
+  "input": [{ "name": "threat", "instructions": "Does the text threaten to hurt a person?", "threshold": 0.9 }],
+  "output": [{ "name": "medicine", "instructions": "Does the text recommend a dose of a medicine?", "threshold": 0.6 }],
+  "when_unavailable": "block",
+  "timeout_s": 5,
+  "max_chars": 20000,
+  "messages": {
+    "blocked": "I can't help with that.",
+    "unreadable": "I can't read this message. Please send a shorter one.",
+    "unavailable": "I can't answer right now. Please try again in a moment."
+  }
+}
