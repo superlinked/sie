@@ -61,7 +61,7 @@ from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED
-from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter
+from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, row_too_long
 from sie_server.adapters.decision.classification import classifications
 from sie_server.adapters.decision.label_scoring import (
     SCORING_CONFIG,
@@ -1085,8 +1085,7 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
                 )
             elif len(ids) > self._max_seq_length:
                 call.errors[index] = ExtractItemError(
-                    code=ErrorCode.INPUT_TOO_LONG.value,
-                    message="Decision rows exceed the token budget; no input was truncated",
+                    code=ErrorCode.INPUT_TOO_LONG.value, message=str(row_too_long(len(ids), self._max_seq_length))
                 )
             else:
                 call.rows.append(ids)
