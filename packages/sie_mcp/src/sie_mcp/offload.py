@@ -8,9 +8,11 @@ import string
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from operator import itemgetter
 from typing import Any
 
 from sie_mcp.config import DEFAULT_EXTRACT_MODEL, DEFAULT_PII_MODEL
+from sie_mcp.ocr_routing import _item_error
 
 SUMMARY_CHUNK_CHARS = 12_000
 SUMMARY_MAP_MAX_TOKENS = 400
@@ -51,8 +53,8 @@ MIN_PII_SCORE = 0.3
 # longest span the default models predict (12 words), so an entity that
 # straddles a window edge is whole in at least one window; a detection that
 # touches an interior window edge (likely truncated) is dropped in favor of the
-# neighbor window's full span. A run of word characters longer than
-# EXTRACT_MAX_WORD_CHARS counts as several words, so text without breaks still
+# neighbor window's full span, except in redact_pii, which masks both. A run of
+# word characters longer than EXTRACT_MAX_WORD_CHARS counts as several words, so text without breaks still
 # gives bounded windows. Windows are sent EXTRACT_BATCH_WINDOWS per request, and
 # EXTRACT_MAX_CHARS bounds the fan-out so one call cannot spawn an unbounded
 # number of GLiNER requests.
@@ -264,6 +266,7 @@ async def _gliner_entities(
     model: str,
     gpu: str | None,
     threshold: float | None = None,
+    keep_clipped: bool = False,
 ) -> list[dict[str, Any]]:
     """Run GLiNER over ``content`` in word windows and merge offset-adjusted spans.
 
@@ -271,7 +274,8 @@ async def _gliner_entities(
     split into overlapping windows of at most ``EXTRACT_WINDOW_WORDS`` words, sent
     ``EXTRACT_BATCH_WINDOWS`` per request; each window's entities are shifted back
     to the original offsets and de-duplicated. A detection clipped at an interior
-    window edge is dropped (its overlapping neighbor holds the full span). Inputs
+    window edge is dropped (its overlapping neighbor holds the full span), or with
+    ``keep_clipped`` returned with ``clipped`` set, because the neighbor can miss it. Inputs
     over ``EXTRACT_MAX_CHARS`` are rejected rather than fanned into an unbounded
     number of GLiNER calls. ``threshold`` replaces the model's default minimum score.
     """
@@ -292,6 +296,10 @@ async def _gliner_entities(
             wait_for_capacity=True,
             provision_timeout_s=REQUEST_TIMEOUT_S,
         )
+        # A window that failed has no entities, which must not pass for text that holds none.
+        for result in results:
+            if error := _item_error(result):
+                raise OffloadError(f"a part of the text could not be processed: {error}")
         return [list(result.get("entities", [])) for result in results]
 
     windows = _extract_windows(content, EXTRACT_WINDOW_WORDS, EXTRACT_OVERLAP_WORDS)
@@ -310,16 +318,17 @@ async def _gliner_entities(
             end = entity.get("end")
             # Drop detections clipped at an interior window edge; the overlapping
             # neighbor window holds the full, untruncated span.
-            if position != 0 and start == 0:
-                continue
-            if position != last and end == window_len:
+            clipped = (position != 0 and start == 0) or (position != last and end == window_len)
+            if clipped and not keep_clipped:
                 continue
             shifted = dict(entity)
+            if clipped:
+                shifted["clipped"] = True
             if start is not None:
                 shifted["start"] = int(start) + base
             if end is not None:
                 shifted["end"] = int(end) + base
-            key = (shifted.get("start"), shifted.get("end"), shifted.get("label"), shifted.get("text"))
+            key = (shifted.get("start"), shifted.get("end"), shifted.get("label"), shifted.get("text"), clipped)
             existing = merged.get(key)
             if existing is None or float(shifted.get("score", 0.0)) > float(existing.get("score", 0.0)):
                 merged[key] = shifted
@@ -407,8 +416,16 @@ async def redact_pii(
     resolved_labels = labels or DEFAULT_PII_LABELS
 
     entities = await _gliner_entities(
-        client, content=content, labels=resolved_labels, model=model, gpu=gpu, threshold=MIN_PII_SCORE
+        client,
+        content=content,
+        labels=resolved_labels,
+        model=model,
+        gpu=gpu,
+        threshold=MIN_PII_SCORE,
+        keep_clipped=True,
     )
+    if any(entity.get("start") is None or entity.get("end") is None for entity in entities):
+        raise OffloadError(f"model {model!r} gave no position for a detection, so the text cannot be redacted")
     redacted, placeholder_map, span_count = await asyncio.to_thread(redact_text, content, entities)
     return {
         "redacted_text": redacted,
@@ -440,7 +457,15 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
         and entity.get("end") is not None
         and float(entity.get("score", 1.0)) >= MIN_PII_SCORE
     ]
-    spans.sort(key=lambda entity: (-float(entity.get("score", 0.0)), int(entity["start"])))
+    # A clipped detection may be a fragment, such as the house number of an address. It goes
+    # last, so that a whole detection over it gives the label and the value to find copies of.
+    spans.sort(
+        key=lambda entity: (
+            bool(entity.get("clipped")),
+            -float(entity.get("score", 0.0)),
+            int(entity["start"]),
+        )
+    )
 
     chosen: list[Mapping[str, Any]] = []
     masked = bytearray(len(text))
@@ -448,24 +473,44 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
         if _claim(masked, int(span["start"]), int(span["end"])):
             chosen.append(span)
 
+    # Overlapping detections are masked as one range, so that no detected character stays
+    # in the text. ``rank`` is the place in ``spans`` of the first one there, which gives
+    # the range its label.
+    ranges: list[tuple[int, int, int]] = []
+    for rank, span in sorted(enumerate(spans), key=lambda item: int(item[1]["start"])):
+        start, end = int(span["start"]), int(span["end"])
+        if ranges and start < ranges[-1][1]:
+            range_start, range_end, range_rank = ranges[-1]
+            ranges[-1] = (range_start, max(range_end, end), min(range_rank, rank))
+        else:
+            ranges.append((start, end, rank))
+    ranges.sort(key=itemgetter(2))
+
     placeholder_map: dict[str, str] = {}
     label_counters: dict[str, int] = {}
     assignments: dict[tuple[str, str], str] = {}
     replacements: list[tuple[int, int, str]] = []
-    # Placeholder of the highest-scoring detection of each value (``chosen`` is score-ordered).
-    value_placeholders: dict[str, str] = {}
-    for span in chosen:
-        start, end = int(span["start"]), int(span["end"])
-        label = str(span["label"])
-        key = (text[start:end], label)
+
+    def _placeholder(value: str, label: str) -> str:
+        key = (value, label)
         if key not in assignments:
             base = _placeholder_base(label)
             label_counters[base] = label_counters.get(base, 0) + 1
-            placeholder = f"[{base}_{label_counters[base]}]"
-            assignments[key] = placeholder
-            placeholder_map[placeholder] = key[0]
-        replacements.append((start, end, assignments[key]))
-        value_placeholders.setdefault(key[0], assignments[key])
+            assignments[key] = f"[{base}_{label_counters[base]}]"
+            placeholder_map[assignments[key]] = value
+        return assignments[key]
+
+    # Label of the highest-scoring detection of each value (``ranges`` and ``chosen`` are
+    # score-ordered). A detection inside a longer range gets a placeholder of its own only
+    # when a copy of it is found.
+    value_labels: dict[str, str] = {}
+    for start, end, rank in ranges:
+        value, label = text[start:end], str(spans[rank]["label"])
+        replacements.append((start, end, _placeholder(value, label)))
+        value_labels.setdefault(value, label)
+        masked[start:end] = b"\x01" * len(value)
+    for span in chosen:
+        value_labels.setdefault(text[int(span["start"]) : int(span["end"])], str(span["label"]))
 
     # The model can find a value in one place and miss it in another (a name in a
     # signature line, a fax number in a page header). Mask every other copy of each
@@ -476,8 +521,8 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
     # claim part of a longer one; a copy that overlaps an already-masked span is left
     # to that span. Word edges hold so "Al" never masks "Also". A one-word value of
     # letters matches only its own spelling or capitals, so "Will" never masks "will".
-    run_starts = _word_run_starts(text, value_placeholders)
-    for value, placeholder in sorted(value_placeholders.items(), key=lambda item: -len(" ".join(item[0].split()))):
+    run_starts = _word_run_starts(text, value_labels)
+    for value, label in sorted(value_labels.items(), key=lambda item: -len(" ".join(item[0].split()))):
         word = value.strip()
         if not word:
             continue
@@ -486,7 +531,7 @@ def redact_text(text: str, entities: Sequence[Mapping[str, Any]]) -> tuple[str, 
             if word.isalpha() and match.group() not in (word, word.upper()):
                 continue
             if _claim(masked, start, end):
-                replacements.append((start, end, placeholder))
+                replacements.append((start, end, _placeholder(value, label)))
 
     pieces: list[str] = []
     position = 0
