@@ -2,7 +2,7 @@
 
 Provides entity extraction that integrates with LanceDB's lakehouse workflows.
 Results are stored as lists of Arrow structs. A filter can test the list, for
-example its length, or one entity by its position, as in
+example its length, or one entity by its position, counted from 1, as in
 ``entities[1].label = 'person'``, but not all entities at once.
 
 The extractor supports two usage patterns:
