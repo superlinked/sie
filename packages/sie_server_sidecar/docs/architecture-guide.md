@@ -214,6 +214,14 @@ loops on 50 consumers, each of three local NATS servers used about 22% of a CPU
 core, against 2.5% with an expiry of 5 s. `SIE_NATS_PULL_EXPIRES_S` sets a longer
 one in whole seconds (1 to 29), with a heartbeat every 500 ms.
 
+A pull loop takes its first work when the worker becomes ready: with the first
+heartbeat that the worker answers as ready, which also waits for the startup
+config export. Until then work stays in the queue for the other workers of the
+pool, or for this one. A sidecar that pulls earlier has to hand the work back,
+and it returns only after the NAK delay (5 s). `SIE_PULL_WAIT_FOR_READY=false`
+makes the loops pull from the start. A worker that becomes unready later keeps
+its pull loops.
+
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it
 when the gateway must target one assigned worker on a shared backing queue.
