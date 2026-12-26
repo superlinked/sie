@@ -688,7 +688,9 @@ class SIEAsyncClient:
 
         Tracked per asyncio context, the async counterpart of the sync
         client's per-thread value: a call run as a separate task (for example
-        through ``asyncio.gather``) records its count in that task only.
+        through ``asyncio.gather``) records its count in that task only. A
+        ``GET`` that aiohttp itself sends again after a lost connection is not
+        counted.
         """
         counts = _LAST_RETRY_COUNTS.get()
         return counts.get(self, 0) if counts else 0
@@ -921,6 +923,7 @@ class SIEAsyncClient:
                 return await fetch()
             except aiohttp.ClientPayloadError:
                 # aiohttp itself repeats a GET once, but not after the headers have arrived.
+                self._record_retry()
                 return await fetch()
 
     async def _delete(
@@ -1008,12 +1011,12 @@ class SIEAsyncClient:
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
         # Set by the first redirect, so a response that is not one reads no clock.
         deadline: float | None = None
-        continued = False
+        hops = 0
         repeated = False
-        for _ in range(MODAL_CONTINUATION_MAX_HOPS):
+        while hops < MODAL_CONTINUATION_MAX_HOPS:
             path = modal_continuation_path(self._base_url, response)
             if path is None:
-                if continued and accepted is not None:
+                if hops and accepted is not None:
                     raise_for_accepted_response(response, accepted)
                 return response
             now = time.monotonic()
@@ -1057,13 +1060,14 @@ class SIEAsyncClient:
                 # As in :meth:`_get`, a cut body is what aiohttp does not repeat itself.
                 if isinstance(exc, aiohttp.ClientPayloadError) and not repeated:
                     repeated = True
+                    self._record_retry()
                     continue
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
             finally:
                 if semaphore is not None:
                     semaphore.release()
-            continued = True
+            hops += 1
             repeated = False
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
@@ -1895,7 +1899,7 @@ class SIEAsyncClient:
         # zip-inputs-to-outputs consumer (#1526, finding U1).
         validate_batch_result_count(
             results,
-            items_list,  # ty: ignore[invalid-argument-type]
+            items_for_wire,
             model,
             operation="encode",
             request=request_metadata,
@@ -2674,7 +2678,9 @@ class SIEAsyncClient:
 
         request_metadata = parse_request_metadata(response.headers)
         result = parse_score_result(response_data, request=request_metadata, status_code=response.status_code)
-        validate_batch_result_count(result["scores"], items, model, operation="score", request=request_metadata)
+        validate_batch_result_count(
+            result["scores"], items_for_wire, model, operation="score", request=request_metadata
+        )
         attach_request_metadata([result], response.headers, response_data)
         return result
 
@@ -3825,7 +3831,7 @@ class SIEAsyncClient:
         # input, and the queue path drops failed items from a 200 body.
         validate_batch_result_count(
             results,
-            items_list,  # ty: ignore[invalid-argument-type]
+            items_for_wire,
             model,
             operation="extract",
             request=parse_request_metadata(response.headers),

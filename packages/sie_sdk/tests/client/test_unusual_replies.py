@@ -38,7 +38,7 @@ from sie_sdk import (
 )
 from sie_sdk.client import async_ as async_module
 from sie_sdk.client import sync as sync_module
-from sie_sdk.client._shared import is_transient_poll_error
+from sie_sdk.client._shared import MODAL_CONTINUATION_MAX_HOPS, is_transient_poll_error
 
 # Actions a script can hold instead of a reply: close the connection without an
 # answer, or reset it.
@@ -104,6 +104,8 @@ class _ScriptedServer:
                 for piece in [step] if isinstance(step, bytes) else step:
                     if isinstance(piece, float):
                         time.sleep(piece)
+                    elif callable(piece):
+                        piece()
                     else:
                         self.wfile.write(piece)
                         self.wfile.flush()
@@ -320,6 +322,46 @@ def test_a_finished_generation_is_fetched_again_after_a_lost_connection(
     assert [method for method, _, _ in server.requests] == ["POST", "GET", "GET"]
 
 
+def _counted(client: str, url: str, call: Callable[[Any], Any]) -> int:
+    """``last_retry_count`` after ``call``, read where the call ran."""
+    if client == "sync":
+        with SIEClient(url) as sync_client:
+            call(sync_client)
+            return sync_client.last_retry_count
+
+    async def run() -> int:
+        async with SIEAsyncClient(url) as async_client:
+            await call(async_client)
+            return async_client.last_retry_count
+
+    return asyncio.run(run())
+
+
+_CUT = _http(200, b"{", _JSON, missing=5)
+_CONTINUED = _http(303, headers={"Location": "/v1/generate/m?__modal_attempt_token=t1"})
+_GENERATED = _json({"model": "m", "text": "done"})
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("operation", ["generate", *_GETS])
+def test_a_repeated_get_counts_as_a_retry(server: _ScriptedServer, client: str, operation: str) -> None:
+    if operation == "generate":
+        call, first, reply = (lambda c: c.generate("m", "p", max_new_tokens=1)), [_CONTINUED], _GENERATED
+    else:
+        (call, reply), first = _GETS[operation], []
+    server.script = [*first, reply]
+    assert _counted(client, server.url, call) == 0
+    server.script = [*first, _CUT, reply]
+    assert _counted(client, server.url, call) == 1
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+def test_a_repeated_get_does_not_use_up_a_continuation_hop(server: _ScriptedServer, client: str) -> None:
+    server.script = [_CONTINUED, _CUT, *[_CONTINUED] * (MODAL_CONTINUATION_MAX_HOPS - 1), _GENERATED]
+    assert _run(client, server.url, lambda c: c.generate("m", "p", max_new_tokens=1))["text"] == "done"
+    assert len(server.requests) == MODAL_CONTINUATION_MAX_HOPS + 2
+
+
 @pytest.mark.parametrize("client", _CLIENTS)
 def test_a_refused_connection_says_failed_to_connect(client: str) -> None:
     with socket.socket() as unused:
@@ -439,6 +481,22 @@ def test_a_score_answer_needs_one_score_per_item(server: _ScriptedServer, client
     )
     assert error.value.missing_ids == ["b"]
     assert error.value.results == scores
+
+
+@pytest.mark.parametrize("client", _CLIENTS)
+@pytest.mark.parametrize("operation", ["encode", "score", "extract"])
+def test_a_list_that_changes_during_the_request_is_not_an_incomplete_answer(
+    server: _ScriptedServer, client: str, operation: str
+) -> None:
+    items = [{"text": "a"}]
+    calls: dict[str, Callable[[Any], Any]] = {
+        "encode": lambda c: c.encode("m", items),
+        "score": lambda c: c.score("m", {"text": "q"}, items),
+        "extract": lambda c: c.extract("m", items, labels=["x"]),
+    }
+    server.script = [[lambda: items.append({"text": "b"}), _IDEMPOTENT[operation][1]]]
+    assert _run(client, server.url, calls[operation])
+    assert len(items) == 2
 
 
 @pytest.mark.parametrize("client", _CLIENTS)

@@ -267,14 +267,6 @@ _LEASE_RENEWAL_MAX_RETRIES = 5
 _DEFAULT_MAX_CONNECTIONS = 100
 
 
-def _get_with_repeat(get: Callable[..., httpx.Response], *args: Any, **kwargs: Any) -> httpx.Response:
-    """Send a ``GET``, and once more after a lost connection, as aiohttp does in the async client."""
-    try:
-        return get(*args, **kwargs)
-    except _RETRYABLE_TRANSPORT_ERRORS:
-        return get(*args, **kwargs)
-
-
 def _close_transport(transport: httpx.Client | SingleConnectionClients) -> None:
     """Safety net: close httpx transport if SIEClient.close() was not called.
 
@@ -660,6 +652,14 @@ class SIEClient:
     def _record_retry(self) -> None:
         self._request_state.last_retry_count = self.last_retry_count + 1
 
+    def _get_with_repeat(self, get: Callable[..., httpx.Response], *args: Any, **kwargs: Any) -> httpx.Response:
+        """Send a ``GET``, and once more after a lost connection, as aiohttp does in the async client."""
+        try:
+            return get(*args, **kwargs)
+        except _RETRYABLE_TRANSPORT_ERRORS:
+            self._record_retry()
+            return get(*args, **kwargs)
+
     def _attempt_timeout(
         self, remaining: float, read_timeout_s: float | None = None, *, final_attempt: bool = False
     ) -> httpx.Timeout:
@@ -742,12 +742,12 @@ class SIEClient:
         read_s = read_timeout_s if read_timeout_s is not None else self._timeout
         # Set by the first redirect, so a response that is not one reads no clock.
         deadline: float | None = None
-        continued = False
+        hops = 0
         repeated = False
-        for _ in range(MODAL_CONTINUATION_MAX_HOPS):
+        while hops < MODAL_CONTINUATION_MAX_HOPS:
             path = modal_continuation_path(self._base_url, response)
             if path is None:
-                if continued and accepted is not None:
+                if hops and accepted is not None:
                     raise_for_accepted_response(response, accepted)
                 return response
             now = time.monotonic()
@@ -777,10 +777,11 @@ class SIEClient:
             except httpx.HTTPError as exc:
                 if isinstance(exc, _RETRYABLE_TRANSPORT_ERRORS) and not repeated:
                     repeated = True
+                    self._record_retry()
                     continue
                 msg = f"Failed to retrieve the in-flight generation result: {type(exc).__name__}"
                 raise SIEConnectionError(msg) from exc
-            continued = True
+            hops += 1
             repeated = False
         if modal_continuation_path(self._base_url, response) is not None:
             msg = f"Provisioning result remained in flight after {MODAL_CONTINUATION_MAX_HOPS} continuation hops"
@@ -1189,7 +1190,7 @@ class SIEClient:
             return None
 
         try:
-            response = _get_with_repeat(
+            response = self._get_with_repeat(
                 self._client.get,
                 f"/v1/pools/{path_segment(pool_name, 'pool name')}",
                 headers={"Accept": JSON_CONTENT_TYPE},
@@ -1701,7 +1702,7 @@ class SIEClient:
         # zip-inputs-to-outputs consumer (#1526, finding U1).
         validate_batch_result_count(
             results,
-            items_list,  # ty: ignore[invalid-argument-type]
+            items_for_wire,
             model,
             operation="encode",
             request=request_metadata,
@@ -1728,7 +1729,7 @@ class SIEClient:
         """
         self._reset_retry_count()
         try:
-            response = _get_with_repeat(
+            response = self._get_with_repeat(
                 self._client.get,
                 "/v1/models",
                 headers={"Accept": JSON_CONTENT_TYPE},  # Models endpoint returns JSON
@@ -2237,7 +2238,7 @@ class SIEClient:
         """
         self._reset_retry_count()
         try:
-            response = _get_with_repeat(
+            response = self._get_with_repeat(
                 self._client.get,
                 f"/v1/models/{model_path(model)}",
                 headers={"Accept": JSON_CONTENT_TYPE},
@@ -2263,7 +2264,7 @@ class SIEClient:
     def _detect_endpoint_type(self) -> Literal["cluster", "worker"]:
         """Detect whether base_url is a gateway (cluster) or worker endpoint."""
         try:
-            response = _get_with_repeat(
+            response = self._get_with_repeat(
                 self._client.get,
                 "/health",
                 headers={"Accept": JSON_CONTENT_TYPE},
@@ -2390,7 +2391,7 @@ class SIEClient:
         """
         self._reset_retry_count()
         try:
-            response = _get_with_repeat(
+            response = self._get_with_repeat(
                 self._client.get,
                 "/health",
                 headers={"Accept": JSON_CONTENT_TYPE},
@@ -2790,7 +2791,9 @@ class SIEClient:
         # Build ScoreResult
         request_metadata = parse_request_metadata(response.headers)
         result = parse_score_result(response_data, request=request_metadata, status_code=response.status_code)
-        validate_batch_result_count(result["scores"], items, model, operation="score", request=request_metadata)
+        validate_batch_result_count(
+            result["scores"], items_for_wire, model, operation="score", request=request_metadata
+        )
         attach_request_metadata([result], response.headers, response_data)
         return result
 
@@ -4175,7 +4178,7 @@ class SIEClient:
         # input, and the queue path drops failed items from a 200 body.
         validate_batch_result_count(
             results,
-            items_list,  # ty: ignore[invalid-argument-type]
+            items_for_wire,
             model,
             operation="extract",
             request=parse_request_metadata(response.headers),
@@ -4230,7 +4233,7 @@ class _SyncNamespace:
         headers = {"Accept": JSON_CONTENT_TYPE, "Content-Type": JSON_CONTENT_TYPE}
         send = partial(self._c._client.request, method, url, content=content, headers=headers, timeout=timeout_s)
         try:
-            response = _get_with_repeat(send) if method == "GET" else send()
+            response = self._c._get_with_repeat(send) if method == "GET" else send()
         except httpx.ConnectError as e:
             msg = transport_failure_message(e, method, self._c._base_url, url, summary="Failed to connect")
             raise SIEConnectionError(msg) from e
@@ -4645,7 +4648,7 @@ class _SyncFiles(_SyncNamespace):
         """Download a file's raw bytes (``GET /v1/files/{id}/content``)."""
         self._c._reset_retry_count()
         try:
-            response = _get_with_repeat(
+            response = self._c._get_with_repeat(
                 self._c._client.get,
                 f"/v1/files/{path_segment(file_id, 'file id')}/content",
                 headers={"Accept": "application/jsonl"},
