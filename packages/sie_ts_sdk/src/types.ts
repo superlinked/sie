@@ -48,6 +48,14 @@ export interface AudioInput {
   sampleRate?: number;
 }
 
+/** Encoded video bytes and an optional container hint. */
+export interface VideoInput {
+  /** Encoded video bytes (MP4/MOV, WebM/Matroska, or AVI) */
+  data: Uint8Array;
+  /** Video container format hint: "mp4", "webm", etc. */
+  format?: string;
+}
+
 /**
  * A single item to encode, score, or extract from.
  *
@@ -82,6 +90,12 @@ export interface Item {
   multivector?: Float32Array[];
   /** Arbitrary metadata (passed through to results) */
   metadata?: Record<string, unknown>;
+}
+
+/** An item accepted by encode(), including an optional video for models that declare video input. */
+export interface EncodeItem extends Item {
+  /** Encoded video, optionally with a container hint. */
+  video?: VideoInput | Uint8Array;
 }
 
 /** An item accepted by extract(), including optional encoded audio. */

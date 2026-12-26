@@ -138,6 +138,7 @@ import type {
   ChatCompletionRequest,
   CostEstimate,
   CreatePoolOptions,
+  EncodeItem,
   EncodeOptions,
   EncodeResult,
   ExtractItem,
@@ -166,6 +167,7 @@ import type {
   StatusMessage,
   StreamGenerateOptions,
   TimingInfo,
+  VideoInput,
   WireModelInfo,
 } from "./types.js";
 import { SDK_VERSION } from "./version.js";
@@ -595,6 +597,7 @@ const _LEASE_RENEWAL_MAX_RETRIES = 5;
 
 type ItemWithWireImages = Omit<Item, "images"> & { images?: ImageWireFormat[] };
 type ItemForWire = Item | ItemWithWireImages;
+type EncodeItemForWire = ItemForWire & { video?: VideoInput };
 
 interface AudioWireFormat {
   data: Uint8Array;
@@ -657,6 +660,19 @@ async function itemImagesForWire(item: Item): Promise<ItemForWire> {
 
 async function itemsImagesForWire(items: Item[]): Promise<ItemForWire[]> {
   return Promise.all(items.map(itemImagesForWire));
+}
+
+async function encodeItemForWire(item: EncodeItem): Promise<EncodeItemForWire> {
+  const { video, ...rest } = item;
+  const wireItem = await itemImagesForWire(rest);
+  if (!video) {
+    return wireItem;
+  }
+  return { ...wireItem, video: video instanceof Uint8Array ? { data: video } : video };
+}
+
+async function itemsForEncodeWire(items: EncodeItem[]): Promise<EncodeItemForWire[]> {
+  return Promise.all(items.map(encodeItemForWire));
 }
 
 async function extractItemForWire(item: ExtractItem): Promise<ExtractItemForWire> {
@@ -1170,7 +1186,7 @@ export class SIEClient {
    * @param options - Encode options
    * @returns Encode result with embeddings
    */
-  async encode(model: string, item: Item, options?: EncodeOptions): Promise<EncodeResult>;
+  async encode(model: string, item: EncodeItem, options?: EncodeOptions): Promise<EncodeResult>;
 
   /**
    * Encode multiple items.
@@ -1180,19 +1196,23 @@ export class SIEClient {
    * @param options - Encode options
    * @returns Array of encode results in same order as input
    */
-  async encode(model: string, items: Item[], options?: EncodeOptions): Promise<EncodeResult[]>;
+  async encode(
+    model: string,
+    items: EncodeItem[],
+    options?: EncodeOptions,
+  ): Promise<EncodeResult[]>;
 
   /**
    * Encode one or more items.
    */
   async encode(
     model: string,
-    items: Item | Item[],
+    items: EncodeItem | EncodeItem[],
     options: EncodeOptions = {},
   ): Promise<EncodeResult | EncodeResult[]> {
     const isSingleItem = !Array.isArray(items);
     const itemsArray = isSingleItem ? [items] : items;
-    const itemsForWire = await itemsImagesForWire(itemsArray);
+    const itemsForWire = await itemsForEncodeWire(itemsArray);
 
     // Build request body - model is in URL path, not body
     // Wire format uses snake_case
