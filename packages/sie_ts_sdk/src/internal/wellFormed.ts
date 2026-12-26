@@ -4,6 +4,8 @@
  * Each becomes U+FFFD, as `TextEncoder` writes it.
  */
 
+import { ExtData } from "@msgpack/msgpack";
+
 const LONE_SURROGATE = /\p{Surrogate}/gu;
 
 /** A copy of `value` with every string and key in it well-formed. */
@@ -14,6 +16,7 @@ export function wellFormed(value: unknown): unknown {
     value === null ||
     typeof value !== "object" ||
     value instanceof Date ||
+    value instanceof ExtData ||
     value instanceof ArrayBuffer ||
     ArrayBuffer.isView(value)
   ) {

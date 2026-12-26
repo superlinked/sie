@@ -7,6 +7,7 @@
  * 3. Round-trip data correctly
  */
 
+import { ExtData } from "@msgpack/msgpack";
 import { describe, expect, it } from "vitest";
 import { packMessage, unpackMessage } from "../src/msgpack.js";
 
@@ -38,9 +39,11 @@ describe("msgpack basic types", () => {
     expect(unpacked.b).toBeNull();
   });
 
-  it("sends a Date as a msgpack timestamp", () => {
-    const packed = packMessage(new Date(1_700_000_000_000));
-    expect(Buffer.from(packed).toString("hex")).toBe("d6ff6553f100");
+  it.each([
+    ["a Date as a timestamp", new Date(1_700_000_000_000), "d6ff6553f100"],
+    ["an extension value as it is", new ExtData(5, new Uint8Array([1, 2])), "d5050102"],
+  ])("sends %s", (_label, value, hex) => {
+    expect(Buffer.from(packMessage(value)).toString("hex")).toBe(hex);
   });
 
   it("sends a lone surrogate as U+FFFD at every length and depth", () => {

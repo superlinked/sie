@@ -1670,8 +1670,8 @@ export class SIEClient {
       closed = true;
       if (!open) {
         fail(new SIEConnectionError("WebSocket closed before it opened", "connect"));
-      } else if (event.wasClean === false) {
-        // Node 22 sends no error event for a connection that broke.
+      } else if (event.code === 1006) {
+        // No close frame came. Node 22 sends no error event for that.
         fail(new SIEConnectionError("WebSocket connection lost", "other"));
       }
       notify();

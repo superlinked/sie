@@ -6,7 +6,7 @@
 
 import { createHash } from "node:crypto";
 import { type Server, type ServerResponse, createServer } from "node:http";
-import { type AddressInfo, createServer as createTcpServer } from "node:net";
+import { type AddressInfo, type Socket, createServer as createTcpServer } from "node:net";
 import type { Duplex } from "node:stream";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -88,6 +88,9 @@ function upgrade(url: string, key: string, socket: Duplex): void {
   socket.write(Buffer.concat([Buffer.from([0x81, payload.length]), payload]));
   if (mode === "ws-close") socket.end(Buffer.from([0x88, 0]));
   if (mode === "ws-cut") socket.end();
+  if (mode === "ws-close-reset") {
+    socket.write(Buffer.from([0x88, 2, 0x03, 0xe8]), () => (socket as Socket).resetAndDestroy());
+  }
 }
 
 const upgradeAuthorization: (string | undefined)[] = [];
@@ -331,6 +334,7 @@ describe("watch()", () => {
 
   it.each([
     ["ends when the server closes the socket", "ws-close", undefined],
+    ["ends when a reset follows the close", "ws-close-reset", undefined],
     ["throws SIEConnectionError when the connection breaks", "ws-cut", "other"],
   ])("%s, after the messages that came", async (_label, mode, kind) => {
     const client = new SIEClient(`${origin}/${mode}/1`, { timeoutMs: 1_000 });
