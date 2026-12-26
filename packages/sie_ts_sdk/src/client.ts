@@ -1437,7 +1437,7 @@ export class SIEClient {
     // zip-inputs-to-outputs consumer.
     validateBatchResultCount(
       results,
-      itemsArray,
+      itemsForWire,
       model,
       "encode",
       parseRequestMetadata(response.headers),
@@ -2469,7 +2469,7 @@ export class SIEClient {
     const result = parseScoreResult(data);
     validateBatchResultCount(
       result.scores.map(({ itemId }) => ({ id: itemId })),
-      items,
+      itemsForWire,
       model,
       "score",
       parseRequestMetadata(response.headers),
@@ -2683,7 +2683,7 @@ export class SIEClient {
     // queue path drops failed items from a 200 body.
     validateBatchResultCount(
       results,
-      itemsArray,
+      itemsForWire,
       model,
       "extract",
       parseRequestMetadata(response.headers),

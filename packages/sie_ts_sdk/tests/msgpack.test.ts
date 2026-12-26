@@ -60,6 +60,11 @@ describe("msgpack basic types", () => {
     }
   });
 
+  it("refuses two keys that would become one", () => {
+    expect(() => packMessage([{ "\ud800": 1, "\ud801": 2 }])).toThrow(/lone surrogates/);
+    expect(() => packMessage({ "\ud800": 1, "\ufffd": 2 })).toThrow(/lone surrogates/);
+  });
+
   it("does not change bytes or arrays of numbers", () => {
     const data = { image: new Uint8Array([0xed, 0xa0, 0x80]), vector: [1, 2.5] };
     expect(unpackMessage(packMessage(data))).toEqual(data);

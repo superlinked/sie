@@ -346,7 +346,8 @@ describe("watch()", () => {
       error = caught;
     }
     expect(messages).toEqual([1]);
-    expect((error as SIEConnectionError | undefined)?.kind).toBe(kind);
+    if (kind === undefined) expect(error).toBeUndefined();
+    else expect(error).toMatchObject({ name: "SIEConnectionError", kind });
   });
 
   it.each([

@@ -453,6 +453,20 @@ describe("SIEClient.chatCompletions", () => {
     }
   });
 
+  it("sends a lone surrogate in a key as U+FFFD, and refuses two keys that would become one", async () => {
+    mockFetch.mockImplementation(async () => jsonResponse(SAMPLE_COMPLETION));
+    const client = new SIEClient("http://localhost:8080");
+    const chat = (metadata: Record<string, string>) =>
+      client.chatCompletions({ model: "m", messages: [], metadata });
+
+    await chat({ "a\ud800": "1", b: "2" });
+    const { body } = mockFetch.mock.lastCall?.[1] as { body: string };
+    expect(JSON.parse(body).metadata).toEqual({ "a\ufffd": "1", b: "2" });
+
+    await expect(chat({ "a\ud800": "1", "a\ud801": "2" })).rejects.toThrow(/lone surrogates/);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("forwards include_reasoning and surfaces reasoning_content on the message", async () => {
     const completion: ChatCompletion = {
       ...SAMPLE_COMPLETION,

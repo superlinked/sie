@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SIEClient } from "../src/client.js";
 import { IncompleteBatchError, SIEError, ServerError } from "../src/errors.js";
 import { packMessage } from "../src/msgpack.js";
+import type { Item } from "../src/types.js";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
@@ -51,6 +52,38 @@ describe("IncompleteBatchError class", () => {
     expect(error.model).toBe("bge-m3");
     expect(error.statusCode).toBe(200);
     expect(error.missingIds).toBeUndefined();
+  });
+});
+
+describe("a list that the caller changes during the request", () => {
+  afterEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it.each([
+    [
+      "encode",
+      { items: [dense(0.1)] },
+      (client: SIEClient, items: Item[]) => client.encode("m", items),
+    ],
+    [
+      "score",
+      { model: "m", scores: [{ item_id: "a", score: 1, rank: 0 }] },
+      (client: SIEClient, items: Item[]) => client.score("m", { text: "q" }, items),
+    ],
+    [
+      "extract",
+      { items: [{ entities: [] }] },
+      (client: SIEClient, items: Item[]) => client.extract("m", items, { labels: ["x"] }),
+    ],
+  ])("does not make a whole %s answer incomplete", async (_operation, reply, call) => {
+    const items: Item[] = [{ id: "a", text: "a" }];
+    mockFetch.mockImplementationOnce(async () => {
+      items.push({ id: "b", text: "b" });
+      return msgpackResponse(reply);
+    });
+    await expect(call(new SIEClient("http://localhost:8080"), items)).resolves.toBeDefined();
+    expect(items).toHaveLength(2);
   });
 });
 
