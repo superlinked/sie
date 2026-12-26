@@ -21,6 +21,7 @@ MODELS = (
     ("perplexity-ai/pplx-decider-flash-v1.3", "3df8d577c17facbdc995536bfb65785f1582a1e6", "transformers5"),
     ("PelaAI/KnowLine-4B-Gen5.5", "890ecc3765a16c8e22b884807e19827fa695eb9a", "sglang-cu130"),
     ("PelaAI/KnowLine-31B-Gen1", "a45b64060e1d6928e7e20bdffd2c482e4ebf7de6", "sglang-cu130"),
+    ("PelaAI/KnowLine-31B-Gen2", "fd99a9ed2255d8a67dd47a44cc429e638f611593", "sglang-cu130"),
 )
 
 
