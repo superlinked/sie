@@ -791,19 +791,19 @@ def test_close_waits_until_the_session_of_an_ended_event_loop_is_closed(
     first_session = client._session
     assert first_session is not None
 
-    async def next_loop() -> set[asyncio.Task[Any]]:
-        with pytest.raises(ValueError, match="model"):
-            async with client:
-                try:
-                    await client.get_model("")
-                finally:
-                    assert client._closing_session is not None
-                    if cancelled:
-                        client._closing_session.cancel()
-        return asyncio.all_tasks() - {asyncio.current_task()}
+    async def next_loop() -> None:
+        async with client:
+            with pytest.raises(ValueError, match="model"):
+                await client.get_model("")
+            closing = client._closing_session
+            assert closing is not None
+            assert not closing.done()
+            if cancelled:
+                closing.cancel()
+        assert closing.done()
+        assert first_session.closed or cancelled
 
-    assert asyncio.run(asyncio.wait_for(next_loop(), timeout=10)) == set()
-    assert first_session.closed or cancelled
+    asyncio.run(asyncio.wait_for(next_loop(), timeout=10))
 
 
 @pytest.mark.parametrize("ended", ["closed", "stopped"])
