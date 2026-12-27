@@ -544,6 +544,39 @@ def openapi_export(
         typer.echo(json_str, nl=False)
 
 
+def select_bundle_or_models(bundle: str | None, models: str | None) -> tuple[str | None, str | None, str | None]:
+    """Return the bundle or the models that ``serve`` selects, and the baked bundle of the image.
+
+    ``mise run serve`` calls it too, to install the dependencies of the same selection.
+    """
+    if bundle and models and _parameter_source("models") == ParameterSource.ENVIRONMENT:
+        typer.echo(f"Notice: --bundle {bundle} was given, so {ENV_MODEL_FILTER} is ignored.", err=True)
+        models = None
+    if bundle and models:
+        typer.echo("Error: Cannot specify both --bundle and --models", err=True)
+        raise typer.Exit(1)
+
+    runtime_bundle = os.environ.get("SIE_BUNDLE")
+    baked_bundle = (
+        runtime_bundle if runtime_bundle and (_DEFAULT_BUNDLES_DIR / f"{runtime_bundle}.yaml").exists() else None
+    )
+    if bundle and baked_bundle and bundle != baked_bundle:
+        typer.echo(
+            f"Error: Bundle '{bundle}' is incompatible with baked bundle '{baked_bundle}'; "
+            f"use an image built for bundle '{bundle}'",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    # Release images declare their baked dependency bundle through SIE_BUNDLE,
+    # while the local ``mise run serve`` path resolves the default bundle when
+    # neither selector is provided. Honour both here so the advertised catalog
+    # never includes models whose adapter dependencies are absent.
+    if not bundle and not models:
+        bundle = baked_bundle or "default"
+    return bundle, models, baked_bundle
+
+
 @app.command()
 def serve(
     port: int = typer.Option(8080, "--port", "-p", help="Port to listen on"),
@@ -665,31 +698,7 @@ def serve(
 
     # Handle bundle/models filter
     model_filter: list[str] | None = None
-    if bundle and models and _parameter_source("models") == ParameterSource.ENVIRONMENT:
-        typer.echo(f"Notice: --bundle {bundle} was given, so {ENV_MODEL_FILTER} is ignored.", err=True)
-        models = None
-    if bundle and models:
-        typer.echo("Error: Cannot specify both --bundle and --models", err=True)
-        raise typer.Exit(1)
-
-    runtime_bundle = os.environ.get("SIE_BUNDLE")
-    baked_bundle = (
-        runtime_bundle if runtime_bundle and (_DEFAULT_BUNDLES_DIR / f"{runtime_bundle}.yaml").exists() else None
-    )
-    if bundle and baked_bundle and bundle != baked_bundle:
-        typer.echo(
-            f"Error: Bundle '{bundle}' is incompatible with baked bundle '{baked_bundle}'; "
-            f"use an image built for bundle '{bundle}'",
-            err=True,
-        )
-        raise typer.Exit(1)
-
-    # Release images declare their baked dependency bundle through SIE_BUNDLE,
-    # while the local ``mise run serve`` path resolves the default bundle when
-    # neither selector is provided. Honour both here so the advertised catalog
-    # never includes models whose adapter dependencies are absent.
-    if not bundle and not models:
-        bundle = baked_bundle or "default"
+    bundle, models, baked_bundle = select_bundle_or_models(bundle, models)
 
     all_configs: dict[str, ModelConfig] | None = None
     model_adapters: ModelAdapterInventory | None = None

@@ -14,6 +14,7 @@ PAGE = "https://flashinfer.ai/whl/{cuda}/flashinfer-jit-cache{suffix}/"
 MISE = """#!/bin/bash
 shift 2
 case "$*" in
+  *serve_bundle*) shift 8; exec "$TEST_PYTHON" "$@" ;;
   *resolve-deps*) printf '%s\\n' "$RESOLVED" ;;
   python\\ *) shift; exec "$TEST_PYTHON" "$@" ;;
   *serve*) printf '%s\\n' "$@" > "$CAPTURE" ;;
@@ -32,7 +33,7 @@ def _find_links(tmp_path: Path, bundle: str, resolved: str) -> list[str]:
         ["/bin/bash", "tools/mise_tasks/serve.bash", "-b", bundle],
         cwd=ROOT,
         env={
-            **os.environ,
+            **{name: value for name, value in os.environ.items() if not name.startswith("SIE_")},
             "PATH": f"{stub.parent}:{os.environ['PATH']}",
             "RESOLVED": resolved,
             "CAPTURE": str(capture),
