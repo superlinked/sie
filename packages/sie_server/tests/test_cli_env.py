@@ -113,6 +113,46 @@ def test_an_empty_variable_counts_as_unset(serve: _Serve) -> None:
     assert serve.config.model_filter == ["org/one", "org/two"]
 
 
+@pytest.mark.parametrize("from_flag", [False, True])
+@pytest.mark.parametrize(
+    ("device", "devices"),
+    [("cpu", "cuda:0"), ("mps", "cuda:0"), ("cuda", "cpu"), ("cuda:1", "cuda:0"), ("cuda:2", "cuda:0,cuda:1")],
+)
+def test_a_chosen_device_outside_the_devices_is_refused(
+    serve: _Serve, from_flag: bool, device: str, devices: str
+) -> None:
+    flags = ("--device", device) if from_flag else ()
+    env = {} if from_flag else {"SIE_DEVICE": device}
+    result = serve("--bundle", "fake", "--models-dir", str(serve.models_dir), *flags, **env, SIE_DEVICES=devices)
+
+    assert result.exit_code == 1
+    assert f"Error: The device '{device}' is not in SIE_DEVICES ({devices})" in result.output
+    assert serve.config is None
+
+
+@pytest.mark.parametrize(
+    ("device", "detected", "devices", "expected"),
+    [
+        ("cpu", "cuda", "cpu", "cpu"),
+        ("cuda", "cpu", "cuda:0", "cuda"),
+        ("cuda", "cpu", "cuda:0,cuda:1", "cuda"),
+        ("cuda:1", "cpu", "cuda:0,cuda:1", "cuda:1"),
+        ("cuda:0", "cpu", "cuda", "cuda:0"),
+        ("auto", "cpu", "cuda:0", "cuda"),
+        ("", "cpu", "cuda:0", "cuda"),
+    ],
+)
+def test_a_device_among_the_devices_starts(
+    serve: _Serve, monkeypatch: pytest.MonkeyPatch, device: str, detected: str, devices: str, expected: str
+) -> None:
+    monkeypatch.setattr(cli, "detect_device", lambda: detected)
+    result = serve("--bundle", "fake", "--models-dir", str(serve.models_dir), SIE_DEVICE=device, SIE_DEVICES=devices)
+
+    assert result.exit_code == 0, result.output
+    assert serve.config is not None
+    assert serve.config.device == expected
+
+
 def test_a_filter_without_names_selects_no_model(serve: _Serve) -> None:
     result = serve("--device", "cpu", "--models-dir", str(serve.models_dir), SIE_MODEL_FILTER=" , ")
 

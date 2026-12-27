@@ -140,6 +140,16 @@ def resolve_device(device: str) -> str:
     return device
 
 
+def _is_listed_device(device: str, devices: Iterable[str]) -> bool:
+    """Whether ``devices`` names ``device``. A name without an index, such as ``cuda``, stands for its whole kind."""
+    kind, _, index = device.strip().lower().partition(":")
+    for listed in devices:
+        listed_kind, _, listed_index = listed.lower().partition(":")
+        if kind == listed_kind and (index == listed_index or not index or not listed_index):
+            return True
+    return False
+
+
 def parse_devices(value: str | None) -> list[str] | None:
     """Parse comma-separated concrete devices from an env var."""
     if value is None:
@@ -638,6 +648,11 @@ def serve(
     # Resolve device (auto-detect if needed)
     resolved_device = resolve_device(device)
     resolved_devices = parse_devices(os.environ.get(ENV_DEVICES))
+    # AppStateConfig raises "cpu" to the kind of SIE_DEVICES, because a detected
+    # "cpu" and a chosen one look the same there.
+    if device != "auto" and resolved_devices and not _is_listed_device(device, resolved_devices):
+        typer.echo(f"Error: The device '{device}' is not in {ENV_DEVICES} ({','.join(resolved_devices)})", err=True)
+        raise typer.Exit(1)
     pool_name = os.environ.get(ENV_POOL) or None
 
     # Handle bundle/models filter
