@@ -15,7 +15,8 @@ import type {
   DecisionResult,
   PredicateQuestion,
 } from "./decisions.js";
-import { RequestError } from "./errors.js";
+import * as errors from "./errors.js";
+import { RequestError, SIEError } from "./errors.js";
 
 // Limits of one /v1/decisions request.
 const MAX_INPUTS = 512;
@@ -321,6 +322,17 @@ function isReadable(answer: DecisionAnswer | undefined): boolean {
   return answer.type !== "predicate" || Number.isFinite(answer.probability);
 }
 
+const SDK_ERROR_NAMES: ReadonlySet<string> = new Set(Object.keys(errors));
+
+/** Whether an error says that a call failed, and not that the caller made a mistake or ended it. */
+function isFailedCall(error: unknown): error is Error {
+  const { name, statusCode } = (error ?? {}) as { name?: string; statusCode?: number };
+  // By name too, because the other build of this package (ESM or CommonJS) has classes of its own.
+  if (!(error instanceof SIEError) && !SDK_ERROR_NAMES.has(name ?? "")) return false;
+  // Without a status the request was refused before it was sent.
+  return name !== "RequestError" || statusCode !== undefined;
+}
+
 /** Throws `RequestError` unless the second model answered each question once. */
 function checkSecondReply({ answers, usage }: DecisionResult, names: string[]): void {
   const missing = names.find((_, position) => !isReadable(answers?.[position]));
@@ -477,17 +489,7 @@ export async function cascadeDecisions(
       checkSecondReply(reply, names);
     } catch (caught) {
       const tooLong = caught instanceof RequestError && caught.code === TOO_LONG;
-      if (onSecondError === "throw" && !tooLong) throw caught;
-      // A mistake in the call, or its end by the caller. Not "no SIEError": the other build of this
-      // package has a class of its own.
-      if (
-        !(caught instanceof Error) ||
-        caught instanceof TypeError ||
-        caught instanceof RangeError ||
-        caught.name === "AbortError"
-      ) {
-        throw caught;
-      }
+      if (!tooLong && (onSecondError === "throw" || !isFailedCall(caught))) throw caught;
       const { code } = caught as { code?: unknown };
       error = { code: typeof code === "string" ? code : caught.name, message: caught.message };
       reply = undefined;

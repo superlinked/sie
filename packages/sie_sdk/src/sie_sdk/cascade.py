@@ -321,7 +321,12 @@ class _Cascade:
 
     def keeps(self, error: SIEError) -> bool:
         """Whether a failed second-stage call becomes part of the result instead of being raised."""
-        return self.on_second_error == "first" or (isinstance(error, RequestError) and error.code == _TOO_LONG)
+        if isinstance(error, RequestError):
+            if error.code == _TOO_LONG:
+                return True
+            if error.status_code is None:  # Refused before it was sent, so a mistake in the call.
+                return False
+        return self.on_second_error == "first"
 
     def take_second(self, i: int, names: Sequence[str], reply: DecisionResult | SIEError) -> None:
         if isinstance(reply, SIEError):
@@ -384,6 +389,17 @@ class _Cascade:
         return {"results": self.results, "first": self.first, "second": self.second}
 
 
+def _second_call(
+    lora_adapter: str | None | UnsetLora, options: Mapping[str, Any], second_options: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The arguments that every second-stage call shares, copied because the caller can change its own."""
+    second = dict(second_options or {})
+    taken = sorted(second.keys() & {"model", "input", "inputs", "questions", "lora_adapter"})
+    if taken:
+        raise ValueError(f"second_options cannot set {', '.join(taken)}")
+    return {"lora_adapter": lora_adapter, **options, **second}
+
+
 def cascade_decisions(
     client: SIEClient,
     inputs: Sequence[DecisionInput],
@@ -420,13 +436,13 @@ def cascade_decisions(
         **options: Passed to every call, for example ``gpu`` or ``provision_timeout_s``.
 
     Raises:
-        ValueError: A band or question is malformed, ``max_concurrency`` is below 1, or ``on_second_error`` is
-            unknown. Nothing was sent.
+        ValueError: A band or question is malformed, ``max_concurrency`` is below 1, ``on_second_error`` is
+            unknown, or ``second_options`` sets what the cascade sets itself. Nothing was sent.
         SIEError: A first-stage call failed, as for :meth:`SIEClient.decisions`, or a second-stage call did and
             ``on_second_error`` is ``"raise"``. No partial result is returned.
     """
     cascade = _Cascade(inputs, questions, max_concurrency, on_second_error)
-    second_call: dict[str, Any] = {"lora_adapter": second_lora_adapter, **options, **(second_options or {})}
+    second_call = _second_call(second_lora_adapter, options, second_options)
     for positions in cascade.chunks:
         reply = client.decisions(
             first_model,
@@ -480,7 +496,7 @@ async def cascade_decisions_async(
 ) -> CascadeResult:
     """:func:`cascade_decisions` with an async client."""
     cascade = _Cascade(inputs, questions, max_concurrency, on_second_error)
-    second_call: dict[str, Any] = {"lora_adapter": second_lora_adapter, **options, **(second_options or {})}
+    second_call = _second_call(second_lora_adapter, options, second_options)
     for positions in cascade.chunks:
         reply = await client.decisions(
             first_model,

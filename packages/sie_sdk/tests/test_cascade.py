@@ -346,7 +346,14 @@ def test_an_unreadable_second_reply_is_kept_or_raised(
         run({"text": [0.5, 0.1, 0.5]}, {"text": said})
 
 
-@pytest.mark.parametrize("raised", [asyncio.CancelledError(), TypeError("unexpected keyword argument")])
+@pytest.mark.parametrize(
+    "raised",
+    [
+        asyncio.CancelledError(),
+        TypeError("unexpected keyword argument"),
+        RequestError("refused before it was sent", "INVALID_INPUT"),
+    ],
+)
 def test_only_a_failed_call_is_a_second_error(run: Any, raised: BaseException) -> None:
     with pytest.raises(type(raised)):
         run({"text": [0.5, 0.1, 0.5]}, {"text": raised}, on_second_error="first")
@@ -365,6 +372,12 @@ def test_combine_of_none_is_no_combine(run: Any) -> None:
     outcome, _ = run({"text": [0.5, 0.5]}, questions=questions)
     assert outcome["second"]["calls"] == 1
     assert "flagged" not in outcome["results"][0]["spam"]
+
+
+@pytest.mark.parametrize("name", ["model", "input", "inputs", "questions", "lora_adapter"])
+def test_second_options_cannot_replace_the_question(run: Any, name: str) -> None:
+    with pytest.raises(ValueError, match=f"second_options cannot set {name}$"):
+        run({}, inputs=[{"input": "text"}], second_options={name: "x"}, on_second_error="first")
 
 
 def test_an_unknown_choice_for_second_errors_is_refused_before_any_call(run: Any) -> None:

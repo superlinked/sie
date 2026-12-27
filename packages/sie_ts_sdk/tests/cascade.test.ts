@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import * as errors from "../src/errors.js";
 import {
   type CascadeOptions,
   type CascadeRequest,
@@ -425,9 +426,27 @@ describe("second look", () => {
     await expect(run({ text: [0.5, 0.1, 0.5] }, { second }).outcome).rejects.toThrow();
   });
 
+  it.each(Object.entries(errors))("keeps a %s of the other build", async (name, ErrorClass) => {
+    const real = new (ErrorClass as new (...args: unknown[]) => Error)("lost", {}, 500);
+    expect(real.name).toBe(name);
+    const said = Object.assign(new Error("lost"), { name, statusCode: 500 });
+    const { outcome } = run(
+      { text: [0.5, 0.1, 0.5] },
+      { second: { text: said } },
+      { onSecondError: "first" },
+    );
+    const { results } = await outcome;
+    expect(results[0]?.get("spam")).toMatchObject({ stage: "first", secondError: { code: name } });
+  });
+
   it.each([
     { name: "a mistake in the call", thrown: new TypeError("not a function") },
     { name: "the caller's own abort", thrown: new DOMException("stopped", "AbortError") },
+    { name: "an error of the caller's own client", thrown: new Error("no configuration") },
+    {
+      name: "a request refused before it was sent",
+      thrown: new RequestError("no", "INVALID_INPUT"),
+    },
   ])("throws $name also with onSecondError first", async ({ thrown }) => {
     const { outcome } = run(
       { text: [0.5, 0.1, 0.5] },
