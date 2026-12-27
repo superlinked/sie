@@ -1,5 +1,58 @@
 # Changelog
 
+## [0.15.0](https://github.com/superlinked/sie/compare/v0.14.1...v0.15.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* some setups need a change before the upgrade. The steps are in COMPATIBILITY.md under "Upgrading to 0.15.0".
+    - Helm chart: `workers.common.workerSidecar.probes.enabled` is `true` by default ([#1435](https://github.com/superlinked/sie/issues/1435))
+    - `sie-mcp`: `SIE_MCP_PUBLIC_URL` must have the form `scheme://host[:port]` (#1492)
+    - `sie-config`: a store that cannot be read is an error, no longer an empty store (#1492)
+    - SDKs: `score()` raises when scores are missing, `SIEAsyncClient` uses `HTTP_PROXY` and `HTTPS_PROXY`, `S3Backend.exists()` raises when S3 refuses the request, and in TypeScript `getPool()`, `deletePool()` and `watch()` raise their failures, and `generate()` tries again for up to 15 minutes when the server refuses the connection (#1491)
+    - `sie-config`: a model config that gives a key twice, or a model ID that the store cannot hold, is refused (#1492)
+    - Integrations: the Python LlamaIndex embeddings refuse unknown arguments, the sparse functions for Chroma and Haystack return the types of these libraries, and some host libraries need a newer version (#1493)
+    - Server: behind the gateway, a request without the text, image or audio that its model needs gets `400` `INVALID_INPUT` instead of `500` `inference_error` (#1497)
+    - Server: a `pattern` without `^` and `$` in a JSON schema matches a part of the text on XGrammar (#1444), and `Qwen/Qwen3.5-4B` refuses lookaheads (#1445)
+
+### Features
+
+* **ci:** publish an SBOM and third-party notices with each release ([#1421](https://github.com/superlinked/sie/issues/1421)) ([bd4d673](https://github.com/superlinked/sie/commit/bd4d6731e6f859f8f2b0c4aeb3eff84ef713bac3))
+* **models:** add superlinked/policy-vector-v3, 24 content policies in one pass ([#1495](https://github.com/superlinked/sie/issues/1495)) ([c78a7be](https://github.com/superlinked/sie/commit/c78a7be58943264120c1028a5db5e9473fca339e))
+* **models:** serve the BGE v1.5 models under their plain names ([#1484](https://github.com/superlinked/sie/issues/1484)) ([dc16c51](https://github.com/superlinked/sie/commit/dc16c51da00ac0babed694e203d602ad56c605c2))
+* **server:** run Qwen3.5-4B grammar requests on XGrammar ([#1445](https://github.com/superlinked/sie/issues/1445)) ([c4aa7fb](https://github.com/superlinked/sie/commit/c4aa7fba990154ed53a99119033bd6d135d4964d))
+
+
+### Bug Fixes
+
+* **bge-m3:** download only the files the model reads ([#1479](https://github.com/superlinked/sie/issues/1479)) ([425985e](https://github.com/superlinked/sie/commit/425985ea9770cada65ab3922913bac333d138d94))
+* **config:** warn about every start and model that 0.17.0 refuses ([#1504](https://github.com/superlinked/sie/issues/1504)) ([748d1ea](https://github.com/superlinked/sie/commit/748d1ea2f8e21cf5e2bf0db7a74d5da536d0036a))
+* **config:** warn at the start when other machines can reach the service without a token ([#1494](https://github.com/superlinked/sie/issues/1494)) ([1c0cdd7](https://github.com/superlinked/sie/commit/1c0cdd7498c55c75cc5ad4b3451439c16af7ba52))
+* **gateway:** fail a generation whose first chunk was lost ([#1471](https://github.com/superlinked/sie/issues/1471)) ([0e21d3d](https://github.com/superlinked/sie/commit/0e21d3d04254a90c6f027f6a483e02faaa50edb4))
+* **helm,sidecar:** count a worker as ready only when the gateway can send it work ([#1435](https://github.com/superlinked/sie/issues/1435)) ([56dce9d](https://github.com/superlinked/sie/commit/56dce9d7f7180a1204c26c48a55dff152fedb07e))
+* **integrations:** make the packages work with the libraries they extend ([#1493](https://github.com/superlinked/sie/issues/1493)) ([b98e396](https://github.com/superlinked/sie/commit/b98e396bf9ffee453d1c82d15227e75e5a2b9479))
+* **models:** keep expensive KnowLine requests from waiting behind cheaper ones ([#1454](https://github.com/superlinked/sie/issues/1454)) ([f68ca6f](https://github.com/superlinked/sie/commit/f68ca6f87c0625b680c0bf747248541dbe41af69))
+* read whole documents in sie-mcp and keep stored models in sie-config ([#1492](https://github.com/superlinked/sie/issues/1492)) ([b5cb619](https://github.com/superlinked/sie/commit/b5cb619671802e09b339ce1acc76877c7b0ce598))
+* **sdk:** end every call at its timeout, survive lost connections and return every job result ([#1491](https://github.com/superlinked/sie/issues/1491)) ([c3fbf40](https://github.com/superlinked/sie/commit/c3fbf40473e18307dda54190a043d4cf409ba4e2))
+* **sdk:** give each request of the sync client its own connection ([#1477](https://github.com/superlinked/sie/issues/1477)) ([e679b52](https://github.com/superlinked/sie/commit/e679b5271d0e037d52e381edab4e722cc6f2203a))
+* **sdk:** send a video item as bytes when encoding ([#1461](https://github.com/superlinked/sie/issues/1461)) ([cdef203](https://github.com/superlinked/sie/commit/cdef203bcdbd56c515ed4d1a28d2b0a9c0488c2b))
+* **server:** hot reload models whose name contains a slash ([#1483](https://github.com/superlinked/sie/issues/1483)) ([6ca5236](https://github.com/superlinked/sie/commit/6ca5236599b44f7d30ab91b2689ec2c7eb93888b))
+* **server:** keep a stream alive while a strict tool call is held back ([#1502](https://github.com/superlinked/sie/issues/1502)) ([b8eef68](https://github.com/superlinked/sie/commit/b8eef687d610862529ccfab542487a5dd0faee9b))
+* **server:** let llguidance enforce JSON schemas on the XGrammar backend ([#1444](https://github.com/superlinked/sie/issues/1444)) ([9fcf5f5](https://github.com/superlinked/sie/commit/9fcf5f58255e6d2d311496de4ae414ae3b360c6e))
+* **server:** load a Qwen3.5 label-token model layer by layer ([#1474](https://github.com/superlinked/sie/issues/1474)) ([b59a0a9](https://github.com/superlinked/sie/commit/b59a0a923de7f8287df3611b16da33031138a4a1))
+* **server:** report a missing text, image or audio as an invalid input ([#1497](https://github.com/superlinked/sie/issues/1497)) ([dddc090](https://github.com/superlinked/sie/commit/dddc0901bf98761a07955014608fc4f45ed0838b))
+* **sie-ts-llamaindex:** encode query texts with isQuery ([#1442](https://github.com/superlinked/sie/issues/1442)) ([ef4b13b](https://github.com/superlinked/sie/commit/ef4b13bc2cbc646d442f1594ea7065bfb692291f))
+
+
+### Performance Improvements
+
+* **sglang:** build each new Outlines grammar once for all waiting requests ([#1429](https://github.com/superlinked/sie/issues/1429)) ([bb67bfc](https://github.com/superlinked/sie/commit/bb67bfcb08b6ddf4f204d2a31c38ce82a1d4ffb9))
+
+
+### Documentation
+
+* describe how to upgrade to 0.15.0 ([#1503](https://github.com/superlinked/sie/issues/1503)) ([bdb236f](https://github.com/superlinked/sie/commit/bdb236fd12570f50161491c411115c67eeebd720))
+
 ## [0.14.1](https://github.com/superlinked/sie/compare/v0.14.0...v0.14.1) (2026-12-25)
 
 
