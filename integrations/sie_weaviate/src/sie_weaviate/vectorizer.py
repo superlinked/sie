@@ -137,15 +137,16 @@ class SIENamedVectorizer:
 
     Uses a single SIE encode() call to produce multiple output types
     (e.g., dense + multivector) for Weaviate's named vector feature.
-    This maps to collections configured with multiple
-    ``Configure.Vectors.self_provided(name=...)`` entries.
+    This maps to collections configured with one
+    ``Configure.Vectors.self_provided(name=...)`` entry for the dense vector and one
+    ``Configure.MultiVectors.self_provided(name=...)`` entry for the multivector.
 
     Supported output types: ``"dense"``, ``"multivector"`` (ColBERT).
 
     Example:
         >>> vectorizer = SIENamedVectorizer(
         ...     base_url="http://localhost:8080",
-        ...     model="jinaai/jina-colbert-v2",
+        ...     model="BAAI/bge-m3",
         ...     output_types=["dense", "multivector"],
         ... )
         >>> named_vectors = vectorizer.embed_documents(["hello", "world"])

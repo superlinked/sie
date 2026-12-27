@@ -8,12 +8,12 @@
     "source": "github",
     "subfolder": "packages/sie_mcp"
   },
-  "version": "0.14.0",
+  "version": "0.14.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "sie-mcp",
-      "version": "0.14.0",
+      "version": "0.14.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "streamable-http",

@@ -87,6 +87,40 @@ describe("SIEEmbedding", () => {
     expect(result).toEqual([0.5, 0.25, 0.75]);
   });
 
+  it("getQueryEmbedding encodes with isQuery=true", async () => {
+    const { SIEClient } = await import("@superlinked/sie-sdk");
+    const mockEncode = vi.fn().mockResolvedValue({
+      dense: new Float32Array([0.5, 0.25, 0.75]),
+    });
+    (SIEClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(
+      asConstructor({
+        encode: mockEncode,
+        close: vi.fn(),
+      }),
+    );
+
+    const embedding = new SIEEmbedding({ instruction: "Represent this:", outputDtype: "float16" });
+    const result = await embedding.getQueryEmbedding({ type: "text", text: "Query text" });
+
+    expect(mockEncode).toHaveBeenCalledExactlyOnceWith(
+      "BAAI/bge-m3",
+      { text: "Query text" },
+      {
+        outputTypes: ["dense"],
+        instruction: "Represent this:",
+        outputDtype: "float16",
+        isQuery: true,
+      },
+    );
+    expect(result).toEqual([0.5, 0.25, 0.75]);
+  });
+
+  it("getQueryEmbedding returns null for a query without text", async () => {
+    const embedding = new SIEEmbedding();
+    const image = { type: "image_url" as const, image_url: { url: "https://example.com/a.png" } };
+    expect(await embedding.getQueryEmbedding(image)).toBeNull();
+  });
+
   it("getTextEmbeddings returns empty array for empty input", async () => {
     const embedding = new SIEEmbedding();
     const result = await embedding.getTextEmbeddings([]);

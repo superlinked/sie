@@ -1,10 +1,13 @@
 """CLI entry point for the SIE MCP edge service."""
 
+import copy
+import json
 import logging
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 import uvicorn
@@ -15,16 +18,54 @@ from sie_mcp.skill_zip import build_skill_zip, skill_name
 app = typer.Typer(name="sie-mcp", help="SIE MCP edge service.", no_args_is_help=True)
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-_DEFAULT_SKILL_MD = _PACKAGE_ROOT / "plugin" / "SKILL.md"
-_DEFAULT_COWORK_GUIDE = _PACKAGE_ROOT / "plugin" / "superlinked.md"
-_DEFAULT_CLAUDE_CODE_SKILLS_DIR = _PACKAGE_ROOT / "plugin" / "claude-code"
+# The wheel holds the plugin files inside the package. Elsewhere they are next to ``src``.
+_INSTALLED_PLUGIN_DIR = Path(__file__).resolve().parent / "plugin"
+_IS_INSTALLED = _INSTALLED_PLUGIN_DIR.is_dir()
+_PLUGIN_DIR = _INSTALLED_PLUGIN_DIR if _IS_INSTALLED else _PACKAGE_ROOT / "plugin"
+_DEFAULT_SKILL_MD = _PLUGIN_DIR / "SKILL.md"
+_DEFAULT_COWORK_GUIDE = _PLUGIN_DIR / "superlinked.md"
+_DEFAULT_CLAUDE_CODE_SKILLS_DIR = _PLUGIN_DIR / "claude-code"
+# An installed command writes to the working directory, not into the environment.
+_DEFAULT_DIST_DIR = Path("dist") if _IS_INSTALLED else _PACKAGE_ROOT / "dist"
+
+_LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
+_LOG_LEVEL_ALIASES = {"trace": "debug", "warn": "warning", "fatal": "critical"}
 
 
-def _setup_logging(level: str) -> None:
-    logging.basicConfig(
-        level=level.upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+def _parse_log_level(value: str) -> str:
+    level = value.strip().lower()
+    level = _LOG_LEVEL_ALIASES.get(level, level)
+    if level not in _LOG_LEVELS:
+        msg = f"the log level (SIE_LOG_LEVEL) must be one of {', '.join(_LOG_LEVELS)}"
+        raise typer.BadParameter(msg)
+    return level
+
+
+class _JSONFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        line = {
+            "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            line["exception"] = self.formatException(record.exc_info)
+        return json.dumps(line, ensure_ascii=False)
+
+
+def _log_config(level: str, *, json_logs: bool) -> dict[str, Any]:
+    """The logging setup that uvicorn applies in this process and in each one it starts."""
+    config: dict[str, Any] = {"version": 1, "disable_existing_loggers": False, "formatters": {}, "handlers": {}}
+    if not json_logs:
+        # As JSON, uvicorn's own records go through the root logger too.
+        config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    config["formatters"]["root"] = (
+        {"()": _JSONFormatter} if json_logs else {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"}
     )
+    config["handlers"]["root"] = {"class": "logging.StreamHandler", "formatter": "root"}
+    config["root"] = {"level": level.upper(), "handlers": ["root"]}
+    return config
 
 
 @app.command()
@@ -33,22 +74,33 @@ def serve(
     port: Annotated[int, typer.Option("--port", "-p", help="Port to listen on.")] = 8088,
     log_level: Annotated[
         str,
-        typer.Option("--log-level", "-l", envvar="SIE_LOG_LEVEL", help="Log level."),
+        typer.Option(
+            "--log-level",
+            "-l",
+            envvar="SIE_LOG_LEVEL",
+            help="Log level (debug, info, warning, error, critical).",
+            parser=_parse_log_level,
+            metavar="LEVEL",
+        ),
     ] = "info",
+    json_logs: Annotated[
+        bool,
+        typer.Option("--json-logs", envvar="SIE_LOG_JSON", help="Write each log record as a line of JSON."),
+    ] = False,
     reload: Annotated[
         bool,
         typer.Option("--reload", "-r", help="Auto-reload for development."),
     ] = False,
 ) -> None:
     """Start the MCP edge over remote streamable-HTTP."""
-    _setup_logging(log_level)
     uvicorn.run(
         "sie_mcp.app:build_app",
         host=host,
         port=port,
         factory=True,
         reload=reload,
-        log_level=log_level.lower(),
+        log_level=log_level,
+        log_config=_log_config(log_level, json_logs=json_logs),
     )
 
 
@@ -70,7 +122,7 @@ def skill_zip(
         raise typer.BadParameter(f"SKILL.md not found at {skill}")
     text = skill.read_text(encoding="utf-8")
     data = build_skill_zip(text)
-    target = out or (_PACKAGE_ROOT / "dist" / f"{skill_name(text)}-skill.zip")
+    target = out or (_DEFAULT_DIST_DIR / f"{skill_name(text)}-skill.zip")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     typer.echo(f"wrote {target} ({len(data)} bytes)")
@@ -119,7 +171,7 @@ def plugin_pack(
     out_dir: Annotated[
         Path,
         typer.Option("--out-dir", "-o", help="Output directory for the plugin pack."),
-    ] = _PACKAGE_ROOT / "dist" / "superlinked-docs-plugin",
+    ] = _DEFAULT_DIST_DIR / "superlinked-docs-plugin",
 ) -> None:
     """Build a quick install pack for a hosted or self-hosted Superlinked MCP edge."""
     if not skill.is_file():

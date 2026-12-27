@@ -26,8 +26,7 @@ class SIESparseEmbedder:
         ...     model="BAAI/bge-m3",
         ... )
         >>>
-        >>> # For dense, use OpenAI-compatible API in CrewAI config
-        >>> # embedder={"provider": "openai", "config": {"api_base": "http://localhost:8080/v1"}}
+        >>> # For dense, use the OpenAI-compatible API: see "Embeddings" in the README.
         >>>
         >>> # Get sparse embeddings for your corpus
         >>> sparse_vecs = sparse_embedder.embed_documents(corpus)
