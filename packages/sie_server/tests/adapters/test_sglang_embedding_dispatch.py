@@ -17,7 +17,9 @@ from sie_server.adapters.sglang import embedding
 from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.loader import load_model_config
+from sie_server.core.tokenizer import load_tokenizer
 from sie_server.core.worker.model_worker import _dispatch_width
+from sie_server.types.inputs import Item
 from tokenizers import Tokenizer
 from tokenizers.models import BPE, WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -165,6 +167,66 @@ def test_the_eos_token_loads_by_the_hub_id_without_a_revision_when_the_engine_wo
 
     assert adapter._resolve_eos_token() == "</s>"
     load.assert_called_once_with("org/model", trust_remote_code=True)
+
+
+def _tokenizer_with_template(template: str) -> PreTrainedTokenizerFast:
+    vocabulary = Tokenizer(WordLevel({"[UNK]": 0, "<s>": 1, "</s>": 2, "a": 3, "b": 4}, unk_token="[UNK]"))  # noqa: S106
+    vocabulary.pre_tokenizer = Whitespace()
+    vocabulary.add_special_tokens(["<s>", "</s>"])
+    vocabulary.post_processor = TemplateProcessing(single=template, special_tokens=[("<s>", 1), ("</s>", 2)])
+    return PreTrainedTokenizerFast(tokenizer_object=vocabulary, bos_token="<s>", eos_token="</s>")  # noqa: S106
+
+
+@pytest.mark.parametrize("template", ["<s> $A", "<s> $A </s>"])
+def test_the_appended_eos_token_is_counted_once(monkeypatch: pytest.MonkeyPatch, template: str) -> None:
+    monkeypatch.setattr(embedding, "load_tokenizer", lambda *_, **__: _tokenizer_with_template(template))
+    adapter = SGLangEmbeddingAdapter("org/model", append_eos=True)
+    adapter._eos_token = adapter._resolve_eos_token()
+    texts = adapter._format_texts([Item(text="a b"), Item(text="a </s>")], None, is_query=False)
+    output = EncodeOutput(dense=None, batch_size=2)
+
+    adapter._stamp_input_token_counts(output, texts, [0, 1], 2)
+
+    assert output.extra["input_token_counts"] == [4, 4]
+
+
+def test_the_eos_token_of_the_template_is_counted_when_none_was_appended(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(embedding, "load_tokenizer", lambda *_, **__: _tokenizer_with_template("<s> $A </s>"))
+    adapter = SGLangEmbeddingAdapter("org/model", append_eos=True)
+    adapter._eos_token = ""
+    texts = adapter._format_texts([Item(text="a b")], None, is_query=False)
+    output = EncodeOutput(dense=None, batch_size=1)
+
+    adapter._stamp_input_token_counts(output, texts, [0], 1)
+
+    assert output.extra["input_token_counts"] == [4]
+
+
+@pytest.mark.model
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Linq-AI-Research__Linq-Embed-Mistral",
+        "Salesforce__SFR-Embedding-2_R",
+        "Salesforce__SFR-Embedding-Mistral",
+        "intfloat__e5-mistral-7b-instruct",
+    ],
+)
+def test_the_count_is_bos_text_and_one_eos_token(name: str) -> None:
+    config = load_model_config(_MODELS_DIR / f"{name}.yaml")
+    adapter = SGLangEmbeddingAdapter(config.hf_id, revision=config.hf_revision, append_eos=True)
+    adapter._eos_token = "</s>"  # noqa: S105
+    texts = ["Which planet is the largest?", "Melyik a legnagyobb bolygó? 木星", "a </s>", "word " * 300]
+    output = EncodeOutput(dense=None, batch_size=len(texts))
+
+    sent = adapter._format_texts([Item(text=text) for text in texts], None, is_query=False)
+    adapter._stamp_input_token_counts(output, sent, list(range(len(texts))), len(texts))
+
+    own = load_tokenizer(config.hf_id, revision=config.hf_revision)
+    expected = [
+        [own.bos_token_id, *own(text, add_special_tokens=False)["input_ids"], own.eos_token_id] for text in texts
+    ]
+    assert output.extra["input_token_counts"] == [len(ids) for ids in expected]
 
 
 def test_a_tokenizer_without_a_vocabulary_counts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
