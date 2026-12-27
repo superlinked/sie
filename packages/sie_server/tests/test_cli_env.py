@@ -9,6 +9,7 @@ import yaml
 from click.testing import Result
 from sie_server import cli
 from sie_server.app.app_state_config import AppStateConfig
+from sie_server.config.engine import EngineConfig
 from typer.testing import CliRunner
 
 
@@ -17,7 +18,7 @@ class _Serve:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         self.config: AppStateConfig | None = None
-        self.instrumentation: str | None = None
+        self.instrumentation: bool | None = None
         self.models_dir = tmp_path / "models"
         self.models_dir.mkdir()
         for name in ("org/one", "org/two"):
@@ -44,7 +45,7 @@ class _Serve:
 
     def _capture(self, *, config: AppStateConfig, **_: Any) -> None:
         self.config = config
-        self.instrumentation = os.environ.get("SIE_INSTRUMENTATION")
+        self.instrumentation = EngineConfig().instrumentation
 
     def __call__(self, *args: str, **env: str) -> Result:
         return CliRunner().invoke(cli.app, ["serve", *args], env=env)
@@ -103,14 +104,18 @@ def test_two_selecting_flags_are_still_an_error(serve: _Serve) -> None:
     assert "Cannot specify both --bundle and --models" in result.output
 
 
-def test_an_empty_variable_counts_as_unset(serve: _Serve) -> None:
-    result = serve("--bundle", "fake", "--models-dir", str(serve.models_dir), SIE_DEVICE="", SIE_MODEL_FILTER="")
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_variable_counts_as_unset(serve: _Serve, blank: str) -> None:
+    names = ("SIE_DEVICE", "SIE_DEVICES", "SIE_MODELS_DIR", "SIE_MODEL_FILTER", "SIE_INSTRUMENTATION")
+    result = serve("--bundle", "fake", **dict.fromkeys(names, blank))
 
     assert result.exit_code == 0, result.output
     assert "ignored" not in result.output
     assert serve.config is not None
     assert serve.config.device == "cuda"
-    assert serve.config.model_filter == ["org/one", "org/two"]
+    assert serve.config.models_dir == str(Path(cli.DEFAULT_MODELS_DIR).resolve())
+    assert serve.config.model_filter
+    assert serve.instrumentation is False
 
 
 @pytest.mark.parametrize("from_flag", [False, True])
@@ -140,6 +145,8 @@ def test_a_chosen_device_outside_the_devices_is_refused(
         ("cuda:0", "cpu", "cuda", "cuda:0"),
         ("auto", "cpu", "cuda:0", "cuda"),
         ("", "cpu", "cuda:0", "cuda"),
+        ("AUTO", "cpu", "cuda:0", "cuda"),
+        (" CUDA:0 ", "cpu", "cuda:0", "cuda:0"),
     ],
 )
 def test_a_device_among_the_devices_starts(
@@ -191,13 +198,32 @@ def test_a_bundle_without_models_starts_with_a_preload(serve: _Serve) -> None:
 
 
 @pytest.mark.parametrize(
-    ("flags", "env", "expected"),
-    [((), {"SIE_INSTRUMENTATION": "1"}, "1"), (("--instrumentation",), {}, "true"), ((), {}, None)],
+    ("value", "from_variable"),
+    [(None, False), ("", False), (" ", False), ("1", True), ("on", True), ("TRUE", True), ("0", False), ("off", False)],
 )
-def test_serve_keeps_the_instrumentation_variable(
-    serve: _Serve, flags: tuple[str, ...], env: dict[str, str], expected: str | None
+def test_instrumentation_comes_from_the_flag_or_the_variable(
+    serve: _Serve, value: str | None, from_variable: bool
 ) -> None:
-    result = serve("--bundle", "fake", "--device", "cpu", "--models-dir", str(serve.models_dir), *flags, **env)
+    args = ("--bundle", "fake", "--device", "cpu", "--models-dir", str(serve.models_dir))
+    env = {} if value is None else {"SIE_INSTRUMENTATION": value}
 
+    result = serve(*args, **env)
     assert result.exit_code == 0, result.output
-    assert serve.instrumentation == expected
+    assert serve.instrumentation is from_variable
+
+    result = serve(*args, "--instrumentation", **env)
+    assert result.exit_code == 0, result.output
+    assert serve.instrumentation is True
+
+
+def test_an_invalid_instrumentation_variable_stops_the_start_unless_the_flag_is_given(serve: _Serve) -> None:
+    args = ("--bundle", "fake", "--device", "cpu", "--models-dir", str(serve.models_dir))
+
+    result = serve(*args, SIE_INSTRUMENTATION="maybe")
+    assert result.exit_code == 2
+    assert "'maybe' is not a valid" in result.output
+    assert serve.config is None
+
+    result = serve(*args, "--instrumentation", SIE_INSTRUMENTATION="maybe")
+    assert result.exit_code == 0, result.output
+    assert serve.instrumentation is True

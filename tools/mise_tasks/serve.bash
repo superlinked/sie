@@ -12,7 +12,9 @@ mise exec -- uv lock --check --project .
 # option order and the original argv reaches the server unchanged.
 SERVER_ARGS=("$@")
 BUNDLE=""
-MODELS=""
+# As in the server, a flag wins over its variable, even with an empty value.
+MODELS="${SIE_MODEL_FILTER:-}"
+MODELS_DIR="${SIE_MODELS_DIR:-}"
 for ((i = 0; i < ${#SERVER_ARGS[@]}; i++)); do
     arg="${SERVER_ARGS[$i]}"
     case "$arg" in
@@ -46,8 +48,19 @@ for ((i = 0; i < ${#SERVER_ARGS[@]}; i++)); do
                 exit 2
             fi
             ;;
+        --models-dir)
+            MODELS_DIR="${SERVER_ARGS[$((i + 1))]:-}"
+            i=$((i + 1))
+            ;;
+        --models-dir=*)
+            MODELS_DIR="${arg#*=}"
+            ;;
     esac
 done
+
+if [[ "$MODELS" != *[![:space:]]* ]]; then
+    MODELS=""
+fi
 
 # Bundle dependency overlays must use the same CUDA wheel channel as the
 # checked-in worker image. Gemma declares ``platform: cuda13`` and needs
@@ -95,8 +108,13 @@ if [[ -n "$BUNDLE" ]]; then
     mise exec -- uv run --frozen --project . --package sie-server \
         sie-server resolve-deps -b "$BUNDLE" > "$REQS_FILE"
 elif [[ -n "$MODELS" ]]; then
+    RESOLVE_ARGS=(-m "$MODELS")
+    # Only a local folder can be searched here; for a cloud URL the packaged models decide.
+    if [[ "$MODELS_DIR" == *[![:space:]]* && "$MODELS_DIR" != *://* ]]; then
+        RESOLVE_ARGS+=(--models-dir "$MODELS_DIR")
+    fi
     mise exec -- uv run --frozen --project . --package sie-server \
-        sie-server resolve-deps -m "$MODELS" > "$REQS_FILE"
+        sie-server resolve-deps "${RESOLVE_ARGS[@]}" > "$REQS_FILE"
 else
     mise exec -- uv run --frozen --project . --package sie-server \
         sie-server resolve-deps -b default > "$REQS_FILE"
