@@ -3,6 +3,7 @@
 import asyncio
 import builtins
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -330,8 +331,10 @@ def test_which_failures_keep_the_first_answer(run: Any, case: dict[str, Any]) ->
     scores, said = {"text": [0.5, 0.1, 0.5]}, {"text": _second_failure(case)}
     raised = RequestError if "reply" in case else type(said["text"])
     if case["second_error"] is None:
-        with pytest.raises(raised, match=r"^no$"):
+        with pytest.raises(raised) as caught:
             run(scores, said, on_second_error="first")
+        # Before Python 3.11, asyncio.run raises a new CancelledError without the text.
+        assert str(caught.value) == "no" or (raised is asyncio.CancelledError and sys.version_info < (3, 11))
     else:
         outcome, _ = run(scores, said, on_second_error="first")
         result = outcome["results"][0]["spam"]
