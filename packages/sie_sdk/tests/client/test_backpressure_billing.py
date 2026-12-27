@@ -99,7 +99,7 @@ class TestSyncRateLimit:
             patch("sie_sdk.client.sync.time.sleep") as mock_sleep,
         ):
             mock_client.return_value.post = MagicMock(
-                side_effect=[_resp_429("0.02"), _resp_429("0.02"), _resp_200_encode()]
+                side_effect=[_resp_429("0.2"), _resp_429("0.2"), _resp_200_encode()]
             )
             client = SIEClient("http://localhost:8080")
 
@@ -108,7 +108,7 @@ class TestSyncRateLimit:
             assert result["dense"].shape == (4,)
             assert mock_client.return_value.post.call_count == 3
             # Server Retry-After honored verbatim on every retry.
-            assert [c.args[0] for c in mock_sleep.call_args_list] == [0.02, 0.02]
+            assert [c.args[0] for c in mock_sleep.call_args_list] == [0.2, 0.2]
             client.close()
 
     def test_giveup_raises_rate_limit_error(self) -> None:
@@ -260,13 +260,13 @@ class TestAsyncBackpressureBilling:
             patch("sie_sdk.client.async_.asyncio.sleep") as mock_sleep,
         ):
             client = SIEAsyncClient("http://localhost:8080")
-            client._post = AsyncMock(side_effect=[_aio_429("0.02"), _aio_200_encode()])
+            client._post = AsyncMock(side_effect=[_aio_429("0.2"), _aio_200_encode()])
 
             result = await client.encode("bge-m3", {"text": "hi"})
 
             assert result["dense"].shape == (4,)
             assert client._post.await_count == 2
-            assert mock_sleep.call_args_list[0].args[0] == 0.02
+            assert mock_sleep.call_args_list[0].args[0] == 0.2
             await client.close()
 
     @pytest.mark.asyncio

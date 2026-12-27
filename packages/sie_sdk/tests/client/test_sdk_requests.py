@@ -255,7 +255,7 @@ def _success(path: str, accept: str, item_count: int) -> tuple[bytes, str]:
         items = [{"dense": {"dims": 1, "values": np.zeros(1, dtype=np.float32)}} for _ in range(item_count)]
         return _pack({"model": "m", "items": items}), "application/msgpack"
     if path.startswith("/v1/score/"):
-        scores = [{"item_id": "doc-1", "score": 0.5, "rank": 0}]
+        scores = [{"item_id": f"doc-{rank}", "score": 0.5, "rank": rank} for rank in range(item_count)]
         return _pack({"model": "m", "scores": scores}), "application/msgpack"
     if path.startswith("/v1/extract/"):
         return _pack({"model": "m", "items": [{"entities": []} for _ in range(item_count)]}), "application/msgpack"

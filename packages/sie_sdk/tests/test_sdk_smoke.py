@@ -1,6 +1,7 @@
 """Smoke tests for sie_sdk package."""
 
 from importlib.metadata import version
+from importlib.resources import files
 
 import sie_sdk
 from sie_sdk.client._shared import get_sdk_version
@@ -18,6 +19,11 @@ def test_version_is_the_installed_distribution_version() -> None:
     assert sie_sdk.__version__ == version("sie-sdk")
     # The same value the client reports to the server as ``X-SIE-SDK-Version``.
     assert sie_sdk.__version__ == get_sdk_version()
+
+
+def test_the_package_is_marked_as_typed() -> None:
+    """Type checkers read the annotations of an installed package only when it holds this file."""
+    assert (files("sie_sdk") / "py.typed").is_file()
 
 
 def test_generate_contracts_are_importable_from_types() -> None:

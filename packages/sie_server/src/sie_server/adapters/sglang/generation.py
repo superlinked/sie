@@ -651,12 +651,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # haven't surfaced as a typed kwarg yet.
         self._disable_cuda_graph = disable_cuda_graph
         self._attention_backend = attention_backend
-        # SGLang structured-output backend. Defaults to Outlines. A prior
-        # revision forced Qwen3.5 to XGrammar because the worker-side
-        # Outlines preflight crashed on the transformers>=5 tokenizer
-        # ("'TokenizersBackend' object has no attribute 'vocabulary'");
-        # ``compile_outlines`` now wraps the tokenizer in Outlines'
-        # ``TransformerTokenizer`` adapter, so Outlines works again. Model
+        # SGLang structured-output backend. Defaults to Outlines. Model
         # configs advertising grammar support should set this explicitly,
         # e.g. "outlines" or "xgrammar". Pass ``None`` to omit the flag
         # entirely and let SGLang pick its own default.
