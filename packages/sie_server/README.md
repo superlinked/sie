@@ -997,13 +997,13 @@ limit for your traffic: choose a threshold per policy on your own messages.
 
 A prompt holds at most 1,024 tokens, five of them for the fixed words around the
 message. A longer message returns `INPUT_TOO_LONG` and is never cut; the other
-messages of the request are answered. The model runs in FP8, so it needs a GPU of
-CUDA compute capability 8.9 (Ada) or newer, with 24 GB of memory. The first load
-on a machine also compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the
-result, as for Clef Flash. The
-[model card](https://huggingface.co/superlinked/policy-vector-v3) has the policy
-definitions, the quality numbers, and the sources and licences of the training
-data.
+messages of the request are answered. The model runs in FP8, so a CUDA GPU needs
+compute capability 8.9 (Ada) or newer and 16 GB of memory. On an older GPU with
+24 GB, such as an A10, set `linear: bf16`. The first load on a machine also
+compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the result, as for Clef
+Flash. The [model card](https://huggingface.co/superlinked/policy-vector-v3) has
+the policy definitions, the quality numbers, and the sources and licences of the
+training data.
 
 #### Rules in the prompt
 
