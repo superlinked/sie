@@ -318,7 +318,7 @@ function count(
 /** Whether an answer has its type, and a predicate its probability. */
 function isReadable(answer: DecisionAnswer | undefined): boolean {
   if (typeof answer?.type !== "string") return false;
-  return answer.type !== "predicate" || typeof answer.probability === "number";
+  return answer.type !== "predicate" || Number.isFinite(answer.probability);
 }
 
 /** Throws `RequestError` unless the second model answered each question once. */
@@ -327,7 +327,7 @@ function checkSecondReply({ answers, usage }: DecisionResult, names: string[]): 
   let problem: string | undefined;
   if (missing !== undefined) problem = `no answer to "${missing}"`;
   else if (answers.length !== names.length) problem = "more answers than questions";
-  else if (typeof usage?.input_tokens !== "number") problem = "no usage";
+  else if (!Number.isFinite(usage?.input_tokens)) problem = "no usage";
   if (problem === undefined) return;
   throw new RequestError(`unreadable decisions response: ${problem}`, "INVALID_RESPONSE", 200);
 }

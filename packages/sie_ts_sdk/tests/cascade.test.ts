@@ -391,6 +391,13 @@ describe("second look", () => {
       code: "INVALID_RESPONSE",
     },
     {
+      name: "a probability of -1e999, which JSON allows",
+      said: JSON.parse(
+        '{"answers":[{"type":"predicate","probability":-1e999}],"usage":{"input_tokens":1}}',
+      ),
+      code: "INVALID_RESPONSE",
+    },
+    {
       name: "two answers to one question",
       said: { answers: [{ type: "refusal" }, { type: "refusal" }], usage: { input_tokens: 1 } },
       code: "INVALID_RESPONSE",

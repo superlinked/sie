@@ -420,7 +420,8 @@ def cascade_decisions(
         **options: Passed to every call, for example ``gpu`` or ``provision_timeout_s``.
 
     Raises:
-        ValueError: A band or question is malformed, or ``max_concurrency`` is below 1. Nothing was sent.
+        ValueError: A band or question is malformed, ``max_concurrency`` is below 1, or ``on_second_error`` is
+            unknown. Nothing was sent.
         SIEError: A first-stage call failed, as for :meth:`SIEClient.decisions`, or a second-stage call did and
             ``on_second_error`` is ``"raise"``. No partial result is returned.
     """
