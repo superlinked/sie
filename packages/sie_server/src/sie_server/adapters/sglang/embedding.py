@@ -41,6 +41,7 @@ from sie_server.adapters.sglang import _server
 from sie_server.adapters.sglang._lora import SGLangLoraManager, SGLangLoraMixin, leased_encode
 from sie_server.adapters.sglang._memory import SGLangMemoryBudget
 from sie_server.adapters.sglang._window import SGLangInputTooLongError, window_refusal_message
+from sie_server.config.model import is_immutable_revision
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.tokenizer import load_tokenizer
 
@@ -718,14 +719,14 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         return output
 
     def _load_served_tokenizer(self) -> Any:
-        """Load the served model's tokenizer, from the downloaded files when they are there.
+        """Load the served model's tokenizer for the token counts.
 
-        For a Hub id, transformers asks the Hub for each optional file the
-        repository does not have. Without a revision it also looks up
-        ``refs/main``, which a download by commit SHA never writes. A Hub that
-        does not answer then costs the token counts although every file is on
-        disk. The Hub id is the second try, because a snapshot can lack a file
-        that only its tokenizer needs.
+        A Hub model at a full commit SHA loads from its downloaded files. By its
+        Hub id, transformers asks the Hub for each optional file the repository
+        does not have, and a Hub that does not answer then costs the token counts
+        although every file is on disk. Any other model loads by the name it was
+        given. So does a model whose snapshot is incomplete or does not load,
+        because the Hub may have the missing file.
 
         Raises:
             ValueError: If the tokenizer has no vocabulary. transformers 5 builds
@@ -745,8 +746,11 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         return self._load_tokenizer_with_vocabulary(self._model_name_or_path)
 
     def _tokenizer_snapshot(self) -> Path | None:
-        """Return the downloaded snapshot of a pinned Hub model when it holds the tokenizer files."""
-        if self._revision is None or Path(self._model_name_or_path).is_dir():
+        """Return the downloaded snapshot of a Hub model at a full commit SHA when it holds the tokenizer files.
+
+        A branch or tag may have moved since the download.
+        """
+        if not is_immutable_revision(self._revision) or Path(self._model_name_or_path).is_dir():
             return None
         try:
             snapshot = Path(
@@ -759,7 +763,8 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             )
         except LocalEntryNotFoundError:
             return None
-        is_complete = all((snapshot / name).is_file() for name in ("tokenizer_config.json", "tokenizer.json"))
+        needed = ("config.json", "tokenizer_config.json", "tokenizer.json")
+        is_complete = all((snapshot / name).is_file() for name in needed)
         return snapshot if is_complete else None
 
     def _load_tokenizer_with_vocabulary(self, source: str | Path) -> Any:
@@ -992,7 +997,10 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         rather than failing the whole model load.
         """
         try:
-            tokenizer = self._load_served_tokenizer()
+            # Do not pass a revision: this load then writes ``refs/main``, which the engine reads to
+            # repair its own tokenizer. Without the repair, a template that ends with the EOS adds
+            # it again after the one this adapter appends.
+            tokenizer = load_tokenizer(self._model_name_or_path, trust_remote_code=self._trust_remote_code)
         except Exception:  # noqa: BLE001 - tokenizer load must never take the model down
             logger.warning(
                 "append_eos: could not load tokenizer for %s to resolve EOS; last-token pooling may be degraded",
