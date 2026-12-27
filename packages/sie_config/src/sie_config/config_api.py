@@ -840,18 +840,44 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def warn_if_open_to_other_machines(host: str) -> None:
-    """Log a startup warning when other machines can reach the service and it asks for no token."""
-    if _is_loopback_host(host) or any(var in os.environ for var in (*_READ_TOKEN_VARS, "SIE_ADMIN_TOKEN")):
+def warn_about_start(host: str) -> None:
+    """Log a warning for every start that 0.17.0 refuses. ``SIE_AUTH_MODE`` has no other effect here yet."""
+    mode = os.environ.get("SIE_AUTH_MODE", "").strip()
+    if mode not in {"", "auto", "none", "static", "token"}:
+        logger.warning(
+            "SIE_AUTH_MODE=%r is not a mode that sie-config knows. Set it to none, token, static or auto, in lower "
+            "case, or remove it. From 0.17.0, sie-config refuses to start like this.",
+            mode,
+        )
+    declared = [os.environ[var] for var in (*_READ_TOKEN_VARS, "SIE_ADMIN_TOKEN") if var in os.environ]
+    if any(token.strip() for token in declared):
         return
-    if any(os.environ.get(var, "").strip().lower() in _PROD_ENVS for var in _ENV_SIGNAL_VARS):
-        return  # Every request is refused, see _refuse_open_in_prod.
-    logger.warning(
-        "No token is set and sie-config listens on %s, where other machines can reach it and use it without "
-        "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine. "
-        "From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set.",
-        host,
-    )
+    if declared:
+        logger.warning(
+            "A token variable is set but holds no token, so sie-config refuses every config request. "
+            "Set SIE_ADMIN_TOKEN to a token. From 0.17.0, sie-config refuses to start like this."
+        )
+        return
+    loopback = _is_loopback_host(host)
+    in_prod = any(os.environ.get(var, "").strip().lower() in _PROD_ENVS for var in _ENV_SIGNAL_VARS)
+    if not loopback and not in_prod:
+        logger.warning(
+            "No token is set and sie-config listens on %s, where other machines can reach it and use it without "
+            "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine. "
+            "From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set.",
+            host,
+        )
+    elif mode in {"static", "token"}:
+        logger.warning(
+            "SIE_AUTH_MODE=%s does not protect sie-config while no token is set. Set SIE_ADMIN_TOKEN. "
+            "From 0.17.0, sie-config refuses to start like this.",
+            mode,
+        )
+    elif not loopback and mode != "none":
+        logger.warning(
+            "No token is set, so sie-config refuses every config request in production. Set SIE_ADMIN_TOKEN. "
+            "From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set."
+        )
 
 
 def _configured_read_tokens() -> list[str]:
