@@ -61,7 +61,8 @@ executable.
 - `cascade.json` — the second look of the two-stage decision helper, which both
   SDKs carry: how `fit_second_look` sets the limits of a question, which calls
   the second model gets, and what each input's result is when both models
-  answer, when one cannot, and while the second is down.
+  answer, when one cannot, and while the second is down. `second_failures` says
+  which failures keep the first model's answer and which reach the caller.
 - `retry_classification.json` — how the SDKs classify a non-2xx response to a
   buffered call: `retry` or `terminal` for the idempotent operations (encode,
   score, extract), for generation and for a job or batch submit, keyed by

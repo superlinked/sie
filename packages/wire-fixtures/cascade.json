@@ -1,5 +1,5 @@
 {
-  "description": "The second look of the two-stage decision helper that both SDKs carry: sie_sdk.cascade and cascadeDecisions. Field names are the Python SDK's, and the TypeScript SDK spells them in camelCase. In a cascade case an input is its own name: first and second are what each model says of it, one probability or answer type per question for the first and one for all questions for the second. An answer in results is shortened to its probability or type.",
+  "description": "The second look of the two-stage decision helper that both SDKs carry: sie_sdk.cascade and cascadeDecisions. Field names are the Python SDK's, and the TypeScript SDK spells them in camelCase. In a cascade case an input is its own name: first and second are what each model says of it, one probability or answer type per question for the first and one for all questions for the second. An answer in results is shortened to its probability or type. second_failures is the rule for on_second_error=\"first\". The first answer stands, with the reason in second_error, when a second call fails at the server or on the way there, also when the server refuses it, for example for a wrong key, and when its reply cannot be read. Every other error reaches the caller, and there second_error is null: a request that the client refuses before sending it (a RequestError without a status), an error that is not the SDK's, such as one for an argument of the wrong kind, and a cancellation. The TypeScript names of ValueError, Exception and CancelledError are RangeError, Error and AbortError.",
   "fit": [
     {
       "name": "the first two of ten are read and one of them is flagged",
@@ -339,6 +339,128 @@
       "inputs": {"text": {"first": [0.9], "second": "refusal"}},
       "calls": [["text", ["threat"]]],
       "results": {"text": {"threat": {"stage": "second", "answer": "refusal", "first_probability": 0.9, "flagged": true}}}
+    }
+  ],
+  "second_failures": [
+    {
+      "name": "the connection is lost",
+      "error": "SIEConnectionError",
+      "second_error": "SIEConnectionError"
+    },
+    {
+      "name": "the server has no capacity in time",
+      "error": "ProvisioningError",
+      "second_error": "ProvisioningError"
+    },
+    {
+      "name": "the model is still loading",
+      "error": "ModelLoadingError",
+      "second_error": "ModelLoadingError"
+    },
+    {
+      "name": "the server fails",
+      "error": "ServerError", "code": "INTERNAL_ERROR", "status": 500,
+      "second_error": "INTERNAL_ERROR"
+    },
+    {
+      "name": "the server refuses the request",
+      "error": "RequestError", "code": "INVALID_INPUT", "status": 400,
+      "second_error": "INVALID_INPUT"
+    },
+    {
+      "name": "the server refuses the key",
+      "error": "RequestError", "code": "UNAUTHORIZED", "status": 401,
+      "second_error": "UNAUTHORIZED"
+    },
+    {
+      "name": "the server gets too many requests",
+      "error": "RateLimitError",
+      "second_error": "RATE_LIMIT"
+    },
+    {
+      "name": "the input is too long",
+      "error": "InputTooLongError",
+      "second_error": "INPUT_TOO_LONG"
+    },
+    {
+      "name": "a reply without answers",
+      "reply": {"answers": [], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with an empty answer",
+      "reply": {"answers": [{}], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with a null answer",
+      "reply": {"answers": [null], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with two answers to one question",
+      "reply": {"answers": [{"type": "refusal"}, {"type": "refusal"}], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with a null probability",
+      "reply": {"answers": [{"type": "predicate", "probability": null}], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with a probability as text",
+      "reply": {"answers": [{"type": "predicate", "probability": "0.9"}], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with a probability of true",
+      "reply": {"answers": [{"type": "predicate", "probability": true}], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with an infinite probability",
+      "reply": {"answers": [{"type": "predicate", "probability": -1e999}], "usage": {"input_tokens": 1}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply without usage",
+      "reply": {"answers": [{"type": "refusal"}]},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with a number for the usage",
+      "reply": {"answers": [{"type": "refusal"}], "usage": 5},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "a reply with a null token count",
+      "reply": {"answers": [{"type": "refusal"}], "usage": {"input_tokens": null}},
+      "second_error": "INVALID_RESPONSE"
+    },
+    {
+      "name": "the client refuses the request before it sends it",
+      "error": "RequestError", "code": "INVALID_INPUT",
+      "second_error": null
+    },
+    {
+      "name": "an argument of the wrong kind",
+      "error": "TypeError",
+      "second_error": null
+    },
+    {
+      "name": "a value out of range",
+      "error": "ValueError",
+      "second_error": null
+    },
+    {
+      "name": "an error of the caller's own client",
+      "error": "Exception",
+      "second_error": null
+    },
+    {
+      "name": "the caller ends the call",
+      "error": "CancelledError",
+      "second_error": null
     }
   ],
   "questions_refused": [

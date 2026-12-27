@@ -336,12 +336,13 @@ it again when a model's weights or the kind of inputs change.
 
 With `on_second_error="first"` the first model's result stands when the second
 model fails, is down or finds the input too long. `second_error` then holds the
-reason, and with `combine` the first model's own limit decides `flagged`. Give
-the second stage short time limits: by default a call waits up to 900 seconds for
-a model that is not there. `provision_timeout_s` limits the waits and retries. The
-`timeout_s` of `second_client` limits how long an attempt waits for the headers
-and then for the body, so a call normally ends within about `provision_timeout_s`
-plus twice `timeout_s`. That client can also point to another server.
+reason, and with `combine` the first model's own limit decides `flagged`. A call
+that the client refuses before sending it still raises. Give the second stage
+short time limits: by default a call waits up to 900 seconds for a model that is
+not there. `provision_timeout_s` limits the waits and retries. The `timeout_s`
+of `second_client` limits how long an attempt waits for the headers and then for
+the body, so a call normally ends within about `provision_timeout_s` plus twice
+`timeout_s`. That client can also point to another server.
 
 ## Generation prompts and guard verdicts
 

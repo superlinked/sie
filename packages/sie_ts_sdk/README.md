@@ -267,11 +267,11 @@ it again when a model's weights or the kind of inputs change.
 
 With `onSecondError: "first"` the first model's result stands when the second
 model fails, is down or finds the input too long. `secondError` then holds the
-reason, and with `combine` the first model's own limit decides `flagged`. Give
-the second stage a client with short time limits: by default a call waits up to
-900 seconds for a model that is not there. `provisionTimeout` limits the waits
-and retries, and `timeoutMs` limits one attempt. That client can also point to
-another server.
+reason, and with `combine` the first model's own limit decides `flagged`. A call
+that the client refuses before sending it still throws. Give the second stage a
+client with short time limits: by default a call waits up to 900 seconds for a
+model that is not there. `provisionTimeout` limits the waits and retries, and
+`timeoutMs` limits one attempt. That client can also point to another server.
 
 ## Generation
 

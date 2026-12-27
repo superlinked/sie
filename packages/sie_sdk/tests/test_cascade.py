@@ -1,12 +1,14 @@
 """Two-stage decisions: which inputs reach the second model, and what the caller is told about each."""
 
 import asyncio
+import builtins
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 from sie_sdk.cascade import cascade_decisions, cascade_decisions_async, fit_second_look
+from sie_sdk.client import errors
 from sie_sdk.client.errors import InputTooLongError, RequestError, ServerError, SIEConnectionError
 
 QUESTIONS: Any = {
@@ -296,67 +298,47 @@ def test_the_second_stage_can_have_its_own_client_and_options(kind: Any) -> None
     assert (second_model, second["provision_timeout_s"], second["gpu"]) == ("acme/reader", 5, "l4")
 
 
-UNREADABLE = {"code": "INVALID_RESPONSE", "message": "unreadable decisions response"}
+def _second_failure(case: dict[str, Any]) -> Any:
+    """What the second model's client returns or raises in a shared case."""
+    if "reply" in case:
+        return case["reply"]
+    if case["error"] in ("RequestError", "ServerError"):
+        return getattr(errors, case["error"])("no", case.get("code"), case.get("status"))
+    kinds = {**vars(builtins), **vars(errors), "CancelledError": asyncio.CancelledError}
+    return kinds[case["error"]]("no")
 
 
-@pytest.mark.parametrize(
-    ("said", "raised", "second_error"),
-    [
-        ({"answers": [], "usage": {"input_tokens": 1}}, RequestError, UNREADABLE),
-        ({"answers": [{"type": "predicate", "name": "spam", "probability": 0.9}]}, RequestError, UNREADABLE),
-        ({"answers": [{}], "usage": {"input_tokens": 1}}, RequestError, UNREADABLE),
-        (
-            {"answers": [{"type": "predicate", "probability": None}], "usage": {"input_tokens": 1}},
-            RequestError,
-            UNREADABLE,
-        ),
-        ({"answers": [{"type": "refusal"}], "usage": {"input_tokens": None}}, RequestError, UNREADABLE),
-        ({"answers": [None], "usage": {"input_tokens": 1}}, RequestError, UNREADABLE),
-        (
-            {"answers": [{"type": "predicate", "probability": "0.9"}], "usage": {"input_tokens": 1}},
-            RequestError,
-            UNREADABLE,
-        ),
-        (
-            {"answers": [{"type": "predicate", "probability": float("nan")}], "usage": {"input_tokens": 1}},
-            RequestError,
-            UNREADABLE,
-        ),
-        (
-            {"answers": [{"type": "predicate", "probability": True}], "usage": {"input_tokens": 1}},
-            RequestError,
-            UNREADABLE,
-        ),
-        (
-            {"answers": [{"type": "refusal"}, {"type": "refusal"}], "usage": {"input_tokens": 1}},
-            RequestError,
-            UNREADABLE,
-        ),
-        ({"answers": [{"type": "refusal"}], "usage": 5}, RequestError, UNREADABLE),
-        (RequestError("no", 7, 400), RequestError, {"code": "RequestError", "message": "no"}),
-    ],
-)
-def test_an_unreadable_second_reply_is_kept_or_raised(
-    run: Any, said: Any, raised: type[Exception], second_error: dict[str, str]
-) -> None:
-    outcome, _ = run({"text": [0.5, 0.1, 0.5]}, {"text": said}, on_second_error="first")
-    assert outcome["results"][0]["spam"]["stage"] == "first"
-    assert outcome["results"][0]["spam"]["second_error"] == second_error
-    with pytest.raises(raised):
-        run({"text": [0.5, 0.1, 0.5]}, {"text": said})
+SECOND_FAILURES = [
+    *SHARED["second_failures"],
+    {
+        "name": "a reply with NaN, which only Python reads",
+        "reply": {"answers": [{"type": "predicate", "probability": float("nan")}], "usage": {"input_tokens": 1}},
+        "second_error": "INVALID_RESPONSE",
+    },
+    {
+        "name": "a code that is no text",
+        "error": "RequestError",
+        "code": 7,
+        "status": 400,
+        "second_error": "RequestError",
+    },
+]
 
 
-@pytest.mark.parametrize(
-    "raised",
-    [
-        asyncio.CancelledError(),
-        TypeError("unexpected keyword argument"),
-        RequestError("refused before it was sent", "INVALID_INPUT"),
-    ],
-)
-def test_only_a_failed_call_is_a_second_error(run: Any, raised: BaseException) -> None:
-    with pytest.raises(type(raised)):
-        run({"text": [0.5, 0.1, 0.5]}, {"text": raised}, on_second_error="first")
+@pytest.mark.parametrize("case", SECOND_FAILURES, ids=lambda case: case["name"])
+def test_which_failures_keep_the_first_answer(run: Any, case: dict[str, Any]) -> None:
+    scores, said = {"text": [0.5, 0.1, 0.5]}, {"text": _second_failure(case)}
+    raised = RequestError if "reply" in case else type(said["text"])
+    if case["second_error"] is None:
+        with pytest.raises(raised, match=r"^no$"):
+            run(scores, said, on_second_error="first")
+    else:
+        outcome, _ = run(scores, said, on_second_error="first")
+        result = outcome["results"][0]["spam"]
+        assert (result["stage"], result["second_error"]["code"]) == ("first", case["second_error"])
+    if case["second_error"] != "INPUT_TOO_LONG":
+        with pytest.raises(raised):
+            run(scores, said)
 
 
 @pytest.mark.parametrize(("choice", "field"), [("raise", "error"), ("first", "second_error")])

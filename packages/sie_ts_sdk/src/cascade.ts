@@ -147,7 +147,8 @@ export interface CascadeOptions extends DecisionOptions {
   /**
    * What a failed second-stage call does. `"throw"` (the default) rejects,
    * except that an input too long for the second model gets no answer. `"first"`
-   * keeps the first model's result and puts the reason into `secondError`.
+   * keeps the first model's result and puts the reason into `secondError`. A
+   * call that the client refuses before sending it rejects either way.
    */
   onSecondError?: "throw" | "first";
 }
@@ -324,7 +325,11 @@ function isReadable(answer: DecisionAnswer | undefined): boolean {
 
 const SDK_ERROR_NAMES: ReadonlySet<string> = new Set(Object.keys(errors));
 
-/** Whether an error says that a call failed, and not that the caller made a mistake or ended it. */
+/**
+ * Whether an error comes from a failed call, and not from the client refusing to send it, from other
+ * code or from a cancellation.
+ * `second_failures` in `packages/wire-fixtures/cascade.json` holds the rule and its cases for both SDKs.
+ */
 function isFailedCall(error: unknown): error is Error {
   const { name, statusCode } = (error ?? {}) as { name?: string; statusCode?: number };
   // By name too, because the other build of this package (ESM or CommonJS) has classes of its own.

@@ -235,13 +235,11 @@ const camel = (_key: string, value: unknown): unknown =>
         ]),
       )
     : value;
-const SHARED: Shared = JSON.parse(
-  readFileSync(
-    fileURLToPath(new URL("../../wire-fixtures/cascade.json", import.meta.url)),
-    "utf-8",
-  ),
-  camel,
+const FIXTURE = readFileSync(
+  fileURLToPath(new URL("../../wire-fixtures/cascade.json", import.meta.url)),
+  "utf-8",
 );
+const SHARED: Shared = JSON.parse(FIXTURE, camel);
 // The messages name the options as each language spells them.
 const spelled = (match: string) => match.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
@@ -250,6 +248,29 @@ function failure(said: Score | SharedError): Score | Error {
   if (said.error === "ServerError") return new ServerError(said.message, said.code, 500);
   if (said.error === "InputTooLongError") return new InputTooLongError(said.message);
   return new SIEConnectionError(said.message);
+}
+
+/** What a second call does in a shared case, with the field names of the server and of Python. */
+interface SecondFailure {
+  name: string;
+  reply?: object;
+  error?: string;
+  code?: string;
+  status?: number;
+  second_error: string | null;
+}
+const SECOND_FAILURES: SecondFailure[] = JSON.parse(FIXTURE).second_failures;
+
+function secondFailure({ reply, error = "", code, status }: SecondFailure): object {
+  if (reply !== undefined) return reply;
+  if (error === "RequestError") return new RequestError("lost", code, status);
+  if (error === "ServerError") return new ServerError("lost", code, status);
+  if (error === "CancelledError") return new DOMException("lost", "AbortError");
+  const own = { TypeError, ValueError: RangeError, Exception: Error };
+  const kinds = { ...own, ...errors } as unknown as Record<string, new (_: string) => Error>;
+  const Kind = kinds[error];
+  if (Kind === undefined) throw new Error(`unknown error in the fixture: ${error}`);
+  return new Kind("lost");
 }
 
 describe("second look", () => {
@@ -355,75 +376,22 @@ describe("second look", () => {
     ]);
   });
 
-  it.each([
-    {
-      name: "no answers",
-      said: { answers: [], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "no usage",
-      said: { answers: [{ type: "predicate", name: "spam", probability: 0.9 }] },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "an empty answer",
-      said: { answers: [{}], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a null probability",
-      said: { answers: [{ type: "predicate", probability: null }], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a null usage",
-      said: { answers: [{ type: "refusal" }], usage: { input_tokens: null } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a null answer",
-      said: { answers: [null], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a probability as text",
-      said: { answers: [{ type: "predicate", probability: "0.9" }], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a probability of -1e999, which JSON allows",
-      said: JSON.parse(
-        '{"answers":[{"type":"predicate","probability":-1e999}],"usage":{"input_tokens":1}}',
-      ),
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "two answers to one question",
-      said: { answers: [{ type: "refusal" }, { type: "refusal" }], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a number for the usage",
-      said: { answers: [{ type: "refusal" }], usage: 5 },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "an error of the package's other build",
-      said: Object.assign(new Error("lost"), { name: "SIEConnectionError" }),
-      code: "SIEConnectionError",
-    },
-    {
-      name: "a lost connection",
-      said: new SIEConnectionError("connection reset", "other"),
-      code: "SIEConnectionError",
-    },
-  ])("keeps or throws any failure of the second call: $name", async ({ said, code }) => {
-    const second = { text: said };
-    const kept = await run({ text: [0.5, 0.1, 0.5] }, { second }, { onSecondError: "first" })
-      .outcome;
-    expect(kept.results[0]?.get("spam")).toMatchObject({ stage: "first", secondError: { code } });
-    await expect(run({ text: [0.5, 0.1, 0.5] }, { second }).outcome).rejects.toThrow();
+  it.each(SECOND_FAILURES)("$name", async (failed) => {
+    const second = { text: secondFailure(failed) };
+    const scores = { text: [0.5, 0.1, 0.5] };
+    const { outcome } = run(scores, { second }, { onSecondError: "first" });
+    if (failed.second_error === null) {
+      await expect(outcome).rejects.toThrow("lost");
+    } else {
+      const { results } = await outcome;
+      expect(results[0]?.get("spam")).toMatchObject({
+        stage: "first",
+        secondError: { code: failed.second_error },
+      });
+    }
+    if (failed.second_error !== "INPUT_TOO_LONG") {
+      await expect(run(scores, { second }).outcome).rejects.toThrow();
+    }
   });
 
   it.each(Object.entries(errors))("keeps a %s of the other build", async (name, ErrorClass) => {
@@ -437,23 +405,6 @@ describe("second look", () => {
     );
     const { results } = await outcome;
     expect(results[0]?.get("spam")).toMatchObject({ stage: "first", secondError: { code: name } });
-  });
-
-  it.each([
-    { name: "a mistake in the call", thrown: new TypeError("not a function") },
-    { name: "the caller's own abort", thrown: new DOMException("stopped", "AbortError") },
-    { name: "an error of the caller's own client", thrown: new Error("no configuration") },
-    {
-      name: "a request refused before it was sent",
-      thrown: new RequestError("no", "INVALID_INPUT"),
-    },
-  ])("throws $name also with onSecondError first", async ({ thrown }) => {
-    const { outcome } = run(
-      { text: [0.5, 0.1, 0.5] },
-      { second: { text: thrown } },
-      { onSecondError: "first" },
-    );
-    await expect(outcome).rejects.toThrow(thrown.message);
   });
 
   it.each([

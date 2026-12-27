@@ -320,11 +320,14 @@ class _Cascade:
         return reply
 
     def keeps(self, error: SIEError) -> bool:
-        """Whether a failed second-stage call becomes part of the result instead of being raised."""
+        """Whether a failed second-stage call becomes part of the result instead of being raised.
+
+        ``second_failures`` in ``packages/wire-fixtures/cascade.json`` holds the rule and its cases for both SDKs.
+        """
         if isinstance(error, RequestError):
             if error.code == _TOO_LONG:
                 return True
-            if error.status_code is None:  # Refused before it was sent, so a mistake in the call.
+            if error.status_code is None:  # The client refused it before sending it.
                 return False
         return self.on_second_error == "first"
 
@@ -431,7 +434,7 @@ def cascade_decisions(
             waits and retries of one call, 900 seconds by default.
         on_second_error: What a failed second-stage call does. ``"raise"`` raises it, except that an input too long
             for the second model gets no answer. ``"first"`` keeps the first model's result and puts the reason into
-            ``second_error``.
+            ``second_error``. A call that the client refuses before sending it is raised either way.
         max_concurrency: Second-stage calls in flight at once.
         **options: Passed to every call, for example ``gpu`` or ``provision_timeout_s``.
 
@@ -439,7 +442,8 @@ def cascade_decisions(
         ValueError: A band or question is malformed, ``max_concurrency`` is below 1, ``on_second_error`` is
             unknown, or ``second_options`` sets what the cascade sets itself. Nothing was sent.
         SIEError: A first-stage call failed, as for :meth:`SIEClient.decisions`, or a second-stage call did and
-            ``on_second_error`` is ``"raise"``. No partial result is returned.
+            ``on_second_error`` is ``"raise"``, or the client refused one before sending it. No partial result is
+            returned.
     """
     cascade = _Cascade(inputs, questions, max_concurrency, on_second_error)
     second_call = _second_call(second_lora_adapter, options, second_options)
