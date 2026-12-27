@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from huggingface_hub import constants
 from sie_server.adapters.sglang import embedding
 from sie_server.adapters.sglang.embedding import SGLangEmbeddingAdapter
 from sie_server.core.inference_output import EncodeOutput
@@ -117,13 +118,49 @@ def test_a_downloaded_tokenizer_loads_without_asking_the_hub(monkeypatch: pytest
     assert asked == []
 
 
-def test_the_eos_token_loads_by_the_hub_id_without_a_revision(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("cache", [".", "link"])
+def test_the_eos_token_loads_without_asking_the_hub_and_leaves_the_ref_the_engine_needs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache: str
+) -> None:
     _tokenizer().save_pretrained(_snapshot(tmp_path))
     (_snapshot(tmp_path) / "config.json").write_text('{"model_type": "mistral"}')
+    (tmp_path / "link").symlink_to(tmp_path)
+    monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path / cache))
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    asked: list[Any] = []
+
+    def refuse(_socket: socket.socket, address: Any) -> None:
+        asked.append(address)
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+
+    assert SGLangEmbeddingAdapter("org/model", revision=_REVISION)._resolve_eos_token() == "</s>"
+
+    assert (tmp_path / "models--org--model" / "refs" / "main").read_text() == _REVISION
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    "state", ["no snapshot", "refs/main without files", "refs/main at an older commit", "another cache for the engine"]
+)
+def test_the_eos_token_loads_by_the_hub_id_without_a_revision_when_the_engine_would_not_read_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str
+) -> None:
+    if state != "no snapshot":
+        _tokenizer().save_pretrained(_snapshot(tmp_path))
+        (_snapshot(tmp_path) / "config.json").write_text('{"model_type": "mistral"}')
+    if state.startswith("refs/main"):
+        refs = tmp_path / "models--org--model" / "refs"
+        refs.mkdir()
+        (refs / "main").write_text("f" * 40)
+    if state == "refs/main at an older commit":
+        _tokenizer().save_pretrained(_snapshot(tmp_path).with_name("f" * 40))
+    engine_cache = tmp_path / "engine" if state == "another cache for the engine" else tmp_path
     monkeypatch.setenv("SIE_LOCAL_CACHE", str(tmp_path))
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(engine_cache))
     load = MagicMock(return_value=_tokenizer())
     monkeypatch.setattr(embedding, "load_tokenizer", load)
-
     adapter = SGLangEmbeddingAdapter("org/model", revision=_REVISION, trust_remote_code=True)
 
     assert adapter._resolve_eos_token() == "</s>"
