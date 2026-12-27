@@ -113,6 +113,43 @@ def test_an_empty_variable_counts_as_unset(serve: _Serve) -> None:
     assert serve.config.model_filter == ["org/one", "org/two"]
 
 
+def test_a_filter_without_names_selects_no_model(serve: _Serve) -> None:
+    result = serve("--device", "cpu", "--models-dir", str(serve.models_dir), SIE_MODEL_FILTER=" , ")
+
+    assert result.exit_code == 0, result.output
+    assert serve.config is not None
+    assert serve.config.model_filter == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "env"),
+    [(("--preload", "org/one"), {}), ((), {"SIE_PRELOAD_MODELS": "org/one"})],
+)
+def test_a_filter_without_names_refuses_a_preload(serve: _Serve, flags: tuple[str, ...], env: dict[str, str]) -> None:
+    result = serve("--device", "cpu", "--models-dir", str(serve.models_dir), *flags, **env, SIE_MODEL_FILTER=" , ")
+
+    assert result.exit_code == 1
+    assert "Preload model(s) not in model filter: org/one" in result.output
+    assert serve.config is None
+
+
+def test_a_bundle_without_models_starts_with_a_preload(serve: _Serve) -> None:
+    result = serve(
+        "--bundle",
+        "fake",
+        "--device",
+        "cpu",
+        "--models-dir",
+        str(serve.models_dir),
+        SIE_POOL="company-a",
+        SIE_PRELOAD_MODELS="org/one",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert serve.config is not None
+    assert serve.config.model_filter == []
+
+
 @pytest.mark.parametrize(
     ("flags", "env", "expected"),
     [((), {"SIE_INSTRUMENTATION": "1"}, "1"), (("--instrumentation",), {}, "true"), ((), {}, None)],

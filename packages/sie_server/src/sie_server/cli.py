@@ -869,13 +869,16 @@ def serve(
 
     # Handle preload models (CLI flag takes precedence, then env var from Helm configmap)
     preload_models: list[str] | None = None
+    # A bundle may match no model yet: its worker can receive models later, so
+    # only a model filter that the operator wrote refuses a preload when empty.
+    preload_filter = model_filter if model_filter or models else None
     if preload:
         preload_models = [m.strip() for m in preload.split(",") if m.strip()]
-        if model_filter:
-            invalid = [m for m in preload_models if m not in model_filter]
+        if preload_filter is not None:
+            invalid = [m for m in preload_models if m not in preload_filter]
             if invalid:
                 typer.echo(f"Error: Preload model(s) not in model filter: {', '.join(invalid)}", err=True)
-                _echo_suggestions(invalid, model_filter)
+                _echo_suggestions(invalid, preload_filter)
                 raise typer.Exit(1)
         typer.echo(f"Preload: {len(preload_models)} models will be loaded at startup")
     else:
@@ -883,11 +886,11 @@ def serve(
         if preload_env:
             preload_models = [m.strip() for m in preload_env.split(",") if m.strip()]
             if preload_models:
-                if model_filter:
-                    invalid = [m for m in preload_models if m not in model_filter]
+                if preload_filter is not None:
+                    invalid = [m for m in preload_models if m not in preload_filter]
                     if invalid:
                         typer.echo(f"Error: Preload model(s) not in model filter: {', '.join(invalid)}", err=True)
-                        _echo_suggestions(invalid, model_filter)
+                        _echo_suggestions(invalid, preload_filter)
                         raise typer.Exit(1)
                 typer.echo(f"Preload (from env): {len(preload_models)} models will be loaded at startup")
 
