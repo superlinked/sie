@@ -232,13 +232,18 @@ def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryMa
     return min(required, stats.total_bytes)
 
 
+def _normalize_device(device: str) -> str:
+    """Return ``device`` as torch and the adapters spell it: ``CUDA:0`` becomes ``cuda:0``."""
+    return device.strip().lower()
+
+
 def _normalize_devices(device: str, devices: list[str] | None) -> list[str]:
     """Return a non-empty, de-duplicated device list preserving order."""
     raw_devices = devices or [device]
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in raw_devices:
-        item = raw.strip()
+        item = _normalize_device(raw)
         if not item or item in seen:
             continue
         normalized.append(item)
@@ -332,7 +337,7 @@ class ModelRegistry:
         # must stay an empty set — collapsing it to None would advertise the
         # ENTIRE catalog to the gateway from a worker that can serve none of it.
         self._model_filter = set(model_filter) if model_filter is not None else None
-        self._device = device
+        self._device = _normalize_device(device)
         self._devices = _normalize_devices(device, devices)
         self._device_order = {name: i for i, name in enumerate(self._devices)}
         self._enable_hot_reload = enable_hot_reload
@@ -1562,6 +1567,7 @@ class ModelRegistry:
 
     def _load_sync(self, name: str, device: str) -> ModelAdapter:
         """Synchronous-only load implementation under ``_sync_lifecycle_lock``."""
+        device = _normalize_device(device)
         # Pre-load validation: config existence + dependency checking
         config, model_dir = self._check_model_loadable(name)
 
@@ -1702,6 +1708,7 @@ class ModelRegistry:
             KeyError: If model not found after rescan.
             RuntimeError: If OOM persists with no unpinned model left to evict.
         """
+        device = _normalize_device(device)
         # Pre-load validation: config discovery
         # Done before acquiring lock to surface errors early
         self._check_model_loadable(name)

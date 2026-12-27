@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from sie_server import adapters as adapters_package
 from sie_server.adapters.sentence_transformer import SentenceTransformerDenseAdapter
+from sie_server.adapters.sglang.decision import SGLangDecisionAdapter
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.adapters.sglang_vision_extract.adapter import SGLangVisionExtractAdapter
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
@@ -91,6 +92,13 @@ def test_a_cuda_device_needs_no_mlx_copy() -> None:
 def test_an_mlx_copy_does_not_open_the_ocr_profile() -> None:
     with pytest.raises(ModelConfigurationError, match="needs an NVIDIA GPU"):
         SGLangVisionExtractAdapter.reject_unservable_device("mps", {"mlx_repo": "org/ocr-4bit"}, model_name="org/ocr")
+
+
+def test_a_decision_model_needs_cuda() -> None:
+    SGLangDecisionAdapter.reject_unservable_device("cuda:0", {}, model_name="org/decide")
+
+    with pytest.raises(ModelConfigurationError, match="needs an NVIDIA GPU"):
+        SGLangDecisionAdapter.reject_unservable_device("mps", {}, model_name="org/decide")
 
 
 def test_other_adapters_accept_every_device() -> None:
@@ -175,6 +183,57 @@ async def test_a_refusal_of_a_replaced_config_is_not_recorded(
 
     assert await load is False
     assert registry.is_failed("org/generator") is failed
+
+
+_SPELLINGS = pytest.mark.parametrize(
+    ("device", "devices", "placed"),
+    [
+        ("cuda", ["cuda:0"], "cuda:0"),
+        ("CUDA", ["cuda:0"], "cuda:0"),
+        ("Cuda:0", ["cuda:0"], "cuda:0"),
+        ("cuda", ["CUDA:0"], "cuda:0"),
+        ("cuda", ["CUDA"], "cuda"),
+        ("CUDA", ["cuda"], "cuda"),
+        ("CUDA", None, "cuda"),
+        ("cuda", ["cuda:0", "cuda:1"], "cuda:0"),
+        ("CUDA", ["cuda:0", "cuda:1"], "cuda:0"),
+        ("Cuda:1", ["cuda:0", "cuda:1"], "cuda:1"),
+    ],
+)
+
+
+@_SPELLINGS
+def test_the_spelling_of_a_device_does_not_matter(device: str, devices: list[str] | None, placed: str) -> None:
+    registry, _, _ = _registry({}, device=device, devices=devices)
+    registry._loader.ensure_weights_cached = MagicMock()  # type: ignore[method-assign]
+    registry._loader.instantiate_adapter = MagicMock(side_effect=_ReachedDownloadError)  # type: ignore[method-assign]
+
+    with pytest.raises(_ReachedDownloadError):
+        registry.load("org/generator", device)
+
+    assert registry._loader.instantiate_adapter.call_args.args[3] == placed
+    assert registry.device == device.lower()
+
+
+@_SPELLINGS
+async def test_the_spelling_does_not_matter_for_an_async_load(
+    device: str, devices: list[str] | None, placed: str
+) -> None:
+    registry, _, _ = _registry({}, device=device, devices=devices)
+    registry._loader.ensure_weights_cached_async = AsyncMock()  # type: ignore[method-assign]
+    registry._loader.instantiate_adapter_async = AsyncMock(side_effect=_ReachedDownloadError)  # type: ignore[method-assign]
+
+    with pytest.raises(_ReachedDownloadError):
+        await registry.load_async("org/generator", device)
+
+    assert registry._loader.instantiate_adapter_async.call_args.args[3] == placed
+
+
+async def test_a_group_load_without_a_free_block_is_not_blamed_on_the_device() -> None:
+    registry, _, _ = _registry({"tensor_parallel_size": 2}, device="CUDA", devices=["cuda:0", "cuda:2"])
+
+    with pytest.raises(_ReachedDownloadError):
+        await registry.load_async("org/generator", "CUDA")
 
 
 async def test_a_group_load_is_judged_by_the_devices_it_can_get() -> None:
