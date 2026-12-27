@@ -39,6 +39,8 @@ class _Serve:
         for variable in [v for v in os.environ if v.startswith("SIE_")]:
             monkeypatch.delenv(variable)
         monkeypatch.setattr(cli, "run_server", self._capture)
+        # The result must not depend on the machine that runs the test.
+        monkeypatch.setattr(cli, "detect_device", lambda: "cuda")
 
     def _capture(self, *, config: AppStateConfig, **_: Any) -> None:
         self.config = config
@@ -107,6 +109,7 @@ def test_an_empty_variable_counts_as_unset(serve: _Serve) -> None:
     assert result.exit_code == 0, result.output
     assert "ignored" not in result.output
     assert serve.config is not None
+    assert serve.config.device == "cuda"
     assert serve.config.model_filter == ["org/one", "org/two"]
 
 
