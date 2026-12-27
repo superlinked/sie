@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,7 @@ import httpx
 import msgpack
 import pytest
 import safetensors
+import sie_server.adapters
 import torch
 import yaml
 from fastapi import FastAPI
@@ -797,6 +799,47 @@ def test_a_lora_projection_needs_both_of_its_halves(tmp_path, half):
 
     with pytest.raises(ValueError, match=r"both lora_A and lora_B: layers\.0\.mlp\.gate_proj$"):
         fast.Model.read_lora(model, tmp_path)
+
+
+@pytest.mark.parametrize(("half", "value"), [("lora_A", float("nan")), ("lora_B", float("inf")), ("lora_B", 3e38)])
+def test_an_adapter_with_a_weight_that_is_not_finite_is_refused(tmp_path, half, value):
+    """In bf16 every slot runs on every row, so it would spoil the rows of the other adapters. 3e38 overflows when
+    alpha / r is folded in.
+    """
+    linear = fast.Linear(torch.zeros(3, 4), "bf16")
+    linear.lora_a = torch.zeros(1, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.zeros(1, 3, 16, dtype=torch.bfloat16)
+    layer = {"up": linear, "up_keys": ["mlp.up_proj"], "up_sizes": [3]}
+    model = SimpleNamespace(lora_rank=8, layers=[layer], head=torch.zeros(1))
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}))
+    prefix = "base_model.model.model.layers.0.mlp.up_proj."
+    tensors = {prefix + "lora_A.weight": torch.ones(8, 4), prefix + "lora_B.weight": torch.ones(3, 8)}
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+    fast.Model.read_lora(model, tmp_path)
+    tensors[f"{prefix}{half}.weight"][1, 2] = value
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+
+    with pytest.raises(ValueError, match=rf"up_proj\.{half}\.weight is not finite"):
+        fast.Model.read_lora(model, tmp_path)
+
+
+@pytest.mark.parametrize(("device", "enabled"), [("cuda", 1), ("cpu", 0)])
+def test_a_bf16_model_keeps_its_compiled_kernels_on_cuda(monkeypatch, device, enabled):
+    """It has no FP8 product to tune, but its other Triton kernels also belong in the kernel cache."""
+    cache = SimpleNamespace(enable=MagicMock(return_value=True))
+    fp8 = SimpleNamespace(_matmul=SimpleNamespace(), m_bucket=lambda rows: rows)
+    lora = SimpleNamespace(_matmul_lora=SimpleNamespace())
+    for name, module in {"_kernel_cache": cache, "_fp8_triton": fp8, "_lora_triton": lora}.items():
+        monkeypatch.setitem(sys.modules, f"sie_server.adapters.{name}", module)
+        monkeypatch.setattr(sie_server.adapters, name, module, raising=False)
+    engine = object.__new__(fast.Engine)
+    head = SimpleNamespace(device=torch.device(device))
+    engine.m = SimpleNamespace(head=head, layers=[{"up": fast.Linear(torch.zeros(3, 4), "bf16")}])
+    engine.quant = False
+
+    engine.prime(64)
+
+    assert cache.enable.call_count == enabled
 
 
 def backbone_tensors():

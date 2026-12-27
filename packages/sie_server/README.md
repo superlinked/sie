@@ -917,7 +917,8 @@ is counted in `sie.worker.cuda_graph.eager_forwards`.
 
 `linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
 the model does not load on an older one. Use `bf16` there, whose weights take
-twice the memory.
+twice the memory. The two score slightly differently, so set thresholds on
+scores of the one you serve.
 
 On Apple Silicon and on a CPU the same profile loads too: the model then runs in
 bf16 without graphs, whatever `linear`, `graph_tokens` and `reuse_prefix` say.
@@ -934,10 +935,12 @@ does not load. Every slot is allocated on the
 device when the model loads. Recorded graphs read a slot in
 place, so loading or evicting an adapter records nothing again. A batch mixes
 every resident adapter and the base model, each row with its own, selected
-per request with `options.lora`. A row's result does not depend on which
-adapters the other rows of its forward use. An adapter may carry `head.pt` and
-`label_tokens.json`, both or neither, to replace the model's label rows for
-that adapter; they are fetched with its weights, at the same revision. An
+per request with `options.lora`. In FP8, a row's result does not depend on which
+adapters the other rows of its forward use; in `bf16`, a probability can move by
+about 0.01 with the other rows. In `bf16`, every slot also costs time on every
+row, used or not, so keep `max_loaded_loras` low there. An adapter may carry
+`head.pt` and `label_tokens.json`, both or neither, to replace the model's label
+rows for that adapter; they are fetched with its weights, at the same revision. An
 adapter trained on some of the model's labels lists them in
 `label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
 example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,

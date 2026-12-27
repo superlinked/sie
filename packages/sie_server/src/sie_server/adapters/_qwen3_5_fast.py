@@ -19,8 +19,8 @@ filler sequences up to the bucket size, then empty slots, so every kernel's grid
 lengths on the host.
 
 With LoRA slots (``Model.enable_lora``), every projection also adds ``x @ A[slot].T @ B[slot].T`` per row (in FP8 by
-``_lora_triton``), so rows of different adapters share one forward; a row's result does not depend on the other
-rows of its batch.
+``_lora_triton``), so rows of different adapters share one forward. In FP8 a row's result does not depend on the
+other rows of its batch; in bf16 the shape of the batch moves it slightly.
 
 A device without CUDA runs the same eager forward in bf16 with the plain PyTorch kernels of ``_qwen3_5_portable``.
 """
@@ -315,10 +315,11 @@ class Model:
                 if tuple(value.shape) != expected:
                     raise ValueError(f"LoRA tensor {tensor_key} has shape {tuple(value.shape)}, expected {expected}")
                 cols = slice(member * rank, (member + 1) * rank)
-                if match[3] == "A":
-                    a[cols].copy_(value)
-                else:
-                    b[offset : offset + width, cols].copy_(value * (alpha / rank))
+                part = a[cols] if match[3] == "A" else b[offset : offset + width, cols]
+                part.copy_(value if match[3] == "A" else value * (alpha / rank))
+                # In bf16 every slot runs on every row, so a NaN here would reach the rows of other adapters.
+                if not part.isfinite().all():
+                    raise ValueError(f"LoRA tensor {tensor_key} is not finite")
         unpaired = sorted(f"layers.{index}.{module}" for (index, module), seen in halves.items() if len(seen) != 2)
         if unpaired:
             raise ValueError(f"LoRA projections need both lora_A and lora_B: {', '.join(unpaired)}")
@@ -417,7 +418,7 @@ class Engine:
         """Tune each linear's GEMM for every autotune row bucket up to ``tokens``, so no forward tunes on the
         request path. With a kernel cache, a later process reads the tuning results and the compiled kernels.
         """
-        if not self.quant:
+        if self.m.head.device.type != "cuda":
             return
         from sie_server.adapters import _kernel_cache
         from sie_server.adapters._fp8_triton import _matmul, m_bucket
