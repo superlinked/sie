@@ -136,10 +136,16 @@ def test_an_adapter_changes_no_row_of_another_slot(checkpoint, adapters):
         empty = engine.run_exact(rows, slots)
         engine.m.load_lora(1, adapters["b"][0])
         filled = engine.run_exact(rows, slots)
+        for layer in engine.m.layers:
+            for linear in (value for value in layer.values() if isinstance(value, fast.Linear)):
+                linear.lora_a[1] = 3e38
+        overflowed = engine.run_exact(rows, slots)
 
     others = [index for index, slot in enumerate(slots) if slot != 1]
     assert torch.equal(empty[others], filled[others])
     assert not torch.equal(empty, filled)
+    assert torch.equal(empty[others], overflowed[others])
+    assert not overflowed[slots.index(1)].isfinite().any()
 
 
 def test_a_cuda_profile_loads_and_answers_without_cuda(checkpoint, adapters):
@@ -224,3 +230,31 @@ def test_the_delta_rule_matches_its_recurrence_across_steps(parallel_keys):
 
     expected = torch.cat([delta_rule(row, conv_w, a_log, dt_bias, heads) for row in proj.split(lengths)])
     torch.testing.assert_close(got.double(), expected, rtol=0.01, atol=2e-3 * float(expected.abs().max()))
+
+
+@pytest.mark.parametrize("spoiled", [0, 3, 4])
+@pytest.mark.parametrize("kernel", ["delta rule", "attention", "attention of one query"])
+def test_a_nan_in_one_sequence_stays_there(kernel, spoiled):
+    # The second to fourth share one padded attention call.
+    lengths = [2 * portable.CHUNK + 3, portable.CHUNK + 1, portable.CHUNK, portable.CHUNK - 4, 3, 1]
+    owner = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths))
+    bounds = torch.tensor([0, *lengths]).cumsum(0)
+    generator = torch.Generator().manual_seed(0)
+    h, hv, k, v = heads = (2, 4, 32, 32)
+
+    def run(x):
+        if kernel == "delta rule":
+            taps = torch.ones(2 * h * k + hv * v, 4, dtype=torch.bfloat16)
+            return portable.gdn_grouped(x, taps, None, torch.zeros(hv), torch.zeros(hv), bounds, lengths, heads)
+        x = x[:, : 4 * 32].unflatten(-1, (4, 32))
+        query = x[bounds[:-1]] if kernel == "attention of one query" else x
+        return portable.attention(query, x, x, bounds, bounds, max(lengths), max(lengths), 32**-0.5, causal=True)
+
+    x = torch.randn(sum(lengths), 2 * h * k + 2 * hv * v + 2 * hv, generator=generator).to(torch.bfloat16)
+    clean = run(x)
+    x[owner == spoiled] = float("nan")
+    got = run(x)
+
+    own = (owner if len(got) == len(owner) else torch.arange(len(lengths))) == spoiled
+    assert torch.equal(got[~own], clean[~own])
+    assert got[own].isnan().all()

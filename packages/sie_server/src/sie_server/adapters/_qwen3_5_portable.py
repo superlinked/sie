@@ -93,15 +93,15 @@ def gate(
 class _Window:
     """Tokens ``start`` to ``start + width`` of each sequence as a ``[sequences, width]`` index into the packed batch.
 
-    Places after a sequence's end point at some later token. Every use is causal, so they change no real token, and
-    ``join`` leaves them out.
+    Places after a sequence's end repeat its last token. Every use is causal, so they change no real token, and
+    ``join`` leaves them out. They must not read another sequence, whose NaN a causal mask would not stop.
     """
 
     def __init__(self, starts: np.ndarray, lengths: np.ndarray, start: int, width: int, device: torch.device) -> None:
         columns = start + np.arange(width)
         index = starts[:, None] + columns
         real = np.flatnonzero(columns < lengths[:, None])
-        self.index = torch.from_numpy(np.minimum(index, starts[-1] + lengths[-1] - 1)).to(device)
+        self.index = torch.from_numpy(np.minimum(index, (starts + lengths - 1)[:, None])).to(device)
         self.real, self.tokens = real, index.ravel()[real]
 
     def take(self, x: torch.Tensor) -> torch.Tensor:
@@ -201,7 +201,7 @@ def gdn_grouped(
     x, taps = proj[:, :mixed_width].float(), conv_w.float()
     mixed = x * taps[:, -1]
     for back in range(1, taps.shape[1]):
-        mixed += x.roll(back, 0) * (position >= back)[:, None] * taps[:, -1 - back]
+        mixed += x.roll(back, 0).masked_fill((position < back)[:, None], 0.0) * taps[:, -1 - back]
     if conv_b is not None:
         mixed += conv_b.float()
     query, key, value = F.silu(mixed).split([h * k, h * k, hv * v], -1)
