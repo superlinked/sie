@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,7 @@ from sie_server.config.serving_artifacts import (
     VerifiedServingArtifact,
 )
 from sie_server.core.inference import AttentionBackend
+from sie_server.core.load_errors import ModelConfigurationError
 
 logger = logging.getLogger(__name__)
 
@@ -546,19 +547,29 @@ def validate_loadtime_options(config: ModelConfig, model_dir: Path) -> None:
     )
 
 
-def reject_unservable_device(config: ModelConfig, model_dir: Path, device: str) -> None:
-    """Refuse a device the model's adapter can never serve on, before any download.
+def reject_unservable_device(config: ModelConfig, model_dir: Path, devices: Sequence[str]) -> None:
+    """Refuse a model whose adapter can serve it on none of ``devices``, before any download.
 
     A custom adapter file is not asked: importing it runs the file, and the
     load that follows has to be the only run.
+
+    Raises:
+        ModelConfigurationError: The adapter's reason for the first device.
     """
     if not resolve_adapter_path(config, model_dir).startswith("sie_server."):
         return
-    resolve_adapter_class(config, model_dir).reject_unservable_device(
-        device,
-        config.resolve_profile("default").loadtime,
-        model_name=config.sie_id,
-    )
+    adapter_class = resolve_adapter_class(config, model_dir)
+    loadtime = config.resolve_profile("default").loadtime
+    rejections: list[ModelConfigurationError] = []
+    for device in devices:
+        try:
+            adapter_class.reject_unservable_device(device, loadtime, model_name=config.sie_id)
+        except ModelConfigurationError as e:
+            rejections.append(e)
+        else:
+            return
+    if rejections:
+        raise rejections[0]
 
 
 def load_adapter(

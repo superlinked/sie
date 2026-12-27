@@ -139,7 +139,7 @@ class ModelAdapter(ABC):
         """Raise if this adapter can never serve the model on ``device``.
 
         The registry calls this before it downloads any weights. The default
-        accepts every device.
+        accepts every device. A refusal is a ``ModelConfigurationError``.
 
         Args:
             device: Target device (e.g., "cuda:0", "mps", "cpu").

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -9,6 +11,7 @@ from sie_server.adapters.sentence_transformer import SentenceTransformerDenseAda
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.adapters.sglang_vision_extract.adapter import SGLangVisionExtractAdapter
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
+from sie_server.core import registry as registry_module
 from sie_server.core.load_errors import ModelConfigurationError
 from sie_server.core.registry import ModelRegistry
 
@@ -28,8 +31,8 @@ def _config(loadtime: dict[str, Any]) -> ModelConfig:
     )
 
 
-def _registry(loadtime: dict[str, Any]) -> tuple[ModelRegistry, MagicMock, AsyncMock]:
-    registry = ModelRegistry()
+def _registry(loadtime: dict[str, Any], **kwargs: Any) -> tuple[ModelRegistry, MagicMock, AsyncMock]:
+    registry = ModelRegistry(**kwargs)
     registry.add_config(_config(loadtime))
     download, download_async = (
         MagicMock(side_effect=_ReachedDownloadError),
@@ -100,3 +103,53 @@ def test_a_custom_adapter_file_does_not_run_before_the_download(tmp_path: Path) 
 
     with pytest.raises(_ReachedDownloadError):
         registry.load("org/generator", "mps")
+
+
+@pytest.mark.parametrize(
+    ("update", "failed"),
+    [("repaired", False), ("removed", False), ("unchanged", True)],
+)
+async def test_a_refusal_of_a_replaced_config_is_not_recorded(
+    monkeypatch: pytest.MonkeyPatch, update: str, failed: bool
+) -> None:
+    registry, _, _ = _registry({})
+    entered, release = threading.Event(), threading.Event()
+    check = registry_module.reject_unservable_device
+
+    def slow_check(*args: Any) -> None:
+        entered.set()
+        assert release.wait(10)
+        check(*args)
+
+    monkeypatch.setattr(registry_module, "reject_unservable_device", slow_check)
+    load = asyncio.create_task(registry.load_now("org/generator", "mps"))
+    assert await asyncio.to_thread(entered.wait, 10)
+
+    if update == "repaired":
+        await registry.add_config_async(_config({"mlx_repo": "org/generator-4bit"}))
+    elif update == "removed":
+        await registry.remove_config_async("org/generator")
+    release.set()
+
+    assert await load is False
+    assert registry.is_failed("org/generator") is failed
+
+
+async def test_a_group_load_is_judged_by_the_devices_it_can_get() -> None:
+    registry, _, download = _registry({"tensor_parallel_size": 2}, device="cpu", devices=["cuda:0", "cuda:1"])
+
+    with pytest.raises(_ReachedDownloadError):
+        await registry.load_async("org/generator", "cpu")
+
+    download.assert_awaited_once()
+    assert registry._device_claims == {}
+
+
+async def test_a_group_load_is_refused_when_no_device_can_serve_it() -> None:
+    registry, _, download = _registry({"tensor_parallel_size": 2}, device="cuda", devices=["cpu:0", "cpu:1"])
+
+    with pytest.raises(ModelConfigurationError, match="needs an NVIDIA GPU"):
+        await registry.load_async("org/generator", "cuda")
+
+    download.assert_not_awaited()
+    assert registry._device_claims == {}

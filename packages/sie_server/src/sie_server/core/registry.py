@@ -1152,6 +1152,33 @@ class ModelRegistry:
         )
         raise ModelConfigurationError(msg)
 
+    async def _reject_unservable_device(self, name: str, config: ModelConfig, width: int, device: str) -> None:
+        """Refuse a model that no device it could be placed on can serve, before its download.
+
+        Placement runs after the download and picks a group from this worker's
+        devices, whatever ``device`` says. So a group is judged by one device of
+        each family that has a block of its width. Nothing is claimed or evicted.
+
+        Raises:
+            ModelConfigurationError: When the adapter refuses all of them.
+            _ConfigChangedDuringLoadError: When the refused config is no longer
+                the current one, so that the refusal is not recorded for it.
+        """
+        devices = [device]
+        if width > 1:
+            families: dict[str, str] = {}
+            for anchor, _ in self._group_candidates(width, device):
+                families.setdefault(_device_family(anchor), anchor)
+            devices = list(families.values()) or devices
+        try:
+            await asyncio.to_thread(reject_unservable_device, config, self._model_dirs.get(name, Path()), devices)
+        except Exception as e:
+            async with self._get_config_update_lock():
+                if not _model_configs_semantically_equal(self._configs.get(name), config):
+                    msg = f"Model '{name}' config changed while its device was being checked; retry"
+                    raise _ConfigChangedDuringLoadError(msg) from e
+            raise
+
     def _claimed_members(self, name: str) -> list[str]:
         """Devices this model holds exclusively, anchor first, or empty."""
         members = [device for device, holder in self._device_claims.items() if holder == name]
@@ -1560,7 +1587,7 @@ class ModelRegistry:
             # post-download timeout in ``ModelLoader`` does not cover the
             # potentially long download — slow networks remain supported via
             # ``HF_HUB_DOWNLOAD_TIMEOUT`` stall detection only.
-            reject_unservable_device(config, model_dir, load_device)
+            reject_unservable_device(config, model_dir, [load_device])
             self._loader.ensure_weights_cached(config)
 
             # Instantiate the adapter on the resolved concrete device.
@@ -1736,7 +1763,7 @@ class ModelRegistry:
                 # same model from fetching twice.
                 width = declared_tensor_parallel_size(config)
                 self._reject_unservable_width(name, width)
-                await asyncio.to_thread(reject_unservable_device, config, self._model_dirs.get(name, Path()), device)
+                await self._reject_unservable_device(name, config, width, device)
                 await self._loader.ensure_weights_cached_async(name, config)
 
                 async with self._get_load_admission_lock():
