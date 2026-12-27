@@ -107,3 +107,12 @@ def test_a_start_that_a_later_release_accepts_does_not_warn(
         monkeypatch.setenv(name, value)
 
     assert _REFUSED not in _start("--host", host)
+
+
+def test_none_still_warns_that_other_machines_can_reach_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_AUTH_MODE", "none")
+
+    output = _start("--host", "0.0.0.0")  # noqa: S104
+
+    assert output.count(_WARNING) == 1
+    assert _REFUSED not in output

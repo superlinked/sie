@@ -861,11 +861,12 @@ def warn_about_start(host: str) -> None:
     loopback = _is_loopback_host(host)
     in_prod = any(os.environ.get(var, "").strip().lower() in _PROD_ENVS for var in _ENV_SIGNAL_VARS)
     if not loopback and not in_prod:
+        refusal = " From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set."
         logger.warning(
             "No token is set and sie-config listens on %s, where other machines can reach it and use it without "
-            "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine. "
-            "From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set.",
+            "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine.%s",
             host,
+            "" if mode == "none" else refusal,
         )
     elif mode in {"static", "token"}:
         logger.warning(
