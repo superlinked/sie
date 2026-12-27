@@ -672,6 +672,20 @@ def test_graphs_must_hold_the_longest_row_the_model_accepts(cuda_free, checkpoin
         assert f"can have {longest} " in str(error.value)
 
 
+def test_a_device_without_graphs_needs_none_that_hold_the_longest_row(cuda_free, checkpoint):
+    options = {"max_seq_length": 512, "max_forward_tokens": 512, "graph_tokens": [128], "reuse_prefix": False}
+    adapter = QwenLabelTokenAdapter(
+        str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE", **options
+    )
+
+    adapter.load("cpu")
+
+    (row,) = adapter.extract([Item(text="hello " * 300)], output_schema=SCHEMA).data
+    assert set(row) == set(SCHEMA)
+    with pytest.raises(ValueError, match="can have 512 "):
+        adapter.load("cuda:0")
+
+
 def test_the_shared_prefix_does_not_count_against_the_largest_graph(cuda_free, checkpoint, tmp_path):
     _, engine, _ = loaded(checkpoint, tmp_path)
     prefix = len(engine.prefix)
@@ -821,6 +835,23 @@ def test_an_adapter_with_a_weight_that_is_not_finite_is_refused(tmp_path, half, 
 
     with pytest.raises(ValueError, match=rf"up_proj\.{half}\.weight is not finite"):
         fast.Model.read_lora(model, tmp_path)
+
+
+def test_a_product_that_overflows_in_one_bf16_slot_stays_in_the_rows_of_that_slot():
+    linear = fast.Linear(torch.randn(3, 4, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16), "bf16")
+    linear.lora_a = torch.zeros(2, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.ones(2, 3, 16, dtype=torch.bfloat16)
+    linear.lora_a[0] = 0.5
+    x, rows = torch.ones(3, 4, dtype=torch.bfloat16), torch.tensor([-1, 0, 1])
+    before = linear(x, rows)
+    linear.lora_a[1] = 3e38
+    assert linear.lora_a.isfinite().all()
+
+    after = linear(x, rows)
+
+    assert torch.equal(after[:2], before[:2])
+    assert not torch.equal(after[0], after[1])
+    assert not after[2].isfinite().any()
 
 
 @pytest.mark.parametrize(("device", "enabled"), [("cuda", 1), ("cpu", 0)])

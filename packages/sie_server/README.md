@@ -938,10 +938,10 @@ every resident adapter and the base model, each row with its own, selected
 per request with `options.lora`. In FP8, a row's result does not depend on which
 adapters the other rows of its forward use; in `bf16`, a probability can move by
 about 0.01 with the other rows. In `bf16`, every slot also costs time on every
-row, used or not, so keep `max_loaded_loras` low there. An adapter may carry
-`head.pt` and `label_tokens.json`, both or neither, to replace the model's label
-rows for that adapter; they are fetched with its weights, at the same revision. An
-adapter trained on some of the model's labels lists them in
+row, used or not, so set `max_loaded_loras` to what you need. An adapter may
+carry `head.pt` and `label_tokens.json`, both or neither, to replace the model's
+label rows for that adapter; they are fetched with its weights, at the same
+revision. An adapter trained on some of the model's labels lists them in
 `label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
 example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
 103]}`): its rows leave the other labels out of their softmax, and those score

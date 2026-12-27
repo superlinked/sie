@@ -482,7 +482,8 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         if self._max_prompt_tokens is not None and self._max_prompt_tokens <= len(prefix_ids) + len(self._suffix_ids):
             raise ValueError("max_prompt_tokens must hold the whole prompt template and at least one token of text")
         shared_prefix = self._shared_prefix(tokenizer) if self._reuse_prefix else []
-        self._check_graphs_cover_rows(len(shared_prefix))
+        if cuda:
+            self._check_graphs_cover_rows(len(shared_prefix))
         # Before the base weights, so an adapter that cannot be fetched fails the load in seconds, not minutes.
         preloads = {source: self.fetch_lora(source) for source in sorted(self._preloaded)}
         engine = fast.Engine(fast.Model(directory, label_ids, device, linear))

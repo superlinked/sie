@@ -145,8 +145,10 @@ class Linear:
             # Every slot's A runs on every row, and only the row's own slot is kept, so the shapes stay fixed. In
             # float32, because a CPU multiplies small bf16 matrices slowly.
             slots, rank, width = self.lora_a.shape
-            own = rows[:, None] == torch.arange(slots, device=rows.device)
-            h = (x.float() @ self.lora_a.view(-1, width).float().T).view(-1, slots, rank) * own[..., None]
+            other = rows[:, None] != torch.arange(slots, device=rows.device)
+            h = (x.float() @ self.lora_a.view(-1, width).float().T).view(-1, slots, rank)
+            # Not a product with the mask: a product that overflowed is inf, and inf * 0 is NaN.
+            h = h.masked_fill(other[..., None], 0.0)
             b = self.lora_b.float().transpose(0, 1).flatten(1)
             return (out + h.flatten(1) @ b.T).to(torch.bfloat16)
         from sie_server.adapters import _fp8_triton
