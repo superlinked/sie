@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as errors from "../src/errors.js";
 import {
   type CascadeOptions,
@@ -394,17 +394,34 @@ describe("second look", () => {
     }
   });
 
-  it.each(Object.entries(errors))("keeps a %s of the other build", async (name, ErrorClass) => {
-    const real = new (ErrorClass as new (...args: unknown[]) => Error)("lost", {}, 500);
-    expect(real.name).toBe(name);
-    const said = Object.assign(new Error("lost"), { name, statusCode: 500 });
+  it("keeps every error class of the package's other build", async () => {
+    vi.resetModules(); // The other build has classes of its own, as a second copy of the module has.
+    const { isSdkError: _, ...classes } = await import("../src/errors.js");
+    expect(classes.SIEError).not.toBe(errors.SIEError);
+    for (const [name, Kind] of Object.entries(classes)) {
+      const lost = new (Kind as new (...args: unknown[]) => Error)("lost", {}, 500);
+      expect([name, lost instanceof errors.SIEError]).toEqual([lost.name, false]);
+      const { outcome } = run(
+        { text: [0.5, 0.1, 0.5] },
+        { second: { text: lost } },
+        { onSecondError: "first" },
+      );
+      const { results } = await outcome;
+      expect(results[0]?.get("spam")).toMatchObject({
+        stage: "first",
+        secondError: { message: "lost" },
+      });
+    }
+  });
+
+  it("throws an error that only has the name of an SDK error", async () => {
+    const own = Object.assign(new Error("mine"), { name: "ServerError", statusCode: 500 });
     const { outcome } = run(
       { text: [0.5, 0.1, 0.5] },
-      { second: { text: said } },
+      { second: { text: own } },
       { onSecondError: "first" },
     );
-    const { results } = await outcome;
-    expect(results[0]?.get("spam")).toMatchObject({ stage: "first", secondError: { code: name } });
+    await expect(outcome).rejects.toBe(own);
   });
 
   it.each([

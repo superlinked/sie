@@ -15,8 +15,7 @@ import type {
   DecisionResult,
   PredicateQuestion,
 } from "./decisions.js";
-import * as errors from "./errors.js";
-import { RequestError, SIEError } from "./errors.js";
+import { RequestError, type SIEError, isSdkError } from "./errors.js";
 
 // Limits of one /v1/decisions request.
 const MAX_INPUTS = 512;
@@ -323,19 +322,15 @@ function isReadable(answer: DecisionAnswer | undefined): boolean {
   return answer.type !== "predicate" || Number.isFinite(answer.probability);
 }
 
-const SDK_ERROR_NAMES: ReadonlySet<string> = new Set(Object.keys(errors));
-
 /**
  * Whether an error comes from a failed call, and not from the client refusing to send it, from other
  * code or from a cancellation.
  * `second_failures` in `packages/wire-fixtures/cascade.json` holds the rule and its cases for both SDKs.
  */
-function isFailedCall(error: unknown): error is Error {
-  const { name, statusCode } = (error ?? {}) as { name?: string; statusCode?: number };
-  // By name too, because the other build of this package (ESM or CommonJS) has classes of its own.
-  if (!(error instanceof SIEError) && !SDK_ERROR_NAMES.has(name ?? "")) return false;
-  // Without a status the request was refused before it was sent.
-  return name !== "RequestError" || statusCode !== undefined;
+function isFailedCall(error: unknown): error is SIEError {
+  if (!isSdkError(error)) return false;
+  // Without a status the client refused the request before sending it.
+  return error.name !== "RequestError" || (error as RequestError).statusCode !== undefined;
 }
 
 /** Throws `RequestError` unless the second model answered each question once. */
