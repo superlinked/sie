@@ -331,9 +331,10 @@ class ModelRegistry:
         # must stay an empty set — collapsing it to None would advertise the
         # ENTIRE catalog to the gateway from a worker that can serve none of it.
         self._model_filter = set(model_filter) if model_filter is not None else None
-        # Ids that the filter left out at startup, and the models it left out
-        # with all their profiles. ``_model_filter`` follows later config
-        # updates, so it cannot answer that.
+        # The filter as given, the ids that it left out at startup, and the
+        # models it left out with all their profiles. ``_model_filter`` follows
+        # later config updates, so it cannot answer that.
+        self._startup_filter = frozenset(model_filter) if model_filter is not None else None
         self._startup_left_out_ids: frozenset[str] | None = None
         self._startup_left_out_models: frozenset[str] = frozenset()
         self._device = device
@@ -625,7 +626,7 @@ class ModelRegistry:
 
         all_configs = load_model_configs(models_dir)
         if self._startup_left_out_ids is None:
-            kept = set(all_configs) if self._model_filter is None else self._model_filter
+            kept = {name for name in all_configs if self._startup_filter is None or name in self._startup_filter}
             self._startup_left_out_ids = frozenset(all_configs) - kept
             self._startup_left_out_models = frozenset(
                 {name.partition(":")[0] for name in self._startup_left_out_ids}
@@ -2686,14 +2687,16 @@ class ModelRegistry:
         """Return the unserved ids that the startup filter left out.
 
         A profile that is new in the file counts as left out only when the
-        filter left out the whole model.
+        filter left out the whole model. An id that the filter names never does,
+        even when no file had it at startup.
         """
-        if not self._startup_left_out_ids:
+        if not self._startup_left_out_ids or self._startup_filter is None:
             return set()
         return {
             model_id
             for model_id in model_ids
             if model_id not in self._configs
+            and model_id not in self._startup_filter
             and (model_id in self._startup_left_out_ids or model_id.partition(":")[0] in self._startup_left_out_models)
         }
 

@@ -614,6 +614,29 @@ class TestSlashInModelName:
         assert registry.get_config(served).max_sequence_length == 256
 
     @pytest.mark.asyncio
+    async def test_a_filter_name_without_a_model_at_startup_admits_only_that_name(self, tmp_path: Path) -> None:
+        # Without a default profile the file has no ``org/model``, so the filter matches nothing.
+        path = self._write(tmp_path, "org/model", 128, "fast")
+        reloader, registry = self._reloader(tmp_path, ["org/model"])
+        assert registry.model_names == []
+
+        self._write(tmp_path, "org/model", 128, "fast", "slow")
+        result = await self._change(reloader, path, ChangeType.MODIFIED)
+        assert result.status == ReloadStatus.SKIPPED
+        assert registry.model_names == []
+
+        self._write(tmp_path, "org/model", 128, "default", "fast", "slow")
+        await self._change(reloader, path, ChangeType.MODIFIED)
+        assert registry.model_names == ["org/model"]
+
+        path.unlink()
+        await self._change(reloader, path, ChangeType.DELETED)
+        assert registry.model_names == []
+        self._write(tmp_path, "org/model", 128, "default", "fast", "slow")
+        await self._change(reloader, path, ChangeType.ADDED)
+        assert registry.model_names == ["org/model"]
+
+    @pytest.mark.asyncio
     async def test_a_renamed_profile_is_served_under_its_new_name(self, tmp_path: Path) -> None:
         path = self._write(tmp_path, "org/model", 128, "default", "fast")
         reloader, registry = self._reloader(tmp_path, ["org/model:fast"])
