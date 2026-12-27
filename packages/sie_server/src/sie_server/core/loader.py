@@ -547,16 +547,21 @@ def validate_loadtime_options(config: ModelConfig, model_dir: Path) -> None:
     )
 
 
+_SGLANG_ADAPTERS = "sie_server.adapters.sglang"
+
+
 def reject_unservable_device(config: ModelConfig, model_dir: Path, devices: Sequence[str]) -> None:
     """Refuse a model whose adapter can serve it on none of ``devices``, before any download.
 
-    A custom adapter file is not asked: importing it runs the file, and the
-    load that follows has to be the only run.
+    Only the SGLang adapters are asked. This runs beside the load thread, and
+    two threads that import ``transformers`` at once can leave it broken for the
+    whole process. The SGLang adapters do not import it. A custom adapter file
+    must run only once per load.
 
     Raises:
         ModelConfigurationError: The adapter's reason for the first device.
     """
-    if not resolve_adapter_path(config, model_dir).startswith("sie_server."):
+    if not resolve_adapter_path(config, model_dir).startswith(_SGLANG_ADAPTERS):
         return
     adapter_class = resolve_adapter_class(config, model_dir)
     loadtime = config.resolve_profile("default").loadtime

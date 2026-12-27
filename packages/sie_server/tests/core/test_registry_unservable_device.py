@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sie_server import adapters as adapters_package
 from sie_server.adapters.sentence_transformer import SentenceTransformerDenseAdapter
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.adapters.sglang_vision_extract.adapter import SGLangVisionExtractAdapter
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
+from sie_server.core import loader as loader_module
 from sie_server.core import registry as registry_module
 from sie_server.core.load_errors import ModelConfigurationError
 from sie_server.core.registry import ModelRegistry
@@ -91,6 +95,44 @@ def test_an_mlx_copy_does_not_open_the_ocr_profile() -> None:
 
 def test_other_adapters_accept_every_device() -> None:
     SentenceTransformerDenseAdapter.reject_unservable_device("mps", {}, model_name="org/embed")
+
+
+async def test_an_adapter_without_a_device_rule_is_not_imported_before_the_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config({})
+    config.profiles["default"].adapter_path = "sie_server.adapters.sentence_transformer:SentenceTransformerDenseAdapter"
+    registry = ModelRegistry()
+    registry.add_config(config)
+    registry._loader.ensure_weights_cached_async = AsyncMock(side_effect=_ReachedDownloadError)  # type: ignore[method-assign]
+    imported = MagicMock()
+    monkeypatch.setattr(loader_module, "_import_builtin_adapter", imported)
+
+    with pytest.raises(_ReachedDownloadError):
+        await registry.load_async("org/generator", "cpu")
+
+    imported.assert_not_called()
+
+
+def test_every_adapter_with_a_device_rule_is_asked() -> None:
+    adapters = Path(adapters_package.__file__).parent
+    rules = [
+        p for p in adapters.rglob("*.py") if "def reject_unservable_device(" in p.read_text() and p.name != "base.py"
+    ]
+
+    assert rules
+    for path in rules:
+        module = ".".join(("sie_server.adapters", *path.relative_to(adapters).with_suffix("").parts))
+        assert module.startswith(loader_module._SGLANG_ADAPTERS), module
+
+
+def test_the_adapters_that_are_asked_do_not_import_transformers() -> None:
+    adapters = Path(adapters_package.__file__).parent
+    modules = [f"sie_server.adapters.sglang.{p.stem}" for p in (adapters / "sglang").glob("*.py") if p.stem[0] != "_"]
+    modules += ["sie_server.adapters.sglang_vision_extract.adapter", "sie_server.adapters.mlx.generation"]
+    code = "import importlib, sys\nfor m in sys.argv[1:]: importlib.import_module(m)\nsys.exit('transformers' in sys.modules)"
+
+    assert subprocess.run([sys.executable, "-c", code, *modules], check=False).returncode == 0  # noqa: S603
 
 
 def test_a_custom_adapter_file_does_not_run_before_the_download(tmp_path: Path) -> None:
