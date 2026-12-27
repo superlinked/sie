@@ -754,6 +754,7 @@ def test_a_model_that_no_worker_can_load_is_answered_with_a_warning(
             (warning,) = response.json()["warnings"]
             assert warning.startswith("model_incomplete: ")
             assert problem in warning
+            assert warning.endswith(". From 0.17.0, sie-config refuses a new or changed model like this.")
 
 
 def test_a_model_that_a_worker_can_load_is_answered_without_a_warning(root: Path) -> None:

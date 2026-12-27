@@ -33,6 +33,7 @@ def test_a_start_that_other_machines_can_reach_warns_once(args: tuple[str, ...])
     assert output.count(_WARNING) == 1
     assert "SIE_ADMIN_TOKEN" in output
     assert "--host 127.0.0.1" in output
+    assert "From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set." in output
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "[::1]", "localhost"])

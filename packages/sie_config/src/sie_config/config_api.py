@@ -447,7 +447,12 @@ def _validate_model_id(model_id: str) -> None:
 def _incomplete_warning(config: dict[str, Any] | None) -> list[str]:
     """The warning for a stored model that no worker can load."""
     missing = missing_for_a_worker(config) if config else []
-    return [f"model_incomplete: No worker can load this model: {'; '.join(missing)}."] if missing else []
+    if not missing:
+        return []
+    return [
+        f"model_incomplete: No worker can load this model: {'; '.join(missing)}. "
+        "From 0.17.0, sie-config refuses a new or changed model like this."
+    ]
 
 
 def _update_models_gauge(model_registry: ModelRegistry, config_store: ConfigStore | None) -> None:
@@ -843,7 +848,8 @@ def warn_if_open_to_other_machines(host: str) -> None:
         return  # Every request is refused, see _refuse_open_in_prod.
     logger.warning(
         "No token is set and sie-config listens on %s, where other machines can reach it and use it without "
-        "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine.",
+        "a token. Set SIE_ADMIN_TOKEN, or start it with --host 127.0.0.1 to serve only this machine. "
+        "From 0.17.0, sie-config refuses to start like this unless SIE_AUTH_MODE=none is set.",
         host,
     )
 
