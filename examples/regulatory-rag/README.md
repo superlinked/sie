@@ -98,7 +98,8 @@ reranked passages. On smaller GPUs (A10G, L4) expect 3–4× these
 numbers.
 
 The sample queries on the bundled corpus do not shorten the context: their average is about
-12% longer, because passages without a kept span are passed on whole.
+12% longer, because passages without a kept span are passed on whole and each
+passage gets a source line.
 
 ## Files
 

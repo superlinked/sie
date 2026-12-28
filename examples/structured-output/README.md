@@ -124,7 +124,8 @@ structured-output/
 `calls.json` holds 94 calls. 13 of them are the `page` set the figure is
 computed from, after the 3 excluded cases are dropped, leaving 10. Another 73
 are `diagnostics/*`: archival probes from earlier revisions of the sie-web
-runner, kept so nothing was dropped in the move. They are in no total.
+runner, kept so nothing was dropped in the move. The other 8 are the
+`superseded/2026-09-15` set. Neither set is in any total.
 
 The page and diagnostics calls were 172 separate JSON files before. Merging them changed no
 byte of any request or response.
