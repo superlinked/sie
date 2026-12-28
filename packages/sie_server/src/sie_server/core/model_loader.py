@@ -22,6 +22,7 @@ from sie_server.config.serving_artifacts import (
     verify_and_materialize_serving_artifact,
 )
 from sie_server.core import gc_heap
+from sie_server.core.image_resize import keep_width_first
 from sie_server.core.inference import AttentionBackend, ComputePrecision
 from sie_server.core.load_errors import ModelLoadTimeoutError
 from sie_server.core.loader import load_adapter, serves_remotely
@@ -1015,6 +1016,7 @@ def _run_load_with_markers(name: str, device: str, adapter: ModelAdapter) -> Non
     its own process holds nothing off.
     """
     in_own_process = getattr(adapter, "manages_own_load_timeout", False) is True
+    keep_width_first()
     logger.info("Model deserialize start: '%s' on %s", name, device)
     started = time.monotonic()
     try:
