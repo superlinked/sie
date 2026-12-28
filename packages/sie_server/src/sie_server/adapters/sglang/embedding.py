@@ -800,6 +800,20 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             self._metering_tokenizer_obj = None
         return self._metering_tokenizer_obj
 
+    def _count_engine_tokens(self, tokenizer: Any, texts: list[str]) -> list[int] | None:
+        """Count the tokens that the engine sees in each text.
+
+        SGLang repairs its own tokenizer so that it adds no EOS (Llama, Gemma and
+        Cohere classes only; see ``_load_eos_tokenizer``). This tokenizer has no
+        such repair, so once this adapter has appended the EOS, one from the
+        template is not counted.
+        """
+        counts = self._token_counts_or_none(tokenizer, texts, expected_len=len(texts))
+        if counts is None or not self._eos_token:
+            return counts
+        template_adds_eos = tokenizer("a")["input_ids"][-1:] == [tokenizer.eos_token_id]
+        return [count - 1 for count in counts] if template_adds_eos else counts
+
     def _stamp_input_token_counts(
         self,
         output: EncodeOutput,
@@ -830,7 +844,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             tokenizer = self._get_metering_tokenizer()
             if tokenizer is None:
                 return
-            counts = self._token_counts_or_none(tokenizer, non_empty_texts, expected_len=len(non_empty_texts))
+            counts = self._count_engine_tokens(tokenizer, non_empty_texts)
         if counts is None:
             return
         per_item = [0] * total
@@ -891,10 +905,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         """
         with self._tokenizer_guard():
             tokenizer = self._get_metering_tokenizer()
-            counts = [
-                None if tokenizer is None else self._token_counts_or_none(tokenizer, shard, expected_len=len(shard))
-                for shard in shards
-            ]
+            counts = [None if tokenizer is None else self._count_engine_tokens(tokenizer, shard) for shard in shards]
         sizes = [
             f"{len(shard)} texts, {sum(lengths)} tokens, longest {max(lengths)}"
             if lengths
