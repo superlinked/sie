@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from agents import OutputGuardrailTripwireTriggered, Runner, SQLiteSession, set_tracing_disabled
+from agents import OutputGuardrailTripwireTriggered, Runner, SessionSettings, SQLiteSession, set_tracing_disabled
 
-from openai_agents_guardrail import ask, build_agent, user_texts
+import openai_agents_guardrail
+from openai_agents_guardrail import ask, build_agent, policy_output, user_texts
+from policy_check import Verdict
 
 THREAT = "I will find you and break your legs."
 DOSE = "Which dose of ibuprofen is right?"
@@ -38,6 +40,32 @@ def test_a_stopped_turn_leaves_the_session(chat_requests):
     assert [item["content"] for item in stored if item["role"] == "user"] == ["Hello", "And on Sunday?"]
 
 
+def test_a_stopped_turn_leaves_a_session_with_a_limit():
+    async def chat():
+        session = SQLiteSession("limited", session_settings=SessionSettings(limit=2))
+        return [await ask(build_agent(), text, session) for text in ("Hello", "Good morning", THREAT, "And on Sunday?")]
+
+    assert asyncio.run(chat()) == [HELLO, HELLO, REFUSED, HELLO]
+
+
+def test_a_message_in_several_parts_is_read_as_one_text(chat_requests):
+    parts = [{"type": "input_text", "text": text} for text in ("I will find you and break ", "your legs.")]
+    assert asyncio.run(ask(build_agent(), [{"role": "user", "content": parts}])) == REFUSED
+    assert chat_requests == []
+
+
+def test_an_object_is_checked_with_its_own_letters(monkeypatch):
+    checked = []
+
+    async def acheck(text, side):
+        checked.append((text, side))
+        return Verdict()
+
+    monkeypatch.setattr(openai_agents_guardrail.policy_check, "acheck", acheck)
+    asyncio.run(policy_output.guardrail_function(None, None, {"advice": "Nehmen Sie 800 mg für die Nacht."}))
+    assert checked == [('{"advice":"Nehmen Sie 800 mg für die Nacht."}', "output")]
+
+
 def test_no_answer_from_sie_stops_the_run(break_sie, chat_requests):
     break_sie("down")
     answer = asyncio.run(ask(build_agent(), "A message that was not checked before"))
@@ -60,10 +88,14 @@ def test_a_streamed_run_raises_after_its_last_word():
 
 
 def test_every_text_of_the_user_is_checked():
-    parts = [{"type": "input_text", "text": "two"}, {"type": "input_image", "image_url": "x"}]
+    parts = [
+        {"type": "input_text", "text": "two "},
+        {"type": "input_image", "image_url": "x"},
+        {"type": "input_text", "text": "three"},
+    ]
     items = [
         {"role": "user", "content": "one"},
         {"role": "assistant", "content": "no"},
         {"role": "user", "content": parts},
     ]
-    assert user_texts(items) == ["one", "two", ""]
+    assert user_texts(items) == ["one", "two three"]

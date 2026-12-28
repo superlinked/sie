@@ -44,7 +44,7 @@ your server: the browser must not call SIE itself.
 - **Chat history.** `useChat` sends the whole chat with every turn. The chat model gets
   "[This message was removed.]" in place of an earlier message that was stopped, so the chat can go on.
 - **Streaming.** `streamText` works, but an answer arrives in one piece after its check.
-- **The AI SDK's own `experimental_decide`** also works with SIE, for models that take your
-  questions, such as GLiNER2.5-Decide.
+- **Objects.** With `Output.object`, a stopped message or answer has no object, and the AI SDK throws
+  `NoObjectGeneratedError`. Its `text` is the text for the user.
 
 To run the example with your own chat model, set `CHAT_BASE_URL`, `CHAT_API_KEY` and `CHAT_MODEL`.

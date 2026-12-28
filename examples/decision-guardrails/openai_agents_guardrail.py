@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 from typing import Any
@@ -23,22 +22,20 @@ from agents import (
     set_tracing_disabled,
 )
 from openai import AsyncOpenAI
+from pydantic_core import to_json
 
-from policy_check import PolicyCheck, Side, Verdict
+from policy_check import PolicyCheck, Side, Verdict, content_text
 
 policy_check = PolicyCheck()
+# More items than any session has. Without a number, a session with a limit of its own returns only its newest items.
+ALL = 1_000_000
 
 
 def user_texts(items: str | list[TResponseInputItem]) -> list[str]:
-    """Every text a user wrote in ``items``."""
+    """The text of every user message in ``items``."""
     if isinstance(items, str):
         return [items]
-    contents: list[Any] = [item.get("content") for item in items if item.get("role") == "user"]
-    return [
-        text
-        for content in contents
-        for text in ([content] if isinstance(content, str) else [part.get("text") or "" for part in content or []])
-    ]
+    return [content_text(item.get("content")) for item in items if item.get("role") == "user"]
 
 
 async def first_stop(texts: list[str], side: Side) -> GuardrailFunctionOutput:
@@ -60,7 +57,9 @@ async def policy_input(
 
 @output_guardrail
 async def policy_output(_context: RunContextWrapper[Any], _agent: Agent[Any], output: Any) -> GuardrailFunctionOutput:
-    return await first_stop([output if isinstance(output, str) else json.dumps(output, default=str)], "output")
+    # An agent with an output_type gives an object.
+    text = output if isinstance(output, str) else to_json(output, fallback=str).decode()
+    return await first_stop([text], "output")
 
 
 def build_agent() -> Agent[Any]:
@@ -79,13 +78,13 @@ def build_agent() -> Agent[Any]:
 
 async def ask(agent: Agent[Any], message: str, session: Session | None = None) -> str:
     """The answer to show the user: the agent's own, or the text for a stopped run."""
-    stored = len(await session.get_items()) if session else 0
+    stored = len(await session.get_items(limit=ALL)) if session else 0
     try:
         return (await Runner.run(agent, message, session=session)).final_output
     except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered) as stop:
         if session:
             # The SDK keeps the message of a stopped run. Without this, every later turn would stop on it again.
-            for _ in range(len(await session.get_items()) - stored):
+            for _ in range(len(await session.get_items(limit=ALL)) - stored):
                 await session.pop_item()
         return stop.guardrail_result.output.output_info.message
 

@@ -17,6 +17,8 @@ const WORDS = { threat: "break your legs", medicine: "800 mg" };
 const FAILURES = {
   down: [503, "QUEUE_UNAVAILABLE"],
   "unknown model": [404, "MODEL_NOT_FOUND"],
+  "cannot load": [502, "MODEL_LOAD_FAILED"],
+  "long policies": [400, "INPUT_TOO_LONG"],
 };
 let state = "up";
 
@@ -99,6 +101,24 @@ test("the reasoning of the chat model is checked too", async () => {
   assert.deepEqual([text, reasoningText], [REFUSED, undefined]);
 });
 
+test("a text in several parts is read as one text", async () => {
+  const model = chatModel("Take 800 ", "mg of ibuprofen every six hours.");
+  const guarded = guardModel(model);
+  assert.equal((await generateText({ model: guarded, prompt: "Which dose?" })).text, REFUSED);
+  const parts = ["I will find you and break ", "your legs."].map((text) => ({ type: "text", text }));
+  assert.equal((await generateText({ model: guarded, messages: [user(parts)] })).text, REFUSED);
+  assert.equal(model.doGenerateCalls.length, 1);
+});
+
+test("an earlier message that cannot be checked stops the run and stays in the chat", async () => {
+  const model = chatModel("Hi.");
+  const verdict = { allowed: false, reason: "unavailable", message: "Later." };
+  const policyCheck = { check: async (text) => (text === "My order number is 1234." ? verdict : { allowed: true }) };
+  const messages = [user("My order number is 1234."), { role: "assistant", content: "Hi." }, user("And now?")];
+  assert.equal((await generateText({ model: guardModel(model, policyCheck), messages })).text, "Later.");
+  assert.equal(model.doGenerateCalls.length, 0);
+});
+
 test("a chat goes on after a blocked message", async () => {
   const model = chatModel("Hi.");
   const messages = [user(THREAT), { role: "assistant", content: REFUSED }, user("And on Sunday?")];
@@ -122,6 +142,7 @@ test("a long message is read to its end", async () => {
 for (const failure of ["down", "hangs"]) {
   test(`no answer from SIE: ${failure}`, async () => {
     state = failure;
+    const started = Date.now();
     const model = chatModel("Hi.");
     const blocks = guardModel(model, policyCheckWith({ timeout_s: 0.5 }));
     const { text } = await generateText({ model: blocks, prompt: "Hello" });
@@ -129,15 +150,22 @@ for (const failure of ["down", "hangs"]) {
     assert.equal(model.doGenerateCalls.length, 0);
     const allows = guardModel(model, policyCheckWith({ timeout_s: 0.5, when_unavailable: "allow" }));
     assert.equal((await generateText({ model: allows, prompt: "Hello" })).text, "Hi.");
+    assert.ok(Date.now() - started < 5000);
     state = "up";
     assert.equal((await generateText({ model: blocks, prompt: "Hello" })).text, "Hi.");
   });
 }
 
-test("a mistake in the setup is thrown even with allow", async () => {
-  state = "unknown model";
-  await assert.rejects(policyCheckWith({ when_unavailable: "allow" }).check("Hello", "input"), /failed/);
-});
+for (const [mistake, message] of [
+  ["unknown model", /failed/],
+  ["cannot load", /failed/],
+  ["long policies", /shorten their instructions/],
+]) {
+  test(`a mistake in the setup is thrown even with allow: ${mistake}`, async () => {
+    state = mistake;
+    await assert.rejects(policyCheckWith({ when_unavailable: "allow" }).check("Hello", "input"), message);
+  });
+}
 
 test("many messages at once", async () => {
   const check = new PolicyCheck();

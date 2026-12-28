@@ -69,6 +69,8 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 
 - A cut-off belongs to one model and one list of questions. The questions of one call influence
   each other's probabilities, so check the cut-offs again when you add a policy.
+- GLiNER2.5-Decide is made for English. For other languages, try `fastino/GLiNER2.5-multi-Decide`, and
+  set the cut-offs with messages in those languages.
 - To screen for harmful prompts in general, use a model that is trained for it. The
   [guardrails example](../guardrails) compares several on labelled messages.
 
@@ -76,15 +78,18 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 
 | | LiteLLM | Agents SDK, LangChain, AI SDK |
 | --- | --- | --- |
-| SIE does not answer within 5 seconds (`timeout`, `timeout_s`) | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
-| Unknown model or wrong key | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
+| SIE does not answer a call within 5 seconds (`timeout`, `timeout_s`) | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
+| Unknown model, wrong key, a model that cannot load, or policies that are too long for it | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
 | Message longer than the model reads | Checked in parts of `max_input_chars` | Checked in halves until each fits |
 | Message that cannot be checked | Stopped. `fail_open` lets it pass. | Stopped, also with `"allow"` |
-| Streamed answer | Held back until it is checked | LangChain, AI SDK: held back until it is checked. Agents SDK: [your app holds it back](./openai-agents.md#add-it-to-your-own-agent). |
+| Streamed answer | Held back until it is checked | AI SDK, and LangChain with [`stream_mode`](./langchain.md#add-it-to-your-own-agent): held back until it is checked. Agents SDK: [your app holds it back](./openai-agents.md#add-it-to-your-own-agent). |
 | What your app gets | HTTP 400, or 502 when SIE does not answer; your app chooses the words | A normal answer with the text under `messages` in `policies.json` |
 
 The default is to stop, because a check that fails silently protects nobody. Choose to let messages
 pass only if a missing answer is worse for you than an unchecked one.
+
+The time limit is for one call. A long message needs several calls, one after the other, so its check can
+take longer. `max_chars` and `max_input_chars` limit the length.
 
 **Not checked:** images and files, tool calls and tool results, your own system prompt, and the
 reasoning that some models return next to the answer. Two exceptions: the AI SDK code checks the

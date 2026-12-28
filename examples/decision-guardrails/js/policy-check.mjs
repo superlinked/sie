@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   InputTooLongError,
   LoraLoadingError,
+  ModelLoadFailedError,
   ModelLoadingError,
   ProvisioningError,
   RateLimitError,
@@ -52,13 +53,13 @@ export class PolicyCheck {
     try {
       probabilities = await this.#remembered(text, side);
     } catch (error) {
+      // A model that cannot load until somebody repairs the setup.
+      if (error instanceof ModelLoadFailedError && error.permanent) throw error;
       if (NO_ANSWER.some((type) => error instanceof type)) {
         console.warn(`policy check got no answer (${this.config.when_unavailable}): ${error.message}`);
         return this.config.when_unavailable === "allow" ? { allowed: true } : this.#stop("unavailable");
       }
-      if (error instanceof RequestError && ["INPUT_TOO_LONG", "INVALID_INPUT"].includes(error.code)) {
-        return this.#stop("unreadable");
-      }
+      if (error instanceof RequestError && error.code === "INVALID_INPUT") return this.#stop("unreadable");
       throw error;
     }
     const hit = probabilities.findIndex((probability, index) => probability >= this.config[side][index].threshold);
@@ -88,7 +89,11 @@ export class PolicyCheck {
     try {
       reply = await this.#client.decisions({ model: this.config.model, input: text, questions });
     } catch (error) {
-      if (!(error instanceof InputTooLongError) || text.length <= SHORTEST_PIECE) throw error;
+      if (!(error instanceof InputTooLongError)) throw error;
+      if (text.length <= SHORTEST_PIECE) {
+        const message = `the ${side} policies leave no room for a text: shorten their instructions`;
+        throw new Error(message, { cause: error });
+      }
       // SIE never cuts a text silently, so read it in halves that share a few words.
       const middle = Math.floor(text.length / 2);
       const shared = Math.min(100, Math.floor(text.length / 8));

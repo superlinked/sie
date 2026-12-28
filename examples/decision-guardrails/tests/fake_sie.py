@@ -19,7 +19,7 @@ WORDS = {"threat": "break your legs", "medicine": "800 mg"}
 
 
 class FakeSie(BaseHTTPRequestHandler):
-    state: Literal["up", "down", "hangs", "unknown model", "wrong key"] = "up"
+    state: Literal["up", "down", "hangs", "unknown model", "wrong key", "cannot load", "long policies"] = "up"
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -30,6 +30,8 @@ class FakeSie(BaseHTTPRequestHandler):
             "down": (503, "QUEUE_UNAVAILABLE"),
             "unknown model": (404, "MODEL_NOT_FOUND"),
             "wrong key": (401, "INVALID_API_KEY"),
+            "cannot load": (502, "MODEL_LOAD_FAILED"),
+            "long policies": (400, "INPUT_TOO_LONG"),
         }
         if self.state in failures:
             self._send(failures[self.state][0], {"error": {"message": "failed", "code": failures[self.state][1]}})

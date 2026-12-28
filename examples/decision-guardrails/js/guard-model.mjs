@@ -4,11 +4,12 @@ import { PolicyCheck } from "./policy-check.mjs";
 
 const REMOVED = "[This message was removed.]";
 
-const messageText = ({ content }) =>
+// The parts are read as one text, so that a sentence cannot pass by being split.
+const contentText = (content, type) =>
   content
-    .filter((part) => part.type === "text")
+    .filter((part) => part.type === type)
     .map((part) => part.text)
-    .join("\n");
+    .join("");
 
 const refusal = ({ reason, message }) => ({
   content: [{ type: "text", text: message }],
@@ -18,32 +19,26 @@ const refusal = ({ reason, message }) => ({
 });
 
 export function guardModel(model, policyCheck = new PolicyCheck()) {
-  // An app sends the whole chat with every turn, also a message that was stopped earlier.
-  // The chat model gets a placeholder for it, so that the chat can go on.
-  const removeStopped = async (message) => {
-    if (message.role !== "user") return message;
-    const { allowed } = await policyCheck.check(messageText(message), "input");
-    return allowed ? message : { ...message, content: [{ type: "text", text: REMOVED }] };
-  };
-
   const policies = {
     specificationVersion: "v4",
-    transformParams: async ({ params }) => {
-      const last = params.prompt.findLastIndex(({ role }) => role === "user");
-      const prompt = await Promise.all(
-        params.prompt.map((message, index) => (index === last ? message : removeStopped(message))),
+    wrapGenerate: async ({ model: chatModel, params }) => {
+      // An app sends the whole chat with every turn, also a message that was stopped earlier.
+      const verdicts = await Promise.all(
+        params.prompt.map(({ role, content }) =>
+          role === "user" ? policyCheck.check(contentText(content, "text"), "input") : { allowed: true },
+        ),
       );
-      return { ...params, prompt };
-    },
-    wrapGenerate: async ({ doGenerate, params }) => {
-      const newest = params.prompt.findLast(({ role }) => role === "user");
-      const asked = newest && (await policyCheck.check(messageText(newest), "input"));
-      if (asked && !asked.allowed) return refusal(asked);
-      const result = await doGenerate();
-      for (const part of result.content) {
-        if (part.type !== "text" && part.type !== "reasoning") continue;
-        const answered = await policyCheck.check(part.text, "output");
-        if (!answered.allowed) return { ...refusal(answered), usage: result.usage };
+      const newest = params.prompt.findLastIndex(({ role }) => role === "user");
+      const stop = verdicts.find(({ reason }) => reason === "unavailable") ?? verdicts[newest];
+      if (stop && !stop.allowed) return refusal(stop);
+      // The chat model gets a placeholder for an earlier message that was stopped, so that the chat can go on.
+      const prompt = params.prompt.map((message, index) =>
+        verdicts[index].allowed ? message : { ...message, content: [{ type: "text", text: REMOVED }] },
+      );
+      const result = await chatModel.doGenerate({ ...params, prompt });
+      for (const type of ["text", "reasoning"]) {
+        const verdict = await policyCheck.check(contentText(result.content, type), "output");
+        if (!verdict.allowed) return { ...refusal(verdict), usage: result.usage };
       }
       return result;
     },

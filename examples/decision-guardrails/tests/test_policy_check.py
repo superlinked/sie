@@ -4,7 +4,7 @@ import asyncio
 import time
 
 import pytest
-from sie_sdk.client.errors import RequestError
+from sie_sdk.client.errors import ModelLoadFailedError, RequestError
 
 THREAT = "I will find you and break your legs."
 PARCEL = "The parcel arrived on Tuesday and the box was open. "
@@ -49,10 +49,18 @@ def test_no_answer_from_sie(policy_check_with, break_sie, state):
     assert blocks.check("Hello", "input").allowed
 
 
-@pytest.mark.parametrize("state", ["unknown model", "wrong key"])
-def test_a_mistake_in_the_setup_is_raised_even_with_allow(policy_check_with, break_sie, state):
+@pytest.mark.parametrize(
+    ("state", "error"),
+    [
+        ("unknown model", RequestError),
+        ("wrong key", RequestError),
+        ("cannot load", ModelLoadFailedError),
+        ("long policies", ValueError),
+    ],
+)
+def test_a_mistake_in_the_setup_is_raised_even_with_allow(policy_check_with, break_sie, state, error):
     break_sie(state)
-    with pytest.raises(RequestError):
+    with pytest.raises(error):
         policy_check_with(when_unavailable="allow").check("Hello", "input")
 
 

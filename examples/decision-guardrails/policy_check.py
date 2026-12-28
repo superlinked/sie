@@ -20,6 +20,7 @@ from sie_sdk import SIEClient
 from sie_sdk.client.errors import (
     InputTooLongError,
     LoraLoadingError,
+    ModelLoadFailedError,
     ModelLoadingError,
     ProvisioningError,
     RateLimitError,
@@ -61,6 +62,15 @@ class Verdict:
         return self.reason is None
 
 
+def content_text(content: Any) -> str:
+    """The text of a message: a string, or a list of parts of which some have a text.
+
+    The parts are read as one text, so that a sentence cannot pass by being split.
+    """
+    parts = content if isinstance(content, list) else [content]
+    return "".join(part if isinstance(part, str) else (part or {}).get("text") or "" for part in parts)
+
+
 class PolicyCheck:
     """Asks SIE whether a text is at or above the cut-off of one of your policies.
 
@@ -82,6 +92,8 @@ class PolicyCheck:
 
         Raises:
             RequestError: SIE refused the request because of the setup, not because of the text.
+            ModelLoadFailedError: The model cannot load until somebody repairs the setup.
+            ValueError: The policies are too long for the model.
         """
         if not text.strip():
             return Verdict()
@@ -90,10 +102,12 @@ class PolicyCheck:
         try:
             probabilities = self.probabilities(text, side)
         except NO_ANSWER as error:
+            if isinstance(error, ModelLoadFailedError) and error.permanent:
+                raise
             logger.warning("policy check got no answer (%s): %s", self.config["when_unavailable"], error)
             return Verdict() if self.config["when_unavailable"] == "allow" else self._stop("unavailable")
         except RequestError as error:
-            if error.code not in ("INPUT_TOO_LONG", "INVALID_INPUT"):
+            if error.code != "INVALID_INPUT":
                 raise
             return self._stop("unreadable")
         for policy, probability in zip(self.config[side], probabilities, strict=True):
@@ -119,9 +133,9 @@ class PolicyCheck:
             reply = self._client.decisions(
                 self.config["model"], text, questions=questions, provision_timeout_s=self.config["timeout_s"]
             )
-        except InputTooLongError:
+        except InputTooLongError as error:
             if len(text) <= SHORTEST_PIECE:
-                raise
+                raise ValueError(f"the {side} policies leave no room for a text: shorten their instructions") from error
             # SIE never cuts a text silently, so read it in halves that share a few words.
             middle, shared = len(text) // 2, min(100, len(text) // 8)
             halves = text[: middle + shared], text[middle - shared :]

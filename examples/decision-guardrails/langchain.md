@@ -38,7 +38,10 @@ The two policies in `policies.json` are samples. Write your own, and
   the chat can go on. With a checkpointer the original text leaves the current state, but older
   checkpoints still have it. A message that SIE could not check stays, and the next turn checks it.
 - **Streaming.** With `stream_mode="messages"`, an answer arrives in one piece after its check. The
-  words of the chat model are not streamed before.
+  words of the chat model are not streamed before. Do not show the chat model's events of
+  `astream_events` or of your own callbacks: they have the words before the check.
+- **Objects.** With a `response_format`, the object is checked too. A stopped run ends with the text
+  for the user as its last message, and `structured_response` is `None`.
 - **Order.** Put `PolicyMiddleware` first in the list. It then runs before the other middleware, and
   around their model calls.
 
