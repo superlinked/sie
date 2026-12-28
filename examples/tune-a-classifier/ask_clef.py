@@ -57,8 +57,8 @@ def ask(teacher: dict[str, str], texts: list[str], kept: Path) -> np.ndarray:
         key = os.environ.get("SIE_API_KEY", "local")
         with (
             OpenAI(base_url=f"{base_url}/v1", api_key=key, max_retries=8) as client,
-            ThreadPoolExecutor(PARALLEL) as pool,
             kept.open("a", encoding="utf-8", buffering=1) as out,  # a stopped run leaves whole lines
+            ThreadPoolExecutor(PARALLEL) as pool,  # closed first: the requests still running are kept too
         ):
             writing = Lock()
 
