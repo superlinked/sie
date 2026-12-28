@@ -191,8 +191,8 @@ def build_server(config: MCPConfig) -> FastMCP:
         When pages could not be read, ``missing_pages`` in the metadata lists their
         numbers: tell the user, because the markdown is without them. For a document
         with pages, slides or sheets, ``page_spans`` in the metadata gives the ``page`` of
-        each part of the markdown from offset ``start`` to ``end``; it is null where the
-        page is not known.
+        each part of the markdown from offset ``start`` to ``end``. ``page`` is null where
+        it is not known, and ``page_spans`` is absent when no page is known.
 
         Args:
             document_base64: The document's raw bytes, base64-encoded.
