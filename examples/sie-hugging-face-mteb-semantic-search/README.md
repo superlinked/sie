@@ -156,7 +156,7 @@ sie-hugging-face-mteb-semantic-search/
 ## Prerequisites
 
 - **Python 3.12** and `pip`.
-- **Node.js 18+** and `npm`.
+- **Node.js 20.19+ or 22.12+** and `npm`.
 - An **OpenRouter** API key if you want to generate new descriptions.
 - A running **SIE** endpoint if you want live vector indexing and embedding search. `SIE_API_KEY` is optional and only needed for managed/auth-enabled clusters.
 - Optional: a **Hugging Face** token, useful for higher rate limits.
@@ -247,6 +247,7 @@ Then open <http://localhost:5173>. For the local demo flow, start with storage i
 ### 3. Check the SIE server: `cli_sie_status.py`
 
 Inspects liveness, readiness, loaded embedding models, and worker pools.
+`--health` and `--pools` need the gateway of a cluster. A single `sie-server` answers them with 404.
 
 ```bash
 cd backend
@@ -260,7 +261,8 @@ python cli_sie_status.py --pools      # list worker pools
 
 Selects the top MTEB-benchmarked models (ranked by number of benchmark tasks),
 fetches their Hugging Face metadata in parallel, and stores everything under
-a logical `storage_id` in SQLite.
+a logical `storage_id` in SQLite. The first run, also with `--dry-run`, downloads the
+MTEB results repository into `~/.cache/mteb`, about 4 GB.
 
 ```bash
 cd backend
@@ -465,7 +467,7 @@ Response:
 - **Auto:** `POST /api/generate/save` calls `upsert_embedding(storage_id, hf_id, short, long)`
   after every save, keeping both Chroma entries in sync. Clearing a description
   deletes that `kind`'s entry.
-- **Bulk (re)build:** `python cli_reindex.py <storage_id>`: see [How to use](#6-rebuild-the-vector-index-only--cli_reindexpy).
+- **Bulk (re)build:** `python cli_reindex.py <storage_id>`: see [How to use](#6-rebuild-the-vector-index-only-cli_reindexpy).
 
 ---
 

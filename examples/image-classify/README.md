@@ -26,7 +26,7 @@ with **no API key and no inference spend**.
 
 ## Reproduce the figures
 
-Both steps are standard library only:
+Both steps are standard library only, with Python 3.10 or newer:
 
 ```sh
 python3 fetch.py
@@ -50,6 +50,8 @@ cheaper resolution within a point of its best), Rekognition at its first-million
 its colour answer needs.
 
 ## Tag your own photo
+
+You need [uv](https://docs.astral.sh/uv/).
 
 ```sh
 export SIE_API_KEY=sk-sie-...

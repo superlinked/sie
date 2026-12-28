@@ -65,7 +65,7 @@ vectorizer = SIENamedVectorizer(
 )
 
 collection = client.collections.create(
-    "Documents",
+    "NamedDocuments",
     properties=[wvc.config.Property(name="text", data_type=wvc.config.DataType.TEXT)],
     vector_config=[
         wvc.config.Configure.Vectors.self_provided(name="dense"),
@@ -79,10 +79,17 @@ collection.data.insert_many([
 ])
 ```
 
-For hybrid search, Weaviate has built-in BM25 — no extra vectors needed:
+For hybrid search, Weaviate has built-in BM25, so you need no sparse vectors.
+Pass the dense query vector:
 
 ```python
-results = collection.query.hybrid(query="search text", alpha=0.75)
+query = vectorizer.embed_query("search text")
+results = collection.query.hybrid(
+    query="search text",
+    vector=query["dense"],
+    target_vector="dense",
+    alpha=0.75,
+)
 ```
 
 ## Document enrichment for Query Agent
@@ -159,9 +166,9 @@ finally:
 ## Testing
 
 ```bash
-# Unit tests (no server needed)
-pytest
+# Unit tests (no server needed). --confcutdir finds the shared fixtures in integrations/
+pytest --confcutdir=..
 
 # Integration tests (requires SIE + Weaviate)
-pytest -m integration
+pytest --confcutdir=.. -m integration
 ```

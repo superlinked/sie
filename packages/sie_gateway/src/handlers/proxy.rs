@@ -46,7 +46,8 @@ use crate::types::AuditEntry;
 use crate::middleware::auth::request_token_id;
 
 use super::model_suggestions::{
-    not_found_hint, shown_model, unknown_model_extra, unknown_model_message, NotFoundHint,
+    image_chat_models, image_input_refusal, not_found_hint, shown_model, unknown_model_extra,
+    unknown_model_message, NotFoundHint,
 };
 pub(crate) use super::reentry::is_openai_compat_forwarded_header;
 use super::reentry::{
@@ -738,6 +739,30 @@ async fn apply_model_pool_default(
         "Model is assigned to pool '{model_pool}', but request targeted pool '{}'",
         shown_model(requested_pool)
     ))
+}
+
+/// The refusal for a model of the pool `default` when the caller names a pool
+/// with a queue of its own: the workers of a queue apply only the model configs
+/// assigned to it. A caller holds it back until no worker is found, because a
+/// deployment may run workers in such a queue that serve the default catalog.
+async fn separate_queue_refusal(
+    requested_pool: &str,
+    model_pool: Option<&str>,
+    pool_manager: &PoolManager,
+) -> Option<String> {
+    // A model that is not in the registry has no pool to compare.
+    if normalize_pool_name(model_pool?) != DEFAULT_POOL_NAME {
+        return None;
+    }
+    let queue_pool = pool_manager.queue_pool_for_pool(requested_pool).await?;
+    (queue_pool != DEFAULT_POOL_NAME).then(|| {
+        format!(
+            "Model is assigned to pool '{DEFAULT_POOL_NAME}', but request targeted pool '{}'. \
+             The workers of its queue '{queue_pool}' serve only models whose config sets \
+             `pool: {queue_pool}`",
+            shown_model(requested_pool)
+        )
+    })
 }
 
 /// Pure decision logic for the scale-from-zero branch of `proxy_request`.
@@ -1740,6 +1765,8 @@ struct ProfilePoolRoute {
     gpu: String,
     pool_name: String,
     gpu_configured: bool,
+    /// The answer when no worker is found, per [`separate_queue_refusal`].
+    separate_queue_refusal: Option<String>,
 }
 
 /// Failure modes of [`resolve_profile_and_pool`].
@@ -1888,6 +1915,7 @@ fn parse_profile_and_pool_overrides(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal: None,
     })
 }
 
@@ -1992,6 +2020,7 @@ async fn resolve_profile_and_pool(
         gpu,
         mut pool_name,
         gpu_configured,
+        ..
     } = parse_profile_and_pool_overrides(state, headers)?;
 
     let model_pool = state.model_registry.get_model_pool_name(model_name);
@@ -2004,11 +2033,14 @@ async fn resolve_profile_and_pool(
     {
         return Err(ProfilePoolError::PoolMismatch { message });
     }
+    let separate_queue_refusal =
+        separate_queue_refusal(&pool_name, model_pool.as_deref(), &state.pool_manager).await;
 
     Ok(ProfilePoolRoute {
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
     })
 }
 
@@ -2072,6 +2104,30 @@ fn governed_generation_route(
     checked_governed_route(state, customer_model, intent, route).map(Some)
 }
 
+/// Why no request can dispatch on the lane `route` names, if none can.
+fn governed_lane_drift(state: &AppState, route: &GovernedGenerationRoute) -> Option<&'static str> {
+    if route.bundle.trim().is_empty()
+        || route.pool.trim().is_empty()
+        || route.machine_profile.trim().is_empty()
+    {
+        return Some("route contains an empty physical coordinate");
+    }
+    let configured = state
+        .config
+        .configured_gpus
+        .iter()
+        .any(|configured| configured.eq_ignore_ascii_case(&route.machine_profile));
+    (!configured).then_some("route machine profile is absent from the configured GPU catalog")
+}
+
+/// Whether the registry resolves the bundle of `route` for its model.
+fn governed_bundle_resolves(state: &AppState, route: &GovernedGenerationRoute) -> bool {
+    state
+        .model_registry
+        .resolve_bundle(&route.model, Some(&route.bundle))
+        .is_ok_and(|resolved| resolved == route.bundle)
+}
+
 /// The governed route a bridged generation request dispatches on: the
 /// deployment's remote route, which must still agree with the admitted plan.
 #[allow(clippy::result_large_err)]
@@ -2109,29 +2165,14 @@ fn checked_governed_route(
     intent: GenerationRequestIntent,
     route: GovernedGenerationRoute,
 ) -> Result<GovernedGenerationRoute, Response> {
-    if route.bundle.trim().is_empty()
-        || route.pool.trim().is_empty()
-        || route.machine_profile.trim().is_empty()
-    {
-        return Err(governed_generation_route_failure(
+    match governed_lane_drift(state, &route) {
+        Some(drift) => Err(governed_generation_route_failure(
             customer_model,
             intent,
-            "route contains an empty physical coordinate",
-        ));
+            drift,
+        )),
+        None => Ok(route),
     }
-    if !state
-        .config
-        .configured_gpus
-        .iter()
-        .any(|configured| configured.eq_ignore_ascii_case(&route.machine_profile))
-    {
-        return Err(governed_generation_route_failure(
-            customer_model,
-            intent,
-            "route machine profile is absent from the configured GPU catalog",
-        ));
-    }
-    Ok(route)
 }
 
 /// Check the bundle side of one exact deployment-owned route.
@@ -2163,17 +2204,14 @@ fn check_governed_bundle(
         )
             .into_response());
     }
-    match state
-        .model_registry
-        .resolve_bundle(&route.model, Some(&route.bundle))
-    {
-        Ok(resolved) if resolved == route.bundle => Ok(()),
-        _ => Err(governed_generation_route_failure(
-            customer_model,
-            intent,
-            "compiled bundle is incompatible with the physical model",
-        )),
+    if governed_bundle_resolves(state, route) {
+        return Ok(());
     }
+    Err(governed_generation_route_failure(
+        customer_model,
+        intent,
+        "compiled bundle is incompatible with the physical model",
+    ))
 }
 
 /// Validate caller overrides against one exact deployment-owned route.
@@ -2226,6 +2264,7 @@ fn governed_profile_and_pool(
         gpu: route.machine_profile.clone(),
         pool_name: route.pool.clone(),
         gpu_configured: true,
+        separate_queue_refusal: None,
     })
 }
 
@@ -2348,6 +2387,8 @@ struct RoutingResult {
     gpu: String,
     pool_name: String,
     gpu_configured: bool,
+    /// The answer when no worker is found, per [`separate_queue_refusal`].
+    separate_queue_refusal: Option<String>,
     /// The resolution `model_name` comes from, when its alias pins a LoRA.
     alias_lora: Option<ResolvedModelSpec>,
 }
@@ -2499,6 +2540,7 @@ async fn resolve_routing(
             gpu: route.machine_profile,
             pool_name: route.pool,
             gpu_configured: true,
+            separate_queue_refusal: None,
             alias_lora,
         });
     }
@@ -2519,6 +2561,7 @@ async fn resolve_routing(
             gpu: governed.map_or_else(String::new, |route| route.machine_profile),
             pool_name: plan.pool.clone(),
             gpu_configured: true,
+            separate_queue_refusal: None,
             // The bridge was planned for an alias without a LoRA; one that
             // gained a LoRA since does not apply to it.
             alias_lora: None,
@@ -2666,6 +2709,7 @@ async fn resolve_routing(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
     } = if let Some(route) = governed_route.as_ref() {
         match governed_profile_and_pool(state, headers, route) {
             Ok(route) => route,
@@ -2693,6 +2737,7 @@ async fn resolve_routing(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
         alias_lora,
     })
 }
@@ -2789,7 +2834,7 @@ fn remote_route_admitted(
 
 /// The request's extensions for asking about a profile it may not use. A
 /// refusal recorded there must not become the request's own outcome.
-fn without_admission_outcome(ext: &axum::http::Extensions) -> axum::http::Extensions {
+pub(super) fn without_admission_outcome(ext: &axum::http::Extensions) -> axum::http::Extensions {
     let mut probe = ext.clone();
     probe.remove::<crate::observability::metrics::AdmissionOutcomeSlot>();
     probe
@@ -2800,6 +2845,29 @@ fn generation_route_policy(state: &AppState) -> Option<&dyn GenerationRoutePolic
         .model_access_policy
         .as_deref()
         .and_then(ModelAccessPolicy::generation_route_policy)
+}
+
+/// Whether generation for `model` has a bundle, a pool and, where the
+/// deployment governs generation, a compiled route that passes the checks of a
+/// request. It says nothing about ready workers, or about a lane for the bundle.
+pub(super) async fn generation_has_route(state: &AppState, model: &str) -> bool {
+    let registry = &state.model_registry;
+    let pool = match generation_route_policy(state) {
+        Some(routes) => routes
+            .resolve(model, GenerationRequestIntent::Default)
+            .filter(|route| {
+                route.model == model
+                    && governed_lane_drift(state, route).is_none()
+                    && governed_bundle_resolves(state, route)
+            })
+            .map(|route| route.pool),
+        None => registry.get_model_pool_name(model),
+    };
+    let Some(pool) = pool else { return false };
+    registry.resolve_bundle(model, None).is_ok()
+        && queue_pool_for_request(Some(&state.pool_manager), &pool)
+            .await
+            .is_some()
 }
 
 /// The deployment's governed remote route for a generation request, the same
@@ -3496,6 +3564,7 @@ async fn proxy_request_inner(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
         alias_lora,
     } = match resolve_routing(
         &state,
@@ -3606,6 +3675,7 @@ async fn proxy_request_inner(
                 };
             validate_native_generate_pre_admission(
                 &state,
+                req.extensions(),
                 &model_name,
                 &dispatch_model,
                 sealed.as_ref(),
@@ -3613,6 +3683,7 @@ async fn proxy_request_inner(
                 params,
                 alias_lora.is_none(),
             )
+            .await
         } else {
             validate_native_extract_pre_admission(&state, &dispatch_model, items)
         };
@@ -3762,6 +3833,15 @@ async fn proxy_request_inner(
         &dispatch_model,
     )
     .await;
+    if let (PoolResolution::Provisioning, Some(message)) =
+        (&lookup.resolution, separate_queue_refusal)
+    {
+        return profile_pool_error_response(
+            ProfilePoolError::PoolMismatch { message },
+            ProfilePoolEnvelope::Endpoint(endpoint),
+            "pool",
+        );
+    }
     let demand_pool = lookup.demand_pool.clone();
     let admission_pool = lookup.admission_pool.clone();
     let pending_demand_profiles = lookup.pending_demand_profiles.clone();
@@ -4642,8 +4722,10 @@ async fn sealed_generation(
     }
 }
 
-fn validate_native_generate_pre_admission(
+#[allow(clippy::too_many_arguments)]
+async fn validate_native_generate_pre_admission(
     state: &AppState,
+    ext: &axum::http::Extensions,
     display_model: &str,
     model: &str,
     sealed: Option<&SealedGeneration>,
@@ -4769,14 +4851,12 @@ fn validate_native_generate_pre_admission(
             .get_model_info(model)
             .is_some_and(|info| info.info_extras.supports_vision_generation());
         if !native_generate_image_input_allowed(Some(generate), image_supported) {
+            let readers = image_chat_models(state, ext).await;
             return Some(
                 (
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!(
-                            "Model '{}' does not support image input",
-                            shown_model(display_model)
-                        ),
+                        image_input_refusal(&shown_model(display_model), &readers),
                         oai_type::INVALID_REQUEST,
                         Some("images"),
                         oai_code::UNSUPPORTED_FIELD,
@@ -9174,20 +9254,33 @@ async fn resolve_generation_route(
     // envelope, preserving the compat surface.
     // #1841: a sealed custom-model route carries its own machine profile + pool,
     // so it short-circuits catalog profile/pool resolution entirely.
-    let (gpu, pool_name, gpu_configured) = if let Some(route) = &sealed {
-        (route.machine_profile.clone(), route.pool.clone(), true)
+    let ProfilePoolRoute {
+        gpu,
+        pool_name,
+        gpu_configured,
+        separate_queue_refusal,
+    } = if let Some(route) = &sealed {
+        ProfilePoolRoute {
+            gpu: route.machine_profile.clone(),
+            pool_name: route.pool.clone(),
+            gpu_configured: true,
+            separate_queue_refusal: None,
+        }
     } else if let Some(route) = governed.as_ref() {
-        let route = governed_profile_and_pool(state, hdr, route)?;
-        (route.gpu, route.pool_name, route.gpu_configured)
+        governed_profile_and_pool(state, hdr, route)?
     } else if let Some(RemoteFallbackOverride(plan)) = bridge {
-        (String::new(), plan.pool.clone(), true)
+        ProfilePoolRoute {
+            gpu: String::new(),
+            pool_name: plan.pool.clone(),
+            gpu_configured: true,
+            separate_queue_refusal: None,
+        }
     } else {
-        let route = resolve_profile_and_pool(state, hdr, customer_model)
+        resolve_profile_and_pool(state, hdr, customer_model)
             .await
             .map_err(|error| {
                 profile_pool_error_response(error, ProfilePoolEnvelope::OpenAi, "X-SIE-Pool")
-            })?;
-        (route.gpu, route.pool_name, route.gpu_configured)
+            })?
     };
 
     if !gpu_configured {
@@ -9315,6 +9408,15 @@ async fn resolve_generation_route(
         dispatch_model,
     )
     .await;
+    if let (PoolResolution::Provisioning, Some(message)) =
+        (&lookup.resolution, separate_queue_refusal)
+    {
+        return Err(profile_pool_error_response(
+            ProfilePoolError::PoolMismatch { message },
+            ProfilePoolEnvelope::OpenAi,
+            "X-SIE-Pool",
+        ));
+    }
     let demand_pool = lookup.demand_pool.clone();
     let admission_pool = lookup.admission_pool.clone();
     let pending_demand_profiles = lookup.pending_demand_profiles.clone();
@@ -10078,10 +10180,11 @@ async fn proxy_chat_inner(
             // models (CLIP/SigLIP), which must not accept a chat image request.
             let image_supported = info.info_extras.supports_vision_generation();
             if !image_supported {
+                let readers = image_chat_models(&state, &parts.extensions).await;
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json_openai_error(
-                        format!("Model '{model_name}' does not support image input"),
+                        image_input_refusal(&model_name, &readers),
                         oai_type::INVALID_REQUEST,
                         Some("messages"),
                         oai_code::UNSUPPORTED_FIELD,
@@ -14301,6 +14404,9 @@ mod governed_bundle_tests;
 
 #[cfg(test)]
 mod profile_pool_error_tests;
+
+#[cfg(test)]
+mod pool_queue_tests;
 
 #[cfg(test)]
 mod unary_outcome_tests;

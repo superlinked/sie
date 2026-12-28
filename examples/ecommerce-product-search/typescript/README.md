@@ -23,6 +23,7 @@ Pipeline:
 - A reachable SIE server. Local Docker is the default:
   ```bash
   export SIE_API_KEY=$(openssl rand -hex 24)
+  echo "$SIE_API_KEY"   # the terminal that runs the example needs the same value
   SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cpu-default
   ```
   Set the same `SIE_API_KEY` in the terminal that runs the example.
@@ -50,11 +51,13 @@ From `examples/ecommerce-product-search/`:
 pip install -r python/requirements.txt
 python data/fetch_dataset.py
 cd typescript
-pnpm install
+pnpm install --config.strict-dep-builds=false
 pnpm ingest
-pnpm search
+pnpm run search
 pnpm dev
 ```
+
+The flag on `pnpm install` lets pnpm 11 and later skip the optional `esbuild` build script instead of stopping.
 
 Open `http://localhost:3000`.
 
@@ -159,8 +162,8 @@ Example:
 
 ```json
 [
-  ["AMAZON FASHION", 613],
-  ["Amazon Home", 549]
+  ["AMAZON FASHION", 1634],
+  ["Amazon Home", 558]
 ]
 ```
 

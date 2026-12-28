@@ -26,7 +26,7 @@ Each query flows through the full pipeline: `encode()` the query, vector search 
 
 ## Run it locally (5 minutes)
 
-You need Docker, Python 3.12, and roughly 3 GB of disk for the model weights. No signup, no cluster.
+You need Docker, Python 3.12, and roughly 9 GB of disk: 5 GB for the model weights and 3.5 GB for the dataset. No signup, no cluster.
 
 ```bash
 # 1. Start a local SIE server on CPU.
@@ -50,7 +50,7 @@ uvicorn --app-dir python server:app --port 8888
 
 Open `http://localhost:8888` and start searching.
 
-> **What to expect on the first run.** `ingest.py` triggers a one-time pull of three model weights (GLiNER for extraction, Stella for embeddings, BGE-reranker for scoring, roughly 3 GB in total). On CPU this takes 5 to 10 minutes. On GPU it is closer to 2 minutes. Subsequent runs are instant because the models stay loaded.
+> **What to expect on the first run.** `ingest.py` triggers a one-time pull of three model weights (GLiNER for extraction, Stella for embeddings, BGE-reranker for scoring, roughly 5 GB in total). On CPU this takes 5 to 10 minutes. On GPU it is closer to 2 minutes. Subsequent runs are instant because the models stay loaded.
 >
 > **Want faster feedback?** Edit `config.yaml` and change `dataset.sample_size` from `3000` to `300`. Ingest finishes in about a minute, and the demo still showcases the full pipeline.
 
@@ -144,7 +144,7 @@ Returns index size, embedding dims, and the three model names.
 |---|---|
 | `Connection refused` on port 8080 | `docker run` is not running or crashed. Check `docker ps`. |
 | `401` from SIE | `SIE_API_KEY` is not set in this terminal, or differs from the container's `SIE_AUTH_TOKEN`. |
-| Ingest seems stuck | First run is downloading ~3 GB of model weights. Check `docker logs` for progress. |
+| Ingest seems stuck | First run is downloading ~5 GB of model weights. Check `docker logs` for progress. |
 | Port 8888 already in use | Pick another: `uvicorn --app-dir python server:app --port 9000` |
 | Filter returns 0 matches | Server logs a warning and falls back to unfiltered top-k so the UI still shows something. |
 | On CPU, ingest is too slow | Edit `config.yaml`, set `dataset.sample_size: 300`. |
@@ -189,6 +189,14 @@ dataset:
   name: "milistu/AMAZON-Products-2023"
   sample_size: 3000
   min_description_length: 100
+  categories:
+    - "AMAZON FASHION"
+    - "Amazon Home"
+    - "Tools & Home Improvement"
+    - "Sports & Outdoors"
+    - "Cell Phones & Accessories"
+    - "All Electronics"
+    - "Arts, Crafts & Sewing"
 ```
 
 Swap any of the three models for another one in the SIE catalog and the pipeline keeps working. That is the point.

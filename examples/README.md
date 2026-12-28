@@ -12,6 +12,10 @@ local path. "Advanced" examples may require a custom SIE image or third-party
 service keys. "External project guide" means docs-only onboarding that deep-links
 to a separately maintained repository (clone and run there).
 
+Commands that start with `uv` need [uv](https://docs.astral.sh/uv/). Commands that
+start with `mise` need the setup in
+[CONTRIBUTING.md](../CONTRIBUTING.md#set-up-a-development-checkout).
+
 | Example | Best for | SIE primitives | Setup | Status |
 |---|---|---|---|---|
 | [Build memory that can learn from corrections](./cognee) | Exploring Cognee memory, OCR with source provenance, reranking, typed decisions, and session distillation | `chat/completions`, `encode`, `score`, `extract` | Source checkout, Python or [TypeScript](./cognee/typescript), Cognee, and SIE Local, SIE Cluster or SIE Serverless endpoints | Technical starter |
@@ -79,6 +83,7 @@ to a separately maintained repository (clone and run there).
 | [Measure four independent agent stages](./agent-stage-latency) | Measuring client wall times for guardrails, caller masking, query embeddings and reranking separately | `chat/completions`, `extract`, `encode`, `score` | SIE endpoint for live timing; offline scoring | Runnable benchmark |
 | [Run Claude Code on SIE](./coding-agent-claude-code) | Checking the coding-agent loop through the Anthropic Messages API | `/v1/messages` | SIE Cloud, a self-hosted cluster or a local server | Runnable check |
 | [Run Codex CLI on SIE](./coding-agent-codex) | Checking the coding-agent loop through the OpenAI Responses API | `/v1/responses` | SIE Cloud, a self-hosted cluster or a local server | Runnable check |
+| [Check chat messages and answers against your policies](./decision-guardrails) | Stopping messages and answers that violate a policy you wrote as a question, in the LiteLLM proxy, the OpenAI Agents SDK, LangChain and the Vercel AI SDK | `/v1/decisions` | Local `sie-server` with GLiNER2.5-Decide on CPU; a stand-in chat model is included | Runnable example |
 | [Try OpenAI Decisions on a local model](./decisions-local) | Asking typed questions through the OpenAI Python SDK | `/v1/decisions` | Local `sie-server` with GLiNER2.5-Decide | Runnable example |
 | [Read documents into your own schema](./doc-field-extraction-omni) | Scoring business document image extraction against the OmniAI OCR Benchmark | `chat/completions` | SIE endpoint for new runs; offline reproduction with recorded replies | Runnable recorded example |
 | [Read receipts and handwriting with GLM-OCR](./ocr-glm-receipts-handwriting) | Measuring recovered annotation words from document photos | `extract` | SIE vision-OCR Docker image on NVIDIA GPU; offline scoring | Runnable recorded example |

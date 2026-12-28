@@ -2143,3 +2143,32 @@ async def test_the_shipped_policy_vector_answers_every_policy_with_its_preloaded
     raw = adapter._engine.run_exact([adapter._ids[adapter._config.render("hello")]], [0])
     margin = float(raw[0, 1] - raw[0, -1])
     assert insult["probability"] == pytest.approx(1 / (1 + math.exp(-(margin + 3.0))), abs=1e-6)
+
+
+def test_clean_text_reads_a_changed_text_as_the_plain_one(cuda_free, checkpoint, tmp_path):
+    changed, plain = "\uff42\uff55\uff59 ch\u200beap w\u0430tches", "buy cheap watches"
+    adapter, engine, _ = loaded(checkpoint, tmp_path)
+    score(adapter, [changed, plain])
+    assert engine.calls[0][0][0] != engine.calls[0][0][1]
+
+    adapter, engine, _ = loaded(checkpoint, tmp_path, clean_text=True)
+    costs = adapter.extract_item_costs([Item(text=changed), Item(text=plain)], output_schema=SCHEMA)
+    score(adapter, [changed, plain])
+    assert costs[0] == costs[1]
+    assert engine.calls[0][0][0] == engine.calls[0][0][1]
+
+
+def test_clean_text_cannot_spell_a_special_token(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, clean_text=True)
+    adapter._escapes, adapter._escape_starts = ["<|end|>"], frozenset("<")
+    assert "<|end|>" not in adapter._render("<|e\u200bnd|> <|\uff45\uff4e\uff44|>")
+
+
+def test_clean_text_comes_before_the_cut(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, clean_text=True, max_prompt_tokens=20)
+    assert adapter._render("\u200b" * 64 * 20 + "hello there") == adapter._render("hello there")
+
+
+def test_clean_text_must_be_a_boolean(checkpoint):
+    with pytest.raises(ValueError, match="clean_text"):
+        QwenLabelTokenAdapter(str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, clean_text="yes")

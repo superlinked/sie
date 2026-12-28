@@ -54,6 +54,7 @@ Use `SIERerankerTool` to rerank documents in agent workflows:
 ```python
 import os
 
+from crewai import Agent
 from sie_crewai import SIERerankerTool
 
 reranker = SIERerankerTool(
@@ -63,8 +64,9 @@ reranker = SIERerankerTool(
 
 agent = Agent(
     role="Research Analyst",
+    goal="Find the most relevant information",
+    backstory="Expert at judging which documents answer a question.",
     tools=[reranker],
-    ...
 )
 ```
 
@@ -75,6 +77,7 @@ Use `SIEExtractorTool` to extract entities from text:
 ```python
 import os
 
+from crewai import Agent
 from sie_crewai import SIEExtractorTool
 
 extractor = SIEExtractorTool(
@@ -85,7 +88,8 @@ extractor = SIEExtractorTool(
 
 agent = Agent(
     role="Information Extractor",
+    goal="Extract key entities from documents",
+    backstory="Expert at finding names in text.",
     tools=[extractor],
-    ...
 )
 ```
