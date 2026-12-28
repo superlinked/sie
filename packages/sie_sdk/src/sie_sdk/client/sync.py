@@ -173,6 +173,7 @@ from ._shared import (
     is_transient_poll_error,
     modal_continuation_path,
     model_path,
+    must_not_be_retried,
     next_stream_retry_delay,
     parse_cost_estimate,
     parse_encode_results,
@@ -936,6 +937,8 @@ class SIEClient:
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
+                        if must_not_be_retried(response):
+                            break
                     else:
                         logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
@@ -1139,6 +1142,8 @@ class SIEClient:
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
+                        if must_not_be_retried(response):
+                            break
                     else:
                         logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break

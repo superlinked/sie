@@ -273,6 +273,9 @@ client with short time limits: by default a call waits up to 900 seconds for a
 model that is not there. `provisionTimeout` limits the waits and retries, and
 `timeoutMs` limits one attempt. That client can also point to another server.
 
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
+
 ## Generation
 
 Text-only `generate` and `streamGenerate` prompts are raw continuation input:
@@ -422,6 +425,10 @@ credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the TypeScript and Python SDKs
 both test against it.
+
+An error that carries `X-Should-Retry: false` is never retried, whatever its
+status, code or `Retry-After`. The SDK throws its typed error at once, as with
+an exhausted retry budget.
 
 `jobs.submit` and `batches.create` start new work each time the server
 accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or

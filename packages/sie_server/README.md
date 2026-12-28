@@ -122,7 +122,7 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "perplexity-ai/pplx-decider-v1.1-27b",
-    {"text": "The customer was charged twice and wants a refund."},
+    [{"text": "The customer was charged twice and wants a refund."}],
     output_schema={
         "intent": {
             "type": "choice",
@@ -158,6 +158,11 @@ the reference ones (KL divergence 0.217 and 0.209).
 An item may hold at most 16,384 tokens with all its questions. A longer one
 returns `INPUT_TOO_LONG`; the published code cuts the state instead.
 
+`clean_text: true` under `adapter_options.loadtime` puts an item's state into
+plain letters before it is tokenized, as described for the label-token adapter
+below. In a JSON state it cleans each text value on its own and leaves the keys.
+It is off by default. Questions and options stay as they are.
+
 On CUDA the backbone runs packed rows in bf16. `linear: fp8_triton` under
 `adapter_options.loadtime` runs it in FP8, which is faster but moves single
 probabilities, so set thresholds on scores that FP8 produced. Measured on an RTX
@@ -186,7 +191,7 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "Cloudflare/clef-flash",
-    {"text": "The customer was charged twice and wants a refund today."},
+    [{"text": "The customer was charged twice and wants a refund today."}],
     output_schema={
         "intent": {
             "type": "choice",
@@ -824,7 +829,7 @@ not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 
 `sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter` serves
 label-token checkpoints, the contract of the SGLang label-token adapter, in the
-server process on CUDA (transformers5 bundle). A label-token checkpoint is a
+server process (transformers5 bundle). A label-token checkpoint is a
 Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
 prompt score its policies, usually with a `none` label. Every question about an
 item is answered from one forward of its row. A batch whose rows hold more than
@@ -916,10 +921,27 @@ first eager forward of a model with graphs is logged as a warning, and every one
 is counted in `sie.worker.cuda_graph.eager_forwards`.
 
 `linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
-the model does not load on an older one.
+the model does not load on an older one. Use `bf16` there, whose weights take
+twice the memory. The two score slightly differently, so set thresholds on
+scores of the one you serve.
+
+On Apple Silicon and on a CPU the same profile loads too: the model then runs in
+bf16 without graphs, whatever `linear`, `graph_tokens` and `reuse_prefix` say.
+That is slow, so use it to try a model out, not to serve traffic.
 
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
+
+`clean_text: true` puts each text into plain letters before it is tokenized:
+styled letters (full width, mathematical, circled, small capitals), invisible
+characters, marks that are rare in spelling, Cyrillic and Greek letters inside
+Latin words, and words spelled with spaces or signs such as `.` and `-` between
+the letters. It has no word list, so it also changes a few usual spellings:
+`IFNγ` becomes `IFNy`, `Gitx̲san` loses its line, and four single letters in a
+row become one word. A text with several rare marks loses every accent on its
+Latin letters. It is off by default, because a model reads what it was trained
+on: compare the answers on your own texts before you turn it on. A rule in the
+prompt (see below) stays as it is.
 
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
 slots (at most 256) while the model serves. The `max_loras_per_model` engine
@@ -929,11 +951,13 @@ does not load. Every slot is allocated on the
 device when the model loads. Recorded graphs read a slot in
 place, so loading or evicting an adapter records nothing again. A batch mixes
 every resident adapter and the base model, each row with its own, selected
-per request with `options.lora`. A row's result does not depend on which
-adapters the other rows of its forward use. An adapter may carry `head.pt` and
-`label_tokens.json`, both or neither, to replace the model's label rows for
-that adapter; they are fetched with its weights, at the same revision. An
-adapter trained on some of the model's labels lists them in
+per request with `options.lora`. In FP8, a row's result does not depend on which
+adapters the other rows of its forward use; in `bf16`, a probability can move by
+about 0.01 with the other rows. In `bf16`, every slot also costs time on every
+row, used or not, so set `max_loaded_loras` to what you need. An adapter may
+carry `head.pt` and `label_tokens.json`, both or neither, to replace the model's
+label rows for that adapter; they are fetched with its weights, at the same
+revision. An adapter trained on some of the model's labels lists them in
 `label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
 example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
 103]}`): its rows leave the other labels out of their softmax, and those score
@@ -942,9 +966,9 @@ Hub fallback (`SIE_HF_FALLBACK`, on by default), a cached adapter that lacks
 these files or its `decision_config.json` asks the Hub for them once, and does
 not load while the Hub cannot be reached; without it, the cache is used as it
 stands. Slots
-require `linear: fp8_triton` and plain PEFT LoRA weights of
-rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
-modules, bias, or activated-LoRA invocation tokens.
+require plain PEFT LoRA weights of rank `lora_rank`, without DoRA, rsLoRA,
+rank or alpha patterns, saved modules, bias, or activated-LoRA invocation
+tokens.
 
 An adapter loads on the first request that selects it, which is answered with
 HTTP 503 `LORA_LOADING`, also after a worker restart. `preload_loras` names the
@@ -992,13 +1016,13 @@ limit for your traffic: choose a threshold per policy on your own messages.
 
 A prompt holds at most 1,024 tokens, five of them for the fixed words around the
 message. A longer message returns `INPUT_TOO_LONG` and is never cut; the other
-messages of the request are answered. The model runs in FP8, so it needs a GPU of
-CUDA compute capability 8.9 (Ada) or newer, with 24 GB of memory. The first load
-on a machine also compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the
-result, as for Clef Flash. The
-[model card](https://huggingface.co/superlinked/policy-vector-v3) has the policy
-definitions, the quality numbers, and the sources and licences of the training
-data.
+messages of the request are answered. The model runs in FP8, so a CUDA GPU needs
+compute capability 8.9 (Ada) or newer and 16 GB of memory. On an older GPU with
+24 GB, such as an A10, set `linear: bf16`. The first load on a machine also
+compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the result, as for Clef
+Flash. The [model card](https://huggingface.co/superlinked/policy-vector-v3) has
+the policy definitions, the quality numbers, and the sources and licences of the
+training data.
 
 #### Rules in the prompt
 
@@ -1174,8 +1198,10 @@ two windows share is counted in both.
 ### Kokoro-82M text-to-speech
 
 `hexgrad/Kokoro-82M` turns text into speech through `extract`, in the default
-bundle. Each text item is one utterance; each result's `data` holds a mono
-16-bit PCM WAV at 24 kHz, base64-encoded, with its length and voice:
+bundle. The default images have the packages it needs; a pip installation needs
+`pip install "sie-server[kokoro]"`. Each text item is one utterance; each
+result's `data` holds a mono 16-bit PCM WAV at 24 kHz, base64-encoded, with its
+length and voice:
 
 ```python
 import base64

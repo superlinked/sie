@@ -344,6 +344,9 @@ of `second_client` limits how long an attempt waits for the headers and then for
 the body, so a call normally ends within about `provision_timeout_s` plus twice
 `timeout_s`. That client can also point to another server.
 
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
+
 ## Generation prompts and guard verdicts
 
 `generate` and `stream_generate` treat text-only prompts as raw continuation
@@ -684,6 +687,11 @@ ago. None of them means the credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the Python and TypeScript SDKs
 both test against it.
+
+An error that carries `X-Should-Retry: false` is never retried, whatever its
+status, code or `Retry-After`. The SDK raises its typed error at once, as with
+an exhausted retry budget. Reads are not affected: waiting for a job, its results
+or capacity still asks again.
 
 `jobs.submit` and `batches.create` start new work each time the server
 accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or

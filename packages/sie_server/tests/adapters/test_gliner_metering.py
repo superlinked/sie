@@ -207,7 +207,7 @@ def test_pinned_classic_processors_meter_every_window_they_read(
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("real classic GLiNER metering regression requires a GPU")
-    assert version("gliner") == "0.2.26"
+    assert version("gliner") == "0.2.29"
 
     adapter = GLiNERAdapter(model_id, revision=revision)
     adapter.load("cuda:0")
