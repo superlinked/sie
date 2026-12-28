@@ -340,6 +340,48 @@ def validate_exceptions(
             raise ValueError(msg)
 
 
+def override_requirements(overrides: Mapping[str, Mapping[str, str]]) -> dict[str, Requirement]:
+    """Replace what packages in the overlay require of one dependency.
+
+    Each entry is an exact pin, or a requirement no target can activate, which
+    removes the package. It must state a reason: an override contradicts the
+    metadata of a published package.
+    """
+    result = {}
+    for name, override in overrides.items():
+        requirement = Requirement(override.get("requirement", ""))
+        pins = list(requirement.specifier)
+        exact = (
+            requirement.marker is None and len(pins) == 1 and pins[0].operator == "==" and "*" not in pins[0].version
+        )
+        removed = not pins and str(requirement.marker) == 'sys_platform == "never"'
+        if (
+            canonicalize_name(name) != name
+            or canonicalize_name(requirement.name) != name
+            or requirement.url is not None
+            or requirement.extras
+            or not (exact or removed)
+            or not override.get("reason", "").strip()
+        ):
+            msg = f"dependency override is not exact or documented: {name}"
+            raise ValueError(msg)
+        result[name] = requirement
+    return result
+
+
+def validate_overrides(
+    packages: Mapping[str, Mapping[str, Any]], overrides: Mapping[str, Mapping[str, str]], target: Target
+) -> None:
+    """A removed package must be absent and a pinned one, where locked, exact."""
+    for name, requirement in override_requirements(overrides).items():
+        if name not in packages:
+            continue
+        active = requirement.marker is None or requirement.marker.evaluate(target.marker_environment())
+        if not active or not requirement.specifier.contains(packages[name]["version"], prereleases=True):
+            msg = f"locked package contradicts its dependency override: {name}"
+            raise ValueError(msg)
+
+
 def source_constraints(pins: Mapping[str, Mapping[str, str]]) -> list[str]:
     """Bind an undated platform wheel without relaxing the global cutoff."""
     result = []
@@ -425,11 +467,15 @@ def check_lock(
     }
     exceptions = exception_file["targets"].get(target.name, {})
     source_pins = exception_file.get("source_pins", {}).get(target.name, {})
+    overrides = exception_file.get("dependency_overrides", {})
     if manifest.get("inputs") != expected_inputs or manifest.get("exceptions_sha256") != canonical_digest(exceptions):
         msg = "bundle lock inputs changed; recompile and review the complete closure"
         raise ValueError(msg)
     if manifest.get("source_pins_sha256") != canonical_digest(source_pins):
         msg = "bundle platform source pins changed; recompile and review"
+        raise ValueError(msg)
+    if manifest.get("dependency_overrides_sha256") != canonical_digest(overrides):
+        msg = "bundle dependency overrides changed; recompile and review"
         raise ValueError(msg)
     lock = folder / "pylock.toml"
     if manifest.get("lock_sha256") != digest(lock):
@@ -439,6 +485,7 @@ def check_lock(
     validate_exceptions(packages, root_lock, exceptions)
     _validate_root_constraints(packages, root_lock, exceptions, target)
     validate_source_pins(packages, source_pins)
+    validate_overrides(packages, overrides, target)
     for line in requirements:
         requirement = Requirement(line)
         if requirement.marker is not None and not requirement.marker.evaluate(target.marker_environment()):
@@ -448,7 +495,7 @@ def check_lock(
             msg = f"bundle declaration is not satisfied: {name}"
             raise ValueError(msg)
         _check_requirement_source(requirement, packages[name])
-    return {"manifest": manifest, "packages": packages, "requirements": requirements}
+    return {"manifest": manifest, "packages": packages, "requirements": requirements, "overrides": overrides}
 
 
 def _check_direct_source(package: Mapping[str, Any], direct: Mapping[str, Any] | None) -> None:
@@ -492,8 +539,10 @@ def _validate_dependencies(
     distributions: Mapping[str, importlib.metadata.Distribution],
     packages: Mapping[str, Mapping[str, Any]],
     requirements: Sequence[str],
+    overrides: Mapping[str, Mapping[str, str]],
     target: Target,
 ) -> None:
+    replaced = override_requirements(overrides)
     extras: dict[str, set[str]] = {name: {""} for name in distributions}
     for line in requirements:
         req = Requirement(line)
@@ -517,6 +566,10 @@ def _validate_dependencies(
                 if req.marker is not None and not req.marker.evaluate(marker):
                     continue
                 dependency = canonicalize_name(req.name)
+                if dependency in replaced:
+                    req = replaced[dependency]
+                    if req.marker is not None and not req.marker.evaluate(marker):
+                        continue
                 if dependency not in distributions or not req.specifier.contains(
                     distributions[dependency].version, prereleases=True
                 ):
@@ -552,7 +605,7 @@ def verify_inventory(
         direct = json.loads(text) if text else None
         _check_direct_source(packages[name], direct)
         rows.append({"name": name, "version": dist.version, "direct_url": direct})
-    _validate_dependencies(distributions, packages, checked["requirements"], target)
+    _validate_dependencies(distributions, packages, checked["requirements"], checked["overrides"], target)
     return {
         "schema_version": SCHEMA_VERSION,
         "target": target.as_dict(),
@@ -560,6 +613,7 @@ def verify_inventory(
         "inputs": checked["manifest"]["inputs"],
         "exceptions_sha256": checked["manifest"]["exceptions_sha256"],
         "source_pins_sha256": checked["manifest"]["source_pins_sha256"],
+        "dependency_overrides_sha256": checked["manifest"]["dependency_overrides_sha256"],
         "policy_sha256": checked["manifest"]["policy_sha256"],
         "uv_version": checked["manifest"]["uv_version"],
         "runtime_python_version": host_platform.python_version(),

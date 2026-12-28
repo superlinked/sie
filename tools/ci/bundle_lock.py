@@ -29,6 +29,7 @@ from sie_server.bundle_lock import (
     canonical_digest,
     check_lock,
     digest,
+    override_requirements,
     policy_digest,
     read_packages,
     root_constraints,
@@ -36,6 +37,7 @@ from sie_server.bundle_lock import (
     root_versions_digest,
     source_constraints,
     validate_exceptions,
+    validate_overrides,
     validate_source_pins,
 )
 
@@ -145,6 +147,7 @@ def compile_target(
     policy = json.loads((root / LOCKS / "exceptions.json").read_text())
     exceptions = policy["targets"].get(target.name, {})
     source_pins = policy.get("source_pins", {}).get(target.name, {})
+    overrides = policy.get("dependency_overrides", {})
     requirements = bundle_requirements(root / BUNDLES, target)
     constraints = root_constraints(root / "uv.lock", exceptions) + source_constraints(source_pins)
     version = subprocess.run(  # noqa: S603 - explicit compiler executable, no shell
@@ -156,6 +159,9 @@ def compile_target(
         directory = Path(temp)
         (directory / "requirements.in").write_text("\n".join(requirements) + "\n")
         (directory / "constraints.txt").write_text("\n".join(constraints) + "\n")
+        (directory / "overrides.txt").write_text(
+            "".join(f"{requirement}\n" for requirement in override_requirements(overrides).values())
+        )
         command = [
             uv,
             "pip",
@@ -163,6 +169,8 @@ def compile_target(
             "requirements.in",
             "--constraint",
             "constraints.txt",
+            "--override",
+            "overrides.txt",
             "--no-config",
             "--python-platform",
             target.python_platform,
@@ -195,6 +203,7 @@ def compile_target(
         packages = read_packages(directory / "pylock.toml", target)
         validate_exceptions(packages, root / "uv.lock", exceptions)
         validate_source_pins(packages, source_pins)
+        validate_overrides(packages, overrides, target)
         manifest = {
             "schema_version": SCHEMA_VERSION,
             "target": target.as_dict(),
@@ -209,6 +218,7 @@ def compile_target(
             },
             "exceptions_sha256": canonical_digest(exceptions),
             "source_pins_sha256": canonical_digest(source_pins),
+            "dependency_overrides_sha256": canonical_digest(overrides),
             "lock_sha256": digest(directory / "pylock.toml"),
         }
         if root_cutoff is not None:

@@ -11,6 +11,7 @@
       "url": "https://download.pytorch.org/whl/markupsafe-3.0.3-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
     }
   ],
+  "dependency_overrides_sha256": "207a3b5f847615a75d220875076fc2bae8923100c877ec7112129fade470b9fe",
   "exceptions_sha256": "19be864d293ebf7373e9f62dbde7bd01eb7ae8a1a82835a123b46eb63b493084",
   "exclude_newer": "2026-10-18T00:00:00Z",
   "indexes": [
@@ -27,10 +28,10 @@
   ],
   "inputs": {
     "requirements_sha256": "16719ba49f177504ae160a1872b8d0c23e0a4b6d176ecad85c882977d27be9fe",
-    "root_versions_sha256": "feb3ac2487e2d97581ccc55456819f687fa77955fb583c2b9300a2228448bef8"
+    "root_versions_sha256": "e28731b5bae96a68356c412b718741428749e61a477395981966c7d28eec03c2"
   },
-  "lock_sha256": "b5fd5f5e02f61189b4dfb61e0bc8d6c6f39eb8b2e508b04f1eacb08d8292e17c",
-  "policy_sha256": "e3b8edd43ded20e16cdb69dfe2fe61c678986a5f7f64684e9551ca5304b8131e",
+  "lock_sha256": "dfc7561a186d9eacaa53f5b89b4e3247c3ab08a050582196b284a39907e6366d",
+  "policy_sha256": "3e0c8b1f62ab7d15f3f7ce777251e8b904b93b14f9bb679a8588ac4e8e00c6ce",
   "root_exclude_newer": "2026-12-10T00:00:00Z",
   "schema_version": 1,
   "source_pins_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",

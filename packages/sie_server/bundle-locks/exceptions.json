@@ -1,6 +1,12 @@
 {
   "schema_version": 1,
   "scope": "Exact version and artifact-source departures for the bundle-libs overlay only. Root-compatible overlaps remain pinned.",
+  "dependency_overrides": {
+    "pillow": {
+      "reason": "docling 2.99, its companion packages and SGLang 1.0 cap pillow below 13 as a routine upper bound; later docling releases admit 13. pillow 13.0.0 fixes the critical and high image-decoder advisories in 12.3.0. The root uv.lock carries the same override.",
+      "requirement": "pillow==13.0.0"
+    }
+  },
   "source_pins": {
     "cuda12-sglang-amd64": {
       "flashinfer-jit-cache": {

@@ -78,6 +78,9 @@ RUN mkdir -p /tmp/sie_sdk/src/sie_sdk src/sie_server bundles models \
     && touch /tmp/sie_sdk/src/sie_sdk/__init__.py \
     && touch src/sie_server/__init__.py
 
+# The last step replaces the pillow that docling 2.99 caps below 13 with the
+# release that fixes the image-decoder advisories. The bundle locks carry the same
+# override: see `dependency_overrides` in bundle-locks/exceptions.json.
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3.12 -m venv .venv \
     && .venv/bin/pip install --upgrade pip \
@@ -85,7 +88,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
         --constraint /tmp/otel-constraints.txt \
         /tmp/audio-prep-dist/*.whl \
         -e "/tmp/sie_sdk[storage]" \
-        -e ".[gpu-metrics]"
+        -e ".[gpu-metrics]" \
+    && .venv/bin/pip install --no-deps "pillow==13.0.0"
 
 # =============================================================================
 # Shared CUDA base: source install and venv finalization

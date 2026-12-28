@@ -62,6 +62,13 @@ artifact-set fingerprint, and reason. An unexplained new difference or stale
 exception fails validation. Packages missing from the root lock still receive
 full version/source locks here.
 
+`dependency_overrides` replaces what packages in the overlay require of one
+dependency, for every target. An entry is an exact pin, or
+`<name>; sys_platform == 'never'` to keep a package out, and it states a reason.
+Use it only when a published cap or requirement blocks a security fix. The
+compiler passes the entries to uv as overrides, the installed-inventory check
+accepts exactly those replacements, and each manifest binds their digest.
+
 The existing index routes are preserved. In particular, the CUDA 12 PyPI
 Torch 2.9.1 wheel requires CUDA 12.8 NVIDIA packages while the root Linux Torch
 build uses cu129. Their exact differences are explicit. CPU/cu130 wheel variants
