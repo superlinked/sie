@@ -8,7 +8,7 @@ import typer
 import uvicorn
 
 from sie_config import json_codec
-from sie_config.config_api import warn_if_open_to_other_machines
+from sie_config.config_api import warn_about_start
 from sie_config.types import AuditEntry
 
 app = typer.Typer(
@@ -113,7 +113,7 @@ def serve(
 ) -> None:
     """Start the SIE Config Service."""
     setup_logging(log_level, json_format=json_logs)
-    warn_if_open_to_other_machines(host)
+    warn_about_start(host)
 
     uvicorn.run(
         "sie_config.app_factory:AppFactory.create_app",
