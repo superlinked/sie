@@ -139,6 +139,9 @@ Images are bytes (`Uint8Array`, `ArrayBuffer`, `Blob`) or a base64 or `data:`
 URL string. A string is never read as a file path, unlike in the Python SDK;
 read the file and pass its bytes.
 
+`encode()` also takes a `video` for models that accept one: the bytes of an
+MP4/MOV, WebM/Matroska or AVI file as a `Uint8Array`, or `{ data, format }`.
+
 ## Decisions
 
 `client.decisions` calls `POST /v1/decisions`. A free-question model reads each
@@ -264,11 +267,11 @@ it again when a model's weights or the kind of inputs change.
 
 With `onSecondError: "first"` the first model's result stands when the second
 model fails, is down or finds the input too long. `secondError` then holds the
-reason, and with `combine` the first model's own limit decides `flagged`. Give
-the second stage a client with short time limits: by default a call waits up to
-900 seconds for a model that is not there. `provisionTimeout` limits the waits
-and retries, and `timeoutMs` limits one attempt. That client can also point to
-another server.
+reason, and with `combine` the first model's own limit decides `flagged`. A call
+that the client refuses before sending it still throws. Give the second stage a
+client with short time limits: by default a call waits up to 900 seconds for a
+model that is not there. `provisionTimeout` limits the waits and retries, and
+`timeoutMs` limits one attempt. That client can also point to another server.
 
 [Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
 runs both stages with published models, from an empty machine.

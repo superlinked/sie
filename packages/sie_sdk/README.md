@@ -336,12 +336,13 @@ it again when a model's weights or the kind of inputs change.
 
 With `on_second_error="first"` the first model's result stands when the second
 model fails, is down or finds the input too long. `second_error` then holds the
-reason, and with `combine` the first model's own limit decides `flagged`. Give
-the second stage short time limits: by default a call waits up to 900 seconds for
-a model that is not there. `provision_timeout_s` limits the waits and retries. The
-`timeout_s` of `second_client` limits how long an attempt waits for the headers
-and then for the body, so a call normally ends within about `provision_timeout_s`
-plus twice `timeout_s`. That client can also point to another server.
+reason, and with `combine` the first model's own limit decides `flagged`. A call
+that the client refuses before sending it still raises. Give the second stage
+short time limits: by default a call waits up to 900 seconds for a model that is
+not there. `provision_timeout_s` limits the waits and retries. The `timeout_s`
+of `second_client` limits how long an attempt waits for the headers and then for
+the body, so a call normally ends within about `provision_timeout_s` plus twice
+`timeout_s`. That client can also point to another server.
 
 [Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
 runs both stages with published models, from an empty machine.
@@ -498,6 +499,15 @@ and subtracting them from client latency does not isolate network latency.
 Direct Python servers can emit the worker-named headers for their own stage
 timings without publish/wait headers. Those values are preserved too; header
 presence alone does not identify the serving path.
+
+## Video
+
+For a model that accepts video, `encode()` takes a file path or the encoded bytes
+of an MP4/MOV, WebM/Matroska or AVI file:
+
+```python
+result = client.encode("Qwen/Qwen3-VL-Embedding-2B", Item(video="clip.mp4"))
+```
 
 ## Truncated encode inputs
 

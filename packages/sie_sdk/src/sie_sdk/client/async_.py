@@ -159,6 +159,7 @@ from ._shared import (
     compute_retry_delay,
     continuation_deadline,
     continuation_timeout,
+    convert_encode_item_for_wire,
     convert_score_images_for_wire,
     copy_base_url_headers,
     dump_json,
@@ -1712,12 +1713,14 @@ class SIEAsyncClient:
         single_item = not isinstance(items, list)
         items_list = [items] if single_item else items
 
-        # Convert images to JPEG bytes for transport.
-        # Only copy items that have images — text-only items are passed through directly
-        items_for_wire = [
-            convert_item_images({**item}) if "images" in item else item  # ty: ignore[invalid-argument-type]
-            for item in items_list
-        ]
+        def convert_items() -> list[Any]:
+            return [convert_encode_item_for_wire(item) for item in items_list]
+
+        # A video can be a path to a large file; off-load the read so it does not stall the event loop.
+        if any("video" in item for item in items_list):
+            items_for_wire = await asyncio.to_thread(convert_items)
+        else:
+            items_for_wire = convert_items()
 
         # Build request body
         request_body: dict[str, Any] = {"items": items_for_wire}

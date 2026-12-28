@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as errors from "../src/errors.js";
 import {
   type CascadeOptions,
   type CascadeRequest,
@@ -234,13 +235,11 @@ const camel = (_key: string, value: unknown): unknown =>
         ]),
       )
     : value;
-const SHARED: Shared = JSON.parse(
-  readFileSync(
-    fileURLToPath(new URL("../../wire-fixtures/cascade.json", import.meta.url)),
-    "utf-8",
-  ),
-  camel,
+const FIXTURE = readFileSync(
+  fileURLToPath(new URL("../../wire-fixtures/cascade.json", import.meta.url)),
+  "utf-8",
 );
+const SHARED: Shared = JSON.parse(FIXTURE, camel);
 // The messages name the options as each language spells them.
 const spelled = (match: string) => match.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 
@@ -249,6 +248,29 @@ function failure(said: Score | SharedError): Score | Error {
   if (said.error === "ServerError") return new ServerError(said.message, said.code, 500);
   if (said.error === "InputTooLongError") return new InputTooLongError(said.message);
   return new SIEConnectionError(said.message);
+}
+
+/** What a second call does in a shared case, with the field names of the server and of Python. */
+interface SecondFailure {
+  name: string;
+  reply?: object;
+  error?: string;
+  code?: string;
+  status?: number;
+  second_error: string | null;
+}
+const SECOND_FAILURES: SecondFailure[] = JSON.parse(FIXTURE).second_failures;
+
+function secondFailure({ reply, error = "", code, status }: SecondFailure): object {
+  if (reply !== undefined) return reply;
+  if (error === "RequestError") return new RequestError("lost", code, status);
+  if (error === "ServerError") return new ServerError("lost", code, status);
+  if (error === "CancelledError") return new DOMException("lost", "AbortError");
+  const own = { TypeError, ValueError: RangeError, Exception: Error };
+  const kinds = { ...own, ...errors } as unknown as Record<string, new (_: string) => Error>;
+  const Kind = kinds[error];
+  if (Kind === undefined) throw new Error(`unknown error in the fixture: ${error}`);
+  return new Kind("lost");
 }
 
 describe("second look", () => {
@@ -354,80 +376,52 @@ describe("second look", () => {
     ]);
   });
 
-  it.each([
-    {
-      name: "no answers",
-      said: { answers: [], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "no usage",
-      said: { answers: [{ type: "predicate", name: "spam", probability: 0.9 }] },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "an empty answer",
-      said: { answers: [{}], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a null probability",
-      said: { answers: [{ type: "predicate", probability: null }], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a null usage",
-      said: { answers: [{ type: "refusal" }], usage: { input_tokens: null } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a null answer",
-      said: { answers: [null], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a probability as text",
-      said: { answers: [{ type: "predicate", probability: "0.9" }], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "two answers to one question",
-      said: { answers: [{ type: "refusal" }, { type: "refusal" }], usage: { input_tokens: 1 } },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "a number for the usage",
-      said: { answers: [{ type: "refusal" }], usage: 5 },
-      code: "INVALID_RESPONSE",
-    },
-    {
-      name: "an error of the package's other build",
-      said: Object.assign(new Error("lost"), { name: "SIEConnectionError" }),
-      code: "SIEConnectionError",
-    },
-    {
-      name: "a lost connection",
-      said: new SIEConnectionError("connection reset", "other"),
-      code: "SIEConnectionError",
-    },
-  ])("keeps or throws any failure of the second call: $name", async ({ said, code }) => {
-    const second = { text: said };
-    const kept = await run({ text: [0.5, 0.1, 0.5] }, { second }, { onSecondError: "first" })
-      .outcome;
-    expect(kept.results[0]?.get("spam")).toMatchObject({ stage: "first", secondError: { code } });
-    await expect(run({ text: [0.5, 0.1, 0.5] }, { second }).outcome).rejects.toThrow();
+  it.each(SECOND_FAILURES)("$name", async (failed) => {
+    const second = { text: secondFailure(failed) };
+    const scores = { text: [0.5, 0.1, 0.5] };
+    const { outcome } = run(scores, { second }, { onSecondError: "first" });
+    if (failed.second_error === null) {
+      await expect(outcome).rejects.toThrow("lost");
+    } else {
+      const { results } = await outcome;
+      expect(results[0]?.get("spam")).toMatchObject({
+        stage: "first",
+        secondError: { code: failed.second_error },
+      });
+    }
+    if (failed.second_error !== "INPUT_TOO_LONG") {
+      await expect(run(scores, { second }).outcome).rejects.toThrow();
+    }
   });
 
-  it.each([
-    { name: "a mistake in the call", thrown: new TypeError("not a function") },
-    { name: "the caller's own abort", thrown: new DOMException("stopped", "AbortError") },
-  ])("throws $name also with onSecondError first", async ({ thrown }) => {
+  it("keeps every error class of the package's other build", async () => {
+    vi.resetModules(); // The other build has classes of its own, as a second copy of the module has.
+    const { isSdkError: _, ...classes } = await import("../src/errors.js");
+    expect(classes.SIEError).not.toBe(errors.SIEError);
+    for (const [name, Kind] of Object.entries(classes)) {
+      const lost = new (Kind as new (...args: unknown[]) => Error)("lost", {}, 500);
+      expect([name, lost instanceof errors.SIEError]).toEqual([lost.name, false]);
+      const { outcome } = run(
+        { text: [0.5, 0.1, 0.5] },
+        { second: { text: lost } },
+        { onSecondError: "first" },
+      );
+      const { results } = await outcome;
+      expect(results[0]?.get("spam")).toMatchObject({
+        stage: "first",
+        secondError: { message: "lost" },
+      });
+    }
+  });
+
+  it("throws an error that only has the name of an SDK error", async () => {
+    const own = Object.assign(new Error("mine"), { name: "ServerError", statusCode: 500 });
     const { outcome } = run(
       { text: [0.5, 0.1, 0.5] },
-      { second: { text: thrown } },
+      { second: { text: own } },
       { onSecondError: "first" },
     );
-    await expect(outcome).rejects.toThrow(thrown.message);
+    await expect(outcome).rejects.toBe(own);
   });
 
   it.each([

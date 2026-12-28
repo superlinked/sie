@@ -15,7 +15,7 @@ import type {
   DecisionResult,
   PredicateQuestion,
 } from "./decisions.js";
-import { RequestError } from "./errors.js";
+import { RequestError, type SIEError, isSdkError } from "./errors.js";
 
 // Limits of one /v1/decisions request.
 const MAX_INPUTS = 512;
@@ -146,7 +146,8 @@ export interface CascadeOptions extends DecisionOptions {
   /**
    * What a failed second-stage call does. `"throw"` (the default) rejects,
    * except that an input too long for the second model gets no answer. `"first"`
-   * keeps the first model's result and puts the reason into `secondError`.
+   * keeps the first model's result and puts the reason into `secondError`. A
+   * call that the client refuses before sending it rejects either way.
    */
   onSecondError?: "throw" | "first";
 }
@@ -318,7 +319,18 @@ function count(
 /** Whether an answer has its type, and a predicate its probability. */
 function isReadable(answer: DecisionAnswer | undefined): boolean {
   if (typeof answer?.type !== "string") return false;
-  return answer.type !== "predicate" || typeof answer.probability === "number";
+  return answer.type !== "predicate" || Number.isFinite(answer.probability);
+}
+
+/**
+ * Whether an error comes from a failed call, and not from the client refusing to send it, from other
+ * code or from a cancellation.
+ * `second_failures` in `packages/wire-fixtures/cascade.json` holds the rule and its cases for both SDKs.
+ */
+function isFailedCall(error: unknown): error is SIEError {
+  if (!isSdkError(error)) return false;
+  // Without a status the client refused the request before sending it.
+  return error.name !== "RequestError" || (error as RequestError).statusCode !== undefined;
 }
 
 /** Throws `RequestError` unless the second model answered each question once. */
@@ -327,7 +339,7 @@ function checkSecondReply({ answers, usage }: DecisionResult, names: string[]): 
   let problem: string | undefined;
   if (missing !== undefined) problem = `no answer to "${missing}"`;
   else if (answers.length !== names.length) problem = "more answers than questions";
-  else if (typeof usage?.input_tokens !== "number") problem = "no usage";
+  else if (!Number.isFinite(usage?.input_tokens)) problem = "no usage";
   if (problem === undefined) return;
   throw new RequestError(`unreadable decisions response: ${problem}`, "INVALID_RESPONSE", 200);
 }
@@ -477,17 +489,7 @@ export async function cascadeDecisions(
       checkSecondReply(reply, names);
     } catch (caught) {
       const tooLong = caught instanceof RequestError && caught.code === TOO_LONG;
-      if (onSecondError === "throw" && !tooLong) throw caught;
-      // A mistake in the call, or its end by the caller. Not "no SIEError": the other build of this
-      // package has a class of its own.
-      if (
-        !(caught instanceof Error) ||
-        caught instanceof TypeError ||
-        caught instanceof RangeError ||
-        caught.name === "AbortError"
-      ) {
-        throw caught;
-      }
+      if (!tooLong && (onSecondError === "throw" || !isFailedCall(caught))) throw caught;
       const { code } = caught as { code?: unknown };
       error = { code: typeof code === "string" ? code : caught.name, message: caught.message };
       reply = undefined;
