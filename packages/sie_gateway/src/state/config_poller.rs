@@ -76,9 +76,9 @@ use crate::state::config_epoch::ConfigEpoch;
 use crate::state::model_registry::ModelRegistry;
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
-/// How long an early poll waits at least after the poll before it: the first
-/// one, and the most it doubles to.
+/// The least wait between a poll and an early one after it.
 const MIN_EARLY_POLL_GAP: Duration = Duration::from_secs(1);
+/// The most that this wait doubles to.
 const MAX_EARLY_POLL_GAP: Duration = Duration::from_secs(4);
 
 /// Wait for the next regular poll or for an early one, which a refused delta
@@ -440,6 +440,25 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    #[test]
+    fn only_a_failure_that_a_new_request_can_end_is_repeated_early() {
+        let failed_request = BootstrapError::BadStatus {
+            status: 503,
+            url: String::new(),
+            body: String::new(),
+        };
+        assert!(repeat_early(&failed_request, true));
+        assert!(!repeat_early(&failed_request, false));
+        assert!(repeat_early(&BootstrapError::Superseded, false));
+        let not_installed = BootstrapError::PartialApply {
+            epoch: 2,
+            applied: 1,
+            failed: 1,
+            total: 2,
+        };
+        assert!(!repeat_early(&not_installed, true));
     }
 
     #[tokio::test(start_paused = true)]

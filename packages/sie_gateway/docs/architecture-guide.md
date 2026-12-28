@@ -331,8 +331,8 @@ The poller retains a pending retry after a failed bootstrap, even if a concurren
 delta makes epochs and fingerprints match. Only a successful bootstrap clears
 that retry; failed epoch reads leave it pending. An export that a local change
 made stale is fetched again with an early poll (§4.2). So is one that a refused
-delta waits for, when a request to `sie-config` failed. An export that the
-gateway cannot install waits for the next poll.
+delta waits for, when a request to `sie-config` failed. An export that
+arrives but cannot be installed waits for the next regular poll.
 
 - If **any** model entry failed (`outcome.failed > 0`), `bootstrap_once` returns `BootstrapError::PartialApply` and **advances neither `ConfigEpoch`, `BundlesHash`, nor `BundleConfigHashesHash`**. The poller will detect drift on the next tick and retry.
 - If all entries applied, `bootstrap_once` advances `ConfigEpoch` via `set_max(outcome.epoch)`, stores `outcome.bundles_hash` into `BundlesHash`, stores `outcome.bundle_config_hashes_hash` into `BundleConfigHashesHash`, marks the replica bootstrapped (`ConfigEpoch::mark_bootstrapped`, which `/readyz` reads), and the retry task exits.
