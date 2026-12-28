@@ -46,12 +46,7 @@ The command writes these files to `runs/cloud-042/`:
 
 It fails if DINO returns no usable gap, if two aligned text candidates cannot be found, or if OCR does not return three upper lines and four distinct lower lines.
 
-For a self-hosted GPU deployment, the equivalent model command is:
-
-```bash
-sie-server serve \
-  --models IDEA-Research/grounding-dino-base,lightonai/LightOnOCR-2-1B
-```
+The two models are in two bundles: `IDEA-Research/grounding-dino-base` in `default` and `lightonai/LightOnOCR-2-1B` in `sglang-vision-extract`. One `sie-server` container serves one bundle, so a single container can't run the example. For a self-hosted GPU deployment, the [Helm chart](../../deploy/helm/sie-cluster/README.md) sets up a cluster with one gateway URL for all bundles.
 
 ## Exact launch pins
 
