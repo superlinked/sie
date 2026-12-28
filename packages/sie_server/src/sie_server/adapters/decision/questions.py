@@ -22,7 +22,7 @@ def describe(value: Any, limit: int, *, indent: int | None = None) -> str:
     if isinstance(value, str):
         if len(value) > limit:
             raise InputTooLongError(
-                f"The input has {len(value)} characters; the model takes at most {limit}. No input was truncated"
+                f"A text of {len(value)} characters is over the limit of {limit} characters. No input was truncated"
             )
         return value
     if not isinstance(value, (dict, list)):
@@ -33,7 +33,7 @@ def describe(value: Any, limit: int, *, indent: int | None = None) -> str:
         for piece in json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=indent).iterencode(value):
             length += len(piece)
             if length > limit:
-                raise InputTooLongError("Decision input exceeds the character budget; no input was truncated")
+                raise InputTooLongError(f"A JSON value is over the limit of {limit} characters. No input was truncated")
             pieces.append(piece)
     except InputTooLongError:
         raise

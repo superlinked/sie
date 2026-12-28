@@ -78,8 +78,10 @@ def test_qev_indented_json_is_bounded_before_tokenization():
 
 def test_a_text_over_the_character_limit_is_refused_with_its_length_and_the_limit():
     assert describe("x" * 64, 64) == "x" * 64
-    with pytest.raises(InputTooLongError, match=r"has 65 characters; the model takes at most 64\."):
+    with pytest.raises(InputTooLongError, match=r"text of 65 characters is over the limit of 64 characters\."):
         describe("x" * 65, 64)
+    with pytest.raises(InputTooLongError, match=r"JSON value is over the limit of 64 characters\."):
+        describe(["x" * 65], 64)
 
 
 def test_a_row_over_the_token_limit_is_refused_with_its_length_and_the_limit():
@@ -95,7 +97,7 @@ def test_knowline_rejects_indentation_expansion_without_tokenizing_it():
     for _ in range(60):
         state = {"key": state}
     assert len(describe(state, 10000)) < 10000
-    with pytest.raises(InputTooLongError, match="character budget"):
+    with pytest.raises(InputTooLongError, match=r"rendered text is over the limit of 10000 characters\."):
         knowline.render_value(state, limit=10000)
 
 
