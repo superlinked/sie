@@ -2839,14 +2839,14 @@ async fn a_gateway_gets_the_results_it_missed_when_it_asks() {
         )
         .await
         .expect("publish");
-    let mut answer = async || timeout(Duration::from_secs(1), answers.next()).await;
-    assert!(answer().await.is_err(), "nobody asked");
+    let mut answer = async |seconds| timeout(Duration::from_secs(seconds), answers.next()).await;
+    assert!(answer(1).await.is_err(), "nobody asked");
 
     client
         .publish("results_wanted.gw", question.into())
         .await
         .expect("publish");
-    let again = answer()
+    let again = answer(10)
         .await
         .expect("the result is sent again")
         .expect("answer");
@@ -2854,7 +2854,7 @@ async fn a_gateway_gets_the_results_it_missed_when_it_asks() {
     let result: WorkResult = rmp_serde::from_slice(&again.payload).expect("WorkResult");
     assert!(result.success);
     assert_eq!((result.request_id.as_str(), result.item_index), ("r1", 0));
-    assert!(answer().await.is_err(), "only what the gateway named");
+    assert!(answer(1).await.is_err(), "only what the gateway named");
 }
 
 /// Sustained-load variant: many publishes spread over a few seconds (so

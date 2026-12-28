@@ -4,7 +4,7 @@
 //! this sidecar cannot see it. After its reconnect the gateway names the items
 //! it still waits for on `results_wanted.{router_id}`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use async_nats::Subject;
@@ -14,9 +14,9 @@ use tokio::time::Instant;
 
 /// The gateway asks for the last time 15 s after its reconnect.
 const MAX_AGE: Duration = Duration::from_secs(30);
-/// Bound on the memory that the results keep in use. The oldest go first. At
-/// 5 MB of results per second this covers 13 s: until a gateway has replaced its
-/// connection, and until what it asks for is sent.
+/// Bound on the memory that the results keep in use. The oldest go first, also
+/// when they are still to be sent again. At 5 MB of results per second this
+/// covers 13 s.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// A larger result would push out most of the others and take longer to send
 /// again than a request can usually wait.
@@ -37,6 +37,28 @@ struct RequestItems<'a> {
     items: Vec<u32>,
 }
 
+impl<'a> ResultsWanted<'a> {
+    /// The items by request id.
+    pub(crate) fn items(&self) -> HashMap<&'a str, HashSet<u32>> {
+        let mut items: HashMap<_, HashSet<_>> = HashMap::new();
+        for request in &self.requests {
+            let of_request = items.entry(request.request_id).or_default();
+            of_request.extend(&request.items);
+        }
+        items
+    }
+}
+
+/// Whether a result is to be sent again.
+#[derive(Clone, Copy, PartialEq)]
+enum Resend {
+    No,
+    /// It was probably lost with this sidecar's connection.
+    Unasked,
+    /// A gateway asks for it, or it is being sent.
+    Asked,
+}
+
 /// One result as it was published: a single message, or all chunks of a large
 /// result.
 struct Kept {
@@ -45,7 +67,7 @@ struct Kept {
     item_index: u32,
     messages: Vec<Bytes>,
     counted: usize,
-    wanted: bool,
+    resend: Resend,
 }
 
 #[derive(Default)]
@@ -55,8 +77,10 @@ pub(crate) struct KeptResults {
     /// The number of results dropped so far, which is the position of the first
     /// one in `kept`.
     dropped: usize,
-    /// Positions of the results to send again.
-    wanted: VecDeque<usize>,
+    /// Positions of the results that gateways ask for.
+    asked: VecDeque<usize>,
+    /// Positions of the other results to send again, which come after those.
+    unasked: VecDeque<usize>,
 }
 
 impl KeptResults {
@@ -79,7 +103,7 @@ impl KeptResults {
             item_index,
             messages,
             counted,
-            wanted: false,
+            resend: Resend::No,
         });
         self.prune();
     }
@@ -94,33 +118,36 @@ impl KeptResults {
         }
     }
 
-    /// Mark the results that the gateway `router_id` names. Returns how many
-    /// more are to be sent now.
-    pub(crate) fn want(&mut self, router_id: &str, question: &ResultsWanted<'_>) -> usize {
+    /// Mark the results that the gateway `router_id` names by request id and
+    /// item. Returns how many of them were not marked before.
+    pub(crate) fn want(
+        &mut self,
+        router_id: &str,
+        mut missing: HashMap<&str, HashSet<u32>>,
+    ) -> usize {
         self.prune();
         let inbox = format!("_INBOX.{router_id}.");
-        let mut missing: HashSet<(&str, u32)> = question
-            .requests
-            .iter()
-            .flat_map(|request| request.items.iter().map(|&item| (request.request_id, item)))
-            .collect();
-        let already_wanted = self.wanted.len();
-        // An item that ran twice has two results. One is enough. In front of the
-        // copies that nobody asked for, and the oldest first, which is the
-        // closest to its timeout.
+        let already_asked = self.asked.len();
+        let mut left: usize = missing.values().map(HashSet::len).sum();
+        // An item that ran twice has two results. One is enough. The oldest goes
+        // first, which is the closest to its timeout.
         for (index, kept) in self.kept.iter_mut().enumerate().rev() {
-            if missing.is_empty() {
+            if left == 0 {
                 break;
             }
-            let Some(request_id) = kept.subject.strip_prefix(inbox.as_str()) else {
+            let request_id = kept.subject.strip_prefix(inbox.as_str());
+            let Some(items) = request_id.and_then(|id| missing.get_mut(id)) else {
                 continue;
             };
-            if missing.remove(&(request_id, kept.item_index)) && !kept.wanted {
-                kept.wanted = true;
-                self.wanted.push_front(self.dropped + index);
+            if items.remove(&kept.item_index) {
+                left -= 1;
+                if kept.resend != Resend::Asked {
+                    kept.resend = Resend::Asked;
+                    self.asked.push_front(self.dropped + index);
+                }
             }
         }
-        self.wanted.len() - already_wanted
+        self.asked.len() - already_asked
     }
 
     /// Mark the results over `size` bytes published after `since`, or up to
@@ -128,24 +155,44 @@ impl KeptResults {
     pub(crate) fn want_larger_than(&mut self, size: usize, since: Instant, margin: Duration) {
         for (index, kept) in self.kept.iter_mut().enumerate() {
             let is_recent = since.saturating_duration_since(kept.at) <= margin;
-            if is_recent && kept.counted > size && !kept.wanted {
-                kept.wanted = true;
-                self.wanted.push_back(self.dropped + index);
+            if is_recent && kept.counted > size && kept.resend == Resend::No {
+                kept.resend = Resend::Unasked;
+                self.unasked.push_back(self.dropped + index);
             }
         }
     }
 
-    /// The next result to send again.
-    pub(crate) fn next_wanted(&mut self) -> Option<(Subject, Vec<Bytes>)> {
+    /// The next result to send again, and its position. It counts as being sent
+    /// until `sent_again` or `put_back`.
+    pub(crate) fn next_wanted(&mut self) -> Option<(usize, Subject, Vec<Bytes>)> {
         self.prune();
-        while let Some(position) = self.wanted.pop_front() {
-            let index = position.checked_sub(self.dropped);
-            if let Some(kept) = index.and_then(|index| self.kept.get_mut(index)) {
-                kept.wanted = false;
-                return Some((kept.subject.clone(), kept.messages.clone()));
+        loop {
+            let (position, marked) = match self.asked.pop_front() {
+                Some(position) => (position, Resend::Asked),
+                None => (self.unasked.pop_front()?, Resend::Unasked),
+            };
+            // It may have been dropped, or asked for since it was marked.
+            if let Some(kept) = self.get_mut(position).filter(|kept| kept.resend == marked) {
+                kept.resend = Resend::Asked;
+                return Some((position, kept.subject.clone(), kept.messages.clone()));
             }
         }
-        None
+    }
+
+    /// A gateway that still misses the result may ask for it again.
+    pub(crate) fn sent_again(&mut self, position: usize) {
+        if let Some(kept) = self.get_mut(position) {
+            kept.resend = Resend::No;
+        }
+    }
+
+    /// The result could not be sent. It is the next one again.
+    pub(crate) fn put_back(&mut self, position: usize) {
+        self.asked.push_front(position);
+    }
+
+    fn get_mut(&mut self, position: usize) -> Option<&mut Kept> {
+        self.kept.get_mut(position.checked_sub(self.dropped)?)
     }
 
     #[cfg(test)]

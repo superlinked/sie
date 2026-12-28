@@ -347,7 +347,10 @@ impl WorkPublisher {
     /// NATS connection was replaced.
     pub(crate) fn results_wanted(&self, router_id: &str, question: &[u8]) {
         match self.sent.want(router_id, question) {
-            Ok(0) => debug!(router_id, "a gateway asks for results that are not here"),
+            Ok(0) => debug!(
+                router_id,
+                "a gateway asks for results that are not here or on their way"
+            ),
             Ok(results) => info!(router_id, results, "a gateway asks for results again"),
             Err(error) => warn!(router_id, error = %error, "undecodable request for results"),
         }

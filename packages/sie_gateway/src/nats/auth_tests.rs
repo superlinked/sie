@@ -9,6 +9,7 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -472,6 +473,7 @@ async fn gateway_asks_the_workers_for_the_results_it_missed() {
         .start_inbox_subscription(&gateway)
         .await
         .expect("inbox");
+    let received = gateway.statistics();
     let reconnect = manager.reconnect_notify();
     let reconnected = Arc::clone(&publisher);
     tokio::spawn(async move {
@@ -537,9 +539,15 @@ async fn gateway_asks_the_workers_for_the_results_it_missed() {
             .expect("publish result");
         worker.flush().await.expect("worker flush");
     };
+    let received_before = received.in_messages.load(Ordering::Relaxed);
     send_result(0, "before the loss").await;
-    // Until the gateway has it.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while received.in_messages.load(Ordering::Relaxed) == received_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the gateway has the first result");
     proxy.strand().await;
     send_result(1, "lost").await;
 
@@ -558,11 +566,11 @@ async fn gateway_asks_the_workers_for_the_results_it_missed() {
     let missing = |items: &[u32]| serde_json::json!({"requests": [{"request_id": request_id, "items": items}]});
     assert_eq!(next_question().await, missing(&[1, 2]));
     send_result(1, "sent again").await;
-    assert_eq!(
-        next_question().await,
-        missing(&[2]),
-        "the first answer came"
-    );
+    let mut question = next_question().await;
+    while question == missing(&[1, 2]) {
+        question = next_question().await;
+    }
+    assert_eq!(question, missing(&[2]), "the first answer came");
     // A second sidecar had it too, and the item in work ends normally.
     send_result(1, "another copy").await;
     send_result(0, "another copy").await;
@@ -580,11 +588,15 @@ async fn gateway_asks_the_workers_for_the_results_it_missed() {
         runs,
         ["before the loss", "sent again", "after the reconnect"]
     );
+    let mut later = Vec::new();
+    while let Ok(question) = tokio::time::timeout(Duration::from_secs(5), questions.next()).await {
+        let question = question.expect("subscription open").payload;
+        later.push(rmp_serde::from_slice::<serde_json::Value>(&question).expect("question"));
+    }
+    // One of them may have been on its way when the last result came.
     assert!(
-        tokio::time::timeout(Duration::from_secs(4), questions.next())
-            .await
-            .is_err(),
-        "nothing is missing any more"
+        later.is_empty() || later == [missing(&[2])],
+        "nothing is missing any more: {later:?}"
     );
 }
 

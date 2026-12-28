@@ -294,7 +294,8 @@ bounded. Otherwise they could overload a gateway's connection, and the server
 would close it. Each sidecar:
 
 - repeats results of at most 64 KiB in these rounds, and at most 4 MiB in a round,
-  the newest ones. Larger results are sent again only once;
+  the newest ones. Larger results are sent again only once, and only if they were
+  first sent before the reconnect;
 - sends copies at no more than 1 MiB per second, counting each one as at least
   1 KiB, and adds a random delay to each round;
 - stops repeating a result 45 s after it was first sent, also when the connection
@@ -315,17 +316,25 @@ subject it was first sent to. For this a sidecar:
 
 - keeps the results of the last 30 s, at most 64 MiB, the newest ones. Results in
   several chunks are kept too, up to 8 MiB each. The large results that are sent
-  again after a reconnect come from here as well;
-- sends these copies within the same 1 MiB per second as the repeats above, and
-  waits a random part of the first copy's sending time, because every sidecar
-  gets the question at the same moment;
+  again after a reconnect come from here as well, after those that a gateway asks
+  for;
+- sends these copies and the repeats above at no more than 1 MiB per second
+  together. While both are being sent, each gets half;
+- sends each result at a random moment of the time that it may take at this rate,
+  because every sidecar gets the question at the same moment. The chunks of a
+  result are sent together, because the gateway reserves memory for a result from
+  its first chunk to its last;
 - sends a result once for a question, also when the gateway asks again before the
-  copy is sent.
+  copy has arrived;
+- keeps what is still to be sent when its own connection is lost, and goes on
+  after the reconnect.
 
 A gateway or a sidecar without this feature ignores the other's, so they can be
 upgraded in any order. The NATS users need the permission for `results_wanted.>`,
 which the chart grants. Without it the NATS server refuses the subject, both
-sides log that, and everything else works.
+sides log that, and everything else works. When the server gets the permission
+only after the sidecar's start, the sidecar hears questions at most 5 minutes
+later, because it subscribes again when none has come for that long.
 
 Lost ACKs are not repeated. Without a confirmation that the gateway has the
 result, JetStream must still be able to redeliver the item, so it runs again

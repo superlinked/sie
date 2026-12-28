@@ -448,7 +448,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
     let results_wanted_handle = spawn_results_wanted_subscriber(
         nats_client.clone(),
         Arc::clone(&publisher),
-        shutdown.clone(),
+        Duration::from_secs(300),
     )
     .await?;
 
@@ -1451,11 +1451,11 @@ async fn spawn_work_cancel_subscriber(
 
 /// A gateway that lost its NATS connection publishes the items it still waits
 /// for on `results_wanted.{router_id}` after its reconnect. Results that this
-/// sidecar published lately are sent again.
+/// sidecar published lately are sent again, also while it shuts down.
 async fn spawn_results_wanted_subscriber(
     nats_client: async_nats::Client,
     publisher: Arc<WorkPublisher>,
-    shutdown: Arc<Shutdown>,
+    renew_after: Duration,
 ) -> anyhow::Result<JoinHandle<()>> {
     let mut sub = nats_client
         .subscribe("results_wanted.>")
@@ -1464,10 +1464,15 @@ async fn spawn_results_wanted_subscriber(
 
     Ok(tokio::spawn(async move {
         loop {
-            let msg = tokio::select! {
-                biased;
-                _ = shutdown.wait() => return,
-                msg = sub.next() => msg,
+            let Ok(msg) = tokio::time::timeout(renew_after, sub.next()).await else {
+                // A server that gets the permission for this subject only after
+                // the sidecar's start keeps the connection, but not the refused
+                // subscription.
+                match nats_client.subscribe("results_wanted.>").await {
+                    Ok(renewed) => sub = renewed,
+                    Err(e) => warn!(error = %e, "results-wanted: cannot subscribe again"),
+                }
+                continue;
             };
             // The client restores the subscription after a reconnect. It ends
             // only with the client.
@@ -2354,6 +2359,50 @@ async fn run_pull_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As after a permission that the NATS server gets later than the sidecar.
+    #[tokio::test]
+    async fn a_refused_subscription_for_questions_is_renewed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().0.into_split();
+            let info = "INFO {\"server_id\":\"test\",\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1024}\r\n";
+            write.write_all(info.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut refused = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let answer = match line.split(' ').next() {
+                    Some("PING") => "PONG\r\n",
+                    Some("SUB") if refused => return line,
+                    Some("SUB") => {
+                        refused = true;
+                        "-ERR 'Permissions Violation for Subscription to \"results_wanted.>\"'\r\n"
+                    }
+                    _ => continue,
+                };
+                write.write_all(answer.as_bytes()).await.unwrap();
+            }
+            panic!("the client left");
+        });
+        let client = async_nats::connect(url).await.unwrap();
+        let publisher = Arc::new(WorkPublisher::new(
+            client.clone(),
+            Arc::new(SentLog::default()),
+            "w",
+            crate::observability::metrics::SidecarTelemetry::default(),
+        ));
+        let renew_after = Duration::from_millis(50);
+        let subscriber = spawn_results_wanted_subscriber(client, publisher, renew_after);
+        let subscriber = subscriber.await.unwrap();
+        let renewed = tokio::time::timeout(Duration::from_secs(10), server).await;
+        assert!(renewed
+            .unwrap()
+            .unwrap()
+            .starts_with("SUB results_wanted.> "));
+        subscriber.abort();
+    }
 
     #[test]
     fn only_continuous_silence_means_that_the_consumer_leader_is_gone() {

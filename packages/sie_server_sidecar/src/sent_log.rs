@@ -55,6 +55,9 @@ const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Shared by all copies: the repeated results and those a gateway asks for.
 const BYTES_PER_SECOND: usize = 1024 * 1024;
+/// The two senders of copies.
+const REPEATED: usize = 0;
+const WANTED: usize = 1;
 /// How far a late timer may be made up for.
 const MAX_CATCH_UP: Duration = Duration::from_millis(10);
 /// A smaller result counts as this much, which also bounds the message rate.
@@ -98,8 +101,8 @@ struct State {
     kept: KeptResults,
     disconnected_at: Option<Instant>,
     reconnected_at: Option<Instant>,
-    /// When the next copy may be sent.
-    next_copy_at: Option<Instant>,
+    /// When each sender may send its next copy.
+    next_copy_at: [Option<Instant>; 2],
 }
 
 impl State {
@@ -164,14 +167,16 @@ impl SentLog {
             .push(subject, item_index, messages, allocated);
     }
 
-    /// The gateway `router_id` asks for results. Returns how many are here.
+    /// The gateway `router_id` asks for results. Returns how many are here and
+    /// not already on their way.
     pub(crate) fn want(
         &self,
         router_id: &str,
         question: &[u8],
     ) -> Result<usize, rmp_serde::decode::Error> {
         let question: ResultsWanted<'_> = rmp_serde::from_slice(question)?;
-        let found = self.state().kept.want(router_id, &question);
+        let items = question.items();
+        let found = self.state().kept.want(router_id, items);
         if found > 0 {
             self.wanted.notify_one();
         }
@@ -268,7 +273,8 @@ impl SentLog {
                     continue;
                 }
                 send(subject, payload).await;
-                self.pace(counted).await;
+                let (_, next) = self.reserve(REPEATED, counted);
+                tokio::time::sleep_until(next).await;
             }
         }
     }
@@ -281,44 +287,45 @@ impl SentLog {
     ) {
         loop {
             self.wanted.notified().await;
-            let mut first = true;
-            while let Some((subject, messages)) = self.next_wanted() {
-                for payload in messages {
-                    let counted = payload.len().max(MIN_COUNTED_BYTES);
-                    // Every sidecar gets the question at the same time.
-                    if std::mem::take(&mut first) {
-                        let wait = sending_time(counted).mul_f64(random_fraction());
-                        tokio::time::sleep(wait).await;
-                    }
-                    // The client would queue the copies. The gateway asks again.
-                    if self.state().disconnected_at.is_some() {
-                        break;
-                    }
-                    send(subject.clone(), payload).await;
-                    self.pace(counted).await;
+            while let Some((position, subject, messages)) = self.next_wanted() {
+                let size: usize = messages.iter().map(Bytes::len).sum();
+                let (start, end) = self.reserve(WANTED, size.max(MIN_COUNTED_BYTES));
+                // Every sidecar gets the question at the same time.
+                let send_at = start + (end - start).mul_f64(random_fraction());
+                tokio::time::sleep_until(send_at).await;
+                // The client would queue the copies. Go on after the reconnect.
+                if self.state().disconnected_at.is_some() {
+                    self.state().kept.put_back(position);
+                    break;
                 }
+                // Without a pause between the chunks: the gateway reserves memory
+                // from the first to the last, and fails requests when it has none.
+                for payload in messages {
+                    send(subject.clone(), payload).await;
+                }
+                tokio::time::sleep_until(end).await;
+                self.state().kept.sent_again(position);
             }
         }
     }
 
-    fn next_wanted(&self) -> Option<(Subject, Vec<Bytes>)> {
+    fn next_wanted(&self) -> Option<(usize, Subject, Vec<Bytes>)> {
         self.state().kept.next_wanted()
     }
 
-    /// Wait until another copy may follow one of `counted` bytes.
-    async fn pace(&self, counted: usize) {
-        let next = {
-            let mut state = self.state();
-            let earliest = Instant::now() - MAX_CATCH_UP;
-            let next = state.next_copy_at.map_or(earliest, |at| at.max(earliest));
-            *state.next_copy_at.insert(next + sending_time(counted))
-        };
-        tokio::time::sleep_until(next).await;
+    /// The time that a copy of `counted` bytes takes of what `sender` may send.
+    /// While both send, each gets half, so that large copies do not hold up the
+    /// small ones.
+    fn reserve(&self, sender: usize, counted: usize) -> (Instant, Instant) {
+        let earliest = Instant::now() - MAX_CATCH_UP;
+        let mut state = self.state();
+        let is_shared = state.next_copy_at[1 - sender].is_some_and(|at| at >= earliest);
+        let bytes_per_second = BYTES_PER_SECOND / if is_shared { 2 } else { 1 };
+        let start = state.next_copy_at[sender].map_or(earliest, |at| at.max(earliest));
+        let end = start + Duration::from_secs_f64(counted as f64 / bytes_per_second as f64);
+        state.next_copy_at[sender] = Some(end);
+        (start, end)
     }
-}
-
-fn sending_time(bytes: usize) -> Duration {
-    Duration::from_secs_f64(bytes as f64 / BYTES_PER_SECOND as f64)
 }
 
 /// From 0 to 1, different for each call and process.
@@ -619,6 +626,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_chunks_of_a_result_are_sent_together() {
+        let (log, copies) = start();
+        let chunk = Bytes::from(vec![0; BYTES_PER_SECOND]);
+        log.keep("_INBOX.gw.r1".into(), 0, vec![chunk; 8], 0);
+        ask(&log, &[("r1", &[0])]);
+        pass(Duration::from_secs(8)).await;
+        let copies = copies.lock().unwrap();
+        assert_eq!(copies.len(), 8);
+        assert!(copies.iter().all(|(at, _)| *at == copies[0].0));
+    }
+
+    /// The gateway names a result until it has all of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_on_its_way_is_not_sent_twice() {
+        let (log, copies) = start();
+        let chunk = Bytes::from(vec![0; BYTES_PER_SECOND]);
+        log.keep("_INBOX.gw.r1".into(), 0, vec![chunk; 8], 0);
+        assert_eq!(ask(&log, &[("r1", &[0])]), 1);
+        for _ in 0..7 {
+            pass(Duration::from_secs(1)).await;
+            assert_eq!(ask(&log, &[("r1", &[0])]), 0);
+        }
+        pass(Duration::from_secs(20)).await;
+        assert_eq!(payloads(&copies).len(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn results_are_kept_for_a_gateway_that_returns_late() {
         let (log, copies) = start();
         keep(&log, "gw.r1", 0, &["result"]);
@@ -675,9 +709,9 @@ mod tests {
         assert_eq!(payloads(&copies), ["lost", "also lost"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_a_gateway_asks_for_goes_first() {
-        let log = SentLog::default();
+        let (log, copies) = start();
         for (request, payload) in [("a", "1"), ("b", "2"), ("c", "3")] {
             let subject = format!("_INBOX.gw.{request}");
             log.keep(
@@ -691,11 +725,26 @@ mod tests {
             keep(&log, &format!("gw.{request}"), 0, &[payload]);
         }
         reconnect(&log);
-        assert_eq!(ask(&log, &[("e", &[0]), ("d", &[0]), ("b", &[0])]), 2);
-        let order: Vec<_> = std::iter::from_fn(|| log.next_wanted())
-            .flat_map(|(_, messages)| messages)
-            .collect();
-        assert_eq!(order, ["4", "5", "1", "2", "3"]);
+        assert_eq!(ask(&log, &[("e", &[0]), ("d", &[0]), ("b", &[0])]), 3);
+        pass(Duration::from_secs(1)).await;
+        assert_eq!(payloads(&copies), ["2", "4", "5", "1", "3"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_copies_leave_room_for_the_small_ones() {
+        const RESULTS: usize = 200;
+        let (log, copies) = start();
+        let large = Bytes::from(vec![0; BYTES_PER_SECOND]);
+        for item in 0..20 {
+            log.keep("_INBOX.gw.r".into(), item, vec![large.clone()], large.len());
+        }
+        for _ in 0..RESULTS {
+            record(&log, "small");
+        }
+        reconnect(&log);
+        pass(Duration::from_millis(6500)).await;
+        let rounds = ROUNDS.iter().filter(|round| round.as_secs() <= 4).count();
+        assert_eq!(count(&copies, "small"), rounds * RESULTS);
     }
 
     #[tokio::test(start_paused = true)]
@@ -761,24 +810,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_answer_is_not_queued_while_disconnected() {
+    async fn an_answer_waits_while_disconnected() {
         let (log, copies) = start();
-        let chunk = Bytes::from(vec![0; BYTES_PER_SECOND / 4]);
-        for request in ["_INBOX.gw.r1", "_INBOX.gw.r2"] {
-            log.keep(request.into(), 0, vec![chunk.clone(); 4], 0);
+        let large = Bytes::from(vec![0; BYTES_PER_SECOND]);
+        for item in 0..4 {
+            log.keep("_INBOX.gw.r".into(), item, vec![large.clone()], large.len());
         }
-        ask(&log, &[("r1", &[0]), ("r2", &[0])]);
-        pass(Duration::from_millis(400)).await;
+        // The reconnect alone does not send them again.
+        pass(LOSS_WINDOW).await;
+        ask(&log, &[("r", &[0, 1, 2, 3])]);
+        pass(Duration::from_secs(1)).await;
         log.observe(&Event::Disconnected);
-        assert!((1..4).contains(&payloads(&copies).len()));
-        pass(Duration::from_secs(5)).await;
+        let sent = copies.lock().unwrap().len();
+        assert!((1..=2).contains(&sent));
+        pass(Duration::from_secs(10)).await;
+        assert_eq!(copies.lock().unwrap().len(), sent);
+        // The gateway kept its connection, so it does not ask again.
         log.observe(&Event::Connected);
-        pass(Duration::from_secs(5)).await;
-        assert!(payloads(&copies).is_empty(), "the gateway asks again");
-
-        ask(&log, &[("r1", &[0])]);
-        pass(Duration::from_secs(2)).await;
-        assert_eq!(payloads(&copies).len(), 4);
+        pass(Duration::from_secs(10)).await;
+        assert_eq!(copies.lock().unwrap().len(), 4);
     }
 
     #[test]
