@@ -902,7 +902,9 @@ config, and lists the model in `unsupported_models`, as it does for a rejected
 export entry. The sidecar stores the hash and the list together in
 `ConfigApplyState` only when the hash exactly matches a non-empty control-plane
 hash. It then publishes a NATS heartbeat at once, because the gateway sends no
-work under a new hash before a worker has reported it.
+work under a new hash before a worker has reported it. After an apply that took
+longer than the readiness freshness window, this heartbeat still says not ready,
+and the next successful IPC `Ping` sends the one that says ready.
 Before anything is committed, the sidecar adopts the backend's IPC `Ping`
 hash, which never replaces a committed pair. `Ping` carries no list, so its hash
 must imply full support: the Python worker scopes it by its image's bundle file,

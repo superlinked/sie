@@ -76,33 +76,55 @@ use crate::state::config_epoch::ConfigEpoch;
 use crate::state::model_registry::ModelRegistry;
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
-/// The shortest time between one poll and an early one after it.
+/// How long an early poll waits at least after the poll before it: the first
+/// one, and the most it doubles to.
 const MIN_EARLY_POLL_GAP: Duration = Duration::from_secs(1);
+const MAX_EARLY_POLL_GAP: Duration = Duration::from_secs(4);
 
 /// Wait for the next regular poll or for an early one, which a refused delta
-/// asks for, or `retry_early`.
+/// asks for. Returns whether something waits for this poll: such a delta, or
+/// `owed`, an earlier poll that has to be repeated early.
 ///
-/// `sie-config` builds one export at a time, and writes wait for it. So `gap`,
-/// the least wait before an early poll, doubles with each early poll until the
-/// next regular one: five early polls at most per [`DEFAULT_POLL_INTERVAL`],
-/// however many deltas are refused.
+/// `sie-config` builds one export at a time, and writes wait for it. So `gap`
+/// doubles with each early poll until the next regular one. That makes nine
+/// early polls at most per [`DEFAULT_POLL_INTERVAL`], however many deltas are
+/// refused.
 async fn next_poll(
     ticker: &mut tokio::time::Interval,
     gap: &mut Duration,
     config_epoch: &ConfigEpoch,
-    retry_early: bool,
-) {
+    owed: bool,
+) -> bool {
     let waited = *gap;
     let early = async {
         tokio::time::sleep(waited).await;
-        if !retry_early {
+        if !owed {
             config_epoch.poll_requested().await;
         }
     };
-    *gap = tokio::select! {
-        _ = ticker.tick() => MIN_EARLY_POLL_GAP,
-        () = early => MIN_EARLY_POLL_GAP.max(waited * 2),
-    };
+    tokio::select! {
+        _ = ticker.tick() => {
+            *gap = MIN_EARLY_POLL_GAP;
+            owed
+        }
+        () = early => {
+            *gap = (waited * 2).clamp(MIN_EARLY_POLL_GAP, MAX_EARLY_POLL_GAP);
+            true
+        }
+    }
+}
+
+/// Whether to repeat a failed poll early. An export that another change
+/// overtook is worth it, and so is a failed request that a refused delta waits
+/// for. An export that this gateway cannot install stays the same.
+fn repeat_early(error: &BootstrapError, awaited: bool) -> bool {
+    match error {
+        BootstrapError::Superseded => true,
+        BootstrapError::PartialApply { .. } => false,
+        BootstrapError::Http(_)
+        | BootstrapError::BadStatus { .. }
+        | BootstrapError::TornRead { .. } => awaited,
+    }
 }
 
 /// Spawn the periodic epoch-poll reconciliation loop.
@@ -148,11 +170,11 @@ pub fn spawn(
         ticker.tick().await;
 
         let mut retry_bootstrap = false;
-        let mut retry_early = false;
+        let mut poll_owed = false;
         let mut early_gap = Duration::ZERO;
         loop {
-            next_poll(&mut ticker, &mut early_gap, &config_epoch, retry_early).await;
-            retry_early = false;
+            let awaited = next_poll(&mut ticker, &mut early_gap, &config_epoch, poll_owed).await;
+            poll_owed = false;
             let local_epoch_val = config_epoch.get();
             let local_bundles_hash = bundles_hash.get();
             let local_bundle_config_hashes_hash = bundle_config_hashes_hash.get();
@@ -164,6 +186,7 @@ pub fn spawn(
                         ConfigOutcome::FetchError,
                     );
                     warn!(status = status, "epoch poll returned non-success");
+                    poll_owed = awaited;
                     continue;
                 }
                 Err(e) => {
@@ -172,6 +195,7 @@ pub fn spawn(
                         ConfigOutcome::FetchError,
                     );
                     warn!(error = %e, "epoch poll failed");
+                    poll_owed = awaited;
                     continue;
                 }
             };
@@ -272,7 +296,7 @@ pub fn spawn(
                     }
                     Err(e) => {
                         retry_bootstrap = true;
-                        retry_early = matches!(e, BootstrapError::Superseded);
+                        poll_owed = repeat_early(&e, awaited);
                         telemetry::record_config_operation(
                             ConfigOperation::Reconcile,
                             telemetry_outcome(&e),
@@ -330,7 +354,7 @@ pub fn spawn(
                     }
                     Err(e) => {
                         retry_bootstrap = true;
-                        retry_early = matches!(e, BootstrapError::Superseded);
+                        poll_owed = repeat_early(&e, awaited);
                         telemetry::record_config_operation(
                             ConfigOperation::Reconcile,
                             telemetry_outcome(&e),
@@ -433,11 +457,14 @@ mod tests {
         ticker.tick().await;
         let mut gap = Duration::ZERO;
         let mut polls = Vec::new();
-        for _ in 0..11 {
-            next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
-            polls.push(start.elapsed().as_secs());
+        for _ in 0..19 {
+            let early = next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+            let at = start.elapsed().as_secs();
+            assert_eq!(early, at == 0 || !at.is_multiple_of(30));
+            polls.push(at);
         }
-        assert_eq!(polls, [0, 1, 3, 7, 15, 30, 31, 33, 37, 45, 60]);
+        assert_eq!(polls[..10], [0, 1, 3, 7, 11, 15, 19, 23, 27, 30]);
+        assert_eq!(polls[10..], [31, 33, 37, 41, 45, 49, 53, 57, 60]);
 
         // Once they stop, only regular polls are left, and the next refused
         // delta is answered at once.

@@ -353,7 +353,7 @@ impl NatsManager {
     /// delta from silently claiming we're caught up while the registry
     /// actually missed the change. A refused delta also asks for that poll at
     /// once: until it is through, this gateway expects the old bundle hash and
-    /// finds no worker that already reports the new one, for any model.
+    /// sends no work to a worker that already reports the new one.
     ///
     /// Notifications from untrusted producers are dropped before any
     /// registry mutation or epoch advance; see `is_trusted_producer`.
@@ -1238,6 +1238,8 @@ profiles:
         server: MockServer,
         state: ConfigState,
         exports: Arc<AtomicUsize>,
+        /// The route that answers its next request with `503`.
+        fails_once: Arc<Mutex<Option<&'static str>>>,
     }
 
     impl ConfigService {
@@ -1255,6 +1257,19 @@ profiles:
             let server = MockServer::start().await;
             let state = ConfigState::default();
             let exports = Arc::new(AtomicUsize::new(0));
+            let fails_once = Arc::new(Mutex::new(None));
+            let failing = Arc::clone(&fails_once);
+            Mock::given(move |request: &Request| {
+                failing
+                    .lock()
+                    .unwrap()
+                    .take_if(|route: &mut &str| *route == request.url.path())
+                    .is_some()
+            })
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&server)
+            .await;
             let bundle =
                 "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.sentence_transformer\n";
             let get = |route: &str| Mock::given(method("GET")).and(path(route.to_string()));
@@ -1307,6 +1322,7 @@ profiles:
                 server,
                 state,
                 exports,
+                fails_once,
             }
         }
 
@@ -1331,9 +1347,13 @@ profiles:
         }
 
         async fn export_requested(&self, count: usize) {
-            while self.exports.load(Ordering::SeqCst) < count {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            tokio::time::timeout(EARLY, async {
+                while self.exports.load(Ordering::SeqCst) < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the export is requested early");
         }
     }
 
@@ -1408,6 +1428,20 @@ profiles:
         wait_for_hash(&registry, "hash-3").await;
         assert_eq!(epoch.get(), 3);
         assert_eq!(config.exports.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_for_a_refused_change_is_repeated_early() {
+        for route in ["/v1/configs/epoch", "/v1/configs/export"] {
+            let config = ConfigService::start().await;
+            let (manager, registry, _epoch, _dir) = gateway_behind(&config).await;
+            *config.fails_once.lock().unwrap() = Some(route);
+            manager
+                .apply_notification(&config.write("org/changed", 1024))
+                .await;
+            wait_for_hash(&registry, "hash-2").await;
+            assert_eq!(*config.fails_once.lock().unwrap(), None, "{route}");
+        }
     }
 
     #[tokio::test]
