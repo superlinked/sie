@@ -359,8 +359,9 @@ class _FakeStream:
     def __exit__(self, *exc: object) -> bool:
         return False
 
-    def iter_lines(self) -> Iterator[str]:
-        yield from self._lines
+    def iter_bytes(self) -> Iterator[bytes]:
+        for line in self._lines:
+            yield f"{line}\n".encode()
 
     def read(self) -> bytes:
         return self.content

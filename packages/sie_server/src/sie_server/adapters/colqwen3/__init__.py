@@ -231,7 +231,7 @@ class ColQwen3Adapter(BaseAdapter):
             input_token_counts: list[int] = []
             for idx, item in enumerate(items):
                 if item.text is None:
-                    raise ValueError(_ERR_NO_INPUT)
+                    raise InvalidInputError(_ERR_NO_INPUT)
                 multivector, token_count, fdes[idx] = self._encode_text(item.text, is_query=True, muvera=muvera)
                 multivector_list.append(multivector)
                 input_token_counts.append(token_count)
@@ -268,7 +268,7 @@ class ColQwen3Adapter(BaseAdapter):
                     item.text, is_query=False, muvera=muvera
                 )
             else:
-                raise ValueError(_ERR_NO_INPUT)
+                raise InvalidInputError(_ERR_NO_INPUT)
 
         if all_images:
             per_image_mvs, per_image_fdes = self._encode_images(all_images, muvera=muvera)

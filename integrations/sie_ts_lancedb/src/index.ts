@@ -1,27 +1,26 @@
 /**
  * SIE embedding function and reranker for LanceDB.
  *
- * Provides LanceDB-native components that use SIE for inference:
- * - SIEEmbeddingFunction: Dense embeddings registered as "sie" in LanceDB's registry
+ * Provides components that use SIE for inference:
+ * - SIEEmbeddingFunction: Dense embeddings to store in a table and to search it with
  * - SIEReranker: Cross-encoder reranking for hybrid search pipelines
  *
  * @example
  * ```typescript
  * import { connect } from "@lancedb/lancedb";
- * import { getRegistry, LanceSchema } from "@lancedb/lancedb/embedding";
  * import { SIEEmbeddingFunction } from "@superlinked/sie-lancedb";
  *
  * const func = new SIEEmbeddingFunction({ model: "BAAI/bge-m3" });
- * const schema = LanceSchema({
- *   text: func.sourceField(),
- *   vector: func.vectorField({ dims: 1024 }),
- * });
+ * const texts = ["Hello world", "Goodbye world"];
+ * const vectors = await func.embedDocuments(texts);
  *
  * const db = await connect("/tmp/lancedb");
- * const table = await db.createEmptyTable("docs", schema);
- * await table.add([{ text: "Hello world" }]);  // auto-embeds
+ * const table = await db.createTable(
+ *   "docs",
+ *   texts.map((text, i) => ({ text, vector: vectors[i] })),
+ * );
  *
- * const results = await table.search("hello").limit(5).toArray();
+ * const results = await table.search(await func.embedQuery("hello")).limit(5).toArray();
  * ```
  */
 
@@ -59,23 +58,12 @@ export interface SIEEmbeddingFunctionOptions {
 /**
  * Dense text embeddings via SIE for LanceDB.
  *
- * Implements LanceDB's EmbeddingFunction interface. Embeddings are computed
- * automatically when using `sourceField()` / `vectorField()` schema helpers.
+ * Call `embedDocuments()` for the rows of a table and `embedQuery()` for a search
+ * text. This is not an entry of LanceDB's embedding registry, so LanceDB does not
+ * embed on its own when rows are added or searched.
  *
- * Use `ndims()` or pass `{ dims }` to `vectorField()` for schema definition.
- * `ndims()` queries the `/v1/models` metadata API (lightweight, no model loading).
- *
- * @example
- * ```typescript
- * import { SIEEmbeddingFunction } from "@superlinked/sie-lancedb";
- * import { LanceSchema } from "@lancedb/lancedb/embedding";
- *
- * const func = new SIEEmbeddingFunction({ model: "BAAI/bge-m3" });
- * const schema = LanceSchema({
- *   text: func.sourceField(),
- *   vector: func.vectorField({ dims: 1024 }),
- * });
- * ```
+ * `ndims()` gives the vector size for a schema. It queries the `/v1/models`
+ * metadata API (lightweight, no model loading).
  */
 export class SIEEmbeddingFunction {
   private readonly model: string;
