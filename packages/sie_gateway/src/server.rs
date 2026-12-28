@@ -68,6 +68,24 @@ pub type SealedAdapterFuture<'a> = Pin<
     Box<dyn Future<Output = Result<Option<SealedAdapter>, axum::response::Response>> + Send + 'a>,
 >;
 
+/// The output controls a sealed generation model answers with.
+///
+/// [`ModelAccessPolicy::sealed_generation`] supplies what the generation routes
+/// read from the `tasks.generate.capabilities` of a catalog model.
+pub struct SealedGeneration {
+    /// The grammar kinds: `json_schema`, `regex` and `ebnf`.
+    pub grammar: Vec<String>,
+    /// Whether the model calls tools.
+    pub tools: bool,
+}
+
+/// The answer of [`ModelAccessPolicy::sealed_generation`].
+pub type SealedGenerationFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = Result<Option<SealedGeneration>, axum::response::Response>> + Send + 'a,
+    >,
+>;
+
 /// A deployment hook to keep certain models visible/servable only to authorized
 /// callers, decided on the RESOLVED model id and the request extensions (which
 /// carry the caller identity). The OSS self-host build installs no policy (every
@@ -152,6 +170,21 @@ pub trait ModelAccessPolicy: Send + Sync {
         _resolved_model: &'a str,
         _ext: &'a axum::http::Extensions,
     ) -> SealedAdapterFuture<'a> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// The output controls of a model [`Self::sealed_route`] serves, or `None`
+    /// when the deployment does not know them; the model then answers only
+    /// plain generation requests.
+    ///
+    /// Asked at most once per request, and only for one with a grammar or
+    /// tools. The conditions and the meaning of `Err` are those of
+    /// [`Self::sealed_adapter`].
+    fn sealed_generation<'a>(
+        &'a self,
+        _resolved_model: &'a str,
+        _ext: &'a axum::http::Extensions,
+    ) -> SealedGenerationFuture<'a> {
         Box::pin(std::future::ready(Ok(None)))
     }
 

@@ -4,7 +4,7 @@
 use sie_gateway::composition::server::{
     self, AppState, AuditPlacement, GenerationRequestIntent, GenerationRoutePolicy,
     GovernedGenerationRoute, LaneBacklogMode, ModelAccessPolicy, RemoteRouteReason, SealedAdapter,
-    SealedAdapterFuture, SealedRoute,
+    SealedAdapterFuture, SealedGeneration, SealedGenerationFuture, SealedRoute,
 };
 
 #[test]
@@ -44,6 +44,14 @@ impl ModelAccessPolicy for ContractAccessPolicy {
         _resolved_model: &'a str,
         _ext: &'a axum::http::Extensions,
     ) -> SealedAdapterFuture<'a> {
+        unimplemented!()
+    }
+
+    fn sealed_generation<'a>(
+        &'a self,
+        _resolved_model: &'a str,
+        _ext: &'a axum::http::Extensions,
+    ) -> SealedGenerationFuture<'a> {
         unimplemented!()
     }
 
@@ -139,6 +147,10 @@ fn literal_built_structs_keep_their_fields() {
             adapter_path,
             labels,
         }
+    };
+    let _ = |value: SealedGeneration| {
+        let SealedGeneration { grammar, tools } = value;
+        SealedGeneration { grammar, tools }
     };
     let _ = |value: SealedRoute| {
         let SealedRoute {
