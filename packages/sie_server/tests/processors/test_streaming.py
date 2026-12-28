@@ -320,6 +320,11 @@ def _usage(completion_tokens: int) -> dict[str, Any]:
     }
 
 
+def _without_ids_and_times(chunk: dict[str, Any]) -> dict[str, Any]:
+    kept = {key: value for key, value in chunk.items() if key not in {"attempt_id", "ttft_ms", "tool_calls"}}
+    return kept | {"functions": [call["function"] for call in chunk.get("tool_calls", [])]}
+
+
 async def _publish(
     monkeypatch: pytest.MonkeyPatch,
     script: list[GenerationChunk],
@@ -365,7 +370,7 @@ async def test_a_coalesced_chunk_counts_what_it_carries(monkeypatch: pytest.Monk
         _counted(" two", 3),
         _counted(" three", 6),
         _counted("", 7),
-        _counted("", 8, tool_call_delta=ToolCallDelta(index=0, id="call_1", function_name="f")),
+        _counted("", 8, tool_call_delta=ToolCallDelta(index=0, arguments_delta="{}")),
         _counted("", 9, done=True),
     ]
 
@@ -380,13 +385,18 @@ async def test_a_coalesced_chunk_counts_what_it_carries(monkeypatch: pytest.Monk
 
 @pytest.mark.asyncio
 async def test_a_chunk_without_output_carries_no_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    call = ToolCallDelta(index=0, id="call_1", function_name="f")
-    script = [_counted("One", 1), _counted("", 40, tool_call_delta=call), _counted("", 41), _counted("", 42, done=True)]
+    script = [
+        _counted("One", 1),
+        _counted("", 40, tool_call_delta=ToolCallDelta(index=0, id="call_1", function_name="f")),
+        _counted("", 40, tool_call_delta=ToolCallDelta(index=0, arguments_delta="{}")),
+        _counted("", 41),
+        _counted("", 42, done=True),
+    ]
 
     deltas = (await _publish(monkeypatch, script, flush_interval_s=0.0))[:-1]
 
     counts = [chunk.get("usage_so_far", {}).get("completion_tokens") for chunk in deltas]
-    assert counts == [1, 40, None]
+    assert counts == [1, None, 40, None]
 
 
 @pytest.mark.asyncio
@@ -394,15 +404,86 @@ async def test_usage_so_far_adds_up_the_candidates(monkeypatch: pytest.MonkeyPat
     script = [
         _counted("a", 1),
         _counted("x", 2, choice_index=1),
-        _counted("b", 4, finish_reason="stop"),
+        _counted("", 3, reasoning_delta="b"),
+        _counted("", 3, choice_index=1),
+        _counted("c", 4, finish_reason="stop"),
         _counted("y", 5, choice_index=1, finish_reason="stop"),
         _counted("", 9, done=True),
     ]
 
     *deltas, terminal = await _publish(monkeypatch, script, n=2, stream=True)
 
-    assert [chunk["usage_so_far"]["completion_tokens"] for chunk in deltas] == [1, 3, 6, 9]
+    counts = [chunk.get("usage_so_far", {}).get("completion_tokens") for chunk in deltas]
+    assert counts == [1, 3, 5, None, 6, 9]
     assert terminal["usage"]["completion_tokens"] == 9
+
+
+@pytest.mark.asyncio
+async def test_usage_so_far_leaves_out_a_tool_call_that_is_still_held_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("First answer, with a tool call. ", 5),
+        _counted("<tool_call>", 6),
+        _counted('{"name":"get_weather","arguments":{"city":"', 9),
+        *(_counted("x" * 20, 10 + 20 * step) for step in range(100)),
+        _counted("Second answer, without a call.", 7, choice_index=1),
+        _counted('"}}</tool_call>', 2_000),
+        _counted("", 2_007, done=True, finish_reason="tool_calls"),
+    ]
+
+    *deltas, _terminal = await _publish(monkeypatch, script, tools=_WEATHER_TOOLS, n=2, stream=True)
+
+    counts = [
+        (chunk.get("choice_index", 0), chunk["usage_so_far"]["completion_tokens"])
+        for chunk in deltas
+        if "usage_so_far" in chunk
+    ]
+    assert counts == [(0, 5), (0, 6), (1, 13), (0, 2_007)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1, 2])
+async def test_running_counts_change_nothing_else_beside_a_strict_tool(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    """Chunks held back until the terminal come without a count, and as many as without running counts."""
+    call = '{"name":"get_weather","arguments":{"city":"Tokyo","days":3}}</tool_call>'
+    last = n - 1
+    script = [
+        _counted("Before the call. ", 3),
+        _counted("<tool_call>", 4),
+        _counted(call, 20),
+        *(_counted("", 21 + step, choice_index=last) for step in range(5)),
+        _counted("After the call.", 30, choice_index=last),
+        _counted("", 50, done=True, finish_reason="tool_calls"),
+    ]
+    uncounted = [
+        chunk if chunk.done else replace(chunk, prompt_tokens=None, completion_tokens=None, cached_tokens=None)
+        for chunk in script
+    ]
+    generate: dict[str, Any] = {"tools": list(_STRICT_WEATHER_TOOLS), "n": n, "stream": True}
+
+    chunks = await _publish(monkeypatch, script, **generate)
+
+    counts = [chunk.pop("usage_so_far")["completion_tokens"] for chunk in chunks if "usage_so_far" in chunk]
+    assert counts == [3, 4]
+    assert [_without_ids_and_times(chunk) for chunk in chunks] == [
+        _without_ids_and_times(chunk) for chunk in await _publish(monkeypatch, uncounted, **generate)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_published_with_text_leaves_the_count_to_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("", 2, reasoning_delta="thought"),
+        _counted("", 9, reasoning_delta=" more"),
+        _counted("Answer", 11),
+        _counted("", 12, done=True, finish_reason="stop"),
+    ]
+
+    deltas = (await _publish(monkeypatch, script, flush_every_chunk=False))[:-1]
+
+    assert [
+        (chunk.get("reasoning_delta"), chunk["text_delta"], chunk.get("usage_so_far", {}).get("completion_tokens"))
+        for chunk in deltas
+    ] == [("thought", "", 2), (" more", "", None), (None, "Answer", 11)]
 
 
 @pytest.mark.asyncio

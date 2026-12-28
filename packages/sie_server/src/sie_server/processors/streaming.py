@@ -27,8 +27,11 @@ The chunk envelope uses a discriminated streaming wire shape:
       error? }
 
 ``usage_so_far`` is on a chunk with output before the terminal once a count is
-known: the prompt, and the completion of all candidates counted by then. It
-never includes tokens of a later chunk's text.
+known: the prompt, and the completion of each candidate up to its last chunk with
+output. It can include the few tokens at the end of a candidate whose text is
+still held back because it may begin a tool call or a stop sequence. A chunk that
+was held back until the terminal has none, and neither has a tool call's name
+that comes without arguments: the count could include the arguments after it.
 """
 
 from __future__ import annotations
@@ -2791,7 +2794,7 @@ class StreamingProcessor:
                     done=False,
                     choice_index=pending_reasoning_choice,
                     reasoning_delta="".join(pending_reasoning),
-                    usage_so_far=pending_usage,
+                    usage_so_far=None if pending_text else pending_usage,
                 )
                 try:
                     await _wait_for(chunk_queue.put((reasoning_payload, False)), timeout=_CHUNK_PUT_TIMEOUT_S)
@@ -3007,6 +3010,8 @@ class StreamingProcessor:
                 # gateway tracks per-``choice_index`` role-emitted / finish
                 # state when it forwards these.
                 if multi_candidate_stream and not chunk.done:
+                    tool_call = chunk.tool_call_delta
+                    has_output = chunk.text_delta or chunk.reasoning_delta or (tool_call and tool_call.arguments_delta)
                     payload = _encode_chunk(
                         kind="chunk",
                         request_id=request_id,
@@ -3019,7 +3024,7 @@ class StreamingProcessor:
                         logprobs=list(chunk.logprobs) if chunk.logprobs else None,
                         tool_call_delta=chunk.tool_call_delta,
                         reasoning_delta=chunk.reasoning_delta,
-                        usage_so_far=running_usage.so_far(),
+                        usage_so_far=running_usage.so_far(chunk.choice_index) if has_output else None,
                     )
                     # H6: seq advances ONLY after the put succeeds. Per-choice
                     # deltas are required content chunks: a dropped delta
@@ -3053,8 +3058,6 @@ class StreamingProcessor:
                         pending_count += max(1, len(chunk.text_delta))
                     if chunk.logprobs:
                         pending_logprobs.extend(chunk.logprobs)
-                    if chunk.text_delta or chunk.reasoning_delta:
-                        pending_usage = running_usage.so_far()
                     # H6: if the pending-text flush failed, we MUST NOT
                     # build a normal ``stop`` terminal on top of the
                     # dropped content — that would surface a successful
@@ -3142,7 +3145,9 @@ class StreamingProcessor:
                         done=False,
                         is_first=(seq == 0),
                         tool_call_delta=chunk.tool_call_delta,
-                        usage_so_far=running_usage.so_far(),
+                        usage_so_far=(
+                            running_usage.so_far(chunk.choice_index) if chunk.tool_call_delta.arguments_delta else None
+                        ),
                     )
                     try:
                         await _wait_for(
@@ -3169,7 +3174,7 @@ class StreamingProcessor:
                 if chunk.logprobs:
                     pending_logprobs.extend(chunk.logprobs)
                 if chunk.text_delta or chunk.reasoning_delta:
-                    pending_usage = running_usage.so_far()
+                    pending_usage = running_usage.so_far(chunk.choice_index)
 
                 now = time.monotonic()
                 if pending_count >= _FLUSH_MAX_TOKENS or seq == 0 or (now - last_flush_ts) >= _FLUSH_INTERVAL_S:
@@ -5066,10 +5071,11 @@ def _token_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int 
 
 
 class _RunningUsage:
-    """Pass generation chunks on and keep the engine's counts up to the last one.
+    """Take the engine's running counts off the chunks before the terminal.
 
-    It sits before the text filters: a filter may hold text back or drop it, and
-    the tokens of that text are generated all the same.
+    It sits before the text filters: a filter may drop text, and the tokens of
+    that text are generated all the same. A filter may also hold a candidate's
+    output back, so a candidate counts only up to its last published output.
     """
 
     def __init__(self, chunks: AsyncIterator[GenerationChunk]) -> None:
@@ -5077,30 +5083,35 @@ class _RunningUsage:
         self._iterator = aiter(chunks)
         self._prompt_tokens: int | None = None
         self._cached_tokens: int | None = None
-        self._completion_tokens: dict[int, int] = {}
+        self._generated: dict[int, int] = {}
+        self._published: dict[int, int] = {}
+        self._ended = False
 
     def __aiter__(self) -> Self:
         return self
 
     async def __anext__(self) -> GenerationChunk:
         chunk = await anext(self._iterator)
+        if chunk.done:
+            self._ended = True
+            return chunk
         if chunk.prompt_tokens is not None:
             self._prompt_tokens, self._cached_tokens = chunk.prompt_tokens, chunk.cached_tokens
         if chunk.completion_tokens is not None:
-            if chunk.done:
-                self._completion_tokens.clear()
-            self._completion_tokens[chunk.choice_index] = chunk.completion_tokens
-        return chunk
+            self._generated[chunk.choice_index] = chunk.completion_tokens
+        return replace(chunk, prompt_tokens=None, completion_tokens=None, cached_tokens=None)
 
     async def aclose(self) -> None:
         aclose = getattr(self._chunks, "aclose", None)
         if aclose is not None:
             await aclose()
 
-    def so_far(self) -> dict[str, Any] | None:
-        if self._prompt_tokens is None or not self._completion_tokens:
+    def so_far(self, choice_index: int) -> dict[str, Any] | None:
+        """Return the counts for a chunk that publishes output of this candidate."""
+        if self._ended or self._prompt_tokens is None or choice_index not in self._generated:
             return None
-        return _token_usage(self._prompt_tokens, sum(self._completion_tokens.values()), self._cached_tokens)
+        self._published[choice_index] = self._generated[choice_index]
+        return _token_usage(self._prompt_tokens, sum(self._published.values()), self._cached_tokens)
 
 
 def _encode_chunk(
