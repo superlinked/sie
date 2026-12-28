@@ -29,10 +29,11 @@ from sie_server.adapters.decision.text_cleanup import clean_text
         "\u0959\u0924\u094d\u092e",
         "می\u200cخواهم بروم",
         "👩\u200d👩\u200d👧 ❤\ufe0f 1\ufe0f\u20e3 🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",
+        "🏴\u200d☠\ufe0f 🏳\ufe0f\u200d🌈 👩🏽\u200d🚀 🙂\u200d↔\ufe0f ‼\ufe0f",
         "½ cup, x² + y², № 5, ™ ﬁ, 2020①, ℵ",
         "a + b + c + d = 10 | A | B | C | D |",
         "x y z, a b a b, א ב ג ד",
-        "\u182c\u180b\u1820\u180e\u1820",
+        "\u182c\u180b\u1820\u180e\u1820 \u182d\u180b\u180e\u1820",
         "بِسْمِ ٱللّٰهِ, שָׁ\u0596\u05bd",
     ],
 )
@@ -85,6 +86,42 @@ def test_every_default_ignorable_character_goes():
     )
     for char in (chr(code) for start, end in ranges for code in range(start, end + 1)):
         assert clean_text(f"wo{char}rd") == "word", hex(ord(char))
+
+
+@pytest.mark.parametrize(
+    "unit", ["\U000e0068\U000e0069", "\U000e0067\U000e007f", "\u180b", "\u180b\u200d", "\ufe0f\u200d"]
+)
+@pytest.mark.parametrize(
+    ("left", "kept"),
+    [("", 0), ("a", 0), ("1", 0), ("я", 0), ("ع", 1), ("क्", 1), ("\u1820", 2), ("👩", 2), ("👋🏻", 1), ("🏴", 2)],
+)
+@pytest.mark.parametrize("right", ["", " b", "b", "ع", "\u1820", "👩"])
+def test_a_run_of_ignorable_characters_does_not_stay(left, kept, unit, right):
+    text = clean_text(left + 20 * unit + right)
+    assert (text[: len(left)], text[len(text) - len(right) :]) == (left, right)
+    assert len(text) <= len(left) + kept + len(right)
+    assert clean_text(text) == text
+
+
+@pytest.mark.parametrize("tags", ["gbsc", "gbsctx\x7f", "ustx\x7f", "\x7f", "gbsct"])
+def test_tag_characters_stay_only_in_a_known_flag(tags):
+    hidden = "".join(chr(0xE0000 + ord(char)) for char in tags)
+    assert clean_text(f"🏴{hidden} a") == "🏴 a"
+
+
+@pytest.mark.parametrize(("left", "kept"), [("o", 0), ("1", 8), ("я", 8), ("ع", 9), ("क्", 9), ("👩", 9)])
+@pytest.mark.parametrize("mark", ["\u064b", "\u094d", "\u0336"])
+def test_marks_between_ignorable_characters_count_together(left, kept, mark):
+    text = clean_text(left + 20 * f"\u200d{mark}\u200c{mark}" + " b")
+    assert text.startswith(left)
+    assert text.endswith(" b")
+    assert len(text) <= len(left) + kept + 2
+    assert clean_text(text) == text
+
+
+def test_characters_after_a_complete_flag_go():
+    flag = "🏴" + "".join(chr(0xE0000 + ord(char)) for char in "gbwls\x7f")
+    assert clean_text(flag + "\U000e0068\u200b\U000e0069" + flag) == flag + flag
 
 
 def test_a_struck_through_text_loses_every_mark():

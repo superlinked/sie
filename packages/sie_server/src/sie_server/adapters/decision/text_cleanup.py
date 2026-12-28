@@ -23,13 +23,17 @@ from functools import lru_cache
 # Unicode's Default_Ignorable_Code_Point.
 _IGNORABLE = re.compile(
     r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
-    r"\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+    r"\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]+"
 )
-_ZWJ = "\u200d"
-# The joiners, and Mongolian's variation selectors and vowel separator.
-_SPELLED_INVISIBLE = frozenset("\u200c\u200d\u180b\u180c\u180d\u180e\u180f")
-_TEXT_STYLE, _EMOJI_STYLE, _KEYCAP, _BLACK_FLAG = "\ufe0e", "\ufe0f", "\u20e3", "\U0001f3f4"
-# Scripts that spell with them.
+_ZWJ, _JOINERS, _EMOJI_STYLES, _KEYCAP = "\u200d", "\u200c\u200d", "\ufe0e\ufe0f", "\u20e3"
+_MONGOLIAN_SELECTORS, _MONGOLIAN_VOWEL_SEPARATOR = "\u180b\u180c\u180d\u180f", "\u180e"
+_BLACK_FLAG = "\U0001f3f4"
+# The tag characters after a black flag that make the flags of England, Scotland and Wales, the only ones that Unicode
+# recommends for interchange.
+_FLAG_TAGS = tuple(
+    "".join(chr(0xE0000 + ord(char)) for char in f"{region}\x7f") for region in ("gbeng", "gbsct", "gbwls")
+)
+# Scripts that spell with the joiners.
 _JOINING = frozenset(
     {
         *("ARABIC", "SYRIAC", "MANDAIC", "NKO", "MONGOLIAN", "DEVANAGARI", "BENGALI", "GURMUKHI", "GUJARATI", "ORIYA"),
@@ -70,27 +74,33 @@ def _is_latin(char: str) -> bool:
     return char.isalpha() and _script(char) == "LATIN"
 
 
-def _drop_ignorable(text: str) -> str:
-    flag = -1
+def _needed_ignorable(match: re.Match[str]) -> str:
+    """What stays of a run of ignorable characters.
 
-    def kept(match: re.Match[str]) -> str:
-        nonlocal flag
-        char, start = match[0], match.start()
-        left, right = text[start - 1 : start], text[start + 1 : start + 2]
-        if char in _SPELLED_INVISIBLE and left and _script(left) in _JOINING:
-            return char if not right or right == char or right.isspace() or _script(right) in _JOINING else ""
-        if char == _ZWJ and left:
-            return char if unicodedata.category(left) in ("So", "Sk") or left == _EMOJI_STYLE else ""
-        if char in (_TEXT_STYLE, _EMOJI_STYLE) and left:
-            emoji = right == _KEYCAP if left.isascii() else unicodedata.category(left) in ("So", "Sm", "Po")
-            return char if emoji else ""
-        if "\U000e0020" <= char <= "\U000e007f":  # the letters of a regional flag
-            if left == _BLACK_FLAG or flag == start - 1:
-                flag = start
-                return char
+    The tags of a known flag stay, or one character of each kind that the character before the run takes.
+    """
+    run, text = match[0], match.string
+    left, right = text[match.start() - 1 : match.start()], text[match.end() : match.end() + 1]
+
+    def first(chars: str) -> str:
+        return next((char for char in run if char in chars), "")
+
+    if not left:
         return ""
-
-    return _IGNORABLE.sub(kept, text)
+    if left.isascii():
+        return first(_EMOJI_STYLES) if right == _KEYCAP else ""
+    if left == _BLACK_FLAG and run.startswith(_FLAG_TAGS):
+        return run[: len(_FLAG_TAGS[0])]
+    script = _script(left)
+    if script in _JOINING:
+        if right and not right.isspace() and _script(right) not in _JOINING:
+            return ""
+        if script == "MONGOLIAN":
+            return first(_MONGOLIAN_SELECTORS) + first(_MONGOLIAN_VOWEL_SEPARATOR + _JOINERS)
+        return first(_JOINERS)
+    category = unicodedata.category(left)
+    style = first(_EMOJI_STYLES) if category in ("So", "Sm", "Po") else ""
+    return style + (first(_ZWJ) if category in ("So", "Sk") else "")
 
 
 def _plain(match: re.Match[str]) -> str:
@@ -114,7 +124,9 @@ def _drop_marks(text: str) -> str:
     kept: list[str] = []
     dropped, marks, latin = 0, 0, False
     for char in unicodedata.normalize("NFC", text):
-        if not unicodedata.combining(char):
+        if _IGNORABLE.match(char):  # the marks after it belong to the letter before it
+            pass
+        elif not unicodedata.combining(char):
             marks, latin = 0, _is_latin(char)
         else:
             marks += 1
@@ -129,7 +141,9 @@ def _drop_marks(text: str) -> str:
     bare: list[str] = []
     letter = False
     for char in unicodedata.normalize("NFD", "".join(kept)):
-        if not unicodedata.combining(char):
+        if _IGNORABLE.match(char):
+            pass
+        elif not unicodedata.combining(char):
             latin, letter = _is_latin(char), char.isalpha()
         elif latin or (not letter and "\u0300" <= char <= "\u036f"):
             continue
@@ -217,7 +231,7 @@ def _join_spaced(text: str) -> str:
 def clean_text(text: str) -> str:
     """``text`` in plain letters; see the module's description for what changes."""
     if not text.isascii():
-        text = _drop_marks(_drop_ignorable(_STYLED.sub(_plain, text)))
+        text = _IGNORABLE.sub(_needed_ignorable, _drop_marks(_STYLED.sub(_plain, text)))
     text = _join_spaced(text)
     if not text.isascii():  # after the joining, which makes the words that these two look at
         text = _WORD.sub(_small_capitals, _replace_lookalikes(text))
