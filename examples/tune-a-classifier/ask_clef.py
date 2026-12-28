@@ -18,6 +18,7 @@ import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import numpy as np
@@ -59,18 +60,34 @@ def ask(teacher: dict[str, str], texts: list[str], kept: Path) -> np.ndarray:
             ThreadPoolExecutor(PARALLEL) as pool,
             kept.open("a", encoding="utf-8", buffering=1) as out,  # a stopped run leaves whole lines
         ):
+            writing = Lock()
+
+            def no_answer(text: str, error: OpenAIError) -> SystemExit:
+                return SystemExit(
+                    f"{teacher['model']} at {base_url} did not answer: {error}\nThe text was {text[:200]!r}. The answers"
+                    " so far are kept. If only this text fails, take it out of your file and start again."
+                )
+
+            def ask_and_keep(text: str) -> None:
+                try:
+                    probability = ask_one(client, teacher, text)
+                except OpenAIError as error:
+                    raise no_answer(text, error) from None
+                with writing:
+                    known[text] = probability
+                    out.write(json.dumps({"teacher": teacher, "text": text, "probability": probability}) + "\n")
+
             print(f"Waiting for {teacher['model']} at {base_url}. The first start downloads its weights.", flush=True)
             once = client.with_options(max_retries=0)
             try:
                 wait_for_first_answer(lambda: ask_one(once, teacher, missing[0]), FIRST_LOAD_TIMEOUT_S)
             except OpenAIError as error:
-                raise SystemExit(f"{teacher['model']} at {base_url} did not answer: {error}") from None
+                raise no_answer(missing[0], error) from None
             start = time.monotonic()
             for done in range(0, len(missing), 1000):
                 part = missing[done : done + 1000]
-                for text, probability in zip(part, pool.map(lambda t: ask_one(client, teacher, t), part), strict=True):
-                    known[text] = probability
-                    out.write(json.dumps({"teacher": teacher, "text": text, "probability": probability}) + "\n")
+                for _ in pool.map(ask_and_keep, part):
+                    pass
                 seconds = time.monotonic() - start
                 asked = done + len(part)
                 print(f"  {asked} of {len(missing)} texts asked, {asked / max(seconds, 1):.0f} a second", flush=True)

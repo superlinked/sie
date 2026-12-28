@@ -87,7 +87,7 @@ def check_rows_are_refused() -> None:
 
 def check_answers_become_targets() -> None:
     rows = [{"text": "a", "label": name} for name in LABELS] + [{"text": "b", "probability": 0.7}]
-    assert [chance(row, POSITIVE) for row in rows] == [0.0, 1.0, 0.7]
+    assert [chance(row, POSITIVE) for row in rows] == [*(float(name == POSITIVE) for name in LABELS), 0.7]
     assert [usable(row) for row in [*rows, {"text": "c"}]] == [True, True, True, False]
     logits = torch.tensor([[0.3, -1.2], [2.0, 0.5], [0.0, 0.0]])
     loss = torch.nn.functional.cross_entropy

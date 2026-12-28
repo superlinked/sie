@@ -139,14 +139,16 @@ at least 0.622 counts as unfair: that fits your 500 training labels best.
 - **Go on** when its average precision is above that of TF-IDF, which learned from your
   labels alone, and at least about 20% of its yes answers are right.
 - **Stop** when only about 5% are right. More texts do not repair that. This rests on
-  six rules that we tried on comments: the one with 5% gained nothing, and the five
-  others, with 22% to 67%, gained. Between 5% and 22% we have no data. The average
-  precision alone does not tell: Clef Flash was above TF-IDF on all six.
+  six rules that we tried on comments, four of them with TF-IDF only: the one with 5%
+  gained nothing, and the five others, with 22% to 67%, gained. Between 5% and 22% we
+  have no data. The average precision alone does not tell: Clef Flash was above TF-IDF
+  on all six.
 - **Reword the question** and check again, before you give up. Say exactly what counts.
   A new question asks about every text again. You choose the wording on the validation
   rows, so its check gets a little too good; the test rows stay out of it. A check costs
-  only minutes: about 15 short texts a second on an L4, after two and a half minutes for
-  the first start.
+  only minutes: about 15 short texts a second on an L4, after the first start. That took
+  two and a half minutes on a fast connection, because it downloads 19 GB of weights. At
+  100 Mbit/s the weights alone take about 25 minutes.
 - The numbers move a little. The lowest probability that counts as unfair, the cut, was
   0.643 instead of 0.622 in a second run of the sample, with 177 of 289 right. The
   probabilities differ in their last digits from run to run, and both cuts fit the 500
@@ -162,25 +164,26 @@ docker rm -f clef-flash    # the training needs the GPU for itself
 uv run --frozen recipe.py --data data-answered
 ```
 
-`ask_clef.py label` writes `data-answered/`: your labels as they were, and every other
-text with a `probability`. It first shifts Clef Flash's probabilities so that the cut
-from `check`, 0.622 above, becomes 0.5. It keeps one copy of a repeated text, and leaves
-out a text that has a label, is in another split, or is too long for the classifier. A
-stopped run goes on where it was.
+`ask_clef.py label` writes `data-answered/`, or `mine-answered/` with `--data mine`:
+your labels as they were, and every other text with a `probability`. It first shifts
+Clef Flash's probabilities so that the cut from `check`, 0.622 above, becomes 0.5. It
+keeps one copy of a repeated text, and leaves out a text that has a label, is in another
+split, or is too long for the classifier. A stopped run goes on where it was.
 
 The fine-tuning learns the probability itself. With `--yes-or-no`, the rows get a
 `label` instead, and the report counts them as labels; that brought less in our test.
 TF-IDF learns from the answers too, as yes or no, so the report compares both models on
-the same rows. Rows that you or another model gave a `probability` work the same way.
+the same rows. Rows that you or another model gave a `probability` work the same way,
+next to at least one label of each class.
 
 **Time and price.** On an L4, the sample's 7,632 texts and one training took 17 minutes:
-two and a half to load Clef Flash with its weights, nine for the answers and five for
-the training. We ran the server from its source, so add the download of the image, 9.4
-GB. For 20,000 texts of this length, about 40 tokens, we calculate 45 minutes. At 0.74
-USD an hour, Modal's list price for an L4 on 25 December 2026, that is 0.56 USD for the
-GPU, for each question. Longer texts take longer. For another card, take the texts a
-second that `check` prints, the time of your first training, and the card's hourly
-price.
+two and a half to download Clef Flash's weights and load them, nine for the answers and
+five for the training. We ran the server from the source of 0.14.0, so add the download
+of the image, 9.4 GB. For 20,000 texts of this length, about 40 tokens, we calculate 45
+minutes. At 0.74 USD an hour, Modal's list price for an L4 on 25 December 2026, that is
+0.56 USD for the GPU, for each question. Longer texts take longer. For another card,
+take the texts a second that `check` prints, the time of your first training, and the
+card's hourly price.
 
 Clef Flash is published under the [Apache License
 2.0](https://huggingface.co/Cloudflare/clef-flash/blob/22b75507981345858dd152fbd9a6f8c0c4068b0a/LICENSE);
@@ -194,7 +197,7 @@ whether Clef Flash saw them in its own training.
 
 **The sample.** Average precision on the test rows. The seed picks the 500 training rows
 that keep their label (`make_data.py --labels 500 --seed 14`) and the order of training
-(`recipe.py --seed 14`). Clef Flash answered for about 4,880 others.
+(`recipe.py --seed 14`). Clef Flash, served by 0.14.0, answered for about 4,880 others.
 
 | Trained on | Seed 13 | Seed 14 | Seed 15 |
 |---|---:|---:|---:|
@@ -250,7 +253,8 @@ did not measure that with the fine-tuned model.
 The four other rules were trained with TF-IDF only. `obscene`, where Clef Flash was
 wrong, went from 0.033 to 0.026. `threat`, 2 in 1,000, rose from 0.04 to 0.13 in two
 draws, far below the 0.41 of Clef Flash itself: 20,000 random texts hold few examples of
-a rule that rare.
+a rule that rare. The third draw had no threat among its 500 labels for the threshold,
+so we could not measure it.
 
 ## Serve it
 
