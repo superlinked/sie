@@ -40,6 +40,18 @@ def test_adjacent_lines_of_one_page_share_a_span() -> None:
     ]
 
 
+def test_chart_that_docling_leaves_out_does_not_hide_the_page_of_a_picture() -> None:
+    markdown = "first\n\n<!-- image -->"
+    document = _document(("first", 1))
+    document["body"]["children"] += [{"$ref": "#/pictures/0"}, {"$ref": "#/pictures/1"}]
+    document["pictures"] = [
+        {"label": label, "prov": [{"page_no": page, "charspan": [0, 0]}]}
+        for label, page in (("chart", 1), ("picture", 2))
+    ]
+
+    assert _pages(markdown, document, "first", "<!-- image -->") == [1, 2]
+
+
 def test_line_that_no_item_has_gets_no_page() -> None:
     markdown = "first\n\n**changed**\n\nthird"
 

@@ -24,8 +24,8 @@ _MARKUP = re.compile(r"\s*(?:(?:#{1,6}|[-*+]|\d+\.|\[[ x]\])\s+)*")
 # A line of only these is blank, the rule under a table header or a code fence.
 _RULE_CHARS = " \t|-:`"
 _UNDERSCORE = re.compile(r"(?<!\\)_")
-# What Docling writes for an item that has no text.
-_PLACEHOLDERS = {"picture": "<!-- image -->", "chart": "<!-- image -->", "formula": "<!-- formula-not-decoded -->"}
+# What Docling writes for an item that has no text. For a chart it writes nothing.
+_PLACEHOLDERS = {"picture": "<!-- image -->", "formula": "<!-- formula-not-decoded -->"}
 # Docling joins the parts of a paragraph with a space and counts one for each join, but
 # after a soft hyphen it drops the hyphen and adds no space.
 _SOFT_HYPHEN_SHIFT = 2

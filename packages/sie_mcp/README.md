@@ -43,8 +43,9 @@ The MCP server exposes these tools:
   to markdown.
 - `summarize_document`: summarize a document or text input through the cluster.
 - `extract_entities`: extract zero-shot entity labels such as person,
-  organization, date, or amount. An entity of a document has a `page`: the page, slide
-  or sheet it starts on. It is left out when it is not known for certain.
+  organization, date, or amount. An entity of a PDF, a presentation or a spreadsheet
+  has a `page`: the page, slide or sheet it starts on. It is left out when it is not
+  known. DOCX and HTML files have no pages.
 - `redact_pii`: return redacted text and redaction counts.
 - `answer_questions`: answer questions grounded in supplied document text.
 - `describe_image`: caption and classify an image.

@@ -189,7 +189,10 @@ def build_server(config: MCPConfig) -> FastMCP:
         source as bytes — do NOT view or attach the document in the conversation — then
         operate on the returned markdown so the page-image tokens are never billed.
         When pages could not be read, ``missing_pages`` in the metadata lists their
-        numbers: tell the user, because the markdown is without them.
+        numbers: tell the user, because the markdown is without them. For a document
+        with pages, slides or sheets, ``page_spans`` in the metadata gives the ``page`` of
+        each part of the markdown from offset ``start`` to ``end``; it is null where the
+        page is not known.
 
         Args:
             document_base64: The document's raw bytes, base64-encoded.
@@ -330,7 +333,7 @@ def build_server(config: MCPConfig) -> FastMCP:
         Provide labels such as ``["person", "organization", "date", "amount"]`` and
         exactly one of ``content``, ``content_base64``, or ``document_base64``. Document
         inputs are converted to markdown first. The ``page`` of an entity is the page,
-        slide or sheet it starts on, and is left out when it is not known for certain.
+        slide or sheet it starts on, and is left out when it is not known.
         """
         lifespan_ctx = ctx.request_context.lifespan_context
         client = lifespan_ctx["client"]
