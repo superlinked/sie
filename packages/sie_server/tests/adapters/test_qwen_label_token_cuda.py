@@ -294,17 +294,15 @@ def test_a_causal_lm_checkpoint_loads_its_backbone_and_not_a_vision_tower(tmp_pa
     torch.testing.assert_close(got, reference(model, None, rows, LABEL_IDS), rtol=0.05, atol=0.05)
 
 
-@pytest.fixture(scope="module")
-def adapter(checkpoint):
-    if torch.cuda.get_device_capability() < (8, 9):
-        pytest.skip("Triton's FP8 type needs SM89 or newer")
+@pytest.fixture(scope="module", params=["bf16", pytest.param("fp8_triton", marks=needs_fp8)])
+def adapter(checkpoint, request):
     path, _, _, adapters = checkpoint
     loaded = QwenLabelTokenAdapter(
         str(path),
         prompt_template=TEMPLATE,
         labels=LABELS,
         none_label=" NONE",
-        linear="fp8_triton",
+        linear=request.param,
         max_seq_length=128,
         max_forward_tokens=512,
         graph_tokens=[128, 256, 512],
@@ -328,6 +326,15 @@ def prompts(adapter, lengths=LENGTHS):
     """Token rows of rendered prompts, which start with the template's shared prefix; 488 tokens fit one forward."""
     texts = [" ".join(f"w{(index * 7 + j * 3) % 200}" for j in range(length)) for index, length in enumerate(lengths)]
     return adapter._encode([adapter._render(text) for text in texts])
+
+
+def batch_noise(adapter):
+    """How far a row's logits may move with the batch it is in.
+
+    FP8 projections match bitwise at any row count, which leaves the last digits of the float32 label readout. For
+    bf16 projections cuBLAS chooses a kernel by the batch's shape.
+    """
+    return 1e-5 if adapter._linear == "fp8_triton" else 0.05
 
 
 def ordered(rows, slots):
@@ -359,9 +366,27 @@ def test_a_row_scores_the_same_whatever_adapters_share_its_forward(adapter, chec
         together = adapter.label_logits(rows, mixed)
         alone = {s: adapter.label_logits(rows, [s] * len(rows)) for s in (a, b, -1)}
 
-    # Rows sit elsewhere in the two batches, which can change the last digits of the float32 cuBLAS label readout.
     expected = torch.stack([alone[s][index] for index, s in enumerate(mixed)])
-    torch.testing.assert_close(together, expected, rtol=0, atol=1e-5)
+    torch.testing.assert_close(together, expected, rtol=0, atol=batch_noise(adapter))
+
+
+def test_an_adapter_changes_no_row_of_another_slot(adapter, checkpoint):
+    rows = prompts(adapter)
+    a, b = slot(adapter, "a", checkpoint), slot(adapter, "b", checkpoint)
+    slots = [(a, b, -1)[index % 3] for index in range(len(rows))]
+    with torch.inference_mode():
+        before = adapter.label_logits(rows, slots).clone()
+        adapter._engine.m.load_lora(b, checkpoint[3]["c"][0])
+        adapter._engine.refresh_prefix(b)
+        try:
+            after = adapter.label_logits(rows, slots).clone()
+        finally:
+            adapter._engine.m.load_lora(b, checkpoint[3]["b"][0])
+            adapter._engine.refresh_prefix(b)
+
+    others = [index for index, s in enumerate(slots) if s != b]
+    assert torch.equal(before[others], after[others])
+    assert not torch.equal(before, after)
 
 
 def test_a_graph_replay_is_the_same_forward_run_eagerly(adapter, checkpoint):
@@ -492,9 +517,8 @@ def test_a_row_scores_the_same_alone_and_in_a_forward_of_any_size(adapter, check
         alone = torch.cat([adapter._engine.run_exact([row], [s]) for row, s in zip(rows, slots, strict=True)])
         replayed = torch.cat([adapter.label_logits([row], [s]) for row, s in zip(rows, slots, strict=True)])
 
-    # Projections match bitwise at any row count; the float32 cuBLAS label readout does not.
-    torch.testing.assert_close(alone, together, rtol=0, atol=1e-5)
-    torch.testing.assert_close(replayed, graphed, rtol=0, atol=1e-5)
+    torch.testing.assert_close(alone, together, rtol=0, atol=batch_noise(adapter))
+    torch.testing.assert_close(replayed, graphed, rtol=0, atol=batch_noise(adapter))
 
 
 @pytest.mark.parametrize("quant", [False, pytest.param(True, marks=needs_fp8)])
