@@ -13,11 +13,14 @@ import dataclasses
 import math
 import numbers
 from collections.abc import AsyncIterator, Iterator, Mapping
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any
 
 from sie_sdk import RequestError, SIEAsyncClient, SIEClient
 from sie_sdk.encoding import dense_embedding
 from sie_sdk.types import Item
+
+if TYPE_CHECKING:
+    from typing import Self
 
 
 def _raise_for_item_error(result: Any) -> None:

@@ -22,6 +22,7 @@
  */
 
 import { SIEConnectionError, SIEStreamError } from "./errors.js";
+import { describeFetchError, fetchErrorCodes } from "./internal/fetchErrors.js";
 
 const SSE_DONE = "[DONE]";
 
@@ -209,7 +210,11 @@ export async function* parseSseStream(
         if (signal?.aborted) {
           throw new SIEConnectionError("Stream aborted by caller", "other");
         }
-        throw err;
+        const detail = describeFetchError(err);
+        throw new SIEConnectionError(
+          `Connection lost during stream (${detail})`,
+          fetchErrorCodes(err).includes("UND_ERR_BODY_TIMEOUT") ? "timeout" : "other",
+        );
       }
 
       if (result.done) {

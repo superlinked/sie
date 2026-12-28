@@ -4,20 +4,13 @@
 //! state. It does not require NATS or the Python IPC harness.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sie_server_sidecar::readiness::Readiness;
-use sie_server_sidecar::runtime_state::spawn_probe_server;
+use sie_server_sidecar::runtime_state::serve_probes;
 use sie_server_sidecar::shutdown::Shutdown;
-
-fn pick_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
 
 fn http_get(port: u16, path: &str) -> std::io::Result<(String, String)> {
     let mut sock = TcpStream::connect(("127.0.0.1", port))?;
@@ -37,21 +30,12 @@ fn http_get(port: u16, path: &str) -> std::io::Result<(String, String)> {
 }
 
 async fn start_server(readiness: Arc<Readiness>) -> u16 {
-    let port = pick_free_port();
-    let shutdown = Arc::new(Shutdown::new());
-    let _handle = spawn_probe_server(port, readiness, shutdown).expect("spawn server");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return port;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("probe server did not bind on port {port} within budget");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe server");
+    let port = listener.local_addr().expect("probe address").port();
+    tokio::spawn(serve_probes(listener, readiness, Arc::new(Shutdown::new())));
+    port
 }
 
 async fn http_get_async(port: u16, path: &str) -> std::io::Result<(String, String)> {

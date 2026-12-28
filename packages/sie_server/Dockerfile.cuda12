@@ -338,6 +338,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/huggingface \
+    SIE_DISK_CACHE_ENABLED=true \
     SIE_DATA_DIR=/app/.cache/sie \
     SIE_SERVER_HOST=0.0.0.0 \
     SIE_SGLANG_KERNEL_CACHE_ROOT=/app/.cache/sie-kernels \

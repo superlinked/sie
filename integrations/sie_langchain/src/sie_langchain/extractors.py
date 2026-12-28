@@ -11,13 +11,13 @@ import numbers
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from langchain_core.callbacks import CallbackManagerForToolRun  # LangChain evaluates the annotations of _run.
 from langchain_core.tools import BaseTool
 from pydantic import ConfigDict, Field
 from sie_sdk import RequestError
 from sie_sdk.types import Item
 
 if TYPE_CHECKING:
-    from langchain_core.callbacks import CallbackManagerForToolRun
     from sie_sdk import SIEAsyncClient, SIEClient
 
 

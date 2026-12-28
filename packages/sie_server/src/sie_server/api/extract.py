@@ -28,7 +28,7 @@ from sie_server.core.worker import QueueFullError, WorkerResult
 from sie_server.core.worker.handlers.extract import ExtractHandler
 from sie_server.observability.tracing import tracer
 from sie_server.observability.worker_telemetry import worker_telemetry, worker_telemetry_enabled
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.openapi import ExtractResponseModel
 from sie_server.types.requests import ExtractRequest
 from sie_server.types.responses import (
@@ -138,6 +138,11 @@ async def _extract_via_worker(
         task = options.get("task") if options else None
         prepared_batch = await preprocessor_registry.prepare(model, items, config, instruction=instruction, task=task)
         prepared_items = prepared_batch.items
+        if len(prepared_items) != len(items):
+            # The image preprocessors leave out items without an image, and the
+            # worker would wait for their results forever.
+            msg = f"Model '{model}' requires image input on every item for extraction"
+            raise InvalidInputError(msg)
         logger.info(
             "Preprocessed %d items for %s (total_cost=%d, prep_time_ms=%.1f)",
             len(prepared_items),
