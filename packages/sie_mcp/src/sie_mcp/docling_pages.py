@@ -27,7 +27,8 @@ _UNDERSCORE = re.compile(r"(?<!\\)_")
 # What Docling writes for an item that has no text. For a chart it writes no placeholder.
 _PLACEHOLDERS = {"picture": "<!-- image -->", "formula": "<!-- formula-not-decoded -->"}
 # Docling joins the parts of a paragraph with a space and counts one for each join, but
-# after a soft hyphen it drops the hyphen and adds no space.
+# after a soft hyphen it drops the hyphen and adds no space. The part after that has its
+# offsets from before the change, so the next part starts before the counted end of it.
 _SOFT_HYPHEN_SHIFT = 2
 
 
@@ -46,19 +47,21 @@ def page_starts(text: str, prov: Any) -> PageStarts:
     if len(set(pages)) <= 1:
         return [(0, pages[0] if pages else None)]
     starts: list[int] = []
-    end = 0
+    ends: list[int] = []
     for entry in entries:
         match entry.get("charspan"):
             case [int() as start, int() as end]:
                 starts.append(start)
+                ends.append(end)
             case _:
                 return [(0, pages[0]), (1, None)]
-    shortened = end - len(text)
+    shortened = ends[-1] - len(text)
     if shortened < 0 or starts != sorted(set(starts)):
         return [(0, pages[0]), (1, None)]
     result: PageStarts = [(0, pages[0])]
-    for start, page in zip(starts[1:], pages[1:], strict=True):
-        if shortened or text[start - 1 : start] != " ":
+    following = [*starts[2:], ends[-1] + 1]
+    for start, end, next_start, page in zip(starts[1:], ends[1:], following, pages[1:], strict=True):
+        if shortened or next_start <= end or text[start - 1 : start] != " ":
             result.append((max(start - shortened - _SOFT_HYPHEN_SHIFT, result[-1][0]), None))
         result.append((start, page))
     return result

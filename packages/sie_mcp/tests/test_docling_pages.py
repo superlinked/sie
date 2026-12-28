@@ -132,6 +132,14 @@ def test_page_starts_are_not_certain_near_a_dropped_soft_hyphen() -> None:
     assert page_starts(text, _prov((1, 0, 6), (2, 7, 18), (3, 17, 25))) == [(0, 1), (5, None), (7, 2), (17, 3)]
 
 
+def test_page_starts_are_not_certain_near_a_dropped_soft_hyphen_before_a_one_letter_word() -> None:
+    # "vitamin\u00ad" and "C is" were joined without a space, so the counted offset of "C is" has the space after "C".
+    text = "vitaminC is good"
+
+    assert text[8] == " "
+    assert page_starts(text, _prov((1, 0, 8), (2, 9, 13), (3, 12, 16))) == [(0, 1), (7, None), (9, 2), (12, 3)]
+
+
 def test_page_starts_of_a_text_longer_than_its_offsets_know_only_the_first_page() -> None:
     assert page_starts("the fee is due now", _prov((1, 0, 3), (2, 4, 10))) == [(0, 1), (1, None)]
 
