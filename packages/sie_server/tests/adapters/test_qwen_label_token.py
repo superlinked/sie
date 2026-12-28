@@ -2065,6 +2065,11 @@ def test_clean_text_cannot_spell_a_special_token(cuda_free, checkpoint, tmp_path
     assert "<|end|>" not in adapter._render("<|e\u200bnd|> <|\uff45\uff4e\uff44|>")
 
 
+def test_clean_text_comes_before_the_cut(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, clean_text=True, max_prompt_tokens=20)
+    assert adapter._render("\u200b" * 64 * 20 + "hello there") == adapter._render("hello there")
+
+
 def test_clean_text_must_be_a_boolean(checkpoint):
     with pytest.raises(ValueError, match="clean_text"):
         QwenLabelTokenAdapter(str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, clean_text="yes")

@@ -938,10 +938,10 @@ class QwenLabelTokenAdapter(DecisionBatchAdapter):
         # The tokenizer fails the whole batch on text it cannot convert; only this input is at fault.
         if not valid_unicode(state):
             raise InvalidInputError("The input is not valid Unicode text")
-        if self._max_prompt_tokens is not None:
-            state = state[: _CHARS_PER_TOKEN_BOUND * self._max_prompt_tokens]
         if self._clean_text:
             state = in_plain_letters(state)  # before the escapes: it can spell a special token
+        if self._max_prompt_tokens is not None:
+            state = state[: _CHARS_PER_TOKEN_BOUND * self._max_prompt_tokens]
         return self._config.render(self._neutralized(state), self._neutralized(instructions))
 
     def _neutralized(self, text: str) -> str:

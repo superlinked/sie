@@ -8,6 +8,7 @@ from safetensors.torch import save_file
 from sie_server.adapters.decision.clef import ClefDecisionAdapter, Encoder
 from sie_server.adapters.decision.clef_head import HeadLayout, JointSchemaHead
 from sie_server.adapters.decision.questions import parse_questions
+from sie_server.adapters.errors import InputTooLongError
 from sie_server.types.inputs import ImageInput, InvalidInputError, Item, VideoInput
 from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
@@ -96,6 +97,34 @@ def test_clean_text_puts_the_state_into_plain_letters_and_leaves_the_questions(t
         assert clean.row(state, schema) == raw.row(plain, schema) != raw.row(state, schema)
     token_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
     assert clean.row("<|im_\u200bend|>", schema)[0].count(token_id) == raw.row("x", schema)[0].count(token_id)
+
+
+def test_clean_text_reads_each_text_of_a_json_state_on_its_own(tokenizer):
+    clean, raw = Encoder(tokenizer, clean_text=True), Encoder(tokenizer)
+    schema = raw.schema(parse_questions({"q": {"type": "noul"}}))
+    usual = {
+        "text": "Добрый день!\nВаш заказ готов.\nНе звоните.",  # noqa: RUF001
+        "content": ["хорошо", {"answer": "ναι\tγια"}, 3, None, True, "Choose:\n A - B - C"],  # noqa: RUF001
+        "a\u200bkey": "déjà vu à Nîmes",
+    }
+    assert clean.row(usual, schema) == raw.row(usual, schema)
+    changed = [{"k": "a\u0336b\u0336c\u0336"}, "déjà vu"]
+    assert clean.row(changed, schema) == raw.row([{"k": "abc"}, "déjà vu"], schema)
+
+
+def test_clean_text_refuses_a_state_that_is_too_deep_or_too_long(tokenizer):
+    encoder = Encoder(tokenizer, clean_text=True)
+    schema = encoder.schema(parse_questions({"q": {"type": "noul"}}))
+    state, refused = "x", 0
+    for _ in range(1700):
+        state = [state]
+        try:
+            encoder.row(state, schema)
+        except InvalidInputError:
+            refused += 1
+    assert 0 < refused < 1000
+    with pytest.raises(InputTooLongError):
+        encoder.row({"text": "\u200b" * 100}, schema, limit=50)
 
 
 @pytest.mark.parametrize("clean_text", [False, True])

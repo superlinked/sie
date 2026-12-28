@@ -34,7 +34,7 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
 from sie_server.adapters.decision.clef_head import Field, HeadLayout, JointSchemaHead, load_head
 from sie_server.adapters.decision.questions import MAX_QUESTION_CHARS, Question, describe, neutralize
-from sie_server.adapters.decision.text_cleanup import clean_text as in_plain_letters
+from sie_server.adapters.decision.text_cleanup import clean_text
 from sie_server.types.inputs import InvalidInputError, Item
 
 logger = logging.getLogger(__name__)
@@ -89,6 +89,15 @@ def render(value: Any, limit: int = MAX_QUESTION_CHARS) -> str:
     if isinstance(value, str):
         return text
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _in_plain_letters(value: Any) -> Any:
+    """``value`` with every text in it cleaned on its own: JSON's escapes and an object's keys are not its text."""
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, dict):
+        return {key: _in_plain_letters(item) for key, item in value.items()}
+    return [_in_plain_letters(item) for item in value] if isinstance(value, list) else value
 
 
 def _options(question: Question) -> list[tuple[int, Any]]:
@@ -158,10 +167,13 @@ class Encoder:
 
     def row(self, state: Any, schema: Schema, limit: int = 16384 * 64) -> tuple[list[int], tuple[Field, ...]]:
         """An item's token ids, and where its questions are in them. ``limit`` bounds the state's characters."""
-        text = render(state, limit)
         if self.clean_text:
-            text = in_plain_letters(text)
-        text = self._content(text)
+            describe(state, limit)
+            try:
+                state = _in_plain_letters(state)
+            except RecursionError as exc:
+                raise InvalidInputError("Decision content is nested too deeply") from exc
+        text = self._content(render(state, limit))
         ids = schema.prefix + self.tokenizer(text, add_special_tokens=False)["input_ids"]
         offset = len(ids)
         return ids + schema.ids + schema.suffix, tuple(field.shifted(offset) for field in schema.fields)

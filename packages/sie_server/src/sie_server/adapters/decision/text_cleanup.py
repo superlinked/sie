@@ -1,15 +1,17 @@
 """Plain letters for a decision model's text: the same words in the characters a tokenizer knows best.
 
-``clean_text`` changes characters only. It has no word list and does not guess the language, and it returns text that
-holds none of the following unchanged:
+``clean_text`` changes characters only. It has no word list and does not guess the language, so it also changes a few
+usual spellings. It returns text that holds none of the following unchanged:
 
-- characters that Unicode calls default ignorable, such as zero-width spaces and soft hyphens. The two joiners stay
-  where Arabic, Indic and other scripts and emoji need them;
+- characters that Unicode calls default ignorable, such as zero-width spaces and soft hyphens. They stay where Arabic,
+  Indic, Mongolian and other scripts and emoji need them;
 - styled letters and digits: full width, mathematical alphabets, circled and squared letters, small capitals;
-- marks on Latin letters that no spelling uses. A text with several of them loses every mark on its Latin letters;
-- Cyrillic and Greek letters that look like a Latin one, in a word that also has Latin letters, or in a text without
-  any other Cyrillic or Greek letter;
-- four or more single letters with the same kind of separator between them, which become words again.
+- marks on Latin letters that are rare in spelling, which also takes the line below a letter from the languages that
+  write one, and more than two marks on one letter. A text with several of them loses every mark on its Latin letters;
+- Cyrillic and Greek letters that look like a Latin one, in a word that also has Latin letters, which also changes
+  names such as "IFNγ". In a text with such a word and no other Cyrillic or Greek letter, all of them change;
+- four or more single letters with only spaces or signs such as "." and "-" between them, which become words, also
+  where each letter stood for itself.
 """
 
 from __future__ import annotations
@@ -23,9 +25,11 @@ _IGNORABLE = re.compile(
     r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164"
     r"\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
 )
-_ZWNJ, _ZWJ = "\u200c", "\u200d"
+_ZWJ = "\u200d"
+# The joiners, and Mongolian's variation selectors and vowel separator.
+_SPELLED_INVISIBLE = frozenset("\u200c\u200d\u180b\u180c\u180d\u180e\u180f")
 _TEXT_STYLE, _EMOJI_STYLE, _KEYCAP, _BLACK_FLAG = "\ufe0e", "\ufe0f", "\u20e3", "\U0001f3f4"
-# Scripts that spell with the two joiners.
+# Scripts that spell with them.
 _JOINING = frozenset(
     {
         *("ARABIC", "SYRIAC", "MANDAIC", "NKO", "MONGOLIAN", "DEVANAGARI", "BENGALI", "GURMUKHI", "GUJARATI", "ORIYA"),
@@ -33,7 +37,8 @@ _JOINING = frozenset(
     }
 )
 _STYLED = re.compile(
-    r"[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\u2460-\u24ea\u2100-\u214f\U0001d400-\U0001d7ff\U0001f100-\U0001f189]"
+    r"[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a\u24b6-\u24e9\u2100-\u2134\u2139-\u214f\U0001d400-\U0001d7ff"
+    r"\U0001f110-\U0001f189]"
 )
 _SQUARED = range(0x1F130, 0x1F18A)
 # Small capitals; their writers take the Cyrillic letter for f.
@@ -47,12 +52,12 @@ _LOOKALIKE = re.compile(f"[{''.join(map(chr, _LOOKALIKES))}]")
 # Marks that a language writes on a Latin letter, with or without a single code point for the two.
 _SPELLED_MARKS = frozenset(
     "\u0300\u0301\u0302\u0303\u0304\u0306\u0307\u0308\u0309\u030a\u030b\u030c\u030d\u030f\u0311\u031b\u0323\u0324"
-    "\u0326\u0327\u0328\u0329\u032d\u0330\u0331\u0358"
+    "\u0313\u0325\u0326\u0327\u0328\u0329\u032d\u0330\u0331\u0358"
 )
-_MAX_MARKS = 3
+_MAX_LATIN_MARKS, _MAX_MARKS = 2, 4
 _WORD = re.compile(r"[^\W\d_]+")
 _SINGLE_LETTER = re.compile(r"(?<![\w'\u2019])[^\W\d_](?![\w'\u2019])")
-_SEPARATOR = re.compile(r"[\s.\-_*·|+~]{1,6}")
+_SEPARATOR = re.compile(r"[\s.\-*·~]{1,6}")
 _MIN_SPACED = 4
 
 
@@ -72,10 +77,12 @@ def _drop_ignorable(text: str) -> str:
         nonlocal flag
         char, start = match[0], match.start()
         left, right = text[start - 1 : start], text[start + 1 : start + 2]
-        if char in (_ZWNJ, _ZWJ) and left and _script(left) in _JOINING:
-            return char if not right or right.isspace() or _script(right) in _JOINING else ""
-        if char in (_ZWJ, _TEXT_STYLE, _EMOJI_STYLE) and left:
-            emoji = unicodedata.category(left) in ("So", "Sk", "Sm", "Po", "Nd") or left in (_EMOJI_STYLE, _KEYCAP)
+        if char in _SPELLED_INVISIBLE and left and _script(left) in _JOINING:
+            return char if not right or right == char or right.isspace() or _script(right) in _JOINING else ""
+        if char == _ZWJ and left:
+            return char if unicodedata.category(left) in ("So", "Sk") or left == _EMOJI_STYLE else ""
+        if char in (_TEXT_STYLE, _EMOJI_STYLE) and left:
+            emoji = right == _KEYCAP if left.isascii() else unicodedata.category(left) in ("So", "Sm", "Po")
             return char if emoji else ""
         if "\U000e0020" <= char <= "\U000e007f":  # the letters of a regional flag
             if left == _BLACK_FLAG or flag == start - 1:
@@ -111,7 +118,7 @@ def _drop_marks(text: str) -> str:
             marks, latin = 0, _is_latin(char)
         else:
             marks += 1
-            if marks > _MAX_MARKS or (latin and (marks > 1 or char not in _SPELLED_MARKS)):
+            if marks > (_MAX_LATIN_MARKS if latin else _MAX_MARKS) or (latin and char not in _SPELLED_MARKS):
                 dropped += 1
                 continue
         kept.append(char)
@@ -143,7 +150,6 @@ def _replace_lookalikes(text: str) -> str:
     if not _LOOKALIKE.search(text):
         return text
     letters = set(filter(str.isalpha, text))
-    latin = any(map(_is_latin, letters))
     other = any(ord(c) not in _LOOKALIKES and _script(c) in ("CYRILLIC", "GREEK", "COPTIC") for c in letters)
 
     def mixes(word: str) -> bool:
@@ -155,9 +161,8 @@ def _replace_lookalikes(text: str) -> str:
         word = match[0]
         if not _LOOKALIKE.search(word) or any(ord(c) not in _LOOKALIKES and not _is_latin(c) for c in word):
             return word
-        # One such letter alone is a symbol, as in "TGF-α", unless the text mixes letters elsewhere.
-        whole = latin and not other and (len(word) > 1 or mixed)
-        return _latin_word(word) if whole or mixes(word) else word
+        # Without a mixed word, "OK, хорошо" and "TGF-α" are a word and a symbol of another script.
+        return _latin_word(word) if (mixed and not other) or mixes(word) else word
 
     return _WORD.sub(replaced, text)
 
@@ -212,6 +217,8 @@ def _join_spaced(text: str) -> str:
 def clean_text(text: str) -> str:
     """``text`` in plain letters; see the module's description for what changes."""
     if not text.isascii():
-        text = _STYLED.sub(_plain, _drop_ignorable(text))
-        text = _replace_lookalikes(_WORD.sub(_small_capitals, _drop_marks(text)))
-    return _join_spaced(text)
+        text = _drop_marks(_drop_ignorable(_STYLED.sub(_plain, text)))
+    text = _join_spaced(text)
+    if not text.isascii():  # after the joining, which makes the words that these two look at
+        text = _WORD.sub(_small_capitals, _replace_lookalikes(text))
+    return text
