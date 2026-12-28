@@ -174,7 +174,7 @@ def label(
     answered: Rows = [
         {"text": text, "label": decision["positive"] if chance >= 0.5 else negative}
         if yes_or_no
-        else {"text": text, "probability": round(chance, 6)}
+        else {"text": text, "probability": chance}
         for text, chance in zip(texts, chances, strict=True)
     ]
     out.mkdir(exist_ok=True)

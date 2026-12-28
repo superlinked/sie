@@ -7,6 +7,8 @@ Needs no download, GPU or server. It also checks data/ when make_data.py has wri
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import random
 import tempfile
@@ -17,7 +19,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from ask_clef import best_cut, moved, texts_to_ask
+from ask_clef import best_cut, label, moved, texts_to_ask
 from make_data import hide_labels
 from recipe import (
     HERE,
@@ -100,6 +102,13 @@ def check_answers_become_targets() -> None:
     assert torch.equal(targets(rows, LABELS[::-1], POSITIVE), targets(rows, LABELS, POSITIVE).flip(1))
 
 
+class Words:
+    """A tokenizer that needs no download."""
+
+    def __call__(self, texts: list[str]) -> dict[str, list[list[str]]]:
+        return {"input_ids": [text.split() for text in texts]}
+
+
 def check_teacher() -> None:
     truth, scores = np.array([0, 1, 0, 1, 0], bool), np.array([0.1, 0.4, 0.3, 0.9, 0.2])
     assert best_cut(truth, scores) == 0.4
@@ -107,16 +116,29 @@ def check_teacher() -> None:
     assert moved(0.4, 0.4) == 0.5
     assert 0 < moved(0.0, 0.4) < moved(0.3, 0.4) < 0.5 < moved(1.0, 0.4) < 1
 
-    class Words:
-        def __call__(self, texts: list[str]) -> dict[str, list[list[str]]]:
-            return {"input_ids": [text.split() for text in texts]}
-
     rows = {
         "train": [{"text": text} for text in ("Known ", "new", "new", "NEW", "in  test", "one too many words")],
         "validation": [{"text": "known", "label": LABELS[0]}],
         "test": [{"text": "in test", "label": LABELS[0]}],
     }
     assert texts_to_ask(rows, 3, Words()) == (["new"], 4, 1)
+
+
+def check_answers_keep_their_class() -> None:
+    [negative] = set(LABELS) - {POSITIVE}
+    train = [{"text": "yes", "label": POSITIVE}, {"text": "no", "label": negative}]
+    train += [{"text": "at the cut"}, {"text": "just below"}]
+    answers = {"yes": 0.4, "no": 0.1, "at the cut": 0.4, "just below": 0.3999999}
+    with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+        kept, out = Path(folder) / "clef-answers.jsonl", Path(folder) / "out"
+        lines = [{"teacher": RULES["teacher"], "text": text, "probability": p} for text, p in answers.items()]
+        kept.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+        for name in ("validation", "test"):
+            (Path(folder) / f"{name}.jsonl").touch()
+        for yes_or_no in (True, False):
+            label({"train": train}, RULES, Words(), kept, out, yes_or_no=yes_or_no)
+            written = load_rows(out / "train.jsonl", LABELS, unlabelled=True)
+            assert [chance(row, POSITIVE) >= 0.5 for row in written] == [True, False, True, False]
 
 
 def check_hidden_labels() -> None:
@@ -214,6 +236,7 @@ def main() -> None:
     check_rows_are_refused()
     check_answers_become_targets()
     check_teacher()
+    check_answers_keep_their_class()
     check_hidden_labels()
     check_threshold()
     check_report_prints_losses()
