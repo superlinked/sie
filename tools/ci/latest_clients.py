@@ -20,7 +20,7 @@ from pathlib import Path
 
 from sie_sdk import SIEClient
 
-from tools.ci.live_sdk import free_port, wait_for_api
+from tools.ci.live_sdk import wait_for_api, wait_for_url
 
 MODEL = "sie-fake"
 HERE = Path(__file__).resolve().parent
@@ -95,8 +95,6 @@ def failed_clients(url: str) -> list[str]:
 
 def main() -> int:
     LOGS.mkdir(parents=True, exist_ok=True)
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
     failed: list[str] = []
     with (
         tempfile.TemporaryDirectory(prefix="sie-latest-", dir="/tmp") as runtime,
@@ -112,11 +110,16 @@ def main() -> int:
         }
         for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "SIE_API_KEY", "SIE_GATEWAY_URL", "SIE_NATS_URL"):
             env.pop(key, None)
-        serve = ["-m", "sie_server.cli", "serve", "--host", "127.0.0.1", "-p", str(port), "-d", "cpu", "-b", "fake"]
+        serve = ["-m", "sie_server.cli", "serve", "--host", "127.0.0.1", "-p", "0", "--log-level", "info"]
         process = subprocess.Popen(
-            [sys.executable, *serve], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+            [sys.executable, *serve, "-d", "cpu", "-b", "fake"],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         try:
+            url = wait_for_url(LOGS / "latest-clients.log", process)
             wait_for_api(url, process)
             # The model loads on its first request. The clients run without retries, so load it first.
             with SIEClient(url, timeout_s=300) as client:

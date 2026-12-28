@@ -138,14 +138,17 @@ describe("throwIfEstimateUnroutable", () => {
     await expect(throwIfEstimateUnroutable(jsonResponse(503, capacity))).resolves.toBeUndefined();
   });
 
-  it("is a no-op for retryable provisioning capacity", async () => {
+  it("throws while the model is still being provisioned", async () => {
     const capacity = {
       detail: {
         code: "PROVISIONING",
         message: "a matching worker is scaling from zero",
       },
     };
-    await expect(throwIfEstimateUnroutable(jsonResponse(503, capacity))).resolves.toBeUndefined();
+    await expect(throwIfEstimateUnroutable(jsonResponse(503, capacity))).rejects.toMatchObject({
+      name: "EstimateUnroutableError",
+      code: "PROVISIONING",
+    });
   });
 
   it("is a no-op for non-503 responses", async () => {

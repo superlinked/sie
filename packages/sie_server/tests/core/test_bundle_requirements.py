@@ -172,6 +172,8 @@ def test_default_bundle_constraints_pin_transitive_deps_and_name_the_downgrade()
     # Exact bundle pins stay requirements, not constraints.
     assert not any(line.startswith("sentence-transformers==") for line in constraints)
     assert not any(line.startswith("transformers==") for line in constraints)
+    # The root lock overrides docling's pillow cap; a plain install cannot.
+    assert "# pillow skipped: uv.lock overrides what other packages require of it" in constraints
     assert not any(line.startswith("pillow==") for line in constraints)
     assert not any(line.startswith("gliformer==") for line in constraints)
     assert all("[" not in line for line in constraints)

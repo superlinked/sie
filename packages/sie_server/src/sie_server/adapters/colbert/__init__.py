@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 # Runtime imports (needed for actual execution, not just type hints)
 import numpy as np
 
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 logger = logging.getLogger(__name__)
 
@@ -1251,7 +1251,7 @@ class ColBERTAdapter(BaseAdapter):
 
         for item in items:
             if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="ColBERTAdapter"))
+                raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="ColBERTAdapter"))
 
             text = item.text
 

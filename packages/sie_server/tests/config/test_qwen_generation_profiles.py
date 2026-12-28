@@ -28,13 +28,13 @@ def _qwen35_config() -> ModelConfig:
     return ModelConfig.model_validate(yaml.safe_load(_QWEN35_MODEL_PATH.read_text()))
 
 
-def _assert_common_generation_shape(profile: ResolvedProfile) -> None:
+def _assert_common_generation_shape(profile: ResolvedProfile, *, grammar_backend: str = "outlines") -> None:
     assert profile.compute_precision == "bfloat16"
     assert profile.adapter_path == _ADAPTER
     assert profile.loadtime["served_model_name"] == "Qwen/Qwen3.5-4B"
     assert profile.loadtime["disable_cuda_graph"] is True
     assert profile.loadtime["attention_backend"] == "triton"
-    assert profile.loadtime["grammar_backend"] == "outlines"
+    assert profile.loadtime["grammar_backend"] == grammar_backend
     assert profile.loadtime["reasoning_parser"] == "qwen3"
     assert profile.loadtime["tool_call_parser"] == "qwen3_coder"
 
@@ -91,13 +91,14 @@ def test_qwen35_grammar_companion_is_non_speculative_a100() -> None:
 
     assert config.tasks.generate is not None
     assert config.tasks.generate.grammar_profile == "no-spec"
-    _assert_common_generation_shape(no_spec)
+    _assert_common_generation_shape(no_spec, grammar_backend="xgrammar")
     assert no_spec.max_batch_tokens == 32768
     assert no_spec.kv_budget_tokens == default.kv_budget_tokens == 210944
     assert no_spec.loadtime["mem_fraction_static"] == 0.85
     assert no_spec.loadtime["mlx_repo"] == _MLX_REPO
-    assert {k: v for k, v in no_spec.loadtime.items() if k != "speculative"} == {
-        k: v for k, v in default.loadtime.items() if k != "speculative"
+    own = {"speculative", "grammar_backend"}
+    assert {k: v for k, v in no_spec.loadtime.items() if k not in own} == {
+        k: v for k, v in default.loadtime.items() if k not in own
     }
     assert no_spec.runtime == dict(default.runtime) | {
         "first_chunk_timeout_s": 180,

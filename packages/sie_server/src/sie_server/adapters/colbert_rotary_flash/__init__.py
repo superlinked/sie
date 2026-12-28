@@ -21,7 +21,7 @@ from sie_server.adapters._utils import (
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
 from sie_server.core.inference_output import EncodeOutput, ScoreOutput
 from sie_server.core.postprocessor import MuveraPostprocessor
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -728,7 +728,7 @@ class ColBERTRotaryFlashAdapter(PEFTLoRAMixin, FlashBaseAdapter):
 
         for item in items:
             if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="ColBERTRotaryFlashAdapter"))
+                raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="ColBERTRotaryFlashAdapter"))
 
             text = item.text
 
