@@ -421,7 +421,8 @@ async fn the_gateway_hears_of_a_new_config_hash_before_the_next_heartbeat_is_due
 
     let mut ready_with = async |hash: &str| {
         let heard = async {
-            while let Some(message) = heartbeats.next().await {
+            loop {
+                let message = heartbeats.next().await.expect("the heartbeats go on");
                 let heartbeat: Value = serde_json::from_slice(&message.payload).unwrap();
                 if heartbeat["bundle_config_hash"] == hash && heartbeat["ready_gpu_slots"] == 1 {
                     return;
