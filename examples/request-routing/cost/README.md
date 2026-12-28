@@ -71,7 +71,7 @@ hold every arm, router and record, and the study's own
 
 ## Verify the result
 
-From this directory:
+From this directory, with [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
 uv sync --frozen

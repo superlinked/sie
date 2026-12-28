@@ -13,7 +13,7 @@ CLINC150 test row 3982, `calendar_update`, from revision
 
 ## Run one request
 
-From this directory:
+From this directory, with [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
 uv sync --frozen

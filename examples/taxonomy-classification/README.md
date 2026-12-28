@@ -26,7 +26,7 @@ The two models are in two bundles, `default` and `sglang`, and one `sie-server` 
 `SIE_BASE_URL` and `SIE_API_KEY` to SIE Cloud, or to a cluster set up with the
 [Helm chart](../../deploy/helm/sie-cluster/README.md).
 
-Run one real listing:
+Run one real listing, with [uv](https://docs.astral.sh/uv/) installed:
 
 ```bash
 uv sync --frozen

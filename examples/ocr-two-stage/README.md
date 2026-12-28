@@ -58,8 +58,8 @@ licence:
 python3 run.py --verify-inputs   # fetches all six and checks length and digest
 ```
 
-Re-recording the run needs a key. This is the only part that needs the SDK, and
-the only command here that spends anything:
+Re-recording the run needs [uv](https://docs.astral.sh/uv/) and a key. This is the only
+part that needs the SDK, and the only command here that spends anything:
 
 ```sh
 uv sync

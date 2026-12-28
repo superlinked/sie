@@ -70,8 +70,8 @@ refuses to touch anything without the `.sie-evidence` marker it writes, and
 it swaps the new directory in by rename rather than deleting the old one
 first.
 
-To call the API yourself. This is the only part that needs the SDK, and the
-only command here that spends anything:
+To call the API yourself, install [uv](https://docs.astral.sh/uv/). This is the only part
+that needs the SDK, and the only command here that spends anything:
 
 ```sh
 uv sync

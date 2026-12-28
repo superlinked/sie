@@ -14,7 +14,8 @@ No newline, normalization, stripping or caller windows are added.
 
 ## Run from the repository root
 
-Use the root frozen Python workspace and its current SDK:
+Use the root frozen Python workspace and its current SDK, set up as described in
+[CONTRIBUTING.md](../../../CONTRIBUTING.md#set-up-a-development-checkout):
 
 ```sh
 mise exec -- uv run --frozen --project . --package sie-sdk python examples/redact/one-call/run.py --show

@@ -12,6 +12,10 @@ local path. "Advanced" examples may require a custom SIE image or third-party
 service keys. "External project guide" means docs-only onboarding that deep-links
 to a separately maintained repository (clone and run there).
 
+Commands that start with `uv` need [uv](https://docs.astral.sh/uv/). Commands that
+start with `mise` need the setup in
+[CONTRIBUTING.md](../CONTRIBUTING.md#set-up-a-development-checkout).
+
 | Example | Best for | SIE primitives | Setup | Status |
 |---|---|---|---|---|
 | [Build memory that can learn from corrections](./cognee) | Exploring Cognee memory, OCR with source provenance, reranking, typed decisions, and session distillation | `chat/completions`, `encode`, `score`, `extract` | Source checkout, Python or [TypeScript](./cognee/typescript), Cognee, and SIE Local, SIE Cluster or SIE Serverless endpoints | Technical starter |

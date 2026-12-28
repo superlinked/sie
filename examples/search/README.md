@@ -47,7 +47,8 @@ The download is about 5 MB of float arrays and the ranking takes a few seconds,
 because it is a plain Python loop over 253 by 12 cosines rather than a matrix
 library.
 
-Look at a request without sending it. This installs the SDK, but needs no key:
+Look at a request without sending it. This needs [uv](https://docs.astral.sh/uv/),
+which installs the SDK, but no key:
 
 ```sh
 uv run python run.py --show queries

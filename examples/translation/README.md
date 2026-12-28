@@ -68,7 +68,7 @@ profile defaults to 0.7.
 
 ## Run it
 
-From this directory:
+From this directory, with [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
 uv sync --frozen

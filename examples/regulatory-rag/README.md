@@ -55,6 +55,7 @@ image, so no custom build is needed:
 
 ```bash
 export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
+echo "$SIE_API_KEY"   # the second terminal needs the same value
 SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cuda12-default
 # CPU-only also works for the tiny sample corpus:
 # SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cpu-default

@@ -76,6 +76,8 @@ CUSTOM_RERANK_NO_REVIEW_PENALTY=0.5
 DEMO_NUM_PAGES=5
 ```
 
+If `wine_flavor` still has a `.env` from an earlier setup, move its values to the new file and delete it. The scripts read it first, and its values win.
+
 `RERANK_METHOD` options:
 
 - `standard`: uses the SIE reranker on candidate review text

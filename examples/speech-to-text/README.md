@@ -73,7 +73,7 @@ python3 run.py --check-requests   # 24 of 24 rebuilt identically
 python3 run.py --verify-audio     # 12 of 12 clips verified
 ```
 
-Send the calls yourself, which needs a key and spends credits:
+Send the calls yourself, which needs [uv](https://docs.astral.sh/uv/) and a key, and spends credits:
 
 ```sh
 uv sync

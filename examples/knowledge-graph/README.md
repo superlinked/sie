@@ -56,7 +56,7 @@ Look at both requests for one paragraph without sending them, with Python 3.11 o
 python3 run.py --show flex-credit-facility
 ```
 
-Send the calls yourself, which needs a key and spends credits:
+Send the calls yourself, which needs [uv](https://docs.astral.sh/uv/) and a key, and spends credits:
 
 ```sh
 uv sync

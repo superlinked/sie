@@ -116,8 +116,9 @@ python3 run.py --show commitments__late-laptop-credit 1   # the system prompt an
 python3 run.py --show commitments__late-laptop-credit 6   # five turns later, with SIE's recorded replies
 ```
 
-Try it for a few cents. Smoke mode sends two conversations, twelve calls, to
-SIE, and the judge scores them with twelve more:
+Try it for a few cents, with [uv](https://docs.astral.sh/uv/) installed. Smoke mode sends
+two conversations, twelve calls, to SIE, and the judge scores them with twelve
+more:
 
 ```sh
 uv sync

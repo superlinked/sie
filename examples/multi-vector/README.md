@@ -47,7 +47,8 @@ python3 score.py
 
 The download is about 4 MB of float arrays.
 
-Look at both requests for one search without sending them:
+Look at both requests for one search without sending them. This needs [uv](https://docs.astral.sh/uv/),
+which installs the SDK, but no key:
 
 ```sh
 uv sync

@@ -34,8 +34,9 @@ inference, with the same cases paired against archived GPT-6 Luna and Claude
 Sonnet 5 answers. Those baselines see the full route list and the available
 training examples, capped at ten per route. The verifier uses the supplied frozen classifier directly.
 
-From this directory, install the locked environment and download the immutable
-evidence revision for the recorded comparison:
+From this directory, install the locked environment with
+[uv](https://docs.astral.sh/uv/) and download the immutable evidence revision for the
+recorded comparison:
 
 ```sh
 uv sync --frozen
