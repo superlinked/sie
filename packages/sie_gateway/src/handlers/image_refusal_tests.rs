@@ -199,6 +199,7 @@ impl GenerationRoutePolicy for Policy {
             "acme/drifted-model" => route.model = "acme/text".to_string(),
             "acme/drifted-bundle" => route.bundle = REMOTE_LANE.2.to_string(),
             "acme/drifted-machine" => route.machine_profile = "absent".to_string(),
+            "acme/drifted-pool" => route.pool.clear(),
             _ => {}
         }
         Some(route)
@@ -234,6 +235,7 @@ async fn the_refusal_names_no_model_whose_route_a_request_refuses() {
         "acme/drifted-model",
         "acme/drifted-bundle",
         "acme/drifted-machine",
+        "acme/drifted-pool",
     ] {
         let models = [
             text_model(),
