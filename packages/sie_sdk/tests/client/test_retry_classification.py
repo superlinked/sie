@@ -409,6 +409,48 @@ def test_the_error_keeps_the_hint_the_server_sent(stub: _StubServer) -> None:
     assert raised.value.retry_after == 0
 
 
+_NOT_RETRIED_ERRORS: dict[str, type[SIEError]] = {
+    "provisioning": ProvisioningError,
+    "model_loading": ModelLoadingError,
+    "resource_exhausted": ResourceExhaustedError,
+    "queue_full": ServerError,
+    "rate_limit": RateLimitError,
+    "gateway_timeout": ServerError,
+}
+
+
+@pytest.mark.parametrize("value", ["false", " False "])
+@pytest.mark.parametrize("operation", _INFERENCE_OPERATIONS)
+@pytest.mark.parametrize(("name", "error"), _NOT_RETRIED_ERRORS.items())
+async def test_a_response_that_must_not_be_retried_raises_its_typed_error_at_once(
+    stub: _StubServer, waits: list[float], name: str, error: type[SIEError], operation: str, value: str
+) -> None:
+    [case] = [case for case in _RESPONSE_CASES if case["name"] == name]
+    reply = _fixture_reply({**case, "headers": {**case["headers"], "X-Should-Retry": value}})
+    stub.replies = [reply, _success(operation), reply, _success(operation)]
+    with SIEClient(stub.url) as client, pytest.raises(error):
+        _call_sync(client, operation)
+    assert len(stub.paths) == 1
+    stub.replies = [reply, _success(operation)]
+    async with SIEAsyncClient(stub.url) as async_client:
+        with pytest.raises(error):
+            await _call_async(async_client, operation)
+    assert len(stub.paths) == 2
+    assert waits == []
+
+
+@pytest.mark.parametrize("operation", _LORA_OPERATIONS)
+def test_a_loading_lora_that_must_not_be_retried_raises_lora_loading_error_at_once(
+    stub: _StubServer, waits: list[float], operation: str
+) -> None:
+    stub.replies = [_lora_loading(headers={"X-Should-Retry": "false"}), _success(operation)]
+    with SIEClient(stub.url) as client, pytest.raises(LoraLoadingError, match="the server says not to retry") as caught:
+        _call_sync(client, operation)
+    assert caught.value.model == "m"
+    assert len(stub.paths) == 1
+    assert waits == []
+
+
 @pytest.mark.usefixtures("no_sleep")
 @pytest.mark.parametrize("operation", _LORA_OPERATIONS)
 def test_sync_lora_loading_is_retried(stub: _StubServer, operation: str) -> None:

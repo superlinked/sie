@@ -211,6 +211,19 @@ def _model_loading_delay(
     return delay, elapsed
 
 
+def _lora_loading_error(
+    response: _HttpResponse, message: str, *, model: str, options: Mapping[str, Any] | None
+) -> LoraLoadingError:
+    selected_lora = lora_selection(options)
+    lora_name = None if selected_lora is LORA_UNSET else selected_lora
+    return LoraLoadingError(
+        message,
+        lora=str(lora_name) if lora_name else None,
+        model=model,
+        request=parse_request_metadata(response.headers),
+    )
+
+
 @dataclass
 class IdempotentRetryState:
     """What an idempotent call carries from one attempt to the next."""
@@ -244,7 +257,8 @@ def next_idempotent_retry_delay(
 
     Returns the wait before the next attempt, or ``None`` when the response is
     not retried and the caller raises its error or reads its result. Raises the
-    typed error when a retryable response has used up its budget. ``state`` is
+    typed error when a retryable response has used up its budget, or when the
+    server says not to retry an error. ``state`` is
     updated for the next attempt. ``monotonic`` is the caller's clock and is
     read only by the rungs that measure elapsed time. ``now`` is the caller's
     timezone-aware current time, which an HTTP-date ``Retry-After`` is
@@ -252,6 +266,11 @@ def next_idempotent_retry_delay(
     """
     timeout = state.timeout
     state.count_after_wait = False
+    if _shared.must_not_be_retried(response):
+        if response.status_code == HTTP_SERVICE_UNAVAILABLE and get_error_code(response) == LORA_LOADING_ERROR_CODE:
+            msg = f"A LoRA for '{_shared.safe_label(model)}' was still loading; the server says not to retry"
+            raise _lora_loading_error(response, msg, model=model, options=options)
+        _shared.raise_final_error(response, model=model, gpu=gpu, oom_retries=state.oom_retries)
     if response.status_code == HTTP_SERVICE_UNAVAILABLE:
         error_code = get_error_code(response)
         if error_code == PROVISIONING_ERROR_CODE:
@@ -269,15 +288,8 @@ def next_idempotent_retry_delay(
                 raise ProvisioningError(msg, gpu=gpu, request=parse_request_metadata(response.headers))
             state.lora_retries += 1
             if state.lora_retries > LORA_LOADING_MAX_RETRIES:
-                selected_lora = lora_selection(options)
-                lora_name = None if selected_lora is LORA_UNSET else selected_lora
                 msg = f"LoRA loading timeout after {state.lora_retries} retries"
-                raise LoraLoadingError(
-                    msg,
-                    lora=str(lora_name) if lora_name else None,
-                    model=model,
-                    request=parse_request_metadata(response.headers),
-                )
+                raise _lora_loading_error(response, msg, model=model, options=options)
             retry_after = get_retry_after(response, now=now)
             delay = min(retry_after_or_default(retry_after, LORA_LOADING_DEFAULT_DELAY_S), timeout - elapsed)
             logger.debug(
@@ -383,13 +395,16 @@ def next_generation_retry_delay(
     started is retried. Returns the wait before the next attempt, or ``None``
     when the response is not retried and the caller raises its error or reads
     its result. Raises the typed error when a retryable response has used up
-    its budget, and raises on a 504. ``state`` is updated for the next attempt.
+    its budget or the server says not to retry an error, and raises on a 504.
+    ``state`` is updated for the next attempt.
     ``monotonic`` is the caller's clock and is read only by the rungs that
     measure elapsed time. ``now`` is the caller's timezone-aware current
     time, which an HTTP-date ``Retry-After`` is measured against.
     """
     timeout = state.timeout
     state.count_after_wait = False
+    if _shared.must_not_be_retried(response):
+        _shared.raise_final_error(response, model=model, gpu=gpu, oom_retries=state.oom_retries)
     if response.status_code == HTTP_SERVICE_UNAVAILABLE:
         error_code = get_error_code(response)
         if error_code == PROVISIONING_ERROR_CODE:

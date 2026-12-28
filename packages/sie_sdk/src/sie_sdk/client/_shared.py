@@ -854,6 +854,7 @@ HTTP_CLIENT_ERROR = 400
 HTTP_SERVER_ERROR = 500
 HTTP_SERVICE_UNAVAILABLE = 503
 HTTP_GATEWAY_TIMEOUT = 504
+SHOULD_RETRY_HEADER = "X-Should-Retry"
 _TRANSIENT_POLL_STATUSES = frozenset({429, 502, HTTP_SERVICE_UNAVAILABLE, HTTP_GATEWAY_TIMEOUT})
 
 # A result ref can land on a gateway replica whose payload-store view has not
@@ -1470,6 +1471,16 @@ def compute_retry_delay(
         timeout,
     )
     return actual_delay
+
+
+def must_not_be_retried(response: _HttpResponse) -> bool:
+    """Whether the server says that this response must not be retried.
+
+    ``X-Should-Retry: false`` wins over the status, the error code and
+    ``Retry-After``. Any other value changes nothing.
+    """
+    value = response.headers.get(SHOULD_RETRY_HEADER)
+    return isinstance(value, str) and value.strip().lower() == "false"
 
 
 def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> float | None:
@@ -2376,32 +2387,53 @@ def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedReque
     retry ladder's own error would carry. Success and redirects return
     unchanged.
     """
+    raise_final_error(
+        response,
+        model=accepted.model,
+        gpu=accepted.gpu,
+        oom_retries=accepted.oom_retries,
+        why=" when the accepted request answered; it is not sent again",
+    )
+
+
+def raise_final_error(
+    response: _HttpResponse,
+    *,
+    model: str,
+    gpu: str | None,
+    oom_retries: int,
+    why: str = "; the server says not to retry",
+) -> None:
+    """Raise the typed error for an error answer that is not retried.
+
+    ``why`` ends the message of a capacity error. Success and redirects return
+    unchanged.
+    """
     if response.status_code < HTTP_CLIENT_ERROR:
         return
-    model = accepted.model
     raise_if_model_load_failed(response, model=model)
     code = get_error_code(response)
     request = parse_request_metadata(response.headers)
     label = safe_label(model)
     if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == PROVISIONING_ERROR_CODE:
-        gpu_label = safe_label(str(accepted.gpu))
-        msg = f"No capacity for GPU '{gpu_label}' when the accepted request answered; it is not sent again"
+        gpu_label = safe_label(str(gpu))
+        msg = f"No capacity for GPU '{gpu_label}'{why}"
         raise ProvisioningError(
             msg,
-            gpu=accepted.gpu,
+            gpu=gpu,
             retry_after=get_retry_after(response),
             param=get_error_param(response),
             request=request,
         )
     if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == MODEL_LOADING_ERROR_CODE:
-        msg = f"Model '{label}' was still loading when the accepted request answered; it is not sent again"
+        msg = f"Model '{label}' was still loading{why}"
         raise ModelLoadingError(msg, model=model, request=request, retry_after=get_retry_after(response))
     if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == RESOURCE_EXHAUSTED_ERROR_CODE:
-        msg = f"Server out of memory for '{label}' when the accepted request answered; it is not sent again"
+        msg = f"Server out of memory for '{label}'{why}"
         raise ResourceExhaustedError(
             msg,
             model=model,
-            retries=accepted.oom_retries,
+            retries=oom_retries,
             param=get_error_param(response),
             request=request,
             retry_after=get_retry_after(response),
@@ -2565,7 +2597,8 @@ def submit_retry_delay(response: _HttpResponse, *, start_time: float, timeout: f
 
     A submit is not idempotent. Only a 503 with a code in
     :data:`SUBMIT_RETRY_503_ERROR_CODES` and a usable ``Retry-After`` is
-    retried, because the gateway sends that before it accepts anything. The wait
+    retried, because the gateway sends that before it accepts anything, and only
+    if the server does not forbid it (:func:`must_not_be_retried`). The wait
     and the give-up are those of :func:`admission_retry_delay`: once the next
     wait does not fit in ``timeout``, the response is raised as it is.
     """
@@ -2573,6 +2606,7 @@ def submit_retry_delay(response: _HttpResponse, *, start_time: float, timeout: f
         response.status_code != HTTP_SERVICE_UNAVAILABLE
         or get_error_code(response) not in SUBMIT_RETRY_503_ERROR_CODES
         or get_retry_after(response) is None
+        or must_not_be_retried(response)
     ):
         return None
     return admission_retry_delay(response, start_time=start_time, timeout=timeout)
@@ -2603,7 +2637,7 @@ def next_stream_retry_delay(
     rejections handled by :func:`admission_retry_delay`); a 504 and any
     other error are terminal —
     streaming generation is non-idempotent, so a post-publish retry could
-    double-bill.
+    double-bill. A response that the server says not to retry is terminal too.
     """
     elapsed = time.monotonic() - start_time
     status = response.status_code
@@ -2612,6 +2646,8 @@ def next_stream_retry_delay(
     # read the buffered body and raise their own typed errors).
     raise_if_model_load_failed(response, model=model)
     raise_if_input_too_long(response, model=model)
+    if must_not_be_retried(response):
+        raise_final_error(response, model=model, gpu=gpu, oom_retries=oom_retries)
 
     if status == HTTP_SERVICE_UNAVAILABLE:
         code = get_error_code(response)

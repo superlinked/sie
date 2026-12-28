@@ -8,6 +8,7 @@ import {
   RESOURCE_EXHAUSTED_DEFAULT_DELAY,
   RESOURCE_EXHAUSTED_MAX_DELAY,
   RETRY_AFTER_MIN_DELAY,
+  SHOULD_RETRY_HEADER,
 } from "./constants.js";
 
 const RETRY_JITTER_FRACTION = 0.25;
@@ -39,6 +40,17 @@ export function applyRetryJitter(delay: number): number {
   if (delay <= 0) return Math.max(delay, 0);
   const low = delay * (1 - RETRY_JITTER_FRACTION);
   return Math.max(0, low + Math.random() * (delay - low));
+}
+
+/**
+ * Whether the server says that this response must not be retried.
+ *
+ * `X-Should-Retry: false` wins over the status, the error code and
+ * `Retry-After`. Any other value changes nothing. Mirrors the Python SDK's
+ * `must_not_be_retried`.
+ */
+export function mustNotBeRetried(response: Response): boolean {
+  return response.headers.get(SHOULD_RETRY_HEADER)?.trim().toLowerCase() === "false";
 }
 
 /**

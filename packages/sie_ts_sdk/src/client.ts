@@ -113,9 +113,10 @@ import {
   modelLoadingRetryDelay,
   nextOomRetryDelay,
   submitRetryDelay,
+  throwFinalRefusal,
   withProvisioningRetry,
 } from "./internal/provisioning.js";
-import { applyRetryJitter, retryAfterOrDefault } from "./internal/retry.js";
+import { applyRetryJitter, mustNotBeRetried, retryAfterOrDefault } from "./internal/retry.js";
 import { safeLabel } from "./internal/text.js";
 import { jsonText } from "./internal/wellFormed.js";
 import {
@@ -3265,6 +3266,23 @@ export class SIEClient {
 
       // Short-circuit token-budget overruns (#849).
       await throwIfInputTooLong(response, model);
+
+      if (response.status >= HTTP_CLIENT_ERROR_MIN && mustNotBeRetried(response)) {
+        if (
+          response.status === 503 &&
+          (await getErrorCode(response.clone())) === LORA_LOADING_ERROR_CODE
+        ) {
+          throw new LoraLoadingError(
+            `A LoRA for '${model}' was still loading; the server says not to retry`,
+            undefined, // We don't have lora name at this level
+            model,
+            await getErrorParam(response.clone()),
+            parseRequestMetadata(response.headers),
+          );
+        }
+        await throwFinalRefusal(response, { model, gpu }, oomRetries);
+        await handleError(response, gpu);
+      }
 
       // Handle explicit retryable 503 signals.
       if (response.status === 503) {
