@@ -158,6 +158,11 @@ the reference ones (KL divergence 0.217 and 0.209).
 An item may hold at most 16,384 tokens with all its questions. A longer one
 returns `INPUT_TOO_LONG`; the published code cuts the state instead.
 
+`clean_text: true` under `adapter_options.loadtime` puts an item's state into
+plain letters before it is tokenized, as described for the label-token adapter
+below. In a JSON state it cleans each text value on its own and leaves the keys.
+It is off by default. Questions and options stay as they are.
+
 On CUDA the backbone runs packed rows in bf16. `linear: fp8_triton` under
 `adapter_options.loadtime` runs it in FP8, which is faster but moves single
 probabilities, so set thresholds on scores that FP8 produced. Measured on an RTX
@@ -926,6 +931,17 @@ That is slow, so use it to try a model out, not to serve traffic.
 
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
+
+`clean_text: true` puts each text into plain letters before it is tokenized:
+styled letters (full width, mathematical, circled, small capitals), invisible
+characters, marks that are rare in spelling, Cyrillic and Greek letters inside
+Latin words, and words spelled with spaces or signs such as `.` and `-` between
+the letters. It has no word list, so it also changes a few usual spellings:
+`IFNγ` becomes `IFNy`, `Gitx̲san` loses its line, and four single letters in a
+row become one word. A text with several rare marks loses every accent on its
+Latin letters. It is off by default, because a model reads what it was trained
+on: compare the answers on your own texts before you turn it on. A rule in the
+prompt (see below) stays as it is.
 
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
 slots (at most 256) while the model serves. The `max_loras_per_model` engine
