@@ -153,6 +153,33 @@ class TestSIEExtractor:
                 assert "label" in entity
                 assert "score" in entity
 
+    def test_enrich_table_with_several_fragments(self, mock_sie_client: object, db) -> None:
+        """Every add() writes its own fragment, and the scanner returns at least one batch for each."""
+        texts = {0: "John Smith works at Apple.", 1: "Tim Cook leads the company.", 2: "They live in California."}
+        table = db.create_table("fragments_test", data=[{"id": 0, "text": texts[0]}], mode="overwrite")
+        table.add([{"id": 1, "text": texts[1]}])
+        table.add([{"id": 2, "text": texts[2]}])
+        extractor = SIEExtractor(model="test-model", client=mock_sie_client)
+
+        extractor.enrich_table(table, source_column="text", target_column="entities", labels=["PERSON"], id_column="id")
+
+        expected = {row_id: extractor.extract([text], labels=["PERSON"])[0] for row_id, text in texts.items()}
+        rows = {row["id"]: row["entities"] for row in table.to_arrow().to_pylist()}
+        assert {row_id: [e["text"] for e in entities] for row_id, entities in rows.items()} == {
+            row_id: [e["text"] for e in entities] for row_id, entities in expected.items()
+        }
+
+    def test_enrich_table_refuses_an_existing_column_before_any_request(self, mock_sie_client: object, db) -> None:
+        table = db.create_table("existing_test", data=[{"id": 0, "text": "Hello", "entities": "x"}], mode="overwrite")
+        extractor = SIEExtractor(model="test-model", client=mock_sie_client)
+
+        with pytest.raises(ValueError, match="'entities' already exists"):
+            extractor.enrich_table(
+                table, source_column="text", target_column="entities", labels=["PERSON"], id_column="id"
+            )
+
+        mock_sie_client.extract.assert_not_called()
+
     def test_enrich_table_preserves_existing_data(self, mock_sie_client: object, db) -> None:
         """enrich_table adds the column without modifying existing columns."""
         extractor = SIEExtractor(model="test-model", client=mock_sie_client)

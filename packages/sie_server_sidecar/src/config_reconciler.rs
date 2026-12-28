@@ -31,6 +31,10 @@ use crate::observability::metrics::SidecarTelemetry;
 use crate::shutdown::Shutdown;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a starting worker keeps asking an unreachable config service before
+/// it serves the models of its image. An upgrade restarts that service too.
+const STARTUP_EXPORT_WAIT: Duration = Duration::from_secs(30);
+const STARTUP_EXPORT_RETRY: Duration = Duration::from_secs(1);
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
 pub const DEFAULT_FULL_EXPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_MODEL_POOL: &str = "default";
@@ -340,10 +344,12 @@ pub fn spawn(
         return None;
     }
 
+    state.set_awaits_startup_export(true);
     Some(tokio::spawn(async move {
         let client = match ReconcileClient::new(config.base_url.clone(), config.token) {
             Ok(c) => c,
             Err(e) => {
+                state.set_awaits_startup_export(false);
                 warn!(error = %e, "worker-config: failed to build export reconciler client");
                 record_reconcile(&telemetry, "full_export", "client_error", None);
                 return;
@@ -368,7 +374,6 @@ pub fn spawn(
             telemetry,
             shutdown: Arc::clone(&shutdown),
         };
-        let mut last_successful_export: Option<Instant> = None;
         let mut last_bundle_config_hashes_hash = match client.fetch_epoch().await {
             Ok(snapshot) => snapshot.bundle_config_hashes_hash,
             Err(e) => {
@@ -379,32 +384,7 @@ pub fn spawn(
                 String::new()
             }
         };
-        match reconcile_export(&runtime, false, "startup").await {
-            Ok(outcome) if outcome.shutdown => return,
-            Ok(outcome) if outcome.failed == 0 => {
-                last_successful_export = Some(Instant::now());
-                info!(
-                    epoch = outcome.epoch,
-                    applied = outcome.applied,
-                    skipped = outcome.skipped,
-                    state_updated = outcome.state_updated,
-                    "worker-config: startup export reconcile complete"
-                );
-            }
-            Ok(outcome) => {
-                warn!(
-                    epoch = outcome.epoch,
-                    applied = outcome.applied,
-                    failed = outcome.failed,
-                    skipped = outcome.skipped,
-                    "worker-config: startup export reconcile partial; will retry"
-                );
-            }
-            Err(e) => {
-                warn!(error = %e, "worker-config: startup export reconcile failed; will retry");
-                record_reconcile(&runtime.telemetry, "full_export", "fetch_error", None);
-            }
-        }
+        let mut last_successful_export = startup_export(&runtime, STARTUP_EXPORT_WAIT).await;
 
         let mut ticker = interval(config.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -502,6 +482,53 @@ pub fn spawn(
             }
         }
     }))
+}
+
+/// Apply the first export. An unreachable config service is asked again for up to
+/// `wait`. The worker is not ready before this returns. `wait` does not end a
+/// replace that is retried: until it succeeds, the pool holds no child ready.
+async fn startup_export(runtime: &ReconcileRuntime<'_>, wait: Duration) -> Option<Instant> {
+    let started = Instant::now();
+    let mut exported_at = None;
+    loop {
+        match reconcile_export(runtime, false, "startup").await {
+            Ok(outcome) if outcome.shutdown => break,
+            Ok(outcome) if outcome.failed == 0 => {
+                exported_at = Some(Instant::now());
+                info!(
+                    epoch = outcome.epoch,
+                    applied = outcome.applied,
+                    skipped = outcome.skipped,
+                    state_updated = outcome.state_updated,
+                    "worker-config: startup export reconcile complete"
+                );
+                break;
+            }
+            Ok(outcome) => {
+                warn!(
+                    epoch = outcome.epoch,
+                    applied = outcome.applied,
+                    failed = outcome.failed,
+                    skipped = outcome.skipped,
+                    "worker-config: startup export reconcile partial; will retry"
+                );
+                break;
+            }
+            Err(e) => {
+                warn!(error = %e, "worker-config: startup export reconcile failed; will retry");
+                record_reconcile(&runtime.telemetry, "full_export", "fetch_error", None);
+            }
+        }
+        if started.elapsed() >= wait {
+            break;
+        }
+        tokio::select! {
+            _ = runtime.shutdown.wait() => break,
+            _ = tokio::time::sleep(STARTUP_EXPORT_RETRY) => {}
+        }
+    }
+    runtime.state.set_awaits_startup_export(false);
+    exported_at
 }
 
 async fn reconcile_export(
@@ -784,7 +811,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use tokio::net::UnixListener;
     use tokio::sync::Mutex;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::config_subscriber::tests::spawn_recording_apply_server;
+    use crate::runtime_state::RuntimeState;
 
     #[test]
     fn reconciler_config_debug_redacts_the_token() {
@@ -800,6 +833,69 @@ mod tests {
         assert!(!rendered.contains("config-read-value"));
         assert!(rendered.contains("token: Some(\"<redacted>\")"));
         assert!(rendered.contains("base_url: \"http://sie-config:8080\""));
+    }
+
+    /// Runs the startup export against a config service that fails `failures`
+    /// times, and returns the state and the number of export requests.
+    async fn startup_export_after(failures: u64, wait: Duration) -> (Arc<ConfigApplyState>, usize) {
+        let service = MockServer::start().await;
+        Mock::given(path("/v1/configs/export"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(failures)
+            .mount(&service)
+            .await;
+        Mock::given(path("/v1/configs/export"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "epoch": 7,
+                "bundle_config_hashes": {"default": "hash-7"},
+                "models": [],
+            })))
+            .mount(&service)
+            .await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket_path = tmp.path().join("ipc.sock");
+        let backend = spawn_recording_apply_server(
+            UnixListener::bind(&socket_path).expect("bind fake ipc socket"),
+            Arc::default(),
+            serde_json::json!({
+                "applied": true,
+                "applied_models": [],
+                "bundle_config_hash": "hash-7",
+            }),
+        );
+        let state = Arc::new(ConfigApplyState::new("image-hash".to_string()));
+        state.set_awaits_startup_export(true);
+        let client = ReconcileClient::new(service.uri(), None).expect("client");
+        let runtime = ReconcileRuntime {
+            client: &client,
+            bundle: "default",
+            pool: "default",
+            ipc: AdapterWorkerPool::new(&[socket_path], 1, 1, 1, Arc::new(RuntimeState::new())),
+            state: Arc::clone(&state),
+            telemetry: SidecarTelemetry::for_tests(&[]),
+            shutdown: Arc::new(Shutdown::new()),
+        };
+        let exported_at = startup_export(&runtime, wait).await;
+        assert_eq!(exported_at.is_some(), state.epoch() == 7);
+        backend.abort();
+        let requests = service.received_requests().await.expect("requests");
+        (state, requests.len())
+    }
+
+    #[tokio::test]
+    async fn startup_export_is_requested_again_until_the_config_service_answers() {
+        let (state, requests) = startup_export_after(1, Duration::from_secs(30)).await;
+        assert_eq!(requests, 2);
+        assert_eq!(state.current_bundle_config_hash(), "hash-7");
+        assert!(!state.awaits_startup_export());
+    }
+
+    #[tokio::test]
+    async fn a_worker_stops_waiting_for_a_config_service_that_stays_away() {
+        let (state, requests) = startup_export_after(u64::MAX, Duration::ZERO).await;
+        assert_eq!(requests, 1);
+        assert_eq!(state.current_bundle_config_hash(), "image-hash");
+        assert!(!state.awaits_startup_export());
     }
 
     fn exported_model_with_yaml(model_id: &str, bundles: &[&str], raw_yaml: &str) -> ExportedModel {

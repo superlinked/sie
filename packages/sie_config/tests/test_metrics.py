@@ -212,8 +212,8 @@ class TestStateAndMutationEvents:
         response = client.post("/v1/configs/models", content=body)
         assert response.status_code == 201
         assert telemetry.store_writes[before_writes:] == [
-            (sie_metrics.STORE_OP_WRITE_MODEL, sie_metrics.STORE_RESULT_SUCCESS),
             (sie_metrics.STORE_OP_INCREMENT_EPOCH, sie_metrics.STORE_RESULT_SUCCESS),
+            (sie_metrics.STORE_OP_WRITE_MODEL, sie_metrics.STORE_RESULT_SUCCESS),
         ]
         assert telemetry.epochs[-1] == 1
         assert ("api", 1) in telemetry.models

@@ -15,15 +15,10 @@ configured on-wire format (:data:`ToolCallFormat`), optionally pinned to
 a single function name. Regex (rather than EBNF) keeps the constraint
 small and predictable; both are supported by the xgrammar backend.
 
-GPU-VERIFY: the patterns here are correct by construction and unit-tested
-for shape, but have NOT been run end-to-end against xgrammar + Qwen3.5 on
-GPU. One verification pass should confirm the backend accepts the pattern and the model
-terminates cleanly before relying on forced ``tool_choice`` in
-production. The failure mode if a pattern is rejected is a clean
-``grammar_compile_failed`` terminal chunk, not a crash. The ``gemma4``
-pattern has had that pass with xgrammar and Gemma 4 E2B: forced and named
-calls parse and stop cleanly, including when the model does not want the call
-(see :func:`_gemma4_force_regex`).
+The patterns are unit-tested for shape. Two have also run on a GPU with
+xgrammar: forced and named calls parsed with Qwen3.5-4B on its ``no-spec``
+profile, and with Gemma 4 E2B they also stopped cleanly when the model did not
+want the call (see :func:`_gemma4_force_regex`).
 """
 
 from __future__ import annotations
@@ -333,6 +328,10 @@ _DEFINITION_KEYWORDS = ("$defs", "definitions")
 _XGRAMMAR_CACHE_SKIPPED_KEYS = frozenset(
     {"description", "title", "default", "examples", "$comment", "deprecated", "readOnly", "writeOnly", "$schema"}
 )
+# XGrammar cannot write an escape such as ``\\"`` in a JSON string that has one
+# of these limits (mlc-ai/xgrammar#800), so the grammar leaves them to the
+# end-of-turn validation.
+_TEXT_LIMITS = frozenset({"minLength", "maxLength"})
 _DEFINITION_REF_PREFIXES = ("#/$defs/", "#/definitions/")
 # Parameter names the XML parser reads back intact (see ``_XML_PARAM_OPEN_RE``).
 _XML_PARAMETER_NAME = re.compile(r"[^<>\s](?:[^<>\n]*[^<>\s])?")
@@ -594,7 +593,7 @@ def _hermes_json_tool_tag(function: dict[str, Any], *, strict: bool, path: str) 
         _check_constrainable(schema, path)
         # Strict arguments never carry undeclared keys, as with Qwen XML; an
         # open object would let the backend generate them.
-        schema = {**schema, "additionalProperties": False}
+        schema = {**without_schema_keywords(schema, _TEXT_LIMITS), "additionalProperties": False}
     else:
         # XGrammar treats an object without ``additionalProperties`` as closed.
         schema = {"type": "object", "additionalProperties": True}
@@ -791,7 +790,7 @@ def _qwen_xml_value_format(schema: Any, root: dict[str, Any], path: str) -> dict
                 value_schema[keyword] = root[keyword]
             else:
                 value_schema.pop(keyword, None)
-    return {"type": "json_schema", "json_schema": value_schema}
+    return {"type": "json_schema", "json_schema": without_schema_keywords(value_schema, _TEXT_LIMITS)}
 
 
 def _is_scalar_or_null(

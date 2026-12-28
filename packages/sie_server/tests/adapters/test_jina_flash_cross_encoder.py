@@ -5,8 +5,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 import yaml
+from sie_server.adapters import cross_encoder
 from sie_server.adapters.jina_flash_cross_encoder import JinaFlashCrossEncoderAdapter
 from sie_server.types.inputs import Item
 
@@ -194,3 +196,20 @@ class TestJinaBundledConfig:
         config_path = Path(__file__).resolve().parents[2] / "models" / "jinaai__jina-reranker-v2-base-multilingual.yaml"
         data = yaml.safe_load(config_path.read_text())
         assert data["max_sequence_length"] == 1024
+
+
+def test_metal_fallback_loads_with_eager_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The checkpoint's own model code raises when transformers asks it for "sdpa"."""
+    seen: dict[str, Any] = {}
+
+    def load(*_args: Any, **kwargs: Any) -> SimpleNamespace:
+        seen.update(kwargs["model_kwargs"])
+        return SimpleNamespace(model=None)
+
+    monkeypatch.setattr(cross_encoder, "load_sentence_transformer", load)
+
+    adapter = JinaFlashCrossEncoderAdapter.create_for_device("mps", model_name_or_path="stub/model")
+    adapter.load("mps")
+
+    assert isinstance(adapter, cross_encoder.CrossEncoderAdapter)
+    assert seen["attn_implementation"] == "eager"

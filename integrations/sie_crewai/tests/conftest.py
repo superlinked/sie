@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 from unittest.mock import NonCallableMagicMock, create_autospec
 
 import numpy as np
 import pytest
 from sie_sdk import SIEClient
+
+# CrewAI reports its first use when it is imported, so this comes before the test modules.
+os.environ["CREWAI_DISABLE_TELEMETRY"] = "true"
 
 # Default test configuration
 EMBEDDING_DIM = 384

@@ -272,7 +272,11 @@ questions above that. When the checkpoint carries a scoring config with a
 one answers without `version`, and so does a batch whose inputs were all refused
 before reaching the model); for `inputs` the response has one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
-request with its server status. These models read text, not
+request with its server status.
+SGLang can score a text slightly differently in a batch than alone: on an L40S,
+scores moved by up to 0.093 with the batch. The
+[in-process adapter](#qwen35-label-token-decisions-in-process) does not depend on
+the batch size. These models read text, not
 message lists. Other decision models
 refuse `segment` and `inputs` and keep requiring `instructions`.
 
@@ -954,6 +958,48 @@ An adapter whose `adapter_config.json` records another commit of this model's
 repository as its base (`base_model_name_or_path` and `revision`) is refused
 when it loads.
 
+#### Content policies without labels of your own
+
+`superlinked/policy-vector-v3` gives a message a probability for each of 24 fixed
+content policies, such as `threat`, `hate` or `self_harm`, in one forward. It
+is a rank 8 LoRA adapter on `Qwen/Qwen3.5-9B` and runs on the adapter above in
+the `transformers5` bundle. The adapter loads with the model, so requests select
+nothing.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "superlinked/policy-vector-v3",
+    {"text": "I will find you and hurt you."},
+    output_schema={"threat": {"type": "noul"}, "self_harm": {"type": "noul"}},
+)
+```
+
+On `/v1/decisions`, a `predicate` question's `name` selects a policy, and a
+request without `questions` returns all 24. The policies are fixed:
+`instructions` do not change them.
+
+On Civil Comments, the model finds clearly fewer toxic comments and insults than
+the best open model we tested. Labels of your own show you how many it misses.
+
+Seven policies have no quality measurement, and their scores are not calibrated:
+`violence_graphic`, `weapons`, `fraud`, `malware`, `misinformation`,
+`professional_advice` and `extremism`. Test them on your own messages before you
+rely on them. `answer` on `extract` is true above 0.5, which is seldom the right
+limit for your traffic: choose a threshold per policy on your own messages.
+
+A prompt holds at most 1,024 tokens, five of them for the fixed words around the
+message. A longer message returns `INPUT_TOO_LONG` and is never cut; the other
+messages of the request are answered. The model runs in FP8, so it needs a GPU of
+CUDA compute capability 8.9 (Ada) or newer, with 24 GB of memory. The first load
+on a machine also compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the
+result, as for Clef Flash. The
+[model card](https://huggingface.co/superlinked/policy-vector-v3) has the policy
+definitions, the quality numbers, and the sources and licences of the training
+data.
+
 #### Rules in the prompt
 
 `sie_server.adapters.decision.qwen_rule_reader:QwenRuleReaderAdapter` runs the
@@ -982,8 +1028,8 @@ every item, rule and LoRA in a batch share forwards. A prompt longer than
 so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
 classification `labels` and segments are refused. The template needs some text
 between its two slots. A `version` in `decision_config.json` is returned by
-`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
-no version. Everything else, including LoRA slots and graphs, is as above.
+`/v1/decisions`, `/v1/systemone` and `extract`. Everything else, including LoRA
+slots and graphs, is as above.
 
 `QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
 not read `instructions`.
@@ -1658,6 +1704,19 @@ its port is published on `127.0.0.1` only: a web page open on the same machine c
 then use it. Before 0.14.0 the server logged a warning for another `Host` and did
 not check `Origin`.
 
+### Device and models
+
+`sie-server serve` reads these when the matching option is not on the command line.
+Earlier versions ignored them: check their values before you upgrade, or remove them.
+An empty value, or one with only spaces, counts as unset.
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DEVICE` | `auto` | Same as `--device`. The start fails when `SIE_DEVICES` is set and leaves this device out, for example `cpu` or `cuda:1` with `cuda:0`. |
+| `SIE_MODELS_DIR` | the packaged models | Same as `--models-dir`. The default start command of the images passes `--models-dir`, which wins over the variable. The variable counts with the Helm chart and with a start command of your own, unless that passes the option. |
+| `SIE_MODEL_FILTER` | unset | Same as `--models`. The start fails for an unknown name, and for a preloaded or pinned model that is not in the list. Ignored, with a notice, when `--bundle` is given. |
+| `SIE_INSTRUMENTATION` | `false` | `true` is the same as `--instrumentation`. The start fails for a value that is neither true nor false. |
+
 ### Memory & OOM resilience
 
 SGLang generation, embedding and vision-extraction adapters size memory per
@@ -1727,6 +1786,26 @@ When OOM recovery is exhausted on a request, the server returns
 `HTTP 503 RESOURCE_EXHAUSTED` with `Retry-After`. The Python SDK
 auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 
+### Model weights on disk
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DISK_CACHE_ENABLED` | `false`; the images set `true` | Before a model load, delete the least recently used models from the Hugging Face cache until its disk is below the threshold. In 0.14.0 and earlier the default was `true` everywhere. |
+| `SIE_DISK_PRESSURE_THRESHOLD_PERCENT` | `85` | Disk use, 50 to 99 percent, above which that eviction starts. It counts everything on the disk, not only models. |
+
+The Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`)
+is shared by every program that downloads from the Hub, and the server cannot
+tell which program downloaded a model. Eviction can therefore delete any model
+in it, except the one being loaded and pinned models. Turn it on only for a cache
+that nothing else uses. With it off, the server deletes no model weights, and a
+download that does not fit on the disk fails.
+
+The images keep their cache in the container or in a volume of its own, so they
+evict. If you mount the Hugging Face cache of the host into a container, add
+`-e SIE_DISK_CACHE_ENABLED=false`. If you build your own image or run the server
+on a machine where it owns the cache, set `SIE_DISK_CACHE_ENABLED=true` to keep
+the eviction.
+
 ### Batching & request handling
 
 | Env var | Default | Effect |
@@ -1734,6 +1813,7 @@ auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 | `SIE_MAX_BATCH_REQUESTS` | `64` | Maximum number of items per batched inference call. |
 | `SIE_MAX_BATCH_WAIT_MS` | `15.0` | Initial value for the adaptive first-request batch timeout. At runtime the PI batching controller steers it between `SIE_ADAPTIVE_BATCHING__MIN_WAIT_MS` and `SIE_ADAPTIVE_BATCHING__MAX_WAIT_MS`, so it is a starting point rather than a fixed wait. |
 | `SIE_MAX_CONCURRENT_REQUESTS` | `512` | Per-worker queue size; admission control returns `QUEUE_FULL` above this. |
+| `SIE_SWITCHINTERVAL_MS` | `0.5` | Python thread switch interval in milliseconds. A short interval lets the inference thread start the next batch while the previous one is still being answered. `0` keeps the interpreter's own default (5 ms); try it when an adapter does much CPU work on worker threads. |
 | `SIE_MAX_LORAS_PER_MODEL` | `10` | Maximum concurrent LoRA adapters per base model. A request loads or selects only the adapters its selected profile declares. `options.lora` or `options.lora_id` naming any other is rejected with HTTP 400: `INVALID_INPUT` from this server, and `INVALID_REQUEST` from the gateway (code `unknown_lora_adapter` where it answers in the OpenAI error envelope). |
 | `SIE_MAX_ITEM_TEXT_BYTES` | `2097152` (2 MiB) | Most bytes of UTF-8 one encode, score, or extract item may carry in its `text` and `metadata` together. A larger item is rejected with `INVALID_INPUT` (HTTP 400) before it is tokenized. Generation prompts are not items and are not affected. |
 
