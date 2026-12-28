@@ -22,7 +22,7 @@ and the output guardrail stops the answer.
 
 ## Add it to your own agent
 
-Copy `openai_agents_guardrail.py`, `policy_check.py` and `policies.json`, install `sie-sdk>=0.14.0`, and add
+Copy `openai_agents_guardrail.py`, `policy_check.py` and `policies.json`, install `sie-sdk>=0.15.0`, and add
 two lines to your agent:
 
 ```python

@@ -2299,7 +2299,7 @@ wheels = [
 
 [[package]]
 name = "sie-sdk"
-version = "0.14.0"
+version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2313,9 +2313,9 @@ dependencies = [
     { name = "websockets" },
     { name = "yarl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ea/cf/fd10fb5bccc907b831c6aa7ac2a256c071d373d88e96c2cbeefb12f04b07/sie_sdk-0.14.0.tar.gz", hash = "sha256:028959de383463ee3144e6ae32514550edf78e28de5d14b58dafba30a9ac6fe3", size = 442535 }
+sdist = { url = "https://files.pythonhosted.org/packages/cf/29/0d00aed9c8f1f95f73edcee9731c025641dd3ad4c8b9b4c1fff9b47be155/sie_sdk-0.15.0.tar.gz", hash = "sha256:6577e850f3558bd66958cd751680b59198e5a6b408e2f4652ef7e838bbe0fd0a", size = 467114 }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/7d/5ea9be78be56b95aa0320d705d90149f4b6a140410b705e204ab110ea9f3/sie_sdk-0.14.0-py3-none-any.whl", hash = "sha256:729b4dd66e9e19a38a8812648f31cd50a97f2473971a980adbb08451c8fe4886", size = 223052 },
+    { url = "https://files.pythonhosted.org/packages/dc/eb/87ae9dfbd9e11d645fc3b78390d5848117ae7b82958600624c20bb6e4c25/sie_sdk-0.15.0-py3-none-any.whl", hash = "sha256:e572b2cf5e4a03ce4fc98777963c9a46e77a1a9eaa9f8a1620f15272b0d83140", size = 231508 },
 ]
 
 [[package]]
@@ -2427,7 +2427,7 @@ requires-dist = [
     { name = "langchain-openai", specifier = "==1.8.11" },
     { name = "litellm", extras = ["proxy"], specifier = "==1.115.1" },
     { name = "openai-agents", specifier = "==0.30.0" },
-    { name = "sie-sdk", specifier = "==0.14.0" },
+    { name = "sie-sdk", specifier = "==0.15.0" },
 ]
 
 [package.metadata.requires-dev]

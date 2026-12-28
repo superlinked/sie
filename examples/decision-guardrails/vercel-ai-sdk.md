@@ -27,7 +27,7 @@ and the check replaces the answer.
 ## Add it to your own app
 
 Copy `guard-model.mjs`, `policy-check.mjs` and `policies.json` (change its path in
-`policy-check.mjs`), install `@superlinked/sie-sdk` 0.14.0 or later, and wrap your model:
+`policy-check.mjs`), install `@superlinked/sie-sdk` 0.15.0 or later, and wrap your model:
 
 ```js
 const model = guardModel(openai("your-model"));

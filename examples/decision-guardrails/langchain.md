@@ -22,7 +22,7 @@ and the middleware replaces the answer.
 
 ## Add it to your own agent
 
-Copy `langchain_guardrail.py`, `policy_check.py` and `policies.json`, install `sie-sdk>=0.14.0`, and add the
+Copy `langchain_guardrail.py`, `policy_check.py` and `policies.json`, install `sie-sdk>=0.15.0`, and add the
 middleware:
 
 ```python

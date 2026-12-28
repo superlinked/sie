@@ -8,7 +8,7 @@ dependencies = [
   "langchain-openai==1.8.11",
   "litellm[proxy]==1.115.1",
   "openai-agents==0.30.0",
-  "sie-sdk==0.14.0",
+  "sie-sdk==0.15.0",
 ]
 
 [tool.uv]

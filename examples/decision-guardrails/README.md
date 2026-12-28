@@ -23,12 +23,12 @@ Pick the guide for your app:
 ## Start SIE and a chat model
 
 All four guides start here. You need [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and SIE 0.14.0 or later. GLiNER2.5-Decide is small enough for a laptop CPU. In a first terminal:
+and SIE 0.15.0 or later. GLiNER2.5-Decide is small enough for a laptop CPU. In a first terminal:
 
 ```bash
 uv venv --python 3.12 sie-server
 source sie-server/bin/activate
-uv pip install "sie-server>=0.14.0" "transformers>=5.19,<6" "gliner2==2.0.0"
+uv pip install "sie-server>=0.15.0" "gliner2==2.0.0"
 sie-server serve -m fastino/GLiNER2.5-Decide --preload fastino/GLiNER2.5-Decide
 ```
 
