@@ -68,6 +68,7 @@ The Go client would call SIE's encode endpoint:
 // Request (model slash must be URL-encoded in the path segment)
 POST /v1/encode/BAAI%2Fbge-m3
 Content-Type: application/json
+Accept: application/json
 
 {
     "items": [

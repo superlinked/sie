@@ -413,6 +413,17 @@ autoscaling:
   pollingInterval: 15
 ```
 
+Autoscaling works only with a running Prometheus. Set
+`kube-prometheus-stack.install=true`, or set two values for your own Prometheus:
+
+- `autoscaling.prometheusAddress`: its query address. KEDA and the health gates
+  below ask this address. The default is
+  `http://prometheus-operated.monitoring.svc.cluster.local:9090`. The chart also
+  renders with a wrong address; the queries then fail in the cluster.
+- `observability.otel.collector.prometheus.networkPolicy.scrapeNamespaceNames`:
+  the namespaces it scrapes from. The chart does not render while this list is
+  empty.
+
 `autoscaling.enabled=true` is a complete telemetry dependency: it turns on
 canonical OTLP metric emission, the bundled collector's Prometheus exporter,
 and the collector ServiceMonitor. `keda.install` controls only whether this
@@ -859,7 +870,7 @@ workers:
         default:
           minReplicas: 0  # Scale to zero
           maxReplicas: 10
-    rtx6000:
+    a100-80gb:
       enabled: true
       bundles:
         default:          # embedding/rerank baseline
@@ -879,6 +890,10 @@ gateway:
 autoscaling:
   enabled: true
   cooldownPeriod: 600  # 10 min before scale-down
+keda:
+  install: true
+kube-prometheus-stack:
+  install: true
 ```
 
 ### Worker init containers and volumes
@@ -949,6 +964,13 @@ workers:
       gpu:
         count: 4
         product: NVIDIA-L4
+      resources:
+        requests:
+          cpu: "16"
+          memory: "64Gi"
+        limits:
+          cpu: "32"
+          memory: "128Gi"
       bundles:
         default:
           minReplicas: 0
@@ -2987,9 +3009,9 @@ mise run serve
 Pass the token as an environment variable:
 
 ```bash
-docker run -e HF_TOKEN=hf_your_token_here \
+docker run --gpus all -e HF_TOKEN=hf_your_token_here \
   -p 8080:8080 \
-  sie-server:cuda12-default
+  ghcr.io/superlinked/sie-server:latest-cuda12-default
 ```
 
 ## Telemetry

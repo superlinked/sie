@@ -22,6 +22,7 @@ Pipeline:
 - A reachable SIE server. Local Docker is the default:
   ```bash
   export SIE_API_KEY=$(openssl rand -hex 24)
+  echo "$SIE_API_KEY"   # the terminal that runs the example needs the same value
   SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cpu-default
   ```
   Set the same `SIE_API_KEY` in the terminal that runs the example.
@@ -149,8 +150,8 @@ Example:
 
 ```json
 [
-  ["AMAZON FASHION", 613],
-  ["Amazon Home", 549]
+  ["AMAZON FASHION", 1634],
+  ["Amazon Home", 558]
 ]
 ```
 

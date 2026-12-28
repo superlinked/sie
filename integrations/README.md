@@ -196,7 +196,8 @@ Framework integrations implement **callback protocols** - the framework calls SI
 The following integrations provide sparse embedding adapters for hybrid search:
 
 ```python
-# LangChain - works with PineconeHybridSearchRetriever
+# LangChain: works with PineconeHybridSearchRetriever.
+# One text gives {"indices", "values"}, a list of texts gives a list of them.
 from sie_langchain import SIESparseEncoder
 sparse_encoder = SIESparseEncoder(model="BAAI/bge-m3")
 
@@ -269,6 +270,7 @@ qdrant.create_collection(
 )
 
 # Index documents
+documents = ["Machine learning learns from data.", "The weather is sunny."]
 doc_results = sie.encode(
     "jinaai/jina-colbert-v2",
     [Item(text=doc) for doc in documents],
@@ -292,9 +294,13 @@ results = qdrant.query_points("docs", query=query_result["multivector"].tolist()
 **Note:** For ColBERT **reranking** (not retrieval), use the framework rerankers with a ColBERT model name - the `score()` API handles encoding + MaxSim internally:
 
 ```python
-# LangChain - ColBERT reranking just works
+# LangChain
+from langchain_core.documents import Document
+from sie_langchain import SIEReranker
+
+documents = [Document(page_content="ML learns from data."), Document(page_content="The weather is sunny.")]
 reranker = SIEReranker(model="jinaai/jina-colbert-v2")
-reranked = reranker.compress_documents(documents, query)
+reranked = reranker.compress_documents(documents, "What is machine learning?")
 ```
 
 ### Multimodal/Images (SDK Directly)
