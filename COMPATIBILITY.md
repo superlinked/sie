@@ -366,6 +366,15 @@ upgrade. From 0.14.0, `sie-config` marks a complete config stored by `PUT` with 
 first comment line and restores it exactly. Older versions ignore this line, and
 drop it when they store the model again.
 
+## Image vectors of SigLIP models
+
+Since 0.14.0, the SIE images use Pillow 13, which resizes tall pictures slightly
+differently. In our test with 1,408 portrait photos, vectors of three SigLIP
+models changed by less than 0.004 (cosine distance), and 99% of the changed ones
+by less than 0.0008. Searches found the right photo as often as before. From
+0.16.0, SIE resizes pictures as before 0.14.0 again, so you do not need to encode
+them again.
+
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 
 ---
