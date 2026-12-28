@@ -32,7 +32,7 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, AttnIm
 from sie_server.adapters.cross_encoder._cpu_alignment import normalize_bert_cpu_storage
 from sie_server.adapters.cross_encoder.scoring import causal_score_activation, check_causal_scorer
 from sie_server.core.inference_output import ScoreOutput
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 
 class CrossEncoderAdapter(BaseAdapter):
@@ -336,5 +336,5 @@ class CrossEncoderAdapter(BaseAdapter):
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""
         if item.text is None:
-            raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="CrossEncoder adapter"))
+            raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="CrossEncoder adapter"))
         return item.text

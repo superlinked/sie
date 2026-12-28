@@ -12,6 +12,7 @@
 
 import { ExtensionCodec, decode, encode } from "@msgpack/msgpack";
 import { safeLabel } from "./internal/text.js";
+import { wellFormed } from "./internal/wellFormed.js";
 
 // msgpack-numpy extension type code (ord('N') = 78)
 const EXT_TYPE_NUMPY = 78;
@@ -197,7 +198,7 @@ const extensionCodec = createExtensionCodec();
  * Pack a message to MessagePack format (msgpack-numpy compatible)
  */
 export function packMessage(data: unknown): Uint8Array {
-  return encode(data, { extensionCodec });
+  return encode(wellFormed(data), { extensionCodec });
 }
 
 /**

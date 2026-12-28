@@ -11,6 +11,7 @@ pip install sie-chroma
 ## Features
 
 - **SIEEmbeddingFunction**: Custom embedding function for ChromaDB collections
+- **SIESparseEmbeddingFunction**: Sparse embedding function for a ChromaDB sparse vector index
 
 ## Quick Start
 

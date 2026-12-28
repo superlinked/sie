@@ -24,7 +24,7 @@ from sie_server.adapters.granite_speech.adapter import (
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.core.prepared import AudioPayload, PreparedItem
 from sie_server.core.preprocessor.audio import AudioPreprocessor, length_chunks
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import AudioInput, Item
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
 MODELS = SERVER_ROOT / "models"
@@ -176,7 +176,7 @@ def test_extract_requires_loaded_prepared_audio() -> None:
     with pytest.raises(ValueError, match="one Rust-prepared audio payload per item"):
         adapter.extract([Item()])
     with pytest.raises(TypeError, match="non-audio prepared item"):
-        adapter.extract([Item()], prepared_items=[SimpleNamespace(payload=object())])
+        adapter.extract([Item(audio=AudioInput(data=b"wav"))], prepared_items=[SimpleNamespace(payload=object())])
 
 
 def test_extract_rejects_labels_and_schema() -> None:

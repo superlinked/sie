@@ -74,9 +74,9 @@ class SIEEmbedder:
     def __call__(self, texts: str | list[str]) -> np.ndarray:
         """Embed text(s) and return numpy array.
 
-        DSPy's Embeddings retriever calls the embedder with either:
-        - A single query string
-        - A list of corpus documents
+        A string is embedded as a query and a list as documents. DSPy's Embeddings
+        retriever passes its queries as a list too. For a model that embeds queries
+        in another way than documents, see the README.
 
         Args:
             texts: Single text or list of texts to embed.

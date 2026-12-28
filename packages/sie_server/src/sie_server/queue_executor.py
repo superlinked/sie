@@ -103,10 +103,10 @@ _INFERENCE_ERROR_CODE: Final[str] = "inference_error"
 # request (#2433). Then both halves of every split fail, bisection degenerates
 # to ~2R passes, and an image-wide outage multiplies occupancy of the
 # single-threaded inference executor at exactly the moment the node is already
-# broken. Past this budget the remaining requests take the error directly —
-# which under a systemic failure is also the correct answer, because every one
-# of them was going to fail anyway.
+# broken. Past this budget the remaining requests get an inference error: they
+# were not run again, so nothing says that their own input is wrong.
 _MAX_ENCODE_ISOLATION_PASSES: Final[int] = 24
+_ERR_NOT_ISOLATED: Final[str] = "The batch held too many invalid inputs to run this request on its own; retry it"
 _CANONICAL_AUDIO_SAMPLE_RATE: Final[int] = 16_000
 _MAX_AUDIO_CHANNELS: Final[int] = 2
 _MIN_AUDIO_SAMPLE_RATE: Final[int] = 8_000
@@ -1546,11 +1546,11 @@ class QueueExecutor:
           opposite of useful.
 
         ``isolation`` bounds that: the batch shares one re-run budget, and once
-        it is spent the remaining requests take the error directly. Under a
-        systemic failure that is also the correct outcome — every one of them
-        was going to fail — while the input-specific case never approaches the
-        budget. Each split logs its depth and the budget left, so the
-        amplification is measurable in production.
+        it is spent the remaining requests get an inference error, never
+        INVALID_INPUT: they were not run again, so nothing says that their own
+        input is wrong. One bad request never approaches the budget; several in
+        one large batch can. Each split logs its depth and the budget left, so
+        the amplification is measurable in production.
         """
         request_ids = list(dict.fromkeys(bi.request_id for bi in good_group))
         if len(request_ids) <= 1:
@@ -1581,8 +1581,7 @@ class QueueExecutor:
             if not isolation.spend():
                 logger.warning(
                     "Encode isolation budget exhausted for %s at depth %d — failing %d "
-                    "request(s) (%d items) directly without re-encoding; the failure is not "
-                    "input-specific: %s",
+                    "request(s) (%d items) directly without re-encoding: %s",
                     model_id,
                     depth,
                     len({bi.request_id for bi in half}),
@@ -1590,7 +1589,7 @@ class QueueExecutor:
                     error,
                 )
                 for bi in half:
-                    outcomes[bi.work_item_id] = _inference_exception_outcome(bi, error)
+                    outcomes[bi.work_item_id] = _error_outcome(bi, _INFERENCE_ERROR_CODE, _ERR_NOT_ISOLATED)
                 continue
             await self._run_encode_group(
                 model_id=model_id,
