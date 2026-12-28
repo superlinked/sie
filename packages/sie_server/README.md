@@ -1715,6 +1715,19 @@ its port is published on `127.0.0.1` only: a web page open on the same machine c
 then use it. Before 0.14.0 the server logged a warning for another `Host` and did
 not check `Origin`.
 
+### Device and models
+
+`sie-server serve` reads these when the matching option is not on the command line.
+Earlier versions ignored them: check their values before you upgrade, or remove them.
+An empty value, or one with only spaces, counts as unset.
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DEVICE` | `auto` | Same as `--device`. The start fails when `SIE_DEVICES` is set and leaves this device out, for example `cpu` or `cuda:1` with `cuda:0`. |
+| `SIE_MODELS_DIR` | the packaged models | Same as `--models-dir`. The default start command of the images passes `--models-dir`, which wins over the variable. The variable counts with the Helm chart and with a start command of your own, unless that passes the option. |
+| `SIE_MODEL_FILTER` | unset | Same as `--models`. The start fails for an unknown name, and for a preloaded or pinned model that is not in the list. Ignored, with a notice, when `--bundle` is given. |
+| `SIE_INSTRUMENTATION` | `false` | `true` is the same as `--instrumentation`. The start fails for a value that is neither true nor false. |
+
 ### Memory & OOM resilience
 
 SGLang generation, embedding and vision-extraction adapters size memory per
