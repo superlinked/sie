@@ -5,7 +5,7 @@
 //! into OpenTelemetry instruments. Applications export OTLP only; Prometheus
 //! naming and exposition are collector concerns.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use opentelemetry::trace::SpanContext;
 use opentelemetry::{global, Context, KeyValue};
 
 use crate::queue::lane_admission::LaneAdmissionOutcome;
+use crate::queue::publisher::WorkResult;
 use crate::state::demand_tracker::{DemandTracker, PhysicalLane};
 use crate::types::model::FallbackTrigger;
 
@@ -31,6 +32,8 @@ pub const REMOTE_FALLBACK_COUNTER_LIMIT: usize = (REMOTE_FALLBACK_MODEL_LIMIT + 
 pub const REMOTE_NUMERICAL_ADMISSIONS_METRIC_NAME: &str = "sie.gateway.remote.numerical_admissions";
 pub const REMOTE_NUMERICAL_ADMISSION_COUNTER_LIMIT: usize =
     (REMOTE_FALLBACK_MODEL_LIMIT + 1) * 7 * 2 * 5;
+pub const ITEM_ERRORS_METRIC_NAME: &str = "sie.gateway.item.errors";
+pub const ITEM_ERROR_COUNTER_LIMIT: usize = (REMOTE_FALLBACK_MODEL_LIMIT + 1) * 7 * 4;
 pub const PENDING_DEMAND_METRIC_NAME: &str = "sie.gateway.pending_demand";
 pub const LANE_QUEUE_DEPTH_METRIC_NAME: &str = "sie.gateway.lane.queue.depth";
 pub const LANE_QUEUE_SNAPSHOT_TIMESTAMP_METRIC_NAME: &str =
@@ -82,6 +85,7 @@ pub const GENERATION_TOKENS_METRIC_NAME: &str = "sie.gateway.generation.tokens";
 pub const KEY_SNAPSHOT_POLLS_METRIC_NAME: &str = "sie.gateway.key_snapshot.polls";
 pub const SETTLEMENT_CONFIRMS_METRIC_NAME: &str = "sie.gateway.settlement.confirms";
 pub const SETTLEMENT_CONFIRM_DURATION_METRIC_NAME: &str = "sie.gateway.settlement.confirm.duration";
+pub const BILLING_FAULTS_METRIC_NAME: &str = "sie.gateway.billing.faults";
 
 pub const REQUEST_LATENCY_BUCKETS: [f64; 21] = [
     0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.025, 0.03, 0.04, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75,
@@ -845,6 +849,8 @@ struct GatewayTelemetry {
     remote_serving_state: Mutex<RemoteServingState>,
     remote_numerical_admissions: Counter<u64>,
     numerical_admission_models: Mutex<HashSet<String>>,
+    item_errors: Counter<u64>,
+    item_error_models: Mutex<HashSet<String>>,
     pending_demand: Gauge<f64>,
     lane_queue_depth: Gauge<f64>,
     lane_queue_snapshot_timestamp: Gauge<f64>,
@@ -887,6 +893,7 @@ struct GatewayTelemetry {
     key_snapshot_polls: Counter<u64>,
     settlement_confirms: Counter<u64>,
     settlement_confirm_duration: Histogram<f64>,
+    billing_faults: Counter<u64>,
     capacity_snapshot_lock: Mutex<()>,
     previous_pending_lanes: Mutex<HashSet<LaneKey>>,
     previous_lease_lanes: Mutex<HashSet<LaneKey>>,
@@ -954,6 +961,12 @@ impl GatewayTelemetry {
                 .with_unit("{request}")
                 .build(),
             numerical_admission_models: Mutex::new(HashSet::new()),
+            item_errors: meter
+                .u64_counter(ITEM_ERRORS_METRIC_NAME)
+                .with_description("Items that a worker returned with an error in their result.")
+                .with_unit("{item}")
+                .build(),
+            item_error_models: Mutex::new(HashSet::new()),
             pending_demand: meter
                 .f64_gauge(PENDING_DEMAND_METRIC_NAME)
                 .with_description("Whether a physical worker lane has refreshable unmet demand.")
@@ -1230,6 +1243,13 @@ impl GatewayTelemetry {
                 )
                 .with_unit("s")
                 .with_boundaries(SETTLEMENT_CONFIRM_DURATION_BUCKETS.to_vec())
+                .build(),
+            billing_faults: meter
+                .u64_counter(BILLING_FAULTS_METRIC_NAME)
+                .with_description(
+                    "Requests, streams and job chunks that ended in a billing fault.",
+                )
+                .with_unit("{fault}")
                 .build(),
             capacity_snapshot_lock: Mutex::new(()),
             previous_pending_lanes: Mutex::new(HashSet::new()),
@@ -1709,21 +1729,7 @@ fn record_numerical_admission_to(
     let Some(telemetry) = telemetry else {
         return;
     };
-    let model = {
-        let mut models = telemetry
-            .numerical_admission_models
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let model = sanitize_model_label(model);
-        if model != "other"
-            && (models.contains(&model) || models.len() < REMOTE_FALLBACK_MODEL_LIMIT)
-        {
-            models.insert(model.clone());
-            model
-        } else {
-            "other".to_string()
-        }
-    };
+    let model = bounded_model(&telemetry.numerical_admission_models, model);
     telemetry.remote_numerical_admissions.add(
         1,
         &[
@@ -1740,6 +1746,85 @@ fn record_numerical_admission_to(
             KeyValue::new("reason", refusal.map_or("none", |refusal| refusal.as_str())),
         ],
     );
+}
+
+/// `model` as a label: exact for the first [`REMOTE_FALLBACK_MODEL_LIMIT`]
+/// models that `admitted` sees, `other` for every later or malformed one.
+fn bounded_model(admitted: &Mutex<HashSet<String>>, model: &str) -> String {
+    let mut models = admitted
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let model = sanitize_model_label(model);
+    if model != "other" && (models.contains(&model) || models.len() < REMOTE_FALLBACK_MODEL_LIMIT) {
+        models.insert(model.clone());
+        model
+    } else {
+        "other".to_string()
+    }
+}
+
+/// Counts the items of one completed dispatch that the worker returned with an
+/// error in their result, by error code. Such a dispatch succeeded and its
+/// answer can be a `200`, so no request or dispatch outcome shows it. A
+/// composition that reads worker results itself calls this once per dispatch.
+pub fn record_item_errors(operation: &str, model: &str, results: &[WorkResult]) {
+    record_item_errors_to(telemetry(), operation, model, results);
+}
+
+fn record_item_errors_to(
+    telemetry: Option<&GatewayTelemetry>,
+    operation: &str,
+    model: &str,
+    results: &[WorkResult],
+) {
+    let Some(telemetry) = telemetry else {
+        return;
+    };
+    if operation != "extract" {
+        return;
+    }
+    let mut errors = BTreeMap::<&'static str, u64>::new();
+    for code in results.iter().filter_map(item_error_code) {
+        *errors.entry(code).or_default() += 1;
+    }
+    if errors.is_empty() {
+        return;
+    }
+    let model = bounded_model(&telemetry.item_error_models, model);
+    for (code, items) in errors {
+        telemetry.item_errors.add(
+            items,
+            &[
+                KeyValue::new("operation", bounded_operation(operation)),
+                KeyValue::new("model", model.clone()),
+                KeyValue::new("error.code", code),
+            ],
+        );
+    }
+}
+
+/// The bounded code of the error inside a delivered extract item, or `None` for
+/// an item without one. A failed item (`success: false`) carries its code beside
+/// the result, not inside it.
+fn item_error_code(result: &WorkResult) -> Option<&'static str> {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        error: Option<ItemError>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ItemError {
+        code: Option<String>,
+    }
+    if !result.success {
+        return None;
+    }
+    let item: Item = rmp_serde::from_slice(&result.result_msgpack).ok()?;
+    Some(match item.error?.code.as_deref() {
+        Some("INFERENCE_ERROR") => "INFERENCE_ERROR",
+        Some("INPUT_TOO_LONG") => "INPUT_TOO_LONG",
+        Some("INVALID_INPUT") => "INVALID_INPUT",
+        _ => "other",
+    })
 }
 
 pub(crate) fn record_local_serving_success(model: &str) {
@@ -2084,6 +2169,49 @@ fn record_settlement_confirm_to(
 /// process to read the confirm's share of buffered response latency.
 pub fn record_settlement_confirm(outcome: SettlementConfirmOutcome, duration: Duration) {
     let _ = record_settlement_confirm_to(telemetry(), outcome, duration);
+}
+
+/// Count one request, stream or job chunk that ended in a billing fault.
+///
+/// A composition that meters worker results calls this with the code of the
+/// fault. The code is a closed label: a code that the telemetry contract does
+/// not name counts as `other`, so no error text becomes a label.
+pub fn record_billing_fault(operation: &str, code: &str) {
+    record_billing_fault_to(telemetry(), operation, code);
+}
+
+fn record_billing_fault_to(telemetry: Option<&GatewayTelemetry>, operation: &str, code: &str) {
+    let Some(telemetry) = telemetry else {
+        return;
+    };
+    telemetry.billing_faults.add(
+        1,
+        &[
+            KeyValue::new("operation", bounded_operation(operation)),
+            KeyValue::new("error.code", billing_fault_code(code)),
+        ],
+    );
+}
+
+fn billing_fault_code(code: &str) -> &'static str {
+    match code {
+        "UNITS_MISSING" => "UNITS_MISSING",
+        "NO_UNIT_CONTRACT" => "NO_UNIT_CONTRACT",
+        "UNEXPECTED_DIMENSION" => "UNEXPECTED_DIMENSION",
+        "UNSUPPORTED_ZERO" => "UNSUPPORTED_ZERO",
+        "NO_BILLING_DIMENSION" => "NO_BILLING_DIMENSION",
+        "CONTENT_OUTSIDE_INPUT" => "CONTENT_OUTSIDE_INPUT",
+        "UNITS_OUT_OF_DOMAIN" => "UNITS_OUT_OF_DOMAIN",
+        "ITEM_INDEX_OUT_OF_RANGE" => "ITEM_INDEX_OUT_OF_RANGE",
+        "ITEM_INDEX_REPEATED" => "ITEM_INDEX_REPEATED",
+        "PREFLIGHT_MISMATCH" => "PREFLIGHT_MISMATCH",
+        "decode_error" => "decode_error",
+        "lost_terminal_count" => "lost_terminal_count",
+        "poisoned_evidence" => "poisoned_evidence",
+        "settlement_failed" => "settlement_failed",
+        "abandoned_terminal" => "abandoned_terminal",
+        _ => "other",
+    }
 }
 
 fn record_queue_publish_to(
@@ -2632,6 +2760,132 @@ mod tests {
         provider.shutdown().unwrap();
     }
 
+    fn extract_result(item: serde_json::Value) -> WorkResult {
+        WorkResult {
+            success: true,
+            result_msgpack: rmp_serde::to_vec_named(&item).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    fn item_error_points(
+        exporter: &InMemoryMetricExporter,
+        provider: &SdkMeterProvider,
+    ) -> HashMap<(String, String, String), u64> {
+        provider.force_flush().unwrap();
+        let resources = exporter.get_finished_metrics().unwrap();
+        let Some(counter) = resources
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == ITEM_ERRORS_METRIC_NAME)
+        else {
+            return HashMap::new();
+        };
+        assert_eq!(counter.unit(), "{item}");
+        let AggregatedMetrics::U64(MetricData::Sum(counter)) = counter.data() else {
+            panic!("expected item error counter");
+        };
+        counter
+            .data_points()
+            .map(|point| {
+                let label = |key: &str| {
+                    point
+                        .attributes()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .unwrap_or_else(|| panic!("missing label {key}"))
+                        .value
+                        .as_str()
+                        .into_owned()
+                };
+                assert_eq!(point.attributes().count(), 3);
+                (
+                    (label("operation"), label("model"), label("error.code")),
+                    point.value(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn item_errors_count_the_errors_inside_delivered_extract_items_by_code() {
+        let error = |code: serde_json::Value| {
+            extract_result(serde_json::json!({
+                "id": "item", "entities": [], "data": {},
+                "error": {"code": code, "message": "text of the caller"},
+            }))
+        };
+        let mut failed = error("INFERENCE_ERROR".into());
+        failed.success = false;
+        let mut undecodable = extract_result(serde_json::json!({}));
+        undecodable.result_msgpack = vec![0xc1];
+        let results = [
+            error("INFERENCE_ERROR".into()),
+            error("INFERENCE_ERROR".into()),
+            error("INPUT_TOO_LONG".into()),
+            error("text of the caller".into()),
+            error(serde_json::Value::Null),
+            extract_result(serde_json::json!({"id": "item", "data": {"error": {"code": "x"}}})),
+            extract_result(serde_json::json!({"id": "item", "error": null})),
+            failed,
+            undecodable,
+        ];
+        let (telemetry, exporter, provider) = metric_points();
+        record_item_errors_to(None, "extract", "acme/model", &results);
+        record_item_errors_to(Some(&telemetry), "encode", "acme/model", &results);
+        record_item_errors_to(Some(&telemetry), "extract", "acme/model", &results);
+        let point = |code: &str, items: u64| {
+            (
+                (
+                    "extract".to_string(),
+                    "acme/model".to_string(),
+                    code.to_string(),
+                ),
+                items,
+            )
+        };
+        assert_eq!(
+            item_error_points(&exporter, &provider),
+            HashMap::from([
+                point("INFERENCE_ERROR", 2),
+                point("INPUT_TOO_LONG", 1),
+                point("other", 2),
+            ])
+        );
+        provider.shutdown().unwrap();
+    }
+
+    #[test]
+    fn item_errors_keep_the_model_label_bounded() {
+        let (telemetry, exporter, provider) = metric_points();
+        let results = [extract_result(
+            serde_json::json!({"error": {"code": "INVALID_INPUT"}}),
+        )];
+        for model in 0..REMOTE_FALLBACK_MODEL_LIMIT + 2 {
+            record_item_errors_to(
+                Some(&telemetry),
+                "extract",
+                &format!("acme/model-{model}"),
+                &results,
+            );
+        }
+        record_item_errors_to(
+            Some(&telemetry),
+            "extract",
+            "private invalid\nlabel",
+            &results,
+        );
+        let points = item_error_points(&exporter, &provider);
+        assert_eq!(points.len(), REMOTE_FALLBACK_MODEL_LIMIT + 1);
+        let overflow = (
+            "extract".to_string(),
+            "other".to_string(),
+            "INVALID_INPUT".to_string(),
+        );
+        assert_eq!(points[&overflow], 3);
+        provider.shutdown().unwrap();
+    }
+
     #[test]
     fn numerical_admission_counter_exports_its_declared_domain_without_sdk_overflow() {
         use crate::state::worker_registry::NumericalRefusal;
@@ -3004,6 +3258,66 @@ mod tests {
                 ("not_modified".to_string(), 2),
             ]
         );
+    }
+
+    #[test]
+    fn billing_faults_keep_operation_and_code_inside_their_closed_domains() {
+        let contract: serde_json::Value = serde_saphyr::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../telemetry/contract.yaml"
+        )))
+        .expect("telemetry contract parses");
+        let codes: Vec<&str> = contract["enums"]["billing_fault_code"]
+            .as_array()
+            .expect("billing_fault_code is a contract enum")
+            .iter()
+            .map(|code| code.as_str().expect("enum values are strings"))
+            .collect();
+        let (telemetry, exporter, provider) = metric_points();
+        record_billing_fault_to(None, "encode", "UNITS_MISSING");
+        for code in codes.iter().copied().chain(["text of an error"]) {
+            record_billing_fault_to(Some(&telemetry), "encode", code);
+        }
+        record_billing_fault_to(Some(&telemetry), "acme/model", "UNITS_MISSING");
+
+        provider.force_flush().expect("force_flush");
+        let resources = exporter.get_finished_metrics().expect("finished metrics");
+        let faults = resources
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .find(|metric| metric.name() == BILLING_FAULTS_METRIC_NAME)
+            .expect("billing fault counter");
+        assert_eq!(faults.unit(), "{fault}");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = faults.data() else {
+            panic!("billing faults must export as a u64 sum")
+        };
+        let observed: BTreeMap<(String, String), u64> = sum
+            .data_points()
+            .map(|point| {
+                let label = |key: &str| {
+                    point
+                        .attributes()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .unwrap_or_else(|| panic!("missing label {key}"))
+                        .value
+                        .as_str()
+                        .into_owned()
+                };
+                assert_eq!(point.attributes().count(), 2);
+                ((label("operation"), label("error.code")), point.value())
+            })
+            .collect();
+        let mut expected: BTreeMap<(String, String), u64> = codes
+            .iter()
+            .map(|code| {
+                let count = if *code == "other" { 2 } else { 1 };
+                (("encode".to_string(), (*code).to_string()), count)
+            })
+            .collect();
+        expected.insert(("other".to_string(), "UNITS_MISSING".to_string()), 1);
+        assert_eq!(observed, expected);
+        provider.shutdown().unwrap();
     }
 
     /// The confirm that never happened is counted but not timed: `skipped`

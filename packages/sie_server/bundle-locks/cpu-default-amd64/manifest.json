@@ -23,10 +23,10 @@
     "unsafe-best-match"
   ],
   "inputs": {
-    "requirements_sha256": "e2be334e759a66192ddc2aa9d7b6e8d9a3ea8385d45d5e96a562f10c5e99f005",
-    "root_versions_sha256": "29d6bcc4560cf6ec391baaac6279151dfa1234c117f81bffd5e6c9a7829c8ff5"
+    "requirements_sha256": "f04e7defbefad6ad731c64730dfb72fe491d62706154b5bff33fbb27726df212",
+    "root_versions_sha256": "5a2b1f43172946d982cdddc7c747f9d212c2515dfacc1534921ea923a22db8b3"
   },
-  "lock_sha256": "60adfbd5cfbffd579d1e96409d74019d46cdb825389468afb942702bc17d1f9f",
+  "lock_sha256": "4f0bad5dd2122929c0f5aa38cdeb283aac4e9aaa35e089db2286789c9cf4ad06",
   "policy_sha256": "aed9d8aae983b7670ae0fc1565299d0ad7fd100ba1bc1fd97ff65b02d7355e6b",
   "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,

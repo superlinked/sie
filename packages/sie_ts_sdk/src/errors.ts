@@ -40,6 +40,15 @@ export class SIEError extends Error {
   }
 }
 
+/** Marks every SDK error. The ESM and the CommonJS build share the symbol, but not the classes. */
+const SDK_ERROR = Symbol.for("@superlinked/sie-sdk/error");
+Object.defineProperty(SIEError.prototype, SDK_ERROR, { value: true });
+
+/** `instanceof SIEError` that also holds for an error of the package's other build. */
+export function isSdkError(error: unknown): error is SIEError {
+  return (error as { [SDK_ERROR]?: unknown } | null | undefined)?.[SDK_ERROR] === true;
+}
+
 /**
  * `SIEConnectionError` failure category. Only `"connect"` is auto-retried
  * under `waitForCapacity: true`; `"timeout"` and `"other"` fail fast.

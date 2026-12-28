@@ -8,10 +8,10 @@
     "https://pypi.org/simple"
   ],
   "inputs": {
-    "requirements_sha256": "9711882c8b554c64be689b0c9a45a56e8d4af1e1edf847dbef1fe2b674dcaa73",
-    "root_versions_sha256": "29d6bcc4560cf6ec391baaac6279151dfa1234c117f81bffd5e6c9a7829c8ff5"
+    "requirements_sha256": "cda0d90076b53eb802d40339a238cb9d698958342255409183fdb9e57ad64338",
+    "root_versions_sha256": "5a2b1f43172946d982cdddc7c747f9d212c2515dfacc1534921ea923a22db8b3"
   },
-  "lock_sha256": "b2535718c51c7d549abde484283f900729e878ac0f7683e5a939cc73162cb8b3",
+  "lock_sha256": "8c91d7ef13b2bc52645fda487bbc26e9fc96a3a5671e6a42fa472e5d08b3e436",
   "policy_sha256": "aed9d8aae983b7670ae0fc1565299d0ad7fd100ba1bc1fd97ff65b02d7355e6b",
   "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,

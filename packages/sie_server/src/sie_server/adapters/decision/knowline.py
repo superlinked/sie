@@ -32,7 +32,7 @@ def _join_lines(parts: Iterable[str], limit: int) -> str:
     for part in parts:
         size += len(part) + bool(result)
         if size > limit:
-            raise InputTooLongError("KnowLine rendered content exceeds the character budget")
+            raise InputTooLongError(f"A rendered text is over the limit of {limit} characters. No input was truncated")
         result.append(part)
     return "\n".join(result)
 
