@@ -56,12 +56,19 @@ def test_no_answer_from_sie(policy_check_with, break_sie, state):
         ("wrong key", RequestError),
         ("cannot load", ModelLoadFailedError),
         ("long policies", ValueError),
+        ("bad policies", ValueError),
     ],
 )
 def test_a_mistake_in_the_setup_is_raised_even_with_allow(policy_check_with, break_sie, state, error):
     break_sie(state)
     with pytest.raises(error):
-        policy_check_with(when_unavailable="allow").check("Hello", "input")
+        policy_check_with(when_unavailable="allow").check("What are your opening hours?", "input")
+
+
+def test_a_text_that_sie_refuses_is_stopped_even_with_allow(policy_check_with, break_sie):
+    break_sie("bad texts")
+    check = policy_check_with(when_unavailable="allow")
+    assert check.check("What are your opening hours?", "input").reason == "unreadable"
 
 
 def test_many_messages_at_once(policy_check_with):

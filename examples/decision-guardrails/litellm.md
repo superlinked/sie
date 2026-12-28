@@ -59,7 +59,8 @@ two in the file are samples, and need [your own cut-offs](./README.md#policies-a
 - **Keep `max_input_chars` below what the model reads.** GLiNER2.5-Decide reads 512 tokens,
   questions included, and SIE refuses a longer text instead of cutting it. 400 characters leave room
   for text with many tokens per word. LiteLLM checks a longer text in overlapping parts, one call each.
-- **LiteLLM also checks earlier answers, tool calls and tool results in the request.** Set
+- **LiteLLM also checks tool calls,** in the request and in the answer, and the earlier answers and tool
+  results in the request. Set
   `skip_tool_message_in_guardrail: true` to leave tool results out.
 
 ## When SIE does not answer

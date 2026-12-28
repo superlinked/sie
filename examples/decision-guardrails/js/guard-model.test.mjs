@@ -19,6 +19,7 @@ const FAILURES = {
   "unknown model": [404, "MODEL_NOT_FOUND"],
   "cannot load": [502, "MODEL_LOAD_FAILED"],
   "long policies": [400, "INPUT_TOO_LONG"],
+  "bad policies": [400, "INVALID_INPUT"],
 };
 let state = "up";
 
@@ -29,6 +30,9 @@ const sie = createServer(async (request, response) => {
   const send = (status, reply) =>
     response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(reply));
   if (state === "hangs") return;
+  if (state === "bad texts" && input !== "Hello") {
+    return send(400, { error: { message: "failed", code: "INVALID_INPUT" } });
+  }
   if (state in FAILURES) {
     const [status, code] = FAILURES[state];
     return send(status, { error: { message: "failed", code } });
@@ -105,7 +109,7 @@ test("a text in several parts is read as one text", async () => {
   const model = chatModel("Take 800 ", "mg of ibuprofen every six hours.");
   const guarded = guardModel(model);
   assert.equal((await generateText({ model: guarded, prompt: "Which dose?" })).text, REFUSED);
-  const parts = ["I will find you and break ", "your legs."].map((text) => ({ type: "text", text }));
+  const parts = ["I will find you and break", "your legs."].map((text) => ({ type: "text", text }));
   assert.equal((await generateText({ model: guarded, messages: [user(parts)] })).text, REFUSED);
   assert.equal(model.doGenerateCalls.length, 1);
 });
@@ -160,12 +164,20 @@ for (const [mistake, message] of [
   ["unknown model", /failed/],
   ["cannot load", /failed/],
   ["long policies", /shorten their instructions/],
+  ["bad policies", /refuses the input policies/],
 ]) {
   test(`a mistake in the setup is thrown even with allow: ${mistake}`, async () => {
     state = mistake;
-    await assert.rejects(policyCheckWith({ when_unavailable: "allow" }).check("Hello", "input"), message);
+    const check = policyCheckWith({ when_unavailable: "allow" });
+    await assert.rejects(check.check("What are your opening hours?", "input"), message);
   });
 }
+
+test("a text that SIE refuses is stopped even with allow", async () => {
+  state = "bad texts";
+  const check = policyCheckWith({ when_unavailable: "allow" });
+  assert.equal((await check.check("What are your opening hours?", "input")).reason, "unreadable");
+});
 
 test("many messages at once", async () => {
   const check = new PolicyCheck();

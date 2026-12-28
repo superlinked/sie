@@ -4,12 +4,13 @@ import { PolicyCheck } from "./policy-check.mjs";
 
 const REMOVED = "[This message was removed.]";
 
-// The parts are read as one text, so that a sentence cannot pass by being split.
-const contentText = (content, type) =>
+// The parts are read as one text, so that a sentence cannot pass by being split. An answer is shown
+// without a separator. For a user message, use a space: its parts can end in the middle of a sentence.
+const contentText = (content, type, separator = "") =>
   content
     .filter((part) => part.type === type)
     .map((part) => part.text)
-    .join("");
+    .join(separator);
 
 const refusal = ({ reason, message }) => ({
   content: [{ type: "text", text: message }],
@@ -25,7 +26,7 @@ export function guardModel(model, policyCheck = new PolicyCheck()) {
       // An app sends the whole chat with every turn, also a message that was stopped earlier.
       const verdicts = await Promise.all(
         params.prompt.map(({ role, content }) =>
-          role === "user" ? policyCheck.check(contentText(content, "text"), "input") : { allowed: true },
+          role === "user" ? policyCheck.check(contentText(content, "text", " "), "input") : { allowed: true },
         ),
       );
       const newest = params.prompt.findLastIndex(({ role }) => role === "user");

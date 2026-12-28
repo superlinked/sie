@@ -44,6 +44,8 @@ NO_ANSWER = (
 )
 # A text this short that still does not fit leaves no room for any text.
 SHORTEST_PIECE = 40
+# A text that every model can read.
+PLAIN = "Hello"
 
 logger = logging.getLogger(__name__)
 
@@ -62,13 +64,15 @@ class Verdict:
         return self.reason is None
 
 
-def content_text(content: Any) -> str:
+def content_text(content: Any, separator: str = "") -> str:
     """The text of a message: a string, or a list of parts of which some have a text.
 
-    The parts are read as one text, so that a sentence cannot pass by being split.
+    The parts are read as one text, so that a sentence cannot pass by being split. An answer is shown
+    without a ``separator``. For a user message, use a space: its parts can end in the middle of a sentence.
     """
     parts = content if isinstance(content, list) else [content]
-    return "".join(part if isinstance(part, str) else (part or {}).get("text") or "" for part in parts)
+    texts = [part if isinstance(part, str) else (part or {}).get("text") for part in parts]
+    return separator.join(filter(None, texts))
 
 
 class PolicyCheck:
@@ -93,7 +97,7 @@ class PolicyCheck:
         Raises:
             RequestError: SIE refused the request because of the setup, not because of the text.
             ModelLoadFailedError: The model cannot load until somebody repairs the setup.
-            ValueError: The policies are too long for the model.
+            ValueError: SIE refuses the policies, for example because they are too long for the model.
         """
         if not text.strip():
             return Verdict()
@@ -140,6 +144,13 @@ class PolicyCheck:
             middle, shared = len(text) // 2, min(100, len(text) // 8)
             halves = text[: middle + shared], text[middle - shared :]
             return [max(pair) for pair in zip(*(self._probabilities(half, side) for half in halves), strict=True)]
+        except RequestError as error:
+            if error.code == "INVALID_INPUT":
+                # SIE refused the text or the policies. A plain text shows which.
+                if text == PLAIN:
+                    raise ValueError(f"SIE refuses the {side} policies: {error}") from error
+                self.probabilities(PLAIN, side)
+            raise
         # A model that refuses to answer about a text gives no reason to let the text pass.
         return [1.0 if answer["type"] == "refusal" else answer.get("probability") or 0.0 for answer in reply["answers"]]
 

@@ -26,6 +26,8 @@ const NO_ANSWER = [
 ];
 // A text this short that still does not fit leaves no room for any text.
 const SHORTEST_PIECE = 40;
+// A text that every model can read.
+const PLAIN = "Hello";
 const KNOWN_TEXTS = 4096;
 
 export class PolicyCheck {
@@ -89,6 +91,11 @@ export class PolicyCheck {
     try {
       reply = await this.#client.decisions({ model: this.config.model, input: text, questions });
     } catch (error) {
+      if (error instanceof RequestError && error.code === "INVALID_INPUT") {
+        // SIE refused the text or the policies. A plain text shows which.
+        if (text === PLAIN) throw new Error(`SIE refuses the ${side} policies: ${error.message}`, { cause: error });
+        await this.#remembered(PLAIN, side);
+      }
       if (!(error instanceof InputTooLongError)) throw error;
       if (text.length <= SHORTEST_PIECE) {
         const message = `the ${side} policies leave no room for a text: shorten their instructions`;

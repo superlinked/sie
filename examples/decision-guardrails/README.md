@@ -79,7 +79,7 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 | | LiteLLM | Agents SDK, LangChain, AI SDK |
 | --- | --- | --- |
 | SIE does not answer a call within 5 seconds (`timeout`, `timeout_s`) | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
-| Unknown model, wrong key, a model that cannot load, or policies that are too long for it | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
+| Unknown model, wrong key, a model that cannot load, or policies that SIE refuses, for example too long ones | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
 | Message longer than the model reads | Checked in parts of `max_input_chars` | Checked in halves until each fits |
 | Message that cannot be checked | Stopped. `fail_open` lets it pass. | Stopped, also with `"allow"` |
 | Streamed answer | Held back until it is checked | AI SDK, and LangChain with [`stream_mode`](./langchain.md#add-it-to-your-own-agent): held back until it is checked. Agents SDK: [your app holds it back](./openai-agents.md#add-it-to-your-own-agent). |
@@ -88,12 +88,13 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 The default is to stop, because a check that fails silently protects nobody. Choose to let messages
 pass only if a missing answer is worse for you than an unchecked one.
 
-The time limit is for one call. A long message needs several calls, one after the other, so its check can
-take longer. `max_chars` and `max_input_chars` limit the length.
+The time limit is for one call, and a call can take up to twice as long while the model loads. A long
+message needs several calls, so its check takes longer. In the three code versions, `max_chars` limits
+the length. LiteLLM has no such limit.
 
 **Not checked:** images and files, tool calls and tool results, your own system prompt, and the
 reasoning that some models return next to the answer. Two exceptions: the AI SDK code checks the
-reasoning, and LiteLLM checks the tool calls and tool results in a request.
+reasoning, and LiteLLM checks tool calls, and the tool results in a request.
 A long message is read in parts that overlap a little, so a violation that shows only across two
 parts can be missed.
 

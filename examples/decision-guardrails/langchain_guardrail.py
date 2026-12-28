@@ -65,13 +65,13 @@ class PolicyMiddleware(AgentMiddleware):
     @hook_config(can_jump_to=["end"])
     def before_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> dict[str, Any] | None:
         asked = from_user(state)
-        texts = [content_text(message.content) for message in asked]
+        texts = [content_text(message.content, " ") for message in asked]
         return self._decide(asked, [self.policy_check.check(text, "input") for text in texts])
 
     @hook_config(can_jump_to=["end"])
     async def abefore_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> dict[str, Any] | None:
         asked = from_user(state)
-        texts = [content_text(message.content) for message in asked]
+        texts = [content_text(message.content, " ") for message in asked]
         return self._decide(asked, [await self.policy_check.acheck(text, "input") for text in texts])
 
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelResponse:
@@ -97,7 +97,8 @@ class PolicyMiddleware(AgentMiddleware):
     @hook_config(can_jump_to=["end"])
     def after_model(self, state: AgentState[Any], runtime: Runtime[Any]) -> dict[str, Any] | None:
         # An agent with a response_format would ask the chat model again until it gets an object.
-        stopped = state["messages"][-1].response_metadata.get("stopped_by") == "policy"
+        answers = [message for message in state["messages"] if isinstance(message, AIMessage)]
+        stopped = answers and answers[-1].response_metadata.get("stopped_by") == "policy"
         return {"jump_to": "end"} if stopped else None
 
     def _decide(self, asked: list[BaseMessage], verdicts: list[Verdict]) -> dict[str, Any] | None:

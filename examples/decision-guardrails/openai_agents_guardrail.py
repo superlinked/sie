@@ -35,7 +35,7 @@ def user_texts(items: str | list[TResponseInputItem]) -> list[str]:
     """The text of every user message in ``items``."""
     if isinstance(items, str):
         return [items]
-    return [content_text(item.get("content")) for item in items if item.get("role") == "user"]
+    return [content_text(item.get("content"), " ") for item in items if item.get("role") == "user"]
 
 
 async def first_stop(texts: list[str], side: Side) -> GuardrailFunctionOutput:

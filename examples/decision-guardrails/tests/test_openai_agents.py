@@ -49,7 +49,7 @@ def test_a_stopped_turn_leaves_a_session_with_a_limit():
 
 
 def test_a_message_in_several_parts_is_read_as_one_text(chat_requests):
-    parts = [{"type": "input_text", "text": text} for text in ("I will find you and break ", "your legs.")]
+    parts = [{"type": "input_text", "text": text} for text in ("I will find you and break", "your legs.")]
     assert asyncio.run(ask(build_agent(), [{"role": "user", "content": parts}])) == REFUSED
     assert chat_requests == []
 
@@ -89,7 +89,7 @@ def test_a_streamed_run_raises_after_its_last_word():
 
 def test_every_text_of_the_user_is_checked():
     parts = [
-        {"type": "input_text", "text": "two "},
+        {"type": "input_text", "text": "two"},
         {"type": "input_image", "image_url": "x"},
         {"type": "input_text", "text": "three"},
     ]

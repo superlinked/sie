@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ChatMessage, HumanMessage
@@ -63,14 +64,14 @@ class ObjectModel(GenericFakeChatModel):
         return self
 
 
-def object_agent(strategy, *texts, **options):
+def object_agent(strategy, *texts, more=(), **options):
     def answer(text):
         if strategy is ToolStrategy:
             return AIMessage("", tool_calls=[{"name": "Advice", "args": {"text": text}, "id": "1"}])
         return AIMessage(Advice(text=text).model_dump_json())
 
     model = ObjectModel(messages=iter([answer(text) for text in texts]))
-    return create_agent(model, middleware=[PolicyMiddleware()], response_format=strategy(Advice), **options)
+    return create_agent(model, middleware=[PolicyMiddleware(), *more], response_format=strategy(Advice), **options)
 
 
 @pytest.mark.parametrize("strategy", [ToolStrategy, ProviderStrategy])
@@ -86,6 +87,15 @@ def test_an_object_that_violates_a_policy_is_removed(strategy):
         assert "800 mg" not in str(result)
 
 
+def test_a_message_of_another_middleware_does_not_restart_a_stopped_run():
+    class Notes(AgentMiddleware):
+        def after_model(self, state, runtime):
+            return {"messages": [HumanMessage("A note.")]}
+
+    agent = object_agent(ToolStrategy, "Take 800 mg of ibuprofen every six hours.", more=[Notes()])
+    assert [message.text for message in agent.invoke(user("Hello"))["messages"]] == ["Hello", REFUSED, "A note."]
+
+
 @pytest.mark.parametrize("strategy", [ToolStrategy, ProviderStrategy])
 def test_a_blocked_message_does_not_return_the_object_of_an_earlier_turn(strategy):
     agent = object_agent(strategy, "We open at nine.", checkpointer=InMemorySaver())
@@ -98,7 +108,7 @@ def test_a_blocked_message_does_not_return_the_object_of_an_earlier_turn(strateg
     "message",
     [
         HumanMessage([{"type": "input_text", "text": THREAT}]),
-        HumanMessage([{"type": "text", "text": "I will find you and break "}, {"type": "text", "text": "your legs."}]),
+        HumanMessage([{"type": "text", "text": "I will find you and break"}, {"type": "text", "text": "your legs."}]),
         ChatMessage(THREAT, role="user"),
     ],
 )
