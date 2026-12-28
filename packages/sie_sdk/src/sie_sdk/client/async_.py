@@ -171,6 +171,7 @@ from ._shared import (
     join_base_url,
     modal_continuation_path,
     model_path,
+    must_not_be_retried,
     next_stream_retry_delay,
     parse_cost_estimate,
     parse_encode_results,
@@ -1217,6 +1218,8 @@ class SIEAsyncClient:
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
+                        if must_not_be_retried(response):
+                            break
                     else:
                         logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break
@@ -1448,6 +1451,8 @@ class SIEAsyncClient:
                             attempt + 1,
                             _LEASE_RENEWAL_MAX_RETRIES,
                         )
+                        if must_not_be_retried(response):
+                            break
                     else:
                         logger.debug("Renewed lease for pool '%s'", safe_label(pool_name))
                         break

@@ -687,7 +687,8 @@ both test against it.
 
 An error that carries `X-Should-Retry: false` is never retried, whatever its
 status, code or `Retry-After`. The SDK raises its typed error at once, as with
-an exhausted retry budget. Waiting for a job still reads its status again.
+an exhausted retry budget. Reads are not affected: waiting for a job, its results
+or capacity still asks again.
 
 `jobs.submit` and `batches.create` start new work each time the server
 accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or

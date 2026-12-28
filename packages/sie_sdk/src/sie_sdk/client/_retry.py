@@ -403,7 +403,8 @@ def next_generation_retry_delay(
     """
     timeout = state.timeout
     state.count_after_wait = False
-    if _shared.must_not_be_retried(response):
+    # A 504 is final as it is, with a message of its own below.
+    if response.status_code != HTTP_GATEWAY_TIMEOUT and _shared.must_not_be_retried(response):
         _shared.raise_final_error(response, model=model, gpu=gpu, oom_retries=state.oom_retries)
     if response.status_code == HTTP_SERVICE_UNAVAILABLE:
         error_code = get_error_code(response)

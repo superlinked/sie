@@ -2873,7 +2873,7 @@ export class SIEClient {
               signal: perAttempt.signal,
               redirect: "error",
             });
-            if (resp.ok) break;
+            if (resp.ok || mustNotBeRetried(resp)) break;
           } catch {
             // Pool-level abort → stop entirely
             if (abortController.signal.aborted) return;
@@ -3196,7 +3196,8 @@ export class SIEClient {
    *    `waitForCapacity: true` (issue #95), a cut response body included
    *
    * `kind === "timeout"` is NOT retried — would extend the user-visible
-   * timeout from `timeout` to `provisionTimeout`.
+   * timeout from `timeout` to `provisionTimeout`. An error with
+   * `X-Should-Retry: false` is not retried either.
    */
   private async requestWithRetry(
     path: string,

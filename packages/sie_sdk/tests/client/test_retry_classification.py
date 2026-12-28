@@ -47,6 +47,7 @@ from sie_sdk.client import async_ as async_module
 from sie_sdk.client import sync as sync_module
 from sie_sdk.client._shared import (
     DEFAULT_CONNECT_TIMEOUT_S,
+    DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
     DEFAULT_READ_TIMEOUT_S,
     LORA_LOADING_MAX_RETRIES,
@@ -449,6 +450,69 @@ def test_a_loading_lora_that_must_not_be_retried_raises_lora_loading_error_at_on
     assert caught.value.model == "m"
     assert len(stub.paths) == 1
     assert waits == []
+
+
+@pytest.mark.parametrize("operation", ["generate", "chat_completions", "responses", "stream_generate"])
+def test_a_generation_timeout_that_must_not_be_retried_keeps_its_warning(stub: _StubServer, operation: str) -> None:
+    stub.replies = [_Reply(504, b"{}", {**_JSON_HEADERS, "X-Should-Retry": "false"})]
+    with SIEClient(stub.url) as client, pytest.raises(ServerError, match="could double-bill"):
+        _call_sync(client, operation)
+    assert len(stub.paths) == 1
+
+
+class _StopInSecondRound:
+    """A stop event of the lease renewal that waits for nothing and ends the second round before it starts."""
+
+    def __init__(self) -> None:
+        self.rounds = 0
+
+    def is_set(self) -> bool:
+        return self.rounds == 2
+
+    def set(self) -> None:
+        self.rounds = 2
+
+    def wait(self, timeout: float) -> bool:
+        self.rounds += timeout == DEFAULT_LEASE_RENEWAL_INTERVAL_S
+        return self.is_set()
+
+
+@pytest.mark.parametrize(("value", "posts"), [("false", 1), ("true", 5)])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_a_refused_lease_renewal_that_must_not_be_retried_is_sent_once(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, legacy: bool, value: str, posts: int
+) -> None:
+    stub.replies = [_Reply(503, b"{}", {**_JSON_HEADERS, "X-Should-Retry": value})]
+    stop: Any = _StopInSecondRound()
+    with SIEClient(stub.url) as client:
+        if legacy:
+            client._pool_spec = {"name": "p", "gpus": {"l4": 1}}
+            client._lease_renewal_stop = stop
+            client._lease_renewal_loop()
+            client._pool_spec = None
+        else:
+            client._pool_lease_renewal_loop("p", stop)
+    assert stub.paths == ["/v1/pools/p/renew"] * posts
+
+    stub.paths.clear()
+    stop = _StopInSecondRound()
+
+    class _Clock(_NoSleepAsyncio):
+        @staticmethod
+        async def sleep(delay: float, result: Any = None) -> Any:
+            if stop.wait(delay):
+                raise asyncio.CancelledError
+            return result
+
+    monkeypatch.setattr(async_module, "asyncio", _Clock())
+    async with SIEAsyncClient(stub.url) as async_client:
+        if legacy:
+            async_client._pool_spec = {"name": "p", "gpus": {"l4": 1}}
+            await async_client._lease_renewal_loop()
+            async_client._pool_spec = None
+        else:
+            await async_client._pool_lease_renewal_loop("p")
+    assert stub.paths == ["/v1/pools/p/renew"] * posts
 
 
 @pytest.mark.usefixtures("no_sleep")

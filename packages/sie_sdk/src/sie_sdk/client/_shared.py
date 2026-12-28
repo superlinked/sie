@@ -2646,7 +2646,8 @@ def next_stream_retry_delay(
     # read the buffered body and raise their own typed errors).
     raise_if_model_load_failed(response, model=model)
     raise_if_input_too_long(response, model=model)
-    if must_not_be_retried(response):
+    # A 504 is final as it is, with a message of its own below.
+    if status != HTTP_GATEWAY_TIMEOUT and must_not_be_retried(response):
         raise_final_error(response, model=model, gpu=gpu, oom_retries=oom_retries)
 
     if status == HTTP_SERVICE_UNAVAILABLE:
