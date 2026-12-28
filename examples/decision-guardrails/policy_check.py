@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -101,6 +102,8 @@ class PolicyCheck:
         """
         if not text.strip():
             return Verdict()
+        # Half an emoji has no UTF-8 form, and SIE could not read the text. The JavaScript SDK replaces it too.
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         if len(text) > self.config["max_chars"]:
             return self._stop("unreadable")
         try:
@@ -149,7 +152,8 @@ class PolicyCheck:
                 # SIE refused the text or the policies. A plain text shows which.
                 if text == PLAIN:
                     raise ValueError(f"SIE refuses the {side} policies: {error}") from error
-                self.probabilities(PLAIN, side)
+                with suppress(*NO_ANSWER):
+                    self.probabilities(PLAIN, side)
             raise
         # A model that refuses to answer about a text gives no reason to let the text pass.
         return [1.0 if answer["type"] == "refusal" else answer.get("probability") or 0.0 for answer in reply["answers"]]

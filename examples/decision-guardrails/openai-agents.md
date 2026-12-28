@@ -42,11 +42,12 @@ user is in `stop.guardrail_result.output.output_info.message`. When a tool's res
 does.
 
 - **Sessions.** The SDK keeps a stopped message in the session, and every later turn would stop on
-  it again. `ask()` takes the stopped turn out of the session. If you send the history as a list
-  instead, leave the stopped message out.
+  it again. `ask()` takes a stopped turn out of the session, and also a turn that failed or was
+  cancelled. If you send the history as a list instead, leave the stopped message out.
 - **Two turns of one chat at once.** `ask()` lets them wait for each other, so that a stopped turn
   removes only its own items. This works inside one event loop. If several processes or threads serve
-  the same chat, make sure yourself that only one turn of it runs at a time.
+  the same chat, make sure yourself that only one turn of it runs at a time. A tool must not call
+  `ask()` with the session of its own turn, because it would wait for itself.
 - **Streaming.** With `Runner.run_streamed`, the SDK checks the answer after its last word. Show
   nothing before `stream_events()` has ended without an exception, or use `Runner.run`.
 - **Handoffs.** The SDK runs input guardrails for the first agent only and output guardrails for the

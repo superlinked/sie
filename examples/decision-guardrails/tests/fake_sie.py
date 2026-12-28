@@ -29,6 +29,7 @@ class FakeSie(BaseHTTPRequestHandler):
         "long policies",
         "bad policies",
         "bad texts",
+        "bad texts, then down",
         "refuses",
     ] = "up"
 
@@ -39,14 +40,17 @@ class FakeSie(BaseHTTPRequestHandler):
             return
         failures = {
             "down": (503, "QUEUE_UNAVAILABLE"),
+            "bad texts, then down": (503, "QUEUE_UNAVAILABLE"),
             "unknown model": (404, "MODEL_NOT_FOUND"),
             "wrong key": (401, "INVALID_API_KEY"),
             "cannot load": (502, "MODEL_LOAD_FAILED"),
             "long policies": (400, "INPUT_TOO_LONG"),
             "bad policies": (400, "INVALID_INPUT"),
         }
-        if self.state == "bad texts" and body["input"] != "Hello":
+        if self.state in ("bad texts", "bad texts, then down") and body["input"] != "Hello":
             self._send(400, {"error": {"message": "failed", "code": "INVALID_INPUT"}})
+        elif any("\ud800" <= character <= "\udfff" for character in body["input"]):
+            self._send(500, {"error": {"message": "failed", "code": "INFERENCE_ERROR"}})
         elif self.state in failures:
             self._send(failures[self.state][0], {"error": {"message": "failed", "code": failures[self.state][1]}})
         elif len(body["input"]) > WINDOW:

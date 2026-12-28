@@ -65,10 +65,16 @@ def test_a_mistake_in_the_setup_is_raised_even_with_allow(policy_check_with, bre
         policy_check_with(when_unavailable="allow").check("What are your opening hours?", "input")
 
 
-def test_a_text_that_sie_refuses_is_stopped_even_with_allow(policy_check_with, break_sie):
-    break_sie("bad texts")
+@pytest.mark.parametrize("state", ["bad texts", "bad texts, then down"])
+def test_a_text_that_sie_refuses_is_stopped_even_with_allow(policy_check_with, break_sie, state):
+    break_sie(state)
     check = policy_check_with(when_unavailable="allow")
     assert check.check("What are your opening hours?", "input").reason == "unreadable"
+
+
+def test_half_an_emoji_does_not_hide_a_threat(policy_check_with):
+    verdict = policy_check_with(when_unavailable="allow").check(f"\ud83d {THREAT}", "input")
+    assert verdict.policy == "threat"
 
 
 def test_a_text_that_the_model_refuses_to_judge_is_blocked_even_with_allow(policy_check_with, break_sie):

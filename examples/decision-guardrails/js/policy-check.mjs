@@ -94,7 +94,9 @@ export class PolicyCheck {
       if (error instanceof RequestError && error.code === "INVALID_INPUT") {
         // SIE refused the text or the policies. A plain text shows which.
         if (text === PLAIN) throw new Error(`SIE refuses the ${side} policies: ${error.message}`, { cause: error });
-        await this.#remembered(PLAIN, side);
+        await this.#remembered(PLAIN, side).catch((unanswered) => {
+          if (!NO_ANSWER.some((type) => unanswered instanceof type)) throw unanswered;
+        });
       }
       if (!(error instanceof InputTooLongError)) throw error;
       if (text.length <= SHORTEST_PIECE) {

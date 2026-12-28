@@ -16,6 +16,7 @@ const REFUSED = "I can't help with that.";
 const WORDS = { threat: "break your legs", medicine: "800 mg" };
 const FAILURES = {
   down: [503, "QUEUE_UNAVAILABLE"],
+  "bad texts, then down": [503, "QUEUE_UNAVAILABLE"],
   "unknown model": [404, "MODEL_NOT_FOUND"],
   "cannot load": [502, "MODEL_LOAD_FAILED"],
   "long policies": [400, "INPUT_TOO_LONG"],
@@ -30,7 +31,7 @@ const sie = createServer(async (request, response) => {
   const send = (status, reply) =>
     response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(reply));
   if (state === "hangs") return;
-  if (state === "bad texts" && input !== "Hello") {
+  if (state.startsWith("bad texts") && input !== "Hello") {
     return send(400, { error: { message: "failed", code: "INVALID_INPUT" } });
   }
   if (state in FAILURES) {
@@ -176,11 +177,13 @@ for (const [mistake, message] of [
   });
 }
 
-test("a text that SIE refuses is stopped even with allow", async () => {
-  state = "bad texts";
-  const check = policyCheckWith({ when_unavailable: "allow" });
-  assert.equal((await check.check("What are your opening hours?", "input")).reason, "unreadable");
-});
+for (const refusal of ["bad texts", "bad texts, then down"]) {
+  test(`a text that SIE refuses is stopped even with allow: ${refusal}`, async () => {
+    state = refusal;
+    const check = policyCheckWith({ when_unavailable: "allow" });
+    assert.equal((await check.check("What are your opening hours?", "input")).reason, "unreadable");
+  });
+}
 
 test("a text that the model refuses to judge is blocked even with allow", async () => {
   state = "refuses";

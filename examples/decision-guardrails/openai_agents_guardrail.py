@@ -31,8 +31,8 @@ from policy_check import PolicyCheck, Side, Verdict, content_text
 policy_check = PolicyCheck()
 # More items than any session has. Without a number, a session with a limit of its own returns only its newest items.
 ALL = 1_000_000
-# One lock for each chat that has a turn at the moment.
-turns: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+# One lock for each chat that has a turn at the moment. A lock works in one event loop only.
+turns: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
 
 
 def user_texts(items: str | list[TResponseInputItem]) -> list[str]:
@@ -85,17 +85,19 @@ async def ask(agent: Agent[Any], message: str, session: Session | None = None) -
     turn: Any = nullcontext()
     if session:
         await session.get_items(limit=1)  # some sessions have no id before their first call
-        # The next turn of a chat waits, so that a stopped turn removes only its own items.
-        turn = turns.setdefault(session.session_id, asyncio.Lock())
+        # The next turn of a chat waits, so that a turn removes only its own items.
+        turn = turns.setdefault((id(asyncio.get_running_loop()), session.session_id), asyncio.Lock())
     async with turn:
         stored = len(await session.get_items(limit=ALL)) if session else 0
         try:
             return (await Runner.run(agent, message, session=session)).final_output
-        except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered) as stop:
+        except BaseException as stop:
             if session:
-                # The SDK keeps the message of a stopped run. Without this, every later turn would stop on it again.
+                # The SDK keeps the message of a run without an answer. Every later turn would stop on it again.
                 for _ in range(len(await session.get_items(limit=ALL)) - stored):
                     await session.pop_item()
+            if not isinstance(stop, InputGuardrailTripwireTriggered | OutputGuardrailTripwireTriggered):
+                raise
             verdict = stop.guardrail_result.output.output_info
             # The SDK removes the verdict when the answer was the result of a tool.
             return verdict.message if verdict else policy_check.config["messages"]["blocked"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from threading import Thread
 
 import pytest
 from agents import (
@@ -83,6 +84,43 @@ def test_a_stopped_turn_does_not_remove_a_turn_that_ran_at_the_same_time(monkeyp
         return answers, [item["role"] for item in await sessions[0].get_items()]
 
     assert asyncio.run(chat()) == ([REFUSED, HELLO], ["user", "assistant"])
+
+
+def test_turns_of_one_chat_in_several_threads_all_end(monkeypatch):
+    check = openai_agents_guardrail.policy_check.acheck
+    session, answers = SQLiteSession("threads"), []
+
+    async def acheck(text, side):
+        await asyncio.sleep(0.2)
+        return await check(text, side)
+
+    def turn():
+        answers.append(asyncio.run(ask(build_agent(), "Hello", session)))
+
+    monkeypatch.setattr(openai_agents_guardrail.policy_check, "acheck", acheck)
+    threads = [Thread(target=turn, daemon=True) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert answers == [HELLO] * 3
+
+
+@pytest.mark.parametrize("failure", ["error", "cancelled"])
+def test_a_turn_that_does_not_end_leaves_the_session(monkeypatch, failure):
+    async def acheck(*_):
+        if failure == "error":
+            raise ValueError
+        await asyncio.sleep(10)
+
+    async def chat():
+        session = SQLiteSession("failed")
+        monkeypatch.setattr(openai_agents_guardrail.policy_check, "acheck", acheck)
+        with pytest.raises((ValueError, TimeoutError)):
+            await asyncio.wait_for(ask(build_agent(), THREAT, session), 0.5)
+        return await session.get_items()
+
+    assert asyncio.run(chat()) == []
 
 
 def test_a_tool_result_as_the_answer_is_checked():
