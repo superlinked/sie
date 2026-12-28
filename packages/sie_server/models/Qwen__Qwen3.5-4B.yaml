@@ -24,18 +24,12 @@ tasks:
     # non-speculative variant. The free-text profiles run NEXTN
     # speculative decoding for free-text throughput, but NEXTN bypasses SGLang's
     # Outlines grammar FSM (leaks out-of-schema keys, truncates mid-JSON —
-    # verified on L4). The `no-spec` profile (speculative off, same Outlines
+    # verified on L4). The `no-spec` profile (speculative off, XGrammar
     # backend) enforces the grammar correctly; the gateway rewrites grammar
     # requests to `Qwen/Qwen3.5-4B:no-spec` so free-text keeps NEXTN.
     grammar_profile: no-spec
     capabilities:
-      # NOTE: scoped to what the production backend (``outlines``, set
-      # per-profile under ``adapter_options.loadtime``) actually supports
-      # on SGLang. SGLang's outlines_backend explicitly skips ebnf with
-      # ``Skip unsupported key_type='ebnf'`` — confirmed by a compatibility smoke.
-      # If an operator switches a Qwen3.5 profile to ``grammar_backend:
-      # xgrammar`` they should re-add ``"ebnf"`` here — xgrammar smoke on
-      # the same hardware passed all three modes (regex/json_schema/ebnf).
+      # XGrammar also compiles ``ebnf``, which is not advertised yet.
       grammar: ["json_schema", "regex"]
       streaming: true
       tools: true
@@ -44,18 +38,11 @@ tasks:
       # reliably on the current eval image, so it has no measured HumanEval/MBPP
       # baseline. The ``model="code"`` alias points to the measured
       # Qwen3-4B-Instruct-2507; promote this once 3.5-4B is measured.
-    # Grammar backend: ``outlines`` (set per-profile under
-    # ``adapter_options.loadtime``). Earlier revisions forced ``xgrammar``
-    # here because the worker-side Outlines preflight (``compile_outlines``)
-    # crashed on Qwen3.5 with ``'TokenizersBackend' object has no attribute
-    # 'vocabulary'`` — it passed the raw transformers>=5 tokenizer straight
-    # to Outlines' processor factories. That preflight now wraps the
-    # tokenizer in Outlines' ``TransformerTokenizer`` adapter (the same wrap
-    # SGLang does internally), so ``outlines`` works for json_schema/regex.
-    # EBNF is *not* in capabilities because SGLang's outlines_backend does
-    # not implement it (the smoke surfaces this with a 400). If you need
-    # EBNF on Qwen3.5, switch the profile to ``grammar_backend: xgrammar``
-    # and re-add ``"ebnf"`` to the capability list above.
+    # Grammar backend: ``no-spec``, which serves every constrained request, runs
+    # ``xgrammar``. It builds schemas with length-limited texts in seconds where
+    # Outlines needs minutes. The speculative profiles keep ``outlines``: in a
+    # test without the rewrite above, 8 of 24 forced tool calls under XGrammar
+    # with NEXTN lost the quotation marks that the prompt asked for.
     # Qwen3.5 emits ``<think>...</think>`` reasoning by default
     # ("Qwen3.5 will think by default before response", per model card).
     # We disable it for the benchmark / OpenAI-compat path so the
@@ -301,7 +288,7 @@ profiles:
           - "<|im_end|>"
   # No-speculative companion for grammar-constrained requests on A100. It
   # keeps the measured A100 runtime shape while disabling NEXTN, whose decode
-  # path bypasses the Outlines grammar FSM.
+  # path does not enforce grammars reliably.
   no-spec:
     max_batch_tokens: 32768
     compute_precision: bfloat16
@@ -317,25 +304,23 @@ profiles:
         served_model_name: Qwen/Qwen3.5-4B
         disable_cuda_graph: true
         attention_backend: triton
-        grammar_backend: outlines
+        grammar_backend: xgrammar
         reasoning_parser: qwen3
         tool_call_parser: qwen3_coder
         speculative:
           enabled: false
         # mamba_scheduler_strategy is harmless when speculative is off;
         # the radix-cache compatibility error only fires with spec on.
-        # Leaving the flag present keeps both profiles syntactically
-        # identical so a config diff between them shows only the
-        # speculative block (the intent of the ablation).
+        # Leaving the flag present keeps a config diff between the profiles to
+        # the speculative block and the grammar backend.
         extra_launch_args:
           - "--mm-process-config"
           - '{"image":{"min_pixels":65536,"max_pixels":1003520}}'
           - "--mamba-scheduler-strategy"
           - "extra_buffer"
       runtime:
-        # Outlines can spend more than 60s compiling/decoding larger
-        # json_schema requests before the first visible token. Keep this below
-        # overall_timeout_s so genuinely stuck requests still fail within 5 min.
+        # Keep this below overall_timeout_s so genuinely stuck requests still
+        # fail within 5 min.
         first_chunk_timeout_s: 180
         inter_chunk_timeout_s: 10
         overall_timeout_s: 300

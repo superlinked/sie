@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 from haystack import Document
+from haystack.dataclasses import SparseEmbedding
 from sie_haystack import SIERanker
 from sie_haystack.rankers import _scores_by_index
 
@@ -69,6 +70,22 @@ class TestSIERanker:
         # Distinct and descending.
         assert scores == sorted(scores, reverse=True)
         assert len(set(scores)) == len(scores)
+
+    def test_ranked_documents_carry_the_score_and_keep_their_other_fields(self, mock_sie_client: object) -> None:
+        documents = [
+            Document(content=f"doc-{i}", score=0.01, sparse_embedding=SparseEmbedding(indices=[i], values=[1.0]))
+            for i in range(5)
+        ]
+        mock_sie_client.score.side_effect = None
+        mock_sie_client.score.return_value = _RANKED_ENVELOPE
+        ranker = SIERanker(model="test-reranker")
+        ranker._client = mock_sie_client
+
+        ranked = ranker.run(query="query", documents=documents)["documents"]
+
+        assert [doc.score for doc in ranked] == [0.9, 0.7, 0.5, 0.3, 0.1]
+        assert [doc.sparse_embedding.indices for doc in ranked] == [[3], [1], [4], [0], [2]]
+        assert [doc.score for doc in documents] == [0.01] * 5
 
     def test_run_maps_scores_by_item_id(self, mock_sie_client: object) -> None:
         """Top-ranked document is the relevant one, scores mapped by item_id."""

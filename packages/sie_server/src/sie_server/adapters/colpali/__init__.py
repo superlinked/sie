@@ -33,7 +33,7 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ComputePrecision
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.postprocessor import MuveraConfig, MuveraPostprocessor
-from sie_server.types.inputs import decode_image
+from sie_server.types.inputs import InvalidInputError, decode_image
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -350,7 +350,7 @@ class ColPaliAdapter(BaseAdapter):
         has_images = item.images is not None and len(item.images) > 0
 
         if not has_text and not has_images:
-            raise ValueError(_ERR_NO_INPUT)
+            raise InvalidInputError(_ERR_NO_INPUT)
 
         # For queries, prefer text; for documents, prefer images. The top guard
         # guarantees has_text once we get past has_images.

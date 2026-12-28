@@ -16,11 +16,12 @@ from sentence_transformers import SentenceTransformer, SparseEncoder
 from sentence_transformers.base.modules import Transformer
 
 from sie_server.adapters._base_adapter import BaseAdapter
+from sie_server.adapters._sentence_transformer_input import text_input
 from sie_server.adapters._sentence_transformer_trust import load_sentence_transformer
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
 from sie_server.core.inference_output import EncodeOutput, SparseVector
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 
 def _library_max_seq_length(model: Any) -> int | None:
@@ -199,7 +200,7 @@ class SentenceTransformerDenseAdapter(BaseAdapter):
 
         with torch.inference_mode():
             embeddings: np.ndarray = self._model.encode(
-                texts,
+                [text_input(self._model, text) for text in texts],
                 prompt_name=prompt_name,
                 normalize_embeddings=normalize,
                 convert_to_numpy=True,
@@ -216,7 +217,7 @@ class SentenceTransformerDenseAdapter(BaseAdapter):
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""
         if item.text is None:
-            raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
+            raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
         return item.text
 
 
@@ -337,14 +338,14 @@ class SentenceTransformerSparseAdapter(BaseAdapter):
             # Use sparse COO tensor output for efficiency
             if is_query:
                 embeddings = self._model.encode_query(
-                    texts,
+                    [text_input(self._model, text, task="query") for text in texts],
                     prompt=instruction,
                     convert_to_tensor=True,
                     convert_to_sparse_tensor=True,
                 )
             else:
                 embeddings = self._model.encode_document(
-                    texts,
+                    [text_input(self._model, text, task="document") for text in texts],
                     prompt=instruction,
                     convert_to_tensor=True,
                     convert_to_sparse_tensor=True,
@@ -374,5 +375,5 @@ class SentenceTransformerSparseAdapter(BaseAdapter):
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""
         if item.text is None:
-            raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
+            raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="SentenceTransformer adapters"))
         return item.text

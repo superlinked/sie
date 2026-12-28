@@ -165,7 +165,7 @@ def test_suite_environment_drops_credentials_and_disables_telemetry():
 
 
 def test_server_serves_the_models_on_loopback_cpu():
-    command = real_models.server_command(real_models.SERVED_MODELS, 8123)
+    command = real_models.server_command(real_models.SERVED_MODELS)
     assert command[:4] == [sys.executable, "-m", "sie_server.cli", "serve"]
     assert command[command.index("--host") + 1] == "127.0.0.1"
     assert command[command.index("-d") + 1] == "cpu"

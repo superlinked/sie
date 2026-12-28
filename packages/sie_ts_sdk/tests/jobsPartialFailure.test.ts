@@ -116,6 +116,25 @@ describe("decodeResultItem", () => {
     expect(decodeResultItem({ success: false, work_item_id: "wi-9" }).id).toBe("wi-9");
   });
 
+  it.each([
+    ["score", [{ item_id: "d1", score: 0.9, rank: 0 }]],
+    ["extract", { entities: [{ text: "Ada", label: "person", score: 0.9 }] }],
+    ["generate", { text: "Hello", finish_reason: "stop" }],
+    ["sparse encode", { sparse: { indices: [3, 7], values: [0.5, 0.25] } }],
+  ])("returns the payload of a %s item", (_operation, payload) => {
+    const item = decodeResultItem({
+      success: true,
+      id: "a",
+      result_msgpack: packMessage(payload),
+    });
+    expect(item.result).toEqual(payload);
+    expect(item.dense).toBeNull();
+  });
+
+  it("has no result for a failed item", () => {
+    expect(decodeResultItem({ success: false, id: "a", error: "boom" }).result).toBeNull();
+  });
+
   it("tolerates malformed payloads", () => {
     // A non-object element degrades to a null result rather than throwing out of
     // the per-chunk decode loop.

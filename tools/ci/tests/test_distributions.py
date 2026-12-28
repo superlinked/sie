@@ -255,3 +255,12 @@ def test_identical_existing_npm_version_never_touches_latest(tmp_path, monkeypat
     packages.publish_npm(tmp_path, "0.7.4")
     assert len(calls) == 1
     assert uploads == []
+
+
+@pytest.mark.parametrize("path", packages.NPM_PATHS)
+def test_npm_packages_give_commonjs_consumers_commonjs_types(path: str) -> None:
+    manifest = json.loads((packages.ROOT / path / "package.json").read_text())
+
+    for name, conditions in manifest["exports"].items():
+        assert conditions["import"]["types"].endswith(".d.ts"), name
+        assert conditions["require"]["types"].endswith(".d.cts"), name

@@ -114,10 +114,10 @@ describe.each(Object.entries(submits))("%s", (_name, submit) => {
   });
 
   it.each([
-    // The next wait would end at 150 s, the end of the default timeout.
-    ["the default timeout", {}, 3],
+    // The next wait would end at 200 s, after the default timeout.
+    ["the default timeout", {}, 4],
     ["the 120 s floor", { timeoutMs: 1_000 }, 3],
-    ["a longer timeout", { timeoutMs: 180_000 }, 4],
+    ["a longer timeout", { timeoutMs: 240_000 }, 5],
     ["a shorter provisionTimeout", { provisionTimeout: 60_000 }, 2],
     ["no provisionTimeout", { provisionTimeout: 0 }, 1],
   ])("stops at %s and throws the refusal", async (_label, options, requests) => {

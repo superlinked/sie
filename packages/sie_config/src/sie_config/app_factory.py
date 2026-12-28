@@ -8,12 +8,12 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from sie_config import metrics as sie_metrics
 from sie_config.config_api import router as config_router
 from sie_config.config_api import warn_if_read_token_is_admin_token
-from sie_config.config_store import ConfigStore
+from sie_config.config_store import ConfigStore, StoreUnavailableError
 from sie_config.health import router as health_router
 from sie_config.managed_metrics import setup_managed_metrics
 from sie_config.model_registry import ModelRegistry
@@ -88,6 +88,11 @@ class _TelemetryHTTPMiddleware(BaseHTTPMiddleware):
                 sie_metrics.record_snapshot_publish(success=200 <= status_code < 300)
 
 
+async def _store_unavailable(_request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Config store unavailable", exc_info=exc)
+    return JSONResponse(status_code=503, content={"detail": {"error": "store_unavailable", "message": str(exc)}})
+
+
 class AppFactory:
     """Factory for creating the SIE Config Service FastAPI application."""
 
@@ -118,6 +123,7 @@ class AppFactory:
         if sie_metrics.telemetry_enabled():
             app.add_middleware(_TelemetryHTTPMiddleware)
 
+        app.add_exception_handler(StoreUnavailableError, _store_unavailable)
         app.include_router(health_router)
         app.include_router(config_router)
 
