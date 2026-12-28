@@ -54,7 +54,10 @@ from sie_server.api.generate import router as generate_router
 from sie_server.api.openai_audio import router as openai_audio_router
 from sie_server.api.openai_speech import router as openai_speech_router
 from sie_server.app.app_state_config import (
+    ENV_DEVICE,
     ENV_DEVICES,
+    ENV_MODEL_FILTER,
+    ENV_MODELS_DIR,
     ENV_PINNED_MODELS,
     ENV_POOL,
     ENV_PRELOAD_MODELS,
@@ -137,6 +140,16 @@ def resolve_device(device: str) -> str:
     return device
 
 
+def _is_listed_device(device: str, devices: Iterable[str]) -> bool:
+    """Whether ``devices`` names ``device``. A name without an index, such as ``cuda``, stands for its whole kind."""
+    kind, _, index = device.partition(":")
+    for listed in devices:
+        listed_kind, _, listed_index = listed.lower().partition(":")
+        if kind == listed_kind and (index == listed_index or not index or not listed_index):
+            return True
+    return False
+
+
 def parse_devices(value: str | None) -> list[str] | None:
     """Parse comma-separated concrete devices from an env var."""
     if value is None:
@@ -158,6 +171,7 @@ def _echo_suggestions(unknown: Iterable[str], known: Iterable[str]) -> None:
 
 
 SERVER_HOST_ENV = "SIE_SERVER_HOST"
+_ENV_INSTRUMENTATION = "SIE_INSTRUMENTATION"
 DEFAULT_SERVER_HOST = "127.0.0.1"
 
 
@@ -315,6 +329,10 @@ app = typer.Typer(
 @app.callback()
 def callback() -> None:
     """Search Inference Engine - GPU inference server for search workloads."""
+    # Compose files and Helm charts pass a blank value for a setting that nobody filled in.
+    for name in (ENV_DEVICE, ENV_MODELS_DIR, ENV_MODEL_FILTER, _ENV_INSTRUMENTATION):
+        if not os.environ.get(name, "").strip():
+            os.environ.pop(name, None)
 
 
 def load_bundle(
@@ -536,14 +554,19 @@ def serve(
         help="Address to bind to. The default accepts connections from this machine only; "
         "use 0.0.0.0 to listen on every interface.",
     ),
-    device: str = typer.Option("auto", "--device", "-d", help="Device to use (auto, cuda, mps, cpu)"),
+    device: str = typer.Option(
+        "auto", "--device", "-d", envvar=ENV_DEVICE, help="Device to use (auto, cuda, mps, cpu)"
+    ),
     models_dir: str = typer.Option(
         DEFAULT_MODELS_DIR,
         "--models-dir",
+        envvar=ENV_MODELS_DIR,
         help="Models directory (local path, s3://, gs://, abfs(s)://, or oss://)",
     ),
     bundle: str | None = typer.Option(None, "--bundle", "-b", help="Bundle name to load (from bundles/ dir)"),
-    models: str | None = typer.Option(None, "--models", "-m", help="Comma-separated model names to load"),
+    models: str | None = typer.Option(
+        None, "--models", "-m", envvar=ENV_MODEL_FILTER, help="Comma-separated model names to load"
+    ),
     local_cache: str | None = typer.Option(None, "--local-cache", help="Local cache directory (default: HF_HOME)"),
     cluster_cache: str | None = typer.Option(
         None,
@@ -557,7 +580,9 @@ def serve(
     ),
     reload: bool = typer.Option(default=False, help="Enable auto-reload for development"),
     tracing: bool = typer.Option(default=False, help="Enable OpenTelemetry tracing (exports to localhost:4317)"),
-    instrumentation: bool = typer.Option(False, "--instrumentation", "-i", help="Enable batch instrumentation logging"),
+    instrumentation: bool = typer.Option(
+        False, "--instrumentation", "-i", envvar=_ENV_INSTRUMENTATION, help="Enable batch instrumentation logging"
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging"),
     log_level: Annotated[
         str,
@@ -628,12 +653,21 @@ def serve(
         models_dir_resolved = str(models_path)
 
     # Resolve device (auto-detect if needed)
+    device = device.strip().lower()
     resolved_device = resolve_device(device)
     resolved_devices = parse_devices(os.environ.get(ENV_DEVICES))
+    # AppStateConfig raises "cpu" to the kind of SIE_DEVICES, because a detected
+    # "cpu" and a chosen one look the same there.
+    if device != "auto" and resolved_devices and not _is_listed_device(device, resolved_devices):
+        typer.echo(f"Error: The device '{device}' is not in {ENV_DEVICES} ({','.join(resolved_devices)})", err=True)
+        raise typer.Exit(1)
     pool_name = os.environ.get(ENV_POOL) or None
 
     # Handle bundle/models filter
     model_filter: list[str] | None = None
+    if bundle and models and _parameter_source("models") == ParameterSource.ENVIRONMENT:
+        typer.echo(f"Notice: --bundle {bundle} was given, so {ENV_MODEL_FILTER} is ignored.", err=True)
+        models = None
     if bundle and models:
         typer.echo("Error: Cannot specify both --bundle and --models", err=True)
         raise typer.Exit(1)
@@ -791,7 +825,7 @@ def serve(
             )
             raise typer.Exit(1)
 
-    os.environ["SIE_INSTRUMENTATION"] = "true" if instrumentation else "false"
+    os.environ[_ENV_INSTRUMENTATION] = "true" if instrumentation else "false"
     os.environ.setdefault(gc_heap.ENV, "1")
     if baked_bundle:
         os.environ["SIE_BUNDLE"] = baked_bundle
@@ -857,13 +891,16 @@ def serve(
 
     # Handle preload models (CLI flag takes precedence, then env var from Helm configmap)
     preload_models: list[str] | None = None
+    # A bundle may match no model yet: its worker can receive models later, so
+    # only a model filter that the operator wrote refuses a preload when empty.
+    preload_filter = model_filter if model_filter or models else None
     if preload:
         preload_models = [m.strip() for m in preload.split(",") if m.strip()]
-        if model_filter:
-            invalid = [m for m in preload_models if m not in model_filter]
+        if preload_filter is not None:
+            invalid = [m for m in preload_models if m not in preload_filter]
             if invalid:
                 typer.echo(f"Error: Preload model(s) not in model filter: {', '.join(invalid)}", err=True)
-                _echo_suggestions(invalid, model_filter)
+                _echo_suggestions(invalid, preload_filter)
                 raise typer.Exit(1)
         typer.echo(f"Preload: {len(preload_models)} models will be loaded at startup")
     else:
@@ -871,11 +908,11 @@ def serve(
         if preload_env:
             preload_models = [m.strip() for m in preload_env.split(",") if m.strip()]
             if preload_models:
-                if model_filter:
-                    invalid = [m for m in preload_models if m not in model_filter]
+                if preload_filter is not None:
+                    invalid = [m for m in preload_models if m not in preload_filter]
                     if invalid:
                         typer.echo(f"Error: Preload model(s) not in model filter: {', '.join(invalid)}", err=True)
-                        _echo_suggestions(invalid, model_filter)
+                        _echo_suggestions(invalid, preload_filter)
                         raise typer.Exit(1)
                 typer.echo(f"Preload (from env): {len(preload_models)} models will be loaded at startup")
 
