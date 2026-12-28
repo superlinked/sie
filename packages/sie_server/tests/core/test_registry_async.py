@@ -139,6 +139,27 @@ async def test_a_waiting_config_writer_does_not_deadlock_a_reader_lazy_load() ->
     assert registry.get_config("test").tasks.encode.dense.dim == 384
 
 
+async def test_an_unchanged_snapshot_does_not_make_requests_wait_for_a_running_load() -> None:
+    registry = ModelRegistry()
+    registry.add_config(_make_config())
+    async with asyncio.timeout(1), registry._get_load_admission_lock():
+        assert await registry.replace_configs_async([_make_config()]) == set()
+        async with registry.execution_lease():
+            pass
+
+
+async def test_a_changed_snapshot_still_waits_for_a_running_load() -> None:
+    registry = ModelRegistry()
+    registry.add_config(_make_config())
+    async with registry._get_load_admission_lock():
+        replace = asyncio.create_task(registry.replace_configs_async([_make_config(dense_dim=384)]))
+        await asyncio.sleep(0.05)
+        assert not replace.done()
+        assert registry.get_config("test").tasks.encode.dense.dim == 768
+    assert await asyncio.wait_for(replace, 1) == {"test"}
+    assert registry.get_config("test").tasks.encode.dense.dim == 384
+
+
 async def test_a_slow_load_is_logged_with_its_duration_and_no_guessed_cause(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
