@@ -407,7 +407,7 @@ wheels = [
 
 [[package]]
 name = "sie-sdk"
-version = "0.14.1"
+version = "0.15.0"
 source = { editable = "../../packages/sie_sdk" }
 dependencies = [
     { name = "aiohttp" },

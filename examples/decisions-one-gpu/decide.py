@@ -90,6 +90,12 @@ def read(path: Path) -> list[dict[str, Any]]:
     return messages
 
 
+def check_can_write(path: Path) -> None:
+    """Fail before the models read the messages, not after."""
+    if not os.access(path if path.exists() else path.parent, os.W_OK):
+        raise SystemExit(f"Cannot write {path}.")
+
+
 def both(
     policy: dict[str, Any], messages: list[dict[str, Any]], routing: dict[str, Any], reader: SIEClient, **options: Any
 ) -> list[dict[str, Any]]:
@@ -119,6 +125,7 @@ def fit(policy: dict[str, Any], path: Path) -> None:
         raise SystemExit("policy.yaml needs shares between 0 and 1, like 0.08, with read_share above flag_share.")
     if flags * len(messages) < 1:
         raise SystemExit(f"flag_share={flags} of {len(messages)} messages is less than one. Use more messages.")
+    check_can_write(LIMITS)
     # This band sends every message to the reader.
     answers = both(policy, messages, {"band": (0, 1)}, connect(policy["reader"]))
     # A message that one of the two could not score sets no limit.
@@ -160,8 +167,7 @@ def no_second_look(answer: dict[str, Any]) -> str | None:
 
 def flag(policy: dict[str, Any], path: Path) -> list[dict[str, Any]]:
     look, messages, decisions = fitted(policy), read(path), path.with_suffix(".decisions.jsonl")
-    if not os.access(decisions if decisions.exists() else decisions.parent, os.W_OK):
-        raise SystemExit(f"Cannot write {decisions}.")
+    check_can_write(decisions)
     logging.getLogger("sie_sdk").setLevel(logging.ERROR)  # One line at the end replaces a warning per retry.
     answers = both(
         policy,

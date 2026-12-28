@@ -10,7 +10,7 @@ the sample policy to yours.
 | Reader | [Clef Flash](https://huggingface.co/Cloudflare/clef-flash), Apache 2.0, 9B: reads a rule and a message |
 | Classifier | [toxic-bert](https://huggingface.co/unitary/toxic-bert), Apache 2.0, 110M: scores six classes it was trained on |
 | Messages | [Civil Comments](https://huggingface.co/datasets/google/civil_comments), CC0 1.0. Some are hateful or violent; the scripts print line numbers, never the text |
-| Server | `sie-server` 0.14.1, the inference server of this repository, in two images |
+| Server | `sie-server` 0.15.0, the inference server of this repository, in two images |
 
 ## What you need
 
@@ -233,7 +233,7 @@ rule exactly what counts, and check each policy on your own labels.
 [Python SDK](../../packages/sie_sdk/README.md#two-stage-decisions). The
 [TypeScript SDK](../../packages/sie_ts_sdk/README.md#two-stage-decisions) has both
 too, with the same results; there the limits have names like `firstSpread` for
-`first_spread`. Both SDKs get `fit_second_look` in the release after 0.14.1. Until
+`first_spread`. Both SDKs get `fit_second_look` in the release after 0.15.0. Until
 then, install the Python SDK from this repository:
 
 ```sh
@@ -264,10 +264,14 @@ The training in step 3 has only been run on 24 GB.
 The outputs above come from a machine with one NVIDIA L4 (24 GB) and the files of the
 two published 0.14.1 images. That machine had no Docker, so a script started the two
 servers of `compose.yaml` instead. All steps together took 20 minutes, without the
-download of the images. Docker Compose ran the same commands with the 0.14.1 CPU
-images on a machine without a GPU, with the smaller reader, fewer messages and an
-untrained classifier in step 3. On an NVIDIA L40S, with the code of 0.14.0, `fit` took
-90 seconds and `flag` one second.
+download of the images. On an NVIDIA L40S, with the code of 0.14.0, `fit` took 90
+seconds and `flag` one second.
+
+The 0.15.0 images have not run these steps on a GPU. The packages of the two models are
+the same as in 0.14.1, and so is the code that computes the answers, but 0.15.0 loads the
+weights of Clef Flash in a new way, layer by layer. Docker Compose ran the same commands
+with the 0.15.0 CPU images on a machine without a GPU, with the smaller reader, fewer
+messages and an untrained classifier in step 3.
 
 ## What this does not show
 
