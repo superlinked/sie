@@ -2913,20 +2913,22 @@ class ModelRegistry:
                         engine_config=self._engine_config,
                     )
 
+            removed = set(self._configs) - set(new_configs)
+            changed = {
+                name
+                for name, config in new_configs.items()
+                if not _model_configs_semantically_equal(self._configs.get(name), config)
+            }
+            if model_dir is not None:
+                changed.update(name for name in new_configs if self._model_dirs.get(name) != model_dir)
+            invalidated = removed | changed
+
+            # Requests of every model wait for this lease, so an unchanged
+            # snapshot must not hold it until a running load has finished.
+            if not invalidated:
+                return set()
+
             async with self._get_load_admission_lock():
-                removed = set(self._configs) - set(new_configs)
-                changed = {
-                    name
-                    for name, config in new_configs.items()
-                    if not _model_configs_semantically_equal(self._configs.get(name), config)
-                }
-                if model_dir is not None:
-                    changed.update(name for name in new_configs if self._model_dirs.get(name) != model_dir)
-                invalidated = removed | changed
-
-                if not invalidated:
-                    return set()
-
                 for name in sorted(invalidated):
                     if name in self._loaded:
                         await self._do_unload(name, reason="config_change")

@@ -19,15 +19,21 @@
 //! applied. A NATS delta can move the epoch above `0` before any export, so
 //! the epoch value alone cannot answer that question. The flag only moves
 //! from `false` to `true`.
+//!
+//! A subscriber that had to refuse a delta knows that this gateway is behind,
+//! so it asks through the handle for a poll before the next regular one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+use tokio::sync::Notify;
 
 /// Shared, monotonically non-decreasing epoch counter.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigEpoch {
     inner: Arc<AtomicU64>,
     bootstrapped: Arc<AtomicBool>,
+    poll_request: Arc<Notify>,
 }
 
 impl ConfigEpoch {
@@ -88,6 +94,17 @@ impl ConfigEpoch {
     /// on this replica.
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrapped.load(Ordering::Acquire)
+    }
+
+    /// Ask the poller to compare this gateway with `sie-config` before its
+    /// next regular poll. Requests it has not answered yet count as one.
+    pub fn request_poll(&self) {
+        self.poll_request.notify_one();
+    }
+
+    /// Wait for a [`Self::request_poll`] that no earlier call returned for.
+    pub async fn poll_requested(&self) {
+        self.poll_request.notified().await;
     }
 }
 
