@@ -120,8 +120,19 @@ def _check_declared_lora(
             )
 
 
+def _lora_selection_source(resolved: ResolvedProfile, selection: LoraSelection) -> str | None:
+    """Resolve a validated selector to the source ID understood by every adapter."""
+    value = selection.value
+    if value is None or selection.fields == ("lora_id",):
+        return value
+    source = _profile_lora_aliases(resolved).get(value, value)
+    if source != value and value in resolved.lora_ids():
+        raise InvalidLoraSelectionError("The LoRA selector is ambiguous: a served name shadows a declared source ID")
+    return source
+
+
 def _profile_lora_selection(resolved: ResolvedProfile) -> LoraSelection:
-    """Compare profile aliases by source while preserving the served selector.
+    """Compare profile aliases by source while preserving the selection fields.
 
     Unlike request aliases, a profile's legacy ``lora_id`` also declares a
     source to load. ``lora_adapter`` / ``lora`` select that source by served
@@ -143,7 +154,7 @@ def _profile_lora_selection(resolved: ResolvedProfile) -> LoraSelection:
         field = selection.fields[0]
         if value is not None and field != "lora_id" and value not in declared:
             raise InvalidLoraSelectionError(f"Profile '{field}' must select a declared LoRA adapter")
-        sources.append(aliases.get(value, value) if value is not None and field != "lora_id" else value)
+        sources.append(_lora_selection_source(resolved, selection))
 
     selected = selections[0]
     for selection, source in zip(selections[1:], sources[1:], strict=True):
@@ -182,7 +193,13 @@ def merge_runtime_options_with_profile(
             raise InvalidLoraOptionError(str(exc)) from exc
     merged |= {key: value for key, value in request.items() if key != "profile"}
     if selection.provided:
-        merged["lora"] = selection.value
+        # Ordinary PEFT adapters track loaded LoRAs by source, not served name.
+        # Resolve only after profile-scoped admission, before either the
+        # registry's loading check or the worker's adapter selection sees it.
+        try:
+            merged["lora"] = _lora_selection_source(resolved, selection)
+        except InvalidLoraSelectionError as exc:
+            raise InvalidLoraOptionError(str(exc)) from exc
     check_overflow_policy(merged)
     return merged, resolved
 
