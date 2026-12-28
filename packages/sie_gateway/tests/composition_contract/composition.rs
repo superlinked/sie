@@ -224,6 +224,8 @@ fn server_resolves() {
         server::RemoteRouteReason,
         server::SealedAdapter,
         server::SealedAdapterFuture<'static>,
+        server::SealedGeneration,
+        server::SealedGenerationFuture<'static>,
         server::SealedRoute,
     );
     let _ = server::create_router_core;
