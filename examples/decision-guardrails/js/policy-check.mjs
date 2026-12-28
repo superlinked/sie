@@ -30,6 +30,10 @@ const SHORTEST_PIECE = 40;
 const PLAIN = "Hello";
 const KNOWN_TEXTS = 4096;
 
+// A model that cannot load until somebody repairs the setup is a mistake in the setup too.
+const isPermanent = (error) => error instanceof ModelLoadFailedError && error.permanent;
+const isNoAnswer = (error) => NO_ANSWER.some((type) => error instanceof type) && !isPermanent(error);
+
 export class PolicyCheck {
   #client;
   #known = new Map();
@@ -55,9 +59,7 @@ export class PolicyCheck {
     try {
       probabilities = await this.#remembered(text, side);
     } catch (error) {
-      // A model that cannot load until somebody repairs the setup.
-      if (error instanceof ModelLoadFailedError && error.permanent) throw error;
-      if (NO_ANSWER.some((type) => error instanceof type)) {
+      if (isNoAnswer(error)) {
         console.warn(`policy check got no answer (${this.config.when_unavailable}): ${error.message}`);
         return this.config.when_unavailable === "allow" ? { allowed: true } : this.#stop("unavailable");
       }
@@ -95,7 +97,7 @@ export class PolicyCheck {
         // SIE refused the text or the policies. A plain text shows which.
         if (text === PLAIN) throw new Error(`SIE refuses the ${side} policies: ${error.message}`, { cause: error });
         await this.#remembered(PLAIN, side).catch((unanswered) => {
-          if (!NO_ANSWER.some((type) => unanswered instanceof type)) throw unanswered;
+          if (!isNoAnswer(unanswered)) throw unanswered;
         });
       }
       if (!(error instanceof InputTooLongError)) throw error;

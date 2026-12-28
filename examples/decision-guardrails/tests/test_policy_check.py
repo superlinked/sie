@@ -55,6 +55,7 @@ def test_no_answer_from_sie(policy_check_with, break_sie, state):
         ("unknown model", RequestError),
         ("wrong key", RequestError),
         ("cannot load", ModelLoadFailedError),
+        ("bad texts, then cannot load", ModelLoadFailedError),
         ("long policies", ValueError),
         ("bad policies", ValueError),
     ],

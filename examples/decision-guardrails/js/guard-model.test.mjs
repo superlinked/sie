@@ -19,6 +19,7 @@ const FAILURES = {
   "bad texts, then down": [503, "QUEUE_UNAVAILABLE"],
   "unknown model": [404, "MODEL_NOT_FOUND"],
   "cannot load": [502, "MODEL_LOAD_FAILED"],
+  "bad texts, then cannot load": [502, "MODEL_LOAD_FAILED"],
   "long policies": [400, "INPUT_TOO_LONG"],
   "bad policies": [400, "INVALID_INPUT"],
 };
@@ -167,6 +168,7 @@ for (const failure of ["down", "hangs"]) {
 for (const [mistake, message] of [
   ["unknown model", /failed/],
   ["cannot load", /failed/],
+  ["bad texts, then cannot load", /failed/],
   ["long policies", /shorten their instructions/],
   ["bad policies", /refuses the input policies/],
 ]) {

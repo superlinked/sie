@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import sys
-from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -49,6 +48,11 @@ SHORTEST_PIECE = 40
 PLAIN = "Hello"
 
 logger = logging.getLogger(__name__)
+
+
+def is_permanent(error: Exception) -> bool:
+    """Whether the model cannot load until somebody repairs the setup."""
+    return isinstance(error, ModelLoadFailedError) and error.permanent
 
 
 @dataclass(frozen=True)
@@ -109,7 +113,7 @@ class PolicyCheck:
         try:
             probabilities = self.probabilities(text, side)
         except NO_ANSWER as error:
-            if isinstance(error, ModelLoadFailedError) and error.permanent:
+            if is_permanent(error):
                 raise
             logger.warning("policy check got no answer (%s): %s", self.config["when_unavailable"], error)
             return Verdict() if self.config["when_unavailable"] == "allow" else self._stop("unavailable")
@@ -152,8 +156,11 @@ class PolicyCheck:
                 # SIE refused the text or the policies. A plain text shows which.
                 if text == PLAIN:
                     raise ValueError(f"SIE refuses the {side} policies: {error}") from error
-                with suppress(*NO_ANSWER):
+                try:
                     self.probabilities(PLAIN, side)
+                except NO_ANSWER as unanswered:
+                    if is_permanent(unanswered):
+                        raise
             raise
         # A model that refuses to answer about a text gives no reason to let the text pass.
         return [1.0 if answer["type"] == "refusal" else answer.get("probability") or 0.0 for answer in reply["answers"]]

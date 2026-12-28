@@ -30,6 +30,7 @@ class FakeSie(BaseHTTPRequestHandler):
         "bad policies",
         "bad texts",
         "bad texts, then down",
+        "bad texts, then cannot load",
         "refuses",
     ] = "up"
 
@@ -44,10 +45,11 @@ class FakeSie(BaseHTTPRequestHandler):
             "unknown model": (404, "MODEL_NOT_FOUND"),
             "wrong key": (401, "INVALID_API_KEY"),
             "cannot load": (502, "MODEL_LOAD_FAILED"),
+            "bad texts, then cannot load": (502, "MODEL_LOAD_FAILED"),
             "long policies": (400, "INPUT_TOO_LONG"),
             "bad policies": (400, "INVALID_INPUT"),
         }
-        if self.state in ("bad texts", "bad texts, then down") and body["input"] != "Hello":
+        if self.state.startswith("bad texts") and body["input"] != "Hello":
             self._send(400, {"error": {"message": "failed", "code": "INVALID_INPUT"}})
         elif any("\ud800" <= character <= "\udfff" for character in body["input"]):
             self._send(500, {"error": {"message": "failed", "code": "INFERENCE_ERROR"}})

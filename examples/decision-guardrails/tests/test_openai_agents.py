@@ -116,7 +116,7 @@ def test_a_turn_that_does_not_end_leaves_the_session(monkeypatch, failure):
     async def chat():
         session = SQLiteSession("failed")
         monkeypatch.setattr(openai_agents_guardrail.policy_check, "acheck", acheck)
-        with pytest.raises((ValueError, TimeoutError)):
+        with pytest.raises(ValueError if failure == "error" else TimeoutError):
             await asyncio.wait_for(ask(build_agent(), THREAT, session), 0.5)
         return await session.get_items()
 

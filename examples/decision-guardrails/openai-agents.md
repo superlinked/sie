@@ -43,7 +43,8 @@ does.
 
 - **Sessions.** The SDK keeps a stopped message in the session, and every later turn would stop on
   it again. `ask()` takes a stopped turn out of the session, and also a turn that failed or was
-  cancelled. If you send the history as a list instead, leave the stopped message out.
+  cancelled. If a cancellation arrives while `ask()` does this, the stopped turn can stay in the
+  session. If you send the history as a list instead, leave the stopped message out.
 - **Two turns of one chat at once.** `ask()` lets them wait for each other, so that a stopped turn
   removes only its own items. This works inside one event loop. If several processes or threads serve
   the same chat, make sure yourself that only one turn of it runs at a time. A tool must not call
