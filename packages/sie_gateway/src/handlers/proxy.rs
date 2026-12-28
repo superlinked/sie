@@ -741,6 +741,30 @@ async fn apply_model_pool_default(
     ))
 }
 
+/// The refusal for a model of the pool `default` when the caller names a pool
+/// with a queue of its own: the workers of a queue apply only the model configs
+/// assigned to it. A caller holds it back until no worker is found, because a
+/// deployment may run workers in such a queue that serve the default catalog.
+async fn separate_queue_refusal(
+    requested_pool: &str,
+    model_pool: Option<&str>,
+    pool_manager: &PoolManager,
+) -> Option<String> {
+    // A model that is not in the registry has no pool to compare.
+    if normalize_pool_name(model_pool?) != DEFAULT_POOL_NAME {
+        return None;
+    }
+    let queue_pool = pool_manager.queue_pool_for_pool(requested_pool).await?;
+    (queue_pool != DEFAULT_POOL_NAME).then(|| {
+        format!(
+            "Model is assigned to pool '{DEFAULT_POOL_NAME}', but request targeted pool '{}'. \
+             The workers of its queue '{queue_pool}' serve only models whose config sets \
+             `pool: {queue_pool}`",
+            shown_model(requested_pool)
+        )
+    })
+}
+
 /// Pure decision logic for the scale-from-zero branch of `proxy_request`.
 /// Kept as a free function so it can be unit-tested without standing up
 /// an `AppState` / `WorkPublisher`.
@@ -1741,6 +1765,8 @@ struct ProfilePoolRoute {
     gpu: String,
     pool_name: String,
     gpu_configured: bool,
+    /// The answer when no worker is found, per [`separate_queue_refusal`].
+    separate_queue_refusal: Option<String>,
 }
 
 /// Failure modes of [`resolve_profile_and_pool`].
@@ -1889,6 +1915,7 @@ fn parse_profile_and_pool_overrides(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal: None,
     })
 }
 
@@ -1993,6 +2020,7 @@ async fn resolve_profile_and_pool(
         gpu,
         mut pool_name,
         gpu_configured,
+        ..
     } = parse_profile_and_pool_overrides(state, headers)?;
 
     let model_pool = state.model_registry.get_model_pool_name(model_name);
@@ -2005,11 +2033,14 @@ async fn resolve_profile_and_pool(
     {
         return Err(ProfilePoolError::PoolMismatch { message });
     }
+    let separate_queue_refusal =
+        separate_queue_refusal(&pool_name, model_pool.as_deref(), &state.pool_manager).await;
 
     Ok(ProfilePoolRoute {
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
     })
 }
 
@@ -2233,6 +2264,7 @@ fn governed_profile_and_pool(
         gpu: route.machine_profile.clone(),
         pool_name: route.pool.clone(),
         gpu_configured: true,
+        separate_queue_refusal: None,
     })
 }
 
@@ -2355,6 +2387,8 @@ struct RoutingResult {
     gpu: String,
     pool_name: String,
     gpu_configured: bool,
+    /// The answer when no worker is found, per [`separate_queue_refusal`].
+    separate_queue_refusal: Option<String>,
     /// The resolution `model_name` comes from, when its alias pins a LoRA.
     alias_lora: Option<ResolvedModelSpec>,
 }
@@ -2506,6 +2540,7 @@ async fn resolve_routing(
             gpu: route.machine_profile,
             pool_name: route.pool,
             gpu_configured: true,
+            separate_queue_refusal: None,
             alias_lora,
         });
     }
@@ -2526,6 +2561,7 @@ async fn resolve_routing(
             gpu: governed.map_or_else(String::new, |route| route.machine_profile),
             pool_name: plan.pool.clone(),
             gpu_configured: true,
+            separate_queue_refusal: None,
             // The bridge was planned for an alias without a LoRA; one that
             // gained a LoRA since does not apply to it.
             alias_lora: None,
@@ -2673,6 +2709,7 @@ async fn resolve_routing(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
     } = if let Some(route) = governed_route.as_ref() {
         match governed_profile_and_pool(state, headers, route) {
             Ok(route) => route,
@@ -2700,6 +2737,7 @@ async fn resolve_routing(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
         alias_lora,
     })
 }
@@ -3526,6 +3564,7 @@ async fn proxy_request_inner(
         gpu,
         pool_name,
         gpu_configured,
+        separate_queue_refusal,
         alias_lora,
     } = match resolve_routing(
         &state,
@@ -3794,6 +3833,15 @@ async fn proxy_request_inner(
         &dispatch_model,
     )
     .await;
+    if let (PoolResolution::Provisioning, Some(message)) =
+        (&lookup.resolution, separate_queue_refusal)
+    {
+        return profile_pool_error_response(
+            ProfilePoolError::PoolMismatch { message },
+            ProfilePoolEnvelope::Endpoint(endpoint),
+            "pool",
+        );
+    }
     let demand_pool = lookup.demand_pool.clone();
     let admission_pool = lookup.admission_pool.clone();
     let pending_demand_profiles = lookup.pending_demand_profiles.clone();
@@ -9206,20 +9254,33 @@ async fn resolve_generation_route(
     // envelope, preserving the compat surface.
     // #1841: a sealed custom-model route carries its own machine profile + pool,
     // so it short-circuits catalog profile/pool resolution entirely.
-    let (gpu, pool_name, gpu_configured) = if let Some(route) = &sealed {
-        (route.machine_profile.clone(), route.pool.clone(), true)
+    let ProfilePoolRoute {
+        gpu,
+        pool_name,
+        gpu_configured,
+        separate_queue_refusal,
+    } = if let Some(route) = &sealed {
+        ProfilePoolRoute {
+            gpu: route.machine_profile.clone(),
+            pool_name: route.pool.clone(),
+            gpu_configured: true,
+            separate_queue_refusal: None,
+        }
     } else if let Some(route) = governed.as_ref() {
-        let route = governed_profile_and_pool(state, hdr, route)?;
-        (route.gpu, route.pool_name, route.gpu_configured)
+        governed_profile_and_pool(state, hdr, route)?
     } else if let Some(RemoteFallbackOverride(plan)) = bridge {
-        (String::new(), plan.pool.clone(), true)
+        ProfilePoolRoute {
+            gpu: String::new(),
+            pool_name: plan.pool.clone(),
+            gpu_configured: true,
+            separate_queue_refusal: None,
+        }
     } else {
-        let route = resolve_profile_and_pool(state, hdr, customer_model)
+        resolve_profile_and_pool(state, hdr, customer_model)
             .await
             .map_err(|error| {
                 profile_pool_error_response(error, ProfilePoolEnvelope::OpenAi, "X-SIE-Pool")
-            })?;
-        (route.gpu, route.pool_name, route.gpu_configured)
+            })?
     };
 
     if !gpu_configured {
@@ -9347,6 +9408,15 @@ async fn resolve_generation_route(
         dispatch_model,
     )
     .await;
+    if let (PoolResolution::Provisioning, Some(message)) =
+        (&lookup.resolution, separate_queue_refusal)
+    {
+        return Err(profile_pool_error_response(
+            ProfilePoolError::PoolMismatch { message },
+            ProfilePoolEnvelope::OpenAi,
+            "X-SIE-Pool",
+        ));
+    }
     let demand_pool = lookup.demand_pool.clone();
     let admission_pool = lookup.admission_pool.clone();
     let pending_demand_profiles = lookup.pending_demand_profiles.clone();
@@ -14334,6 +14404,9 @@ mod governed_bundle_tests;
 
 #[cfg(test)]
 mod profile_pool_error_tests;
+
+#[cfg(test)]
+mod pool_queue_tests;
 
 #[cfg(test)]
 mod unary_outcome_tests;
