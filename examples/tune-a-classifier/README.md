@@ -123,7 +123,7 @@ export SIE_API_KEY=$(openssl rand -hex 24)
 docker run -d --name clef-flash --gpus all -p 127.0.0.1:8080:8080 \
   -e SIE_AUTH_TOKEN=$SIE_API_KEY \
   -v clef-weights:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:v0.14.1-cuda12-transformers5
+  ghcr.io/superlinked/sie-server:v0.15.0-cuda12-transformers5
 uv run --frozen ask_clef.py check
 ```
 
