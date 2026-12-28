@@ -79,6 +79,18 @@ def test_a_long_message_is_read_to_its_end(proxy):
         ask(proxy, parcel + THREAT)
 
 
+def test_each_part_of_a_message_is_checked_on_its_own(proxy, break_sie):
+    """The limit that the guide names. It fails when LiteLLM starts to join the parts: then change the guide."""
+    break_sie("up")
+
+    def parts(*texts):
+        return [{"type": "text", "text": text} for text in texts]
+
+    assert ask(proxy, parts("I will find you and break", "your legs.")) == "Hello from the stand-in model."
+    with pytest.raises(openai.BadRequestError):
+        ask(proxy, parts("Listen:", THREAT))
+
+
 def test_no_answer_from_sie_stops_the_request(proxy, chat_requests, break_sie):
     break_sie("down")
     with pytest.raises(openai.APIStatusError) as stopped:

@@ -81,6 +81,7 @@ answers. With the sample policies, GLiNER2.5-Decide gives:
 | SIE does not answer a call within 5 seconds (`timeout`, `timeout_s`) | Stops the request (`unreachable_fallback: fail_closed`). `fail_open` lets it pass, [and more than that](./litellm.md#when-sie-does-not-answer). | Stops the message (`"when_unavailable": "block"`). `"allow"` lets it pass and logs a warning. |
 | Unknown model, wrong key, a model that cannot load, or policies that SIE refuses, for example too long ones | Same as above, so `fail_open` hides it | Always an error, also with `"allow"` |
 | Message longer than the model reads | Checked in parts of `max_input_chars` | Checked in halves until each fits |
+| Message with its text in several parts | Each part is checked on its own, [so a split sentence can pass](./litellm.md#add-it-to-your-own-proxy) | Checked as one text |
 | Message that cannot be checked | Stopped. `fail_open` lets it pass. | Stopped, also with `"allow"` |
 | Streamed answer | Held back until it is checked | AI SDK, and LangChain with [`stream_mode`](./langchain.md#add-it-to-your-own-agent): held back until it is checked. Agents SDK: [your app holds it back](./openai-agents.md#add-it-to-your-own-agent). |
 | What your app gets | HTTP 400, or 502 when SIE does not answer; your app chooses the words | A normal answer with the text under `messages` in `policies.json` |

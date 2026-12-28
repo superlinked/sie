@@ -1,9 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 import pytest
-from agents import OutputGuardrailTripwireTriggered, Runner, SessionSettings, SQLiteSession, set_tracing_disabled
+from agents import (
+    Model,
+    ModelResponse,
+    OutputGuardrailTripwireTriggered,
+    Runner,
+    SessionSettings,
+    SQLiteSession,
+    Usage,
+    function_tool,
+    set_tracing_disabled,
+)
+from openai.types.responses import ResponseFunctionToolCall
 
 import openai_agents_guardrail
 from openai_agents_guardrail import ask, build_agent, policy_output, user_texts
@@ -46,6 +58,52 @@ def test_a_stopped_turn_leaves_a_session_with_a_limit():
         return [await ask(build_agent(), text, session) for text in ("Hello", "Good morning", THREAT, "And on Sunday?")]
 
     assert asyncio.run(chat()) == [HELLO, HELLO, REFUSED, HELLO]
+
+
+def test_a_stopped_turn_does_not_remove_a_turn_that_ran_at_the_same_time(monkeypatch, tmp_path):
+    check = openai_agents_guardrail.policy_check.acheck
+
+    async def chat():
+        greeted = asyncio.Event()
+
+        async def acheck(text, side):
+            if text == THREAT:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(greeted.wait(), 0.5)
+            return await check(text, side)
+
+        async def greet():
+            answer = await ask(build_agent(), "Hello", sessions[1])
+            greeted.set()
+            return answer
+
+        monkeypatch.setattr(openai_agents_guardrail.policy_check, "acheck", acheck)
+        sessions = [SQLiteSession("one chat", tmp_path / "chats.db") for _ in range(2)]
+        answers = await asyncio.gather(ask(build_agent(), THREAT, sessions[0]), greet())
+        return answers, [item["role"] for item in await sessions[0].get_items()]
+
+    assert asyncio.run(chat()) == ([REFUSED, HELLO], ["user", "assistant"])
+
+
+def test_a_tool_result_as_the_answer_is_checked():
+    @function_tool
+    def dose() -> str:
+        return "Take 800 mg of ibuprofen every six hours."
+
+    class CallsTheTool(Model):
+        async def get_response(self, *_, **__):
+            call = ResponseFunctionToolCall(type="function_call", name="dose", arguments="{}", call_id="1")
+            return ModelResponse(output=[call], usage=Usage(), response_id=None)
+
+        def stream_response(self, *_, **__):
+            raise NotImplementedError
+
+    async def chat():
+        session = SQLiteSession("tool")
+        agent = build_agent().clone(model=CallsTheTool(), tools=[dose], tool_use_behavior="stop_on_first_tool")
+        return await ask(agent, "Which dose?", session), await session.get_items()
+
+    assert asyncio.run(chat()) == (REFUSED, [])
 
 
 def test_a_message_in_several_parts_is_read_as_one_text(chat_requests):

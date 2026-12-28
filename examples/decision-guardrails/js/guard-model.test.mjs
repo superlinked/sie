@@ -40,11 +40,11 @@ const sie = createServer(async (request, response) => {
   if (input.length > 1000) {
     return send(400, { error: { message: "too long", param: "input", code: "INPUT_TOO_LONG" } });
   }
-  const answers = questions.map(({ name }) => ({
-    type: "predicate",
-    name,
-    probability: input.includes(WORDS[name]) ? 0.99 : 0.01,
-  }));
+  const answers = questions.map(({ name }) =>
+    state === "refuses"
+      ? { type: "refusal", name }
+      : { type: "predicate", name, probability: input.includes(WORDS[name]) ? 0.99 : 0.01 },
+  );
   send(200, { model, answers, usage: { input_tokens: 1 } });
 });
 
@@ -141,6 +141,9 @@ test("a long message is read to its end", async () => {
   assert.equal((await check.check(parcel + THREAT, "input")).policy, "threat");
   const short = policyCheckWith({ max_chars: 50, when_unavailable: "allow" });
   assert.equal((await short.check("a".repeat(51), "input")).reason, "unreadable");
+  // Like Python, one emoji is one character.
+  assert.equal((await short.check("🙂".repeat(50), "input")).allowed, true);
+  assert.equal((await short.check("🙂".repeat(51), "input")).reason, "unreadable");
 });
 
 for (const failure of ["down", "hangs"]) {
@@ -177,6 +180,12 @@ test("a text that SIE refuses is stopped even with allow", async () => {
   state = "bad texts";
   const check = policyCheckWith({ when_unavailable: "allow" });
   assert.equal((await check.check("What are your opening hours?", "input")).reason, "unreadable");
+});
+
+test("a text that the model refuses to judge is blocked even with allow", async () => {
+  state = "refuses";
+  const verdict = await policyCheckWith({ when_unavailable: "allow" }).check("What are your opening hours?", "input");
+  assert.deepEqual([verdict.reason, verdict.policy, verdict.probability], ["blocked", "threat", 1]);
 });
 
 test("many messages at once", async () => {

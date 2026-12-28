@@ -59,16 +59,22 @@ two in the file are samples, and need [your own cut-offs](./README.md#policies-a
 - **Keep `max_input_chars` below what the model reads.** GLiNER2.5-Decide reads 512 tokens,
   questions included, and SIE refuses a longer text instead of cutting it. 400 characters leave room
   for text with many tokens per word. LiteLLM checks a longer text in overlapping parts, one call each.
+- **Send the text of a message as one string.** When an app sends it as several text parts, LiteLLM
+  checks each part on its own, and a sentence that is split between two parts can pass. LiteLLM 1.115.1
+  has no setting for this. If your apps send several parts, join them before the proxy.
 - **LiteLLM also checks tool calls,** in the request and in the answer, and the earlier answers and tool
   results in the request. Set
   `skip_tool_message_in_guardrail: true` to leave tool results out.
 
 ## When SIE does not answer
 
-With `unreachable_fallback: fail_closed`, LiteLLM answers with HTTP 502 and does not call the chat
-model. `fail_open` lets the message pass instead. **It lets more pass than an outage:** also a text
-that SIE refuses, for example a part that is still too long, and with a wrong model name every message
-passes unchecked. If you choose it, send a message that must be stopped after each change of the
+With `unreachable_fallback: fail_closed`, LiteLLM answers with HTTP 502. If the check of the message
+failed, the chat model was not called. If the check of the answer failed, the chat model has answered,
+and LiteLLM holds the answer back.
+
+`fail_open` lets the text pass instead. **It lets more pass than an outage:** also a text that SIE
+refuses, for example a part that is still too long, and with a wrong model name every message passes
+unchecked. If you choose it, send a message that must be stopped after each change of the
 configuration.
 
 All settings: [Decision Model Guardrails](https://docs.litellm.ai/docs/proxy/guardrails/decision_model)

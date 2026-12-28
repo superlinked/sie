@@ -71,6 +71,12 @@ def test_a_text_that_sie_refuses_is_stopped_even_with_allow(policy_check_with, b
     assert check.check("What are your opening hours?", "input").reason == "unreadable"
 
 
+def test_a_text_that_the_model_refuses_to_judge_is_blocked_even_with_allow(policy_check_with, break_sie):
+    break_sie("refuses")
+    verdict = policy_check_with(when_unavailable="allow").check("What are your opening hours?", "input")
+    assert (verdict.reason, verdict.policy, verdict.probability) == ("blocked", "threat", 1.0)
+
+
 def test_many_messages_at_once(policy_check_with):
     check = policy_check_with()
 

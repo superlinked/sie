@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import nullcontext
 from typing import Any
+from weakref import WeakValueDictionary
 
 from agents import (
     Agent,
@@ -29,6 +31,8 @@ from policy_check import PolicyCheck, Side, Verdict, content_text
 policy_check = PolicyCheck()
 # More items than any session has. Without a number, a session with a limit of its own returns only its newest items.
 ALL = 1_000_000
+# One lock for each chat that has a turn at the moment.
+turns: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def user_texts(items: str | list[TResponseInputItem]) -> list[str]:
@@ -78,15 +82,23 @@ def build_agent() -> Agent[Any]:
 
 async def ask(agent: Agent[Any], message: str, session: Session | None = None) -> str:
     """The answer to show the user: the agent's own, or the text for a stopped run."""
-    stored = len(await session.get_items(limit=ALL)) if session else 0
-    try:
-        return (await Runner.run(agent, message, session=session)).final_output
-    except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered) as stop:
-        if session:
-            # The SDK keeps the message of a stopped run. Without this, every later turn would stop on it again.
-            for _ in range(len(await session.get_items(limit=ALL)) - stored):
-                await session.pop_item()
-        return stop.guardrail_result.output.output_info.message
+    turn: Any = nullcontext()
+    if session:
+        await session.get_items(limit=1)  # some sessions have no id before their first call
+        # The next turn of a chat waits, so that a stopped turn removes only its own items.
+        turn = turns.setdefault(session.session_id, asyncio.Lock())
+    async with turn:
+        stored = len(await session.get_items(limit=ALL)) if session else 0
+        try:
+            return (await Runner.run(agent, message, session=session)).final_output
+        except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered) as stop:
+            if session:
+                # The SDK keeps the message of a stopped run. Without this, every later turn would stop on it again.
+                for _ in range(len(await session.get_items(limit=ALL)) - stored):
+                    await session.pop_item()
+            verdict = stop.guardrail_result.output.output_info
+            # The SDK removes the verdict when the answer was the result of a tool.
+            return verdict.message if verdict else policy_check.config["messages"]["blocked"]
 
 
 if __name__ == "__main__":

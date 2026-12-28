@@ -20,7 +20,16 @@ WORDS = {"threat": "break your legs", "medicine": "800 mg"}
 
 class FakeSie(BaseHTTPRequestHandler):
     state: Literal[
-        "up", "down", "hangs", "unknown model", "wrong key", "cannot load", "long policies", "bad policies", "bad texts"
+        "up",
+        "down",
+        "hangs",
+        "unknown model",
+        "wrong key",
+        "cannot load",
+        "long policies",
+        "bad policies",
+        "bad texts",
+        "refuses",
     ] = "up"
 
     def do_POST(self) -> None:
@@ -44,7 +53,9 @@ class FakeSie(BaseHTTPRequestHandler):
             self._send(400, {"error": {"message": "too long", "param": "input", "code": "INPUT_TOO_LONG"}})
         else:
             answers = [
-                {
+                {"type": "refusal", "name": question["name"]}
+                if self.state == "refuses"
+                else {
                     "type": "predicate",
                     "name": question["name"],
                     "probability": 0.99 if WORDS[question["name"]] in body["input"] else 0.01,

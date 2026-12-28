@@ -50,7 +50,7 @@ export class PolicyCheck {
   // The verdict for a user message (side "input") or an answer of the chat model (side "output").
   async check(text, side) {
     if (!text.trim()) return { allowed: true };
-    if (text.length > this.config.max_chars) return this.#stop("unreadable");
+    if ([...text].length > this.config.max_chars) return this.#stop("unreadable");
     let probabilities;
     try {
       probabilities = await this.#remembered(text, side);
