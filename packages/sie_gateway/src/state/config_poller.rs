@@ -30,6 +30,10 @@
 //! re-fetches bundles and models together, which is the correct blanket
 //! response to any control-plane drift we observe.
 //!
+//! A delta that the gateway receives but refuses, such as a changed profile,
+//! asks for the next poll at once (`ConfigEpoch::request_poll`). See
+//! [`next_poll`] for how often that can happen.
+//!
 //! Design notes:
 //!
 //! - The poller always compares local vs remote, even while the local epoch
@@ -72,6 +76,34 @@ use crate::state::config_epoch::ConfigEpoch;
 use crate::state::model_registry::ModelRegistry;
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// The shortest time between one poll and an early one after it.
+const MIN_EARLY_POLL_GAP: Duration = Duration::from_secs(1);
+
+/// Wait for the next regular poll or for an early one, which a refused delta
+/// asks for, or `retry_early`.
+///
+/// `sie-config` builds one export at a time, and writes wait for it. So `gap`,
+/// the least wait before an early poll, doubles with each early poll until the
+/// next regular one: five early polls at most per [`DEFAULT_POLL_INTERVAL`],
+/// however many deltas are refused.
+async fn next_poll(
+    ticker: &mut tokio::time::Interval,
+    gap: &mut Duration,
+    config_epoch: &ConfigEpoch,
+    retry_early: bool,
+) {
+    let waited = *gap;
+    let early = async {
+        tokio::time::sleep(waited).await;
+        if !retry_early {
+            config_epoch.poll_requested().await;
+        }
+    };
+    *gap = tokio::select! {
+        _ = ticker.tick() => MIN_EARLY_POLL_GAP,
+        () = early => MIN_EARLY_POLL_GAP.max(waited * 2),
+    };
+}
 
 /// Spawn the periodic epoch-poll reconciliation loop.
 ///
@@ -116,8 +148,11 @@ pub fn spawn(
         ticker.tick().await;
 
         let mut retry_bootstrap = false;
+        let mut retry_early = false;
+        let mut early_gap = Duration::ZERO;
         loop {
-            ticker.tick().await;
+            next_poll(&mut ticker, &mut early_gap, &config_epoch, retry_early).await;
+            retry_early = false;
             let local_epoch_val = config_epoch.get();
             let local_bundles_hash = bundles_hash.get();
             let local_bundle_config_hashes_hash = bundle_config_hashes_hash.get();
@@ -237,13 +272,14 @@ pub fn spawn(
                     }
                     Err(e) => {
                         retry_bootstrap = true;
+                        retry_early = matches!(e, BootstrapError::Superseded);
                         telemetry::record_config_operation(
                             ConfigOperation::Reconcile,
                             telemetry_outcome(&e),
                         );
                         warn!(
                             error = %e,
-                            "recovery export fetch failed; keeping stale local epoch and retrying next tick"
+                            "recovery export fetch failed; keeping stale local epoch and retrying next poll"
                         );
                     }
                 }
@@ -294,11 +330,12 @@ pub fn spawn(
                     }
                     Err(e) => {
                         retry_bootstrap = true;
+                        retry_early = matches!(e, BootstrapError::Superseded);
                         telemetry::record_config_operation(
                             ConfigOperation::Reconcile,
                             telemetry_outcome(&e),
                         );
-                        warn!(error = %e, "catch-up bootstrap failed; will retry next tick");
+                        warn!(error = %e, "catch-up bootstrap failed; will retry next poll");
                     }
                 }
             } else {
@@ -379,6 +416,43 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_refused_deltas_ask_for_few_early_polls() {
+        let config_epoch = ConfigEpoch::new();
+        let refused = config_epoch.clone();
+        let deltas = tokio::spawn(async move {
+            loop {
+                refused.request_poll();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(DEFAULT_POLL_INTERVAL);
+        ticker.tick().await;
+        let mut gap = Duration::ZERO;
+        let mut polls = Vec::new();
+        for _ in 0..11 {
+            next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+            polls.push(start.elapsed().as_secs());
+        }
+        assert_eq!(polls, [0, 1, 3, 7, 15, 30, 31, 33, 37, 45, 60]);
+
+        // Once they stop, only regular polls are left, and the next refused
+        // delta is answered at once.
+        deltas.abort();
+        next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+        next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+        assert_eq!(start.elapsed().as_secs(), 90);
+        tokio::join!(
+            next_poll(&mut ticker, &mut gap, &config_epoch, false),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                config_epoch.request_poll();
+            }
+        );
+        assert_eq!(start.elapsed().as_secs(), 95);
     }
 
     /// The load-bearing test for the whole point of the bundles_hash

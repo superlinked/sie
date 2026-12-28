@@ -901,7 +901,9 @@ apply failure: the backend keeps the model's current config, hashes the received
 config, and lists the model in `unsupported_models`, as it does for a rejected
 export entry. The sidecar stores the hash and the list together in
 `ConfigApplyState` only when the hash exactly matches a non-empty control-plane
-hash. Before anything is committed, the sidecar adopts the backend's IPC `Ping`
+hash. It then publishes a NATS heartbeat at once, because the gateway sends no
+work under a new hash before a worker has reported it.
+Before anything is committed, the sidecar adopts the backend's IPC `Ping`
 hash, which never replaces a committed pair. `Ping` carries no list, so its hash
 must imply full support: the Python worker scopes it by its image's bundle file,
 and the Candle worker returns a hash it echoed only after applying every entry.
