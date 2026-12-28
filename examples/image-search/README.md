@@ -79,7 +79,7 @@ SIE Cloud or at your own server:
 
 ```sh
 uv run python fetch.py --photos
-sie-server serve -m google/siglip-so400m-patch14-384      # in a second terminal, after `pip install "sie-server[local]"`; or use SIE Cloud with SIE_API_KEY
+uvx --python 3.12 --from 'sie-server[local]' sie-server serve -m google/siglip-so400m-patch14-384   # in a second terminal; or use SIE Cloud with SIE_API_KEY
 uv run python run.py --base-url http://localhost:8080
 uv run python score.py --vectors run-output/vectors
 ```

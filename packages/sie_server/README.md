@@ -73,24 +73,23 @@ pip install sie-server
   pip install sie-server "transformers<5"
   ```
 
-- **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
-  multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
-  The GLiNER2.5-Decide and entity models also need `gliner2` 2.0.0. Name it in the command: `sie-server` also accepts
-  1.3.2, and pip keeps an accepted version that is already installed. Keep the lower limit of `sie-server` too: without
-  it, pip can pick an old release.
+- **Transformers 5 bundle**, served with `-b transformers5` — needs `transformers` 5.19 or newer. pip cannot install that
+  version next to `sie-server`, because `gliner` allows only versions below 5.17. Use a `transformers5` image for this
+  bundle, such as `ghcr.io/superlinked/sie-server:latest-cuda12-transformers5`.
+
+  An older 5.x version is enough for these models of the bundle, so they also run from a native install: LightOnOCR,
+  GLM-OCR, GLiGuard, the GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1 multi-vector models.
+  The GLiNER2.5 models also need `gliner2` 2.0.0. Name it in the command: `sie-server` also accepts 1.3.2, and pip keeps
+  an accepted version that is already installed. Keep the lower limit of `sie-server` too: without it, pip can pick an
+  old release.
 
   ```bash
   pip install "sie-server>=0.15.0" "transformers>=5,<6" "gliner2==2.0.0"
   sie-server serve -b transformers5
   ```
 
-  This command installs a `transformers` version below 5.17, because `gliner` does not allow a newer one yet. Use a
-  `transformers5` image for the models that need more: the Perplexity decision models and `hyper3labs/hyper3-embed-deu`,
-  which their authors publish for 5.17.0, and `google/embeddinggemma-2`, whose `EmbeddingGemma2Model` first shipped in
-  5.19.0.
-
-  Privacy Filter also requires the official pinned runtime. The bundle installs
-  this dependency; for a native installation, use:
+  Privacy Filter also requires the official pinned runtime. The image has it; for
+  a native installation, use:
 
   ```bash
   pip install "opf @ git+https://github.com/openai/privacy-filter@f7f00ca7fb869683eb732c010299d901457f19c3" "tiktoken==0.12.0"

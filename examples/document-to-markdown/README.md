@@ -164,11 +164,10 @@ fetch checked, so overwriting it would leave the bytes disagreeing with the
 manifest; keeping both lets you diff them. `eval-documents` prints how many
 documents score the same as the recorded file.
 
-The default `.env` points at a local SIE server:
+The default `.env` points at a local SIE server. Start it in a second terminal:
 
 ```bash
-pip install "sie-server[local]"
-sie-server serve
+uvx --python 3.12 --from 'sie-server[local]' sie-server serve
 ```
 
 To use another SIE deployment, change only the endpoint and optional key:
