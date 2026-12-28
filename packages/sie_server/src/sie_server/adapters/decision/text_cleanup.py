@@ -1,7 +1,7 @@
 """Plain letters for a decision model's text: the same words in the characters a tokenizer knows best.
 
 ``clean_text`` changes characters only. It has no word list and does not guess the language, so it also changes a few
-usual spellings. It returns text that holds none of the following unchanged:
+usual spellings. It changes the following:
 
 - characters that Unicode calls default ignorable, such as zero-width spaces and soft hyphens. They stay where Arabic,
   Indic, Mongolian and other scripts and emoji need them;

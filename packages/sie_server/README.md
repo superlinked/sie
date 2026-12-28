@@ -929,12 +929,13 @@ load and starts every row from their state.
 `clean_text: true` puts each text into plain letters before it is tokenized:
 styled letters (full width, mathematical, circled, small capitals), invisible
 characters, marks that are rare in spelling, Cyrillic and Greek letters inside
-Latin words, and words spelled with a separator between the letters. It has no
-word list, so it also changes a few usual spellings: `IFNγ` becomes `IFNy`,
-`Gitx̲san` loses its line, and four single letters in a row become one word. It
-is off by default, because a model reads what it was trained on: compare the
-answers on your own texts before you turn it on. A rule in the prompt (see
-below) stays as it is.
+Latin words, and words spelled with spaces or signs such as `.` and `-` between
+the letters. It has no word list, so it also changes a few usual spellings:
+`IFNγ` becomes `IFNy`, `Gitx̲san` loses its line, and four single letters in a
+row become one word. A text with several rare marks loses every accent on its
+Latin letters. It is off by default, because a model reads what it was trained
+on: compare the answers on your own texts before you turn it on. A rule in the
+prompt (see below) stays as it is.
 
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
 slots (at most 256) while the model serves. The `max_loras_per_model` engine
