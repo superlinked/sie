@@ -1,0 +1,17 @@
+# The SIE model config of a published classifier (Apache 2.0) that is not in the server's catalogue.
+sie_id: unitary/toxic-bert
+hf_id: unitary/toxic-bert
+hf_revision: 4d6c22e74ba2fdd26bc4f7238f50766b045a0d94
+inputs:
+  text: true
+tasks:
+  extract: {}
+max_sequence_length: 512
+profiles:
+  default:
+    max_batch_tokens: 16384
+    adapter_path: sie_server.adapters.sequence_classification.adapter:SequenceClassificationAdapter
+    adapter_options:
+      loadtime:
+        # A copy of id2label in the checkpoint's config.json. Each class is a question you can ask by its name.
+        labels: { toxic: 0, severe_toxic: 1, obscene: 2, threat: 3, insult: 4, identity_hate: 5 }

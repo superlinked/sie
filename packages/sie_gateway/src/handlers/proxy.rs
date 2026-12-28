@@ -32,7 +32,7 @@ use crate::queue::streaming::{
 
 use crate::server::{
     AppState, GenerationRequestIntent, GenerationRoutePolicy, GovernedGenerationRoute,
-    ModelAccessPolicy, RemoteRouteReason, SealedRoute,
+    ModelAccessPolicy, RemoteRouteReason, SealedGeneration, SealedRoute,
 };
 use crate::state::demand_tracker::PhysicalLane;
 use crate::state::model_registry::{ModelRegistry, ResolveError};
@@ -3593,10 +3593,22 @@ async fn proxy_request_inner(
         .filter(|_| matches!(endpoint, "generate" | "extract"))
     {
         let response = if endpoint == "generate" {
+            let constrained = params
+                .generate
+                .as_ref()
+                .is_some_and(|generate| generate.grammar.is_some());
+            let sealed =
+                match sealed_generation(&state, &dispatch_model, req.extensions(), constrained)
+                    .await
+                {
+                    Ok(sealed) => sealed,
+                    Err(refusal) => return refusal,
+                };
             validate_native_generate_pre_admission(
                 &state,
                 &model_name,
                 &dispatch_model,
+                sealed.as_ref(),
                 items,
                 params,
                 alias_lora.is_none(),
@@ -4611,10 +4623,30 @@ fn validate_native_extract_pre_admission(
     None
 }
 
+/// The output controls of `model` when the access policy serves it from a
+/// sealed lane and knows them. `model` must have passed the model gate for this
+/// request, as `ModelAccessPolicy::sealed_route` requires. `needed` is false for
+/// a request without a grammar and tools, which costs no lookup.
+#[allow(clippy::result_large_err)]
+async fn sealed_generation(
+    state: &AppState,
+    model: &str,
+    ext: &axum::http::Extensions,
+    needed: bool,
+) -> Result<Option<SealedGeneration>, Response> {
+    match state.model_access_policy.as_ref() {
+        Some(policy) if needed && policy.sealed_route(model, ext).is_some() => {
+            policy.sealed_generation(model, ext).await
+        }
+        _ => Ok(None),
+    }
+}
+
 fn validate_native_generate_pre_admission(
     state: &AppState,
     display_model: &str,
     model: &str,
+    sealed: Option<&SealedGeneration>,
     items: &[rmpv::Value],
     params: &publisher::WorkParams,
     caller_named_lora: bool,
@@ -4667,13 +4699,13 @@ fn validate_native_generate_pre_admission(
     }
 
     if let Some(grammar) = generate.grammar.as_ref() {
-        let capabilities = state
-            .model_registry
-            .get_model_info(model)
-            .as_ref()
-            .and_then(|entry| entry.info_extras.grammar_capabilities.clone());
+        let info = state.model_registry.get_model_info(model);
+        let capabilities = match info.as_ref() {
+            Some(entry) => entry.info_extras.grammar_capabilities.as_deref(),
+            None => sealed.map(|sealed| sealed.grammar.as_slice()),
+        };
         if let Err(response) =
-            super::grammar::check_capability(grammar, capabilities.as_deref(), display_model)
+            super::grammar::check_capability(grammar, capabilities, display_model)
         {
             return Some(response);
         }
@@ -5348,6 +5380,7 @@ async fn queue_mode_proxy(
     }
 
     let status: u16 = 200;
+    telemetry::record_item_errors(endpoint, model, &results);
 
     let resp_body = if whole_batch || compat_partial {
         whole_batch_body(display_model, &results, &successful)
@@ -9920,6 +9953,18 @@ async fn proxy_chat_inner(
         return response;
     }
 
+    let sealed = match sealed_generation(
+        &state,
+        &dispatch_model,
+        &parts.extensions,
+        params.grammar.is_some() || params.tools.is_some(),
+    )
+    .await
+    {
+        Ok(sealed) => sealed,
+        Err(refusal) => return refusal,
+    };
+
     // -- per-request max_output_tokens cap from model config + grammar capability.
     //    Gates resolve against the routed DISPATCH model so the profile-scoped
     //    LoRA allow-list and capabilities match the profile that will serve.
@@ -10061,7 +10106,17 @@ async fn proxy_chat_inner(
             )
                 .into_response();
         }
-    } else if params.grammar.is_some() {
+    } else if let Some(refusal) =
+        params
+            .grammar
+            .as_ref()
+            .zip(sealed.as_ref())
+            .and_then(|(grammar, sealed)| {
+                super::grammar::check_capability(grammar, Some(&sealed.grammar), &model_name).err()
+            })
+    {
+        return refusal;
+    } else if params.grammar.is_some() && sealed.is_none() {
         // No model info means we cannot determine grammar capabilities;
         // safer to reject than to publish work the model cannot honour.
         return (
@@ -10077,15 +10132,20 @@ async fn proxy_chat_inner(
             )),
         )
             .into_response();
-    } else if params.tools.is_some() {
+    } else if params.tools.is_some() && !sealed.as_ref().is_some_and(|sealed| sealed.tools) {
         // Same defensive rejection for ``tools`` when the model is
         // unknown — safer than publishing work the model cannot
         // honour.
+        let unknown = if sealed.is_none() {
+            " (no model info)"
+        } else {
+            ""
+        };
         return (
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
                 format!(
-                    "Model '{}' does not support tool calling (no model info)",
+                    "Model '{}' does not support tool calling{unknown}",
                     shown_model(&model_name)
                 ),
                 oai_type::INVALID_REQUEST,
@@ -14256,6 +14316,8 @@ mod bundle_override_echo_tests;
 mod field_echo_tests;
 #[cfg(test)]
 mod provisioning_echo_tests;
+#[cfg(test)]
+mod sealed_generation_tests;
 #[cfg(test)]
 mod slash_echo_tests;
 #[cfg(test)]

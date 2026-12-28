@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,7 @@ import httpx
 import msgpack
 import pytest
 import safetensors
+import sie_server.adapters
 import torch
 import yaml
 from fastapi import FastAPI
@@ -198,7 +200,6 @@ def _groups(texts_by_lora):
     ("options", "match"),
     [
         ({"linear": "fp8"}, "linear"),
-        ({"linear": "bf16", "lora_paths": {"a": "acme/a"}}, "fp8_triton"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 257}, "max_loaded_loras"),
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
@@ -671,6 +672,20 @@ def test_graphs_must_hold_the_longest_row_the_model_accepts(cuda_free, checkpoin
         assert f"can have {longest} " in str(error.value)
 
 
+def test_a_device_without_graphs_needs_none_that_hold_the_longest_row(cuda_free, checkpoint):
+    options = {"max_seq_length": 512, "max_forward_tokens": 512, "graph_tokens": [128], "reuse_prefix": False}
+    adapter = QwenLabelTokenAdapter(
+        str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE", **options
+    )
+
+    adapter.load("cpu")
+
+    (row,) = adapter.extract([Item(text="hello " * 300)], output_schema=SCHEMA).data
+    assert set(row) == set(SCHEMA)
+    with pytest.raises(ValueError, match="can have 512 "):
+        adapter.load("cuda:0")
+
+
 def test_the_shared_prefix_does_not_count_against_the_largest_graph(cuda_free, checkpoint, tmp_path):
     _, engine, _ = loaded(checkpoint, tmp_path)
     prefix = len(engine.prefix)
@@ -800,6 +815,64 @@ def test_a_lora_projection_needs_both_of_its_halves(tmp_path, half):
         fast.Model.read_lora(model, tmp_path)
 
 
+@pytest.mark.parametrize(("half", "value"), [("lora_A", float("nan")), ("lora_B", float("inf")), ("lora_B", 3e38)])
+def test_an_adapter_with_a_weight_that_is_not_finite_is_refused(tmp_path, half, value):
+    """In bf16 every slot runs on every row, so it would spoil the rows of the other adapters. 3e38 overflows when
+    alpha / r is folded in.
+    """
+    linear = fast.Linear(torch.zeros(3, 4), "bf16")
+    linear.lora_a = torch.zeros(1, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.zeros(1, 3, 16, dtype=torch.bfloat16)
+    layer = {"up": linear, "up_keys": ["mlp.up_proj"], "up_sizes": [3]}
+    model = SimpleNamespace(lora_rank=8, layers=[layer], head=torch.zeros(1))
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}))
+    prefix = "base_model.model.model.layers.0.mlp.up_proj."
+    tensors = {prefix + "lora_A.weight": torch.ones(8, 4), prefix + "lora_B.weight": torch.ones(3, 8)}
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+    fast.Model.read_lora(model, tmp_path)
+    tensors[f"{prefix}{half}.weight"][1, 2] = value
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+
+    with pytest.raises(ValueError, match=rf"up_proj\.{half}\.weight is not finite"):
+        fast.Model.read_lora(model, tmp_path)
+
+
+def test_a_product_that_overflows_in_one_bf16_slot_stays_in_the_rows_of_that_slot():
+    linear = fast.Linear(torch.randn(3, 4, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16), "bf16")
+    linear.lora_a = torch.zeros(2, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.ones(2, 3, 16, dtype=torch.bfloat16)
+    linear.lora_a[0] = 0.5
+    x, rows = torch.ones(3, 4, dtype=torch.bfloat16), torch.tensor([-1, 0, 1])
+    before = linear(x, rows)
+    linear.lora_a[1] = 3e38
+    assert linear.lora_a.isfinite().all()
+
+    after = linear(x, rows)
+
+    assert torch.equal(after[:2], before[:2])
+    assert not torch.equal(after[0], after[1])
+    assert not after[2].isfinite().any()
+
+
+@pytest.mark.parametrize(("device", "enabled"), [("cuda", 1), ("cpu", 0)])
+def test_a_bf16_model_keeps_its_compiled_kernels_on_cuda(monkeypatch, device, enabled):
+    """It has no FP8 product to tune, but its other Triton kernels also belong in the kernel cache."""
+    cache = SimpleNamespace(enable=MagicMock(return_value=True))
+    fp8 = SimpleNamespace(_matmul=SimpleNamespace(), m_bucket=lambda rows: rows)
+    lora = SimpleNamespace(_matmul_lora=SimpleNamespace())
+    for name, module in {"_kernel_cache": cache, "_fp8_triton": fp8, "_lora_triton": lora}.items():
+        monkeypatch.setitem(sys.modules, f"sie_server.adapters.{name}", module)
+        monkeypatch.setattr(sie_server.adapters, name, module, raising=False)
+    engine = object.__new__(fast.Engine)
+    head = SimpleNamespace(device=torch.device(device))
+    engine.m = SimpleNamespace(head=head, layers=[{"up": fast.Linear(torch.zeros(3, 4), "bf16")}])
+    engine.quant = False
+
+    engine.prime(64)
+
+    assert cache.enable.call_count == enabled
+
+
 def backbone_tensors():
     """Random tensors of a one linear-attention, one full-attention Qwen3.5 text backbone, by backbone name."""
     generator = torch.Generator().manual_seed(0)
@@ -896,6 +969,32 @@ def test_weights_are_read_from_disk_in_parts_before_they_are_copied_to_the_devic
     assert max(tensor.nbytes for tensor in copied) <= limit
 
 
+def test_a_layer_is_built_before_the_next_layer_is_copied_to_the_device(tmp_path, monkeypatch):
+    tensors = backbone_tensors()
+    save_backbone(tmp_path / "causal", "model.", tensors)
+    events = []
+    copy, build = fast.to_device, fast.Linear.__init__
+
+    def record_copy(tensor, device):
+        events.append(next(name for name, value in tensors.items() if torch.equal(value, tensor)))
+        return copy(tensor, device)
+
+    def record_build(*args):
+        build(*args)
+        events.append("built")
+
+    monkeypatch.setattr(fast, "to_device", record_copy)
+    monkeypatch.setattr(fast.Linear, "__init__", record_build)
+
+    model = fast.Model(tmp_path / "causal", [1, 2], "cpu", "bf16")
+
+    assert set(events) == {*tensors, "built"}
+    second = next(position for position, event in enumerate(events) if event.startswith("layers.1."))
+    projections = sum(isinstance(value, fast.Linear) for value in model.layers[0].values())
+    assert events[:second].count("built") == projections
+    assert not any(event.startswith("layers.0.") for event in events[second:])
+
+
 def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
     bucket = fast.Bucket(128, 128 // 3 + 8, 64, torch.device("cpu"), prefix=20)
 
@@ -982,6 +1081,20 @@ def test_an_input_over_the_character_budget_fails_alone(cuda_free, checkpoint, t
     assert set(output.data[1]) == {"q0", "q1"}
     assert len(engine.calls) == 1
     assert adapter.extract_item_costs(items)[0] == qwen_label_token.MAX_ITEM_TOKENS * 4
+
+
+def test_an_input_over_the_token_limit_is_refused_with_its_length_and_the_limit(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=64, reuse_prefix=False)
+    items = [Item(text="hello " * 61), Item(text="hello " * 60)]
+
+    output = adapter.extract(items, output_schema=SCHEMA)
+
+    assert output.errors[0].code == ErrorCode.INPUT_TOO_LONG.value
+    assert output.errors[0].message == (
+        "The text and its prompt need 65 tokens; the model reads at most 64. No input was truncated"
+    )
+    assert output.errors[1] is None
+    assert [len(row) for call, _ in engine.calls for row in call] == [64]
 
 
 def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, checkpoint, tmp_path, monkeypatch):

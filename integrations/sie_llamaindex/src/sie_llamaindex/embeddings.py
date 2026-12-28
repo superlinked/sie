@@ -20,6 +20,25 @@ from sie_sdk.encoding import dense_embedding, sparse_embedding
 from sie_sdk.types import Item
 
 
+def _reject_unknown_arguments(cls: type[BaseEmbedding], arguments: dict[str, Any]) -> None:
+    """Refuse an argument the base class would drop, such as ``model`` instead of ``model_name``.
+
+    Saved settings hold ``class_name``, computed fields, and ``None`` for a field that only a newer
+    LlamaIndex has. So an unknown argument passes when its value is ``None``.
+    """
+    if "extra" in cls.model_config:  # A subclass decides for itself.
+        return
+    known = {"class_name", *cls.model_fields, *cls.__pydantic_decorators__.computed_fields}
+    for field in cls.model_fields.values():
+        alias = field.validation_alias
+        # AliasChoices holds several names, and AliasPath starts with the name of the argument.
+        known |= {getattr(name, "path", [name])[0] for name in getattr(alias, "choices", [alias])}
+    unknown = sorted(name for name, value in arguments.items() if value is not None and name not in known)
+    if unknown:
+        msg = f"{cls.__name__} got unexpected arguments: {', '.join(unknown)}"
+        raise TypeError(msg)
+
+
 class SIEEmbedding(BaseEmbedding):
     """LlamaIndex BaseEmbedding implementation using SIE.
 
@@ -74,6 +93,7 @@ class SIEEmbedding(BaseEmbedding):
         **kwargs: Any,
     ) -> None:
         """Initialize SIE embedding model."""
+        _reject_unknown_arguments(type(self), kwargs)
         super().__init__(
             base_url=base_url,
             model_name=model_name,
@@ -268,6 +288,7 @@ class SIEMultiModalEmbedding(MultiModalEmbedding):
         **kwargs: Any,
     ) -> None:
         """Initialize SIE multimodal embedding model."""
+        _reject_unknown_arguments(type(self), kwargs)
         super().__init__(
             base_url=base_url,
             model_name=model_name,
@@ -450,7 +471,8 @@ class SIESparseEmbeddingFunction:
         ...     client=qdrant_client,
         ...     collection_name="hybrid_docs",
         ...     enable_hybrid=True,
-        ...     sparse_embedding_function=sparse_embed_fn,
+        ...     sparse_doc_fn=sparse_embed_fn.encode_documents,
+        ...     sparse_query_fn=sparse_embed_fn.encode_queries,
         ... )
 
     Args:

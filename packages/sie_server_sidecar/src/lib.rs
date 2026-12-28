@@ -258,6 +258,19 @@ pub(crate) fn health_publish_enabled() -> bool {
     )
 }
 
+/// Whether a pull loop takes its first work only when the worker is ready.
+///
+/// Work pulled earlier is handed back and returns only after the NAK delay.
+/// `SIE_PULL_WAIT_FOR_READY=false` pulls from the start.
+fn pull_waits_for_ready() -> bool {
+    !std::env::var("SIE_PULL_WAIT_FOR_READY").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 /// Max number of `handle_batch` tasks the pull loop may have in flight at
 /// once. Each in-flight task holds a full NATS fetch in memory and a
 /// model-group IPC request against Python, so this bounds both memory and
@@ -538,6 +551,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         config.clone(),
         Arc::clone(&dispatcher),
         shutdown.clone(),
+        Arc::clone(&readiness),
         fetch_ctrl.clone(),
         Arc::clone(&latency_tracker),
         pool_admission.clone(),
@@ -657,6 +671,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         &nats_consumer,
         dispatcher.clone(),
         shutdown.clone(),
+        &readiness,
         &fetch_ctrl,
         Arc::clone(&latency_tracker),
         pool_admission.clone(),
@@ -1059,6 +1074,7 @@ struct GenerationDirectDispatch {
     config: WorkerConfig,
     dispatcher: Arc<Dispatcher>,
     shutdown: Arc<Shutdown>,
+    readiness: Arc<Readiness>,
     fetch_ctrl: FetchExpiryController,
     latency_tracker: Arc<Mutex<LatencyTracker>>,
     pool_admission: Option<Arc<PoolAdmissionGate>>,
@@ -1109,6 +1125,7 @@ impl GenerationDirectDispatch {
         config: WorkerConfig,
         dispatcher: Arc<Dispatcher>,
         shutdown: Arc<Shutdown>,
+        readiness: Arc<Readiness>,
         fetch_ctrl: FetchExpiryController,
         latency_tracker: Arc<Mutex<LatencyTracker>>,
         pool_admission: Option<Arc<PoolAdmissionGate>>,
@@ -1123,6 +1140,7 @@ impl GenerationDirectDispatch {
             config,
             dispatcher,
             shutdown,
+            readiness,
             fetch_ctrl,
             latency_tracker,
             pool_admission,
@@ -1192,6 +1210,7 @@ impl GenerationDirectDispatch {
         let direct_fetch_ctrl = self.fetch_ctrl.clone();
         let direct_dispatcher = Arc::clone(&self.dispatcher);
         let direct_shutdown = Arc::clone(&self.shutdown);
+        let direct_readiness = Arc::clone(&self.readiness);
         let direct_latency_tracker = Arc::clone(&self.latency_tracker);
         let direct_pool_admission = self.pool_admission.clone();
         let pull = tokio::spawn(async move {
@@ -1199,6 +1218,7 @@ impl GenerationDirectDispatch {
                 &nats_worker_consumer,
                 direct_dispatcher,
                 direct_shutdown,
+                &direct_readiness,
                 &direct_fetch_ctrl,
                 direct_latency_tracker,
                 direct_pool_admission,
@@ -1239,6 +1259,7 @@ impl GenerationDirectDispatch {
     ) -> JoinHandle<()> {
         let dispatcher = Arc::clone(&self.dispatcher);
         let shutdown = Arc::clone(&self.shutdown);
+        let readiness = Arc::clone(&self.readiness);
         let fetch_ctrl = self.fetch_ctrl.clone();
         let latency_tracker = Arc::clone(&self.latency_tracker);
         let pool_admission = self.pool_admission.clone();
@@ -1269,6 +1290,7 @@ impl GenerationDirectDispatch {
                 &NatsConsumer::new(consumer),
                 dispatcher,
                 shutdown,
+                &readiness,
                 &fetch_ctrl,
                 latency_tracker,
                 pool_admission,
@@ -2025,6 +2047,8 @@ async fn acquire_pull_admission_permit(
 
 /// Pull messages in a loop and dispatch each batch through the Dispatcher.
 ///
+/// The first pull waits until the worker is ready, see [`pull_waits_for_ready`].
+///
 /// # Why one long-lived [`async_nats::jetstream::consumer::pull::Stream`]
 ///
 /// async-nats' [`pull::Stream`] issues background pull requests to the
@@ -2067,10 +2091,19 @@ async fn run_pull_loop(
     consumer: &NatsConsumer,
     dispatcher: Arc<Dispatcher>,
     shutdown: Arc<Shutdown>,
+    readiness: &Readiness,
     fetch_ctrl: &FetchExpiryController,
     latency_tracker: Arc<Mutex<LatencyTracker>>,
     pool_admission: Option<Arc<PoolAdmissionGate>>,
 ) {
+    if pull_waits_for_ready() {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => return,
+            _ = readiness.handshake() => {}
+        }
+    }
+
     let fetch_batch = fetch_batch_size();
     let pull_expires = pull_stream_expires();
     let rebuild_backoff = Duration::from_millis(500);

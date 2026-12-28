@@ -11,9 +11,7 @@ import asyncio
 import json
 import os
 import shutil
-import socket
 import subprocess
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,6 +19,8 @@ import nats
 import pytest
 from nats.aio.client import Client
 from sie_config.nats_publisher import NatsPublisher
+
+from tools.ci.rust_tests import wait_for_ports
 
 ROOT = Path(__file__).resolve().parents[3]
 SERVER_CONFIG = ROOT / "tools/ci/fixtures/sie-cluster-nats.conf"
@@ -32,19 +32,12 @@ PASSWORDS = {
 WORKER_INBOX_PREFIX = "_INBOX_WORKER"
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 @pytest.fixture(scope="module")
 def nats_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     binary = shutil.which("nats-server")
     if binary is None:
         pytest.skip("nats-server is not on PATH")
     work = tmp_path_factory.mktemp("nats")
-    port = _free_port()
     env = {
         **os.environ,
         "SERVER_NAME": "sie-auth-matrix",
@@ -58,9 +51,11 @@ def nats_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
             "-a",
             "127.0.0.1",
             "-p",
-            str(port),
+            "-1",
             "-m",
-            str(_free_port()),
+            "-1",
+            "--ports_file_dir",
+            str(work),
             "-sd",
             str(work / "jetstream"),
             "-P",
@@ -71,16 +66,7 @@ def nats_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         stderr=subprocess.DEVNULL,
     )
     try:
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-                break
-            except OSError:
-                if time.monotonic() > deadline or server.poll() is not None:
-                    raise RuntimeError("nats-server did not start") from None
-                time.sleep(0.05)
-        yield f"nats://127.0.0.1:{port}"
+        yield wait_for_ports(work, server)["nats"][0]
     finally:
         server.terminate()
         server.wait(timeout=10)

@@ -2,6 +2,181 @@
 
 > Last Updated: 2026-03-17
 
+## Upgrading to 0.15.0
+
+0.15.0 is a **breaking minor change** for some users of the server, the Helm
+chart, `sie-mcp`, `sie-config`, the SDKs and the framework integrations. The
+parts you do not use need no action. Everything on this list changed after
+0.14.1.
+
+### Helm chart: a worker is ready only when its sidecar is
+
+**What changed.** `workers.common.workerSidecar.probes.enabled` is `true` by
+default. Up to 0.14.1 it was `false`.
+
+**Why.** A new worker counted as ready before its sidecar could take requests.
+A rolling update then stopped the next worker too early, and requests got `503`
+with the code `PROVISIONING`.
+
+**How to migrate.** Upgrade with `--reset-then-reuse-values` (Helm 3.14 or
+later), or give your values with `-f`. With `--reuse-values`, Helm keeps the
+`false` of 0.14.1: set the value to `true` then, and also if you had set it to
+`false` yourself. Expect three effects: the workers restart once at the upgrade,
+a rolling update takes longer per worker, and a new worker is ready later while
+`sie-config` does not answer. To count a worker as ready without its sidecar
+again, set:
+
+```yaml
+workers:
+  common:
+    workerSidecar:
+      probes:
+        enabled: false
+```
+
+### `sie-mcp`: `SIE_MCP_PUBLIC_URL` must be an origin
+
+**What changed.** `sie-mcp` refuses to start when `SIE_MCP_PUBLIC_URL` is not of
+the form `scheme://host[:port]`, for example with a path, or without `http://` or
+`https://`.
+
+**Why.** It started before, but its OAuth metadata named addresses that do not
+exist.
+
+**How to migrate.** Give only the origin. With the Helm chart, do the same in
+`mcpEdge.publicUrl`:
+
+```bash
+export SIE_MCP_PUBLIC_URL='https://mcp.example.com/mcp'  # up to 0.14.1
+export SIE_MCP_PUBLIC_URL='https://mcp.example.com'      # from 0.15.0
+```
+
+### `sie-config`: a store that cannot be read is an error
+
+**What changed.** This concerns a `sie-config` with a store
+(`SIE_CONFIG_STORE_DIR`). At the start it reads the epoch. With
+`SIE_CONFIG_RESTORE=true`, which the Helm chart sets together with a store, it
+also reads all models and aliases. It does not start when the store refuses to
+give one of them. Later, a request that needs such a part gets `503` with the
+code `store_unavailable` or `aliases_unavailable`, and its change is not
+accepted. A model file with damaged content is only skipped, with a message in
+the log.
+
+**Why.** It went on as if the store were empty before, so the stored models were
+missing without an error.
+
+**How to migrate.** Check before the upgrade that `sie-config` can read every
+file in its store. A start with `SIE_CONFIG_RESTORE=true` reads them all: look
+for skipped models in its log. For a store on S3, the role needs `s3:ListBucket`
+on the bucket: without it, S3 answers `403` instead of `404` for an object that
+does not exist.
+
+### Python and TypeScript SDKs
+
+| Surface | Up to 0.14.1 | From 0.15.0 | What to do |
+| --- | --- | --- | --- |
+| `score()`, both SDKs | Returns the scores it got when some are missing | Raises `IncompleteBatchError` | Catch it. In Python, `error.results` holds the scores that came back |
+| `SIEAsyncClient` (Python) | Ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` | Uses them, except for a SOCKS proxy and in `watch()` | Add every host that is reached directly to `NO_PROXY`: the gateway, and the storage that holds job results |
+| Greyscale images with 16 or 32 bits per pixel, as a Pillow image or a file (Python) | Sent with cut-off values, often nearly white or black | Refused | Scale the pixels to 0-255 and convert the image to 8 bits per channel first |
+| `S3Backend.exists()` (Python) | Returns `False` when S3 refuses the request | Raises the error | Give the role `s3:GetObject` and `s3:ListBucket` |
+| Default timeout (TypeScript) | 150 seconds | 180 seconds, for the whole answer. For a stream, only until it opens | Set `timeoutMs` to keep another limit |
+| `waitForCapacity: false` (TypeScript) | Waits while a model loads or the server has no free memory | Fails at once | Catch `ModelLoadingError` and `ResourceExhaustedError`, or set `true`, which also waits for a machine to start |
+| A lost connection (TypeScript) | Raises a `TypeError` in some calls | Raises `SIEConnectionError`. `encode()`, `score()` and `extract()` try again first | Catch `SIEError` or `SIEConnectionError` instead of `TypeError` |
+| `watch()` (TypeScript) | Ends without an error when the connection is lost | Raises `SIEConnectionError` | Call `watch()` again after this error, and also when the loop ends without one |
+| `generate()`, `chatCompletions()`, `responses()` and their streams, when the server refuses the connection (TypeScript, in Node.js) | Raise `SIEConnectionError` at once | Try again for up to 15 minutes first | Set `waitForCapacity: false`, or a shorter `provisionTimeout` |
+| `wait_for_capacity()` and `waitForCapacity()`, when the gateway refuses the request | Try again until the time is over, then raise `ProvisioningError` | Raise `RequestError` at once, for example for a wrong key or a `404` | Catch `RequestError` too |
+| `createPool()` after a timeout or a lost connection (TypeScript) | Raises `PoolError` | Raises `SIEConnectionError` | Catch both, or `SIEError` |
+| `getPool()` and `deletePool()` (TypeScript) | Return `null` and `false` for any failure. `deletePool()` returns `true` for a pool that does not exist | Raise the failure. `null` and `false` mean that the pool does not exist | Catch the error, and check the result of `deletePool()` |
+
+**Why.** Each of these hid a wrong or missing result, or made the two SDKs or
+clients behave differently.
+
+### Framework integrations
+
+| Package | What changed | What to do |
+| --- | --- | --- |
+| `sie-llamaindex` | `SIEEmbedding` and `SIEMultiModalEmbedding` refuse an argument they do not know, such as `model`. Before, they ignored it and used the default model. In 0.15.0 only, this check also refuses the `class_name` in the output of `model_dump()` | Use `model_name`. Embed the documents again that you stored with `model=`, unless it named the default model. In 0.15.0, copy an embedding with `from_dict(e.to_dict())` instead of `model_dump()` |
+| `sie-haystack` | Pipelines are saved with their address and model. The sparse text embedder returns Haystack's `SparseEmbedding` instead of a `dict` | Build a saved pipeline again and save it: the old file holds the default address and model. Declare `SparseEmbedding` in your own component that takes the output. `["indices"]` and `["values"]` still work; call `.to_dict()` where your code needs a real `dict` |
+| `sie-chroma` | The sparse function returns Chroma's `SparseVector` instead of a `dict`. A new collection keeps its model: code that imports `sie_chroma` can open it without the function | Read `indices` and `values` instead of the keys and values of the `dict`. Do not open a collection that this version created with an older `sie-chroma`. Keep passing the function when you open a collection that an older version created: it has no stored one |
+| `sie-lancedb` | With the dense function `sie`, a search text is encoded as a query, no longer as a document, so results can change. LanceDB repeats a failed call 2 times instead of 7 | Stored vectors stay valid. For another number, give `max_retries` to `create()` for a new table. For searches in an existing table, set `table.embedding_functions["vector"].function.max_retries` each time you open it (`vector` is the name of the vector column). `add()` to that table keeps the number that is stored with it, or 2 |
+| `@superlinked/sie-llamaindex` | A search text is encoded as a query, no longer as a document, so results can change | Stored vectors stay valid |
+| All packages with a reranker | With the 0.15.0 SDK, reranking raises `IncompleteBatchError` when a score is missing. Before, the document was left out or ranked last | Catch it where you rerank |
+
+Some packages need a newer host library: `haystack-ai` 2.0.1, `lancedb` 0.27.0,
+`langchain-core` 0.3.0 and `qdrant-client` 1.12.0 for the Python packages, and
+`apache-arrow` 17 for `@superlinked/sie-lancedb`. `sie-cognee` needs `openai`
+below 3.
+
+**Why.** The packages used the wrong model without an error, encoded a search
+text as a document, or did not work with some versions of the libraries they
+extend.
+
+### Other changes to check
+
+- **Missing input behind the gateway.** A request whose items lack the text,
+  image or audio that the model needs gets `400` with the code `INVALID_INPUT`.
+  Before, it got `500` with `inference_error` in `details`. The SDKs raise
+  `RequestError` instead of `ServerError`. When many such requests arrive at
+  once, some can still get `500`.
+- **`pattern` in a JSON schema.** This concerns JSON schema answers of the models
+  that SGLang serves with XGrammar. A `pattern` without `^` and `$` now matches a
+  part of the text, as JSON Schema defines it. Before, the whole text had to
+  match. Write `^[0-9]{3}$` to limit the whole text.
+- **Text limits in strict tools.** With XGrammar, `minLength` and `maxLength` in
+  the arguments of a strict tool are checked only when the answer is complete. A
+  call that breaks them ends with the code `MODEL_OUTPUT_PARSE_ERROR`.
+- **Grammars for `Qwen/Qwen3.5-4B`.** Behind the gateway, the model now runs
+  grammars on XGrammar. A lookahead such as `(?=...)` is refused in a `pattern`
+  and in a `regex` grammar. `(?i)` and `(?P<name>...)` are refused in a `regex`
+  grammar: write `[Yy][Ee][Ss]` instead of `(?i)yes`, and `(...)` instead of
+  `(?P<name>...)`.
+- **Requests to `sie-config`.** A model config that gives the same key twice gets
+  `422`. Before, the last one counted. A model ID gets `400` when it contains
+  `__`, or is longer than 236 characters with each `/` counted twice.
+  `GET /v1/configs/models/{id}` returns the whole model as it is served. For a
+  built-in model that you extended, it returned only your part before.
+- **Answers of `sie-mcp`.** A structured answer that was cut off at its token
+  limit is an error now: raise `max_output_tokens`. VL-OCR reads all pages of a
+  TIFF, and refuses a file with more than 100 pages or 500 million pixels in all.
+  Before, it read only the first page. The package needs `mcp` 1.29.0 or later.
+- **BGE v1.5 models with `:candle` in the name.** All of them except
+  `BAAI/bge-small-en-v1.5` have a fixed revision now, so a Rust worker downloads
+  them once more. For a worker without internet access, load the model once on a
+  Rust worker with access and take over its cache. The Rust worker does not find
+  a download that `hf download --revision` made with a full commit hash.
+- **Your own Whisper or Granite Speech model.** The server sets
+  `DISABLE_SAFETENSORS_CONVERSION=true` at the start. With transformers 5, such a
+  model without a pinned revision and without a safetensors file can fail to
+  load. Use a revision with a safetensors file, or set the variable to `false`.
+
+### Announced for a later release: `sie-config` refuses what it now warns about
+
+From 0.17.0, `sie-config` will refuse
+
+- to start without a token when other machines can reach it, unless
+  `SIE_AUTH_MODE=none` is set,
+- to start when token variables are set but all of them are empty,
+- to start with `SIE_AUTH_MODE=token` or `static` and no token,
+- to start with a value of `SIE_AUTH_MODE` that it does not know, and
+- a new or changed model that no worker can load.
+
+0.15.0 only warns. A warning at the start contains "From 0.17.0". The answer to a
+write contains `model_incomplete`.
+
+To prepare, set `SIE_ADMIN_TOKEN`, and `SIE_CONFIG_READ_TOKEN` for callers that
+only read. The Helm chart sets both by default. Without the chart, configure the
+callers first, because `sie-config` answers a request without a token with `401`
+as soon as it has one:
+
+- Clients that write send the admin token.
+- Clients that only read send the read token.
+- Gateways and worker sidecars get the read token as `SIE_CONFIG_SERVICE_TOKEN`.
+
+Outside production you can listen on `127.0.0.1` instead when no other machine
+needs `sie-config`. With `SIE_ENV` or `SIE_DEPLOYMENT_ENV` set to `prod` or
+`production`, it already answers config requests with `403` until a token is set.
+Also complete the models that get the warning.
+
 ## Candle checkpoint filenames: ZIP 9 migration
 
 The Rust/Candle worker's maintained Candle 0.10.2 backport replaces yanked ZIP 7

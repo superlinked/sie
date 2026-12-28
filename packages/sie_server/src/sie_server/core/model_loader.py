@@ -12,6 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from huggingface_hub.utils import tqdm as hf_tqdm
+from tqdm.std import TqdmDefaultWriteLock
+
 from sie_server.adapters._cuda_graphs import recordings_held_off
 from sie_server.adapters._lora_source import resolve_lora_source
 from sie_server.adapters.base import ModelAdapter
@@ -205,6 +208,12 @@ class ModelLoader:
         # cache manager is not thread-safe, so its accounting calls are
         # serialized here while the downloads themselves proceed concurrently.
         self._download_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="model-download")
+        # Without a lock, tqdm creates one for the first download and deletes it
+        # when that download ends, and downloads that still run fail. This one is
+        # shared with the plain tqdm bars of other libraries. huggingface_hub sets
+        # its own from 1.13.
+        if not hasattr(hf_tqdm, "_lock"):
+            hf_tqdm.set_lock(TqdmDefaultWriteLock.th_lock)
         self._disk_cache_lock = threading.Lock()
         # Loader-owned admission results. Catalog data can identify a derived
         # artifact but can never inject a filesystem root into an adapter.

@@ -1,0 +1,10 @@
+# One policy. The classifier knows it by the name of a class, the reader by the rule in words.
+name: threat
+rule: Does the message threaten to hurt or kill someone?
+
+classifier: { url: "http://127.0.0.1:8081", model: unitary/toxic-bert }
+reader: { url: "http://127.0.0.1:8080", model: Cloudflare/clef-flash }
+
+# Shares of all messages: how many the reader looks at, and how many are flagged.
+read_share: 0.08
+flag_share: 0.01

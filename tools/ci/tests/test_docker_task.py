@@ -462,6 +462,22 @@ def test_images_evict_from_the_cache_they_own(dockerfile: str) -> None:
     assert environment["SIE_DISK_CACHE_ENABLED"] == "true"
 
 
+def test_cuda13_bundle_takes_the_shared_cutlass_files_from_the_cu13_wheel() -> None:
+    text = (docker_task.ROOT / "packages/sie_server/Dockerfile.cuda13").read_text()
+    (install,) = [line for line in _dockerfile_logical_lines(text) if "uv pip sync" in line]
+    first, _, rest = install.partition(" && if ")
+    again, _, checks = rest.partition("; fi && ")
+    assert "UV_CONCURRENT_INSTALLS=1" in first
+    assert "--reinstall-package nvidia-cutlass-dsl-libs-cu13" in again
+    assert again.endswith('"/tmp/bundle-locks/cuda13-${BUNDLE}-${TARGETARCH}/pylock.toml"')
+    assert checks.endswith(
+        "&& .venv/bin/python -m sie_server.bundle_files /app/bundle-libs --winner nvidia-cutlass-dsl-libs-cu13"
+    )
+    assert again.startswith('[ "${BUNDLE}" = tensorrt-llm ]; then ')
+    lock = docker_task.ROOT / "packages/sie_server/bundle-locks/cuda13-tensorrt-llm-amd64/pylock.toml"
+    assert 'name = "nvidia-cutlass-dsl-libs-cu13"' in lock.read_text()
+
+
 def test_image_builds_leave_out_python_bytecode():
     assert "**/__pycache__" in (docker_task.ROOT / ".dockerignore").read_text().splitlines()
 
