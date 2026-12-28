@@ -42,6 +42,14 @@ def test_usual_text_stays_as_it_is(text):
 
 
 @pytest.mark.parametrize(
+    "word", ["क्\u200d", "ക്\u200d", "ක්\u200d", "می\u200c", "ه\u200d", "\u182c\u180b", "\u182d\u180e"]
+)
+@pytest.mark.parametrize("after", ["", " ", ".", ",", "?", ")", "”", "-", "/", "।", "،", "19", "👩"])
+def test_a_joiner_stays_at_the_end_of_a_word(word, after):
+    assert clean_text(f"({word}{after}") == f"({word}{after}"
+
+
+@pytest.mark.parametrize(
     ("text", "plain"),
     [
         ("w\u200bo\u2060r\u00add\ufeffs", "words"),

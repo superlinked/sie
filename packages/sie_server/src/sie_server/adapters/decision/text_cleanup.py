@@ -93,7 +93,7 @@ def _needed_ignorable(match: re.Match[str]) -> str:
         return run[: len(_FLAG_TAGS[0])]
     script = _script(left)
     if script in _JOINING:
-        if right and not right.isspace() and _script(right) not in _JOINING:
+        if right.isalpha() and _script(right) not in _JOINING:
             return ""
         if script == "MONGOLIAN":
             return first(_MONGOLIAN_SELECTORS) + first(_MONGOLIAN_VOWEL_SEPARATOR + _JOINERS)
