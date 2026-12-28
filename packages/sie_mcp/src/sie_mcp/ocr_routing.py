@@ -15,6 +15,7 @@ so the gateway and workers remain stateless per request.
 """
 
 import io
+import itertools
 import logging
 import math
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from typing import Any, Literal, Protocol
 
 import pypdfium2 as pdfium
 from PIL import Image
+from PIL.TiffImagePlugin import TiffImageFile
 from sie_sdk import RequestError, SIEError
 
 logger = logging.getLogger(__name__)
@@ -96,8 +98,9 @@ class RouteResult:
     """Outcome of routing a document to markdown.
 
     ``document`` carries Docling's per-item document dict (page metadata) when the
-    Docling path won; ``pages`` carries the rendered page count on the VL-OCR path,
-    and ``ocr_pages`` each page's number, markdown and start offset in ``markdown``.
+    Docling path won, and ``missing_pages`` the numbers of the pages it could not read;
+    ``pages`` carries the rendered page count on the VL-OCR path, and ``ocr_pages`` each
+    page's number, markdown and start offset in ``markdown``.
     """
 
     markdown: str
@@ -105,6 +108,7 @@ class RouteResult:
     document: Any = None
     pages: int | None = None
     ocr_pages: tuple[OcrPage, ...] = ()
+    missing_pages: tuple[int, ...] = ()
 
 
 def entities_to_markdown(result: Any) -> str:
@@ -125,6 +129,10 @@ def entities_to_markdown(result: Any) -> str:
     return _PAGE_SEPARATOR.join(parts)
 
 
+def _is_tiff(data: bytes) -> bool:
+    return data[:4] in _TIFF_MAGIC
+
+
 def _is_pdf(data: bytes) -> bool:
     return data[:5] == _PDF_MAGIC
 
@@ -133,7 +141,7 @@ def _is_image(data: bytes) -> bool:
     return (
         data[:8] == _PNG_MAGIC
         or data[:3] == _JPEG_MAGIC
-        or data[:4] in _TIFF_MAGIC
+        or _is_tiff(data)
         or data[:6] in _GIF_MAGIC
         or data[:2] == _BMP_MAGIC
         or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
@@ -170,12 +178,10 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
         msg = f"could not open PDF for VL-OCR rendering: {exc}"
         raise DocsToMarkdownError(msg) from exc
     try:
+        pdf.init_forms()  # Without it, the values of form fields are not drawn.
         n_pages = len(pdf)
         if n_pages > _MAX_VLOCR_PAGES:
-            msg = (
-                f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. "
-                "Split the document or use engine='docling'."
-            )
+            msg = f"PDF has {n_pages} pages; VL-OCR is capped at {_MAX_VLOCR_PAGES} per request. Split the document."
             raise DocsToMarkdownError(msg)
         images: list[Image.Image] = []
         total_pixels = 0
@@ -194,7 +200,7 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
             if total_pixels > _MAX_TOTAL_PIXELS:
                 msg = (
                     f"rendered pixels exceed the {_MAX_TOTAL_PIXELS:,}px VL-OCR budget "
-                    f"by page {len(images) + 1}. Split the document or use engine='docling'."
+                    f"by page {len(images) + 1}. Split the document."
                 )
                 raise DocsToMarkdownError(msg)
             images.append(image)
@@ -206,13 +212,78 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
         pdf.close()
 
 
+def _image_page(image: Image.Image) -> Image.Image:
+    """The current frame of ``image`` as an RGB page, on white where it is transparent."""
+    if not image.has_transparency_data:
+        return _downscale_to_budget(image.convert("RGB"))
+    image = _downscale_to_budget(image.convert("RGBA"))
+    page = Image.new("RGB", image.size, "white")
+    page.paste(image, mask=image)
+    return page
+
+
+# The TIFF tag that tells pages from smaller copies (bit 0) and transparency masks (bit 2) of a page.
+_TIFF_SUBFILE_TYPE = 254
+_TIFF_NOT_A_PAGE = 0b101
+
+
+def _tiff_page_frames(image: TiffImageFile) -> list[int]:
+    """The frames that are pages; the first one when the file marks none as a page."""
+    frames: list[int] = []
+    for frame in itertools.count():
+        try:
+            image.seek(frame)
+        except EOFError:
+            break
+        if image.tag_v2.get(_TIFF_SUBFILE_TYPE, 0) & _TIFF_NOT_A_PAGE:
+            continue
+        if len(frames) == _MAX_VLOCR_PAGES:
+            msg = f"TIFF has more than {_MAX_VLOCR_PAGES} pages, the VL-OCR cap per request. Split the document."
+            raise DocsToMarkdownError(msg)
+        frames.append(frame)
+    return frames or [0]
+
+
+def _tiff_pages(data: bytes) -> list[Image.Image]:
+    pages: list[Image.Image] = []
+    total_pixels = 0
+    image = TiffImageFile(io.BytesIO(data))
+    for frame in _tiff_page_frames(image):
+        image.seek(frame)
+        page = _image_page(image)
+        total_pixels += page.width * page.height
+        if total_pixels > _MAX_TOTAL_PIXELS:
+            msg = (
+                f"rendered pixels exceed the {_MAX_TOTAL_PIXELS:,}px VL-OCR budget "
+                f"by page {len(pages) + 1}. Split the document."
+            )
+            raise DocsToMarkdownError(msg)
+        pages.append(page)
+    return pages
+
+
+def _render_tiff(data: bytes) -> list[Image.Image]:
+    """One RGB image per page. Copies and masks of a page are not pages."""
+    try:
+        return _tiff_pages(data)
+    except DocsToMarkdownError:
+        raise
+    except Exception as exc:
+        # PIL has no common error for damaged data: a page can also fail with a
+        # SyntaxError, TypeError, KeyError or DecompressionBombError.
+        msg = f"could not read a TIFF page for VL-OCR rendering: {exc}"
+        raise DocsToMarkdownError(msg) from exc
+
+
 def render_to_images(data: bytes, *, scale: float = _RENDER_SCALE) -> list[Image.Image]:
-    """Rasterize a document to one RGB image per page (PDF) or a single image (PNG/JPEG)."""
+    """Rasterize a document to one RGB image per page (PDF, TIFF) or a single image (PNG/JPEG)."""
     if _is_pdf(data):
         return _render_pdf(data, scale=scale)
+    if _is_tiff(data):
+        return _render_tiff(data)
     if _is_image(data):
         try:
-            return [_downscale_to_budget(Image.open(io.BytesIO(data)).convert("RGB"))]
+            return [_image_page(Image.open(io.BytesIO(data)))]
         except (OSError, ValueError) as exc:
             # PIL's UnidentifiedImageError/truncated-file errors subclass OSError;
             # wrap so a magic-byte false positive degrades cleanly in ``auto``.
@@ -230,8 +301,8 @@ async def _docling_markdown(
     ocr: bool,
     model: str,
     gpu: str | None,
-) -> tuple[str, Any]:
-    """Run the Docling front door; return ``(markdown, document_metadata)``."""
+) -> RouteResult:
+    """Run the Docling front door."""
     document: dict[str, Any] = {"data": data}
     if fmt:
         document["format"] = fmt
@@ -240,10 +311,15 @@ async def _docling_markdown(
 
     payload = _docling_payload(result)
     markdown = payload.get("markdown") or ""
-    error = payload.get("error")
+    error = _item_error(result) or payload.get("error")
     if error and not markdown:
         raise DocsToMarkdownError(str(error))
-    return markdown, payload.get("document")
+    return RouteResult(
+        markdown=markdown,
+        engine="docling",
+        document=payload.get("document"),
+        missing_pages=tuple(payload.get("missing_pages") or ()),
+    )
 
 
 def _docling_payload(result: Any) -> dict[str, Any]:
@@ -406,9 +482,7 @@ async def route_to_markdown(
         # why Docling's built-in OCR never ran (VL-OCR fallback owns scans in auto).
         logger.debug("ocr=True ignored under engine=%r; VL-OCR fallback owns OCR in auto", engine)
     try:
-        markdown, document = await _docling_markdown(
-            client, data=data, fmt=fmt, ocr=docling_ocr, model=docling_model, gpu=gpu
-        )
+        docling = await _docling_markdown(client, data=data, fmt=fmt, ocr=docling_ocr, model=docling_model, gpu=gpu)
     except DocsToMarkdownError as docling_error:
         # Docling refused (e.g. no text layer). For a rasterizable input, try VL-OCR
         # before giving up; otherwise the error stands.
@@ -424,6 +498,7 @@ async def route_to_markdown(
             raise DocsToMarkdownError(msg) from docling_error
         raise
 
+    markdown = docling.markdown
     if engine == "auto" and _looks_text_poor(markdown) and is_renderable(data):
         try:
             vl_markdown, ocr_pages = await _vl_ocr()
@@ -440,7 +515,7 @@ async def route_to_markdown(
             msg = f"neither Docling nor the VL-OCR fallback model {vlocr_model!r} returned any text"
             raise DocsToMarkdownError(msg)
 
-    return RouteResult(markdown=markdown, engine="docling", document=document)
+    return docling
 
 
 def _vl_ocr_result(markdown: str, ocr_pages: tuple[OcrPage, ...]) -> RouteResult:

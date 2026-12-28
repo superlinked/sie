@@ -21,7 +21,10 @@ MODELS = (
     ("perplexity-ai/pplx-decider-flash-v1.3", "3df8d577c17facbdc995536bfb65785f1582a1e6", "transformers5"),
     ("PelaAI/KnowLine-4B-Gen5.5", "890ecc3765a16c8e22b884807e19827fa695eb9a", "sglang-cu130"),
     ("PelaAI/KnowLine-31B-Gen1", "a45b64060e1d6928e7e20bdffd2c482e4ebf7de6", "sglang-cu130"),
+    ("superlinked/policy-vector-v3", "c202236235762e1c871ad0ccb60c8ee5ba337b9a", "transformers5"),
 )
+# Models whose weights are an adapter on another model's checkpoint.
+BASES = {"superlinked/policy-vector-v3": "Qwen/Qwen3.5-9B"}
 
 
 @pytest.mark.parametrize(("name", "revision", "bundle_name"), MODELS)
@@ -29,7 +32,7 @@ def test_decision_family_contract_and_bundle_routing(name, revision, bundle_name
     path = SERVER / "models" / f"{name.replace('/', '__')}.yaml"
     config = ModelConfig.model_validate(yaml.safe_load(path.read_text()))
     assert config.hf_revision == revision
-    assert config.sie_id == config.hf_id == name
+    assert (config.sie_id, config.hf_id) == (name, BASES.get(name, name))
     assert config.inputs.text is True
     assert config.inputs.image is config.inputs.audio is config.inputs.video is False
     assert config.tasks.extract is not None

@@ -110,9 +110,17 @@ jobs:
       tag_name: ${{ needs.prepare.outputs.tag_name }}
       sha: ${{ needs.prepare.outputs.sha }}
 
+  sbom:
+    needs: [prepare, docker]
+    uses: ./.github/workflows/release-sbom.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      tag_name: ${{ needs.prepare.outputs.tag_name }}
+      sha: ${{ needs.prepare.outputs.sha }}
+
   complete:
     name: Release candidate / Complete
-    needs: [prepare, python, npm, docker, audio, helm, native]
+    needs: [prepare, python, npm, docker, audio, helm, native, sbom]
     # prepare is skipped only for a label that does not ask for a candidate.
     if: ${{ always() && needs.prepare.result != 'skipped' }}
     runs-on: ubuntu-24.04
@@ -126,7 +134,7 @@ jobs:
           import json, os
 
           results = json.loads(os.environ["RESULTS"])
-          expected = {"prepare", "python", "npm", "docker", "audio", "helm", "native"}
+          expected = {"prepare", "python", "npm", "docker", "audio", "helm", "native", "sbom"}
           if set(results) != expected:
               raise SystemExit("Candidate completion is missing a required artifact family")
           bad = {name: job["result"] for name, job in results.items() if job["result"] != "success"}

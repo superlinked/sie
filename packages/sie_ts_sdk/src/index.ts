@@ -51,8 +51,10 @@ export { SDK_VERSION } from "./version.js";
 export type {
   // Core types
   AudioInput,
+  EncodeItem,
   ExtractItem,
   Item,
+  VideoInput,
   SparseResult,
   TimingInfo,
   EncodeResult,

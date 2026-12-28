@@ -29,6 +29,11 @@ if sys.platform == "darwin":
 # Override by exporting USE_HUB_KERNELS=YES.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
+# For a model that ships only ``pytorch_model.bin``, transformers downloads a
+# safetensors conversion of the same weights in a background thread and never
+# loads it. Override by exporting DISABLE_SAFETENSORS_CONVERSION=false.
+os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
+
 import hashlib
 import logging
 import shlex
