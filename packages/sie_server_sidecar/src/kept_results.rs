@@ -55,7 +55,7 @@ enum Resend {
     No,
     /// It was probably lost with this sidecar's connection.
     Unasked,
-    /// A gateway asks for it, or it is being sent.
+    /// A gateway asks for it, or it is the next one to be sent.
     Asked,
 }
 
@@ -81,6 +81,8 @@ pub(crate) struct KeptResults {
     asked: VecDeque<usize>,
     /// Positions of the other results to send again, which come after those.
     unasked: VecDeque<usize>,
+    /// Position of the result that is being sent.
+    on_its_way: Option<usize>,
 }
 
 impl KeptResults {
@@ -119,40 +121,33 @@ impl KeptResults {
     }
 
     /// Mark the results that the gateway `router_id` names by request id and
-    /// item. Returns how many of them were not marked before.
-    pub(crate) fn want(
-        &mut self,
-        router_id: &str,
-        mut missing: HashMap<&str, HashSet<u32>>,
-    ) -> usize {
+    /// item. Returns how many of them were not on their way before.
+    pub(crate) fn want(&mut self, router_id: &str, missing: &HashMap<&str, HashSet<u32>>) -> usize {
         self.prune();
         let inbox = format!("_INBOX.{router_id}.");
         let already_asked = self.asked.len();
-        let mut left: usize = missing.values().map(HashSet::len).sum();
-        // An item that ran twice has two results. One is enough. The oldest goes
-        // first, which is the closest to its timeout.
-        for (index, kept) in self.kept.iter_mut().enumerate().rev() {
-            if left == 0 {
-                break;
-            }
+        // The oldest goes first, which is the closest to its timeout. An item
+        // that ran twice has two results, and the gateway may refuse one: it
+        // takes only the pool's after it gave up on a single worker.
+        for (index, kept) in self.kept.iter_mut().enumerate() {
+            let position = self.dropped + index;
             let request_id = kept.subject.strip_prefix(inbox.as_str());
-            let Some(items) = request_id.and_then(|id| missing.get_mut(id)) else {
-                continue;
-            };
-            if items.remove(&kept.item_index) {
-                left -= 1;
-                if kept.resend != Resend::Asked {
-                    kept.resend = Resend::Asked;
-                    self.asked.push_front(self.dropped + index);
-                }
+            let is_missing = request_id
+                .and_then(|id| missing.get(id))
+                .is_some_and(|items| items.contains(&kept.item_index));
+            let is_coming = kept.resend == Resend::Asked || self.on_its_way == Some(position);
+            if is_missing && !is_coming {
+                kept.resend = Resend::Asked;
+                self.asked.push_back(position);
             }
         }
         self.asked.len() - already_asked
     }
 
-    /// Mark the results over `size` bytes published after `since`, or up to
-    /// `margin` before it.
+    /// The connection was lost at `since` and is back. Mark the results over
+    /// `size` bytes published after that, or up to `margin` before it.
     pub(crate) fn want_larger_than(&mut self, size: usize, since: Instant, margin: Duration) {
+        self.on_its_way = None;
         for (index, kept) in self.kept.iter_mut().enumerate() {
             let is_recent = since.saturating_duration_since(kept.at) <= margin;
             if is_recent && kept.counted > size && kept.resend == Resend::No {
@@ -162,8 +157,8 @@ impl KeptResults {
         }
     }
 
-    /// The next result to send again, and its position. It counts as being sent
-    /// until `sent_again` or `put_back`.
+    /// The next result to send again, and its position, for `sending` or
+    /// `put_back`.
     pub(crate) fn next_wanted(&mut self) -> Option<(usize, Subject, Vec<Bytes>)> {
         self.prune();
         loop {
@@ -179,14 +174,21 @@ impl KeptResults {
         }
     }
 
-    /// A gateway that still misses the result may ask for it again.
-    pub(crate) fn sent_again(&mut self, position: usize) {
+    /// The result is on its way until `sent`, and nobody has to ask for it. If
+    /// the connection is lost before that, it can be marked again.
+    pub(crate) fn sending(&mut self, position: usize) {
         if let Some(kept) = self.get_mut(position) {
             kept.resend = Resend::No;
         }
+        self.on_its_way = Some(position);
     }
 
-    /// The result could not be sent. It is the next one again.
+    /// A gateway that still misses the result may ask for it again.
+    pub(crate) fn sent(&mut self) {
+        self.on_its_way = None;
+    }
+
+    /// The result cannot be sent now. It is the next one again.
     pub(crate) fn put_back(&mut self, position: usize) {
         self.asked.push_front(position);
     }

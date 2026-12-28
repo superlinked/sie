@@ -1147,6 +1147,46 @@ mod tests {
         }
     }
 
+    /// After the fallback to the pool the gateway takes only the pool's result.
+    #[tokio::test]
+    async fn a_late_direct_result_does_not_hide_the_one_from_the_pool() {
+        let (url, mut published) = nats_server_for_one(1024 * 1024).await;
+        let client = async_nats::connect(url).await.unwrap();
+        let publisher = Arc::new(WorkPublisher::new(
+            client,
+            Arc::new(SentLog::default()),
+            "w",
+            SidecarTelemetry::default(),
+        ));
+        for worker_direct in [false, true] {
+            let context = PublishResultContext {
+                caller_item_id: None,
+                timings: None,
+                worker_direct,
+                executed_bundle_config_hash: None,
+                accepts_result_chunks: true,
+            };
+            publisher
+                .publish_result("_INBOX.gw.req-1", &outcome(), context)
+                .await
+                .unwrap();
+        }
+        let answering = Arc::clone(&publisher);
+        let answering = tokio::spawn(async move { answering.repeat_results().await });
+        let question = serde_json::json!({"requests": [{"request_id": "req-1", "items": [0]}]});
+        publisher.results_wanted("gw", &rmp_serde::to_vec_named(&question).unwrap());
+
+        let mut worker_direct = Vec::new();
+        for _ in 0..4 {
+            let payload = tokio::time::timeout(std::time::Duration::from_secs(5), published.recv());
+            let payload = payload.await.expect("a message").unwrap();
+            let result: WorkResult = rmp_serde::from_slice(&payload).unwrap();
+            worker_direct.push(result.worker_direct);
+        }
+        assert_eq!(worker_direct, [false, true, false, true]);
+        answering.abort();
+    }
+
     #[test]
     fn work_result_is_msgpack_round_trippable() {
         let mut outcome = outcome();

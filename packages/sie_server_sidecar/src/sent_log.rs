@@ -176,7 +176,7 @@ impl SentLog {
     ) -> Result<usize, rmp_serde::decode::Error> {
         let question: ResultsWanted<'_> = rmp_serde::from_slice(question)?;
         let items = question.items();
-        let found = self.state().kept.want(router_id, items);
+        let found = self.state().kept.want(router_id, &items);
         if found > 0 {
             self.wanted.notify_one();
         }
@@ -293,9 +293,7 @@ impl SentLog {
                 // Every sidecar gets the question at the same time.
                 let send_at = start + (end - start).mul_f64(random_fraction());
                 tokio::time::sleep_until(send_at).await;
-                // The client would queue the copies. Go on after the reconnect.
-                if self.state().disconnected_at.is_some() {
-                    self.state().kept.put_back(position);
+                if !self.may_send(position) {
                     break;
                 }
                 // Without a pause between the chunks: the gateway reserves memory
@@ -304,13 +302,26 @@ impl SentLog {
                     send(subject.clone(), payload).await;
                 }
                 tokio::time::sleep_until(end).await;
-                self.state().kept.sent_again(position);
+                self.state().kept.sent();
             }
         }
     }
 
     fn next_wanted(&self) -> Option<(usize, Subject, Vec<Bytes>)> {
         self.state().kept.next_wanted()
+    }
+
+    /// While disconnected, the client would queue the copy of this result. It is
+    /// then the first one after the reconnect.
+    fn may_send(&self, position: usize) -> bool {
+        let mut state = self.state();
+        let is_connected = state.disconnected_at.is_none();
+        if is_connected {
+            state.kept.sending(position);
+        } else {
+            state.kept.put_back(position);
+        }
+        is_connected
     }
 
     /// The time that a copy of `counted` bytes takes of what `sender` may send.
@@ -605,10 +616,14 @@ mod tests {
         assert!(payloads(&copies).is_empty(), "nobody asked");
 
         let question: &[(&str, &[u32])] = &[("r3", &[0]), ("r1", &[0, 1, 2]), ("r4", &[0])];
-        assert_eq!(ask(&log, question), 3);
+        assert_eq!(ask(&log, question), 4);
         assert_eq!(ask(&log, question), 0, "they are already on their way");
         pass(Duration::from_secs(1)).await;
-        assert_eq!(payloads(&copies), ["r1/0", "r1/1", "r3/0"]);
+        // The gateway may refuse either result of an item that ran twice.
+        assert_eq!(
+            payloads(&copies),
+            ["r1/0, first run", "r1/0", "r1/1", "r3/0"]
+        );
 
         // The copies were lost as well.
         assert_eq!(ask(&log, &[("r1", &[1])]), 1);
@@ -829,6 +844,53 @@ mod tests {
         log.observe(&Event::Connected);
         pass(Duration::from_secs(10)).await;
         assert_eq!(copies.lock().unwrap().len(), 4);
+    }
+
+    /// Keeps a large result and returns while its copy is being paced.
+    async fn send_one_large_copy(log: &SentLog, copies: &Copies, age: Duration) {
+        let large = Bytes::from(vec![0; 2 * BYTES_PER_SECOND]);
+        log.keep("_INBOX.gw.r".into(), 0, vec![large.clone()], large.len());
+        pass(age).await;
+        assert_eq!(ask(log, &[("r", &[0])]), 1);
+        while copies.lock().unwrap().is_empty() {
+            pass(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_copy_is_repeated_when_the_connection_is_lost_right_after_it() {
+        let (log, copies) = start();
+        send_one_large_copy(&log, &copies, Duration::ZERO).await;
+        reconnect(&log);
+        pass(Duration::from_secs(20)).await;
+        assert_eq!(copies.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_can_ask_again_when_the_connection_was_lost_right_after_a_copy() {
+        let (log, copies) = start();
+        // The reconnect alone does not send it again.
+        send_one_large_copy(&log, &copies, LOSS_WINDOW).await;
+        reconnect(&log);
+        assert_eq!(ask(&log, &[("r", &[0])]), 1);
+        pass(Duration::from_secs(20)).await;
+        assert_eq!(copies.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_waits_for_its_turn_is_not_doubled_by_a_reconnect() {
+        let (log, copies) = start();
+        let large = Bytes::from(vec![0; BYTES_PER_SECOND]);
+        for item in 0..2 {
+            log.keep("_INBOX.gw.r".into(), item, vec![large.clone()], large.len());
+        }
+        reconnect(&log);
+        tokio::task::yield_now().await;
+        // Rarely, the first one has gone out at once.
+        let lost = copies.lock().unwrap().len();
+        reconnect(&log);
+        pass(Duration::from_secs(20)).await;
+        assert_eq!(copies.lock().unwrap().len(), 2 + lost);
     }
 
     #[test]

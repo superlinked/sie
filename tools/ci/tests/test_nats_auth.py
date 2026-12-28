@@ -324,7 +324,8 @@ def test_worker_permissions(nats_url: str) -> None:
         assert await _refused(worker, "$JS.API.STREAM.PURGE.WORK_WORKER_matrix-0")
         assert await _refused(worker, "$JS.API.STREAM.MSG.GET.WORK_WORKER_matrix-0")
         assert await _refused(worker, "$JS.API.DIRECT.GET.WORK_WORKER_matrix-0")
-        assert len(worker.violations()) >= 6, worker.errors
+        assert len(worker.violations()) >= 5, worker.errors
+        assert any('"results_wanted.r"' in violation for violation in worker.violations()), worker.errors
         info = await _api(gateway, "$JS.API.STREAM.INFO.WORK_WORKER_matrix-0")
         assert info["state"]["messages"] == 0
         for session in (gateway, worker):

@@ -326,8 +326,12 @@ subject it was first sent to. For this a sidecar:
   its first chunk to its last;
 - sends a result once for a question, also when the gateway asks again before the
   copy has arrived;
+- sends both results of an item that ran twice, the older one first. The gateway
+  can refuse one of them: after it moved an item from a single worker to the pool,
+  it takes only the pool's result;
 - keeps what is still to be sent when its own connection is lost, and goes on
-  after the reconnect.
+  after the reconnect. A copy sent right before the loss may be lost too, so it
+  can be asked for again at once.
 
 A gateway or a sidecar without this feature ignores the other's, so they can be
 upgraded in any order. The NATS users need the permission for `results_wanted.>`,
