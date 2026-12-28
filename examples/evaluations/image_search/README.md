@@ -67,7 +67,8 @@ ranking and application costs are excluded equally. They are not invoices.
 
 ## Record a new native run
 
-Install the standalone project's locked dependencies, then inspect the plan:
+Install the standalone project's locked dependencies with
+[uv](https://docs.astral.sh/uv/), then inspect the plan:
 
 ```sh
 uv sync --frozen

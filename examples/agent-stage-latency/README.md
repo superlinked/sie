@@ -31,7 +31,8 @@ composed masking operation here is a new measurement.
 
 ## Run from the repository root
 
-Use the locked workspace SDK and managed tools. Fetch, prepare and score use
+Use the locked workspace SDK and managed tools, set up as described in
+[CONTRIBUTING.md](../../CONTRIBUTING.md#set-up-a-development-checkout). Fetch, prepare and score use
 only Python's standard library and require no API keys. A localhost SIE
 endpoint can run without authentication.
 

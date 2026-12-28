@@ -68,7 +68,7 @@ structured risks, and exact SQL rows if the investigator's prose is incomplete:
 
 ## Run it
 
-You need Python 3.12 and a **GPU-backed SIE cluster**. The ten roles use models from three bundles: `sglang` (the generative models), `sglang-vision-extract` (OCR), and `default` (embedding, rerank, entities). One `sie-server` container serves one bundle, so a single container can't run the example. The [Helm chart](../../deploy/helm/sie-cluster/README.md) sets up a cluster with one gateway URL for all bundles.
+You need Python 3.12, [uv](https://docs.astral.sh/uv/) and a **GPU-backed SIE cluster**. The ten roles use models from three bundles: `sglang` (the generative models), `sglang-vision-extract` (OCR), and `default` (embedding, rerank, entities). One `sie-server` container serves one bundle, so a single container can't run the example. The [Helm chart](../../deploy/helm/sie-cluster/README.md) sets up a cluster with one gateway URL for all bundles.
 
 ```bash
 # 1. Point the example at your cluster.

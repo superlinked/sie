@@ -48,7 +48,7 @@ source recipes/cluster.sh
 Claude Code's system prompt and tool schemas take tens of thousands of tokens,
 so a profile with a window under about 64K tokens runs out early in a session.
 
-The conformance check, from this directory:
+The conformance check needs [uv](https://docs.astral.sh/uv/). From this directory:
 
 ```sh
 uv run --project ../coding-agent-opencode python ../coding-agent-opencode/conformance.py \

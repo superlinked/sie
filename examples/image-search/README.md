@@ -54,7 +54,7 @@ September 2026.
 
 ## Run it
 
-Download the recorded run, then score it. Neither step needs a key:
+Download the recorded run, then score it. Both steps need [uv](https://docs.astral.sh/uv/), and neither needs a key:
 
 ```sh
 uv sync

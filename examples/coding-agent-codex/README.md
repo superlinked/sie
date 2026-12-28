@@ -50,8 +50,8 @@ source recipes/cluster.sh
 Codex's first request is about 35 KB of JSON, most of it Codex's developer
 instructions and four tool schemas, and every later request repeats it.
 
-The conformance check, from this directory, on the model the cloud recipe
-configures:
+The conformance check needs [uv](https://docs.astral.sh/uv/). From this directory, on
+the model the cloud recipe configures:
 
 ```sh
 uv run --project ../coding-agent-opencode python ../coding-agent-opencode/conformance.py \

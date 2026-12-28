@@ -51,6 +51,8 @@ its colour answer needs.
 
 ## Tag your own photo
 
+You need [uv](https://docs.astral.sh/uv/).
+
 ```sh
 export SIE_API_KEY=sk-sie-...
 uv run run.py photo.jpg --types "sofa, armchair, ottoman" --colours "blue, grey, green" --materials "velvet, leather, fabric"

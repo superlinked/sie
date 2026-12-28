@@ -80,7 +80,7 @@ python3 run.py --show yose 1     # turn one: a system message and a question
 python3 run.py --show yose 10    # turn ten: the same rules, nine exchanges later
 ```
 
-Send the calls yourself, which needs a key and spends credits:
+Send the calls yourself, which needs [uv](https://docs.astral.sh/uv/) and a key, and spends credits:
 
 ```sh
 uv sync

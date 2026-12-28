@@ -48,7 +48,7 @@ Look at a request without sending it, with Python 3.11 or newer:
 python3 run.py --show fire-hose-gauge
 ```
 
-Send the calls yourself, which needs a key and spends credits:
+Send the calls yourself, which needs [uv](https://docs.astral.sh/uv/) and a key, and spends credits:
 
 ```sh
 uv sync

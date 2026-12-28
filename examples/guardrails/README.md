@@ -116,7 +116,8 @@ that count reproduces them exactly (about 15 seconds):
 python3 score.py --bootstrap 10000
 ```
 
-Screen prompts yourself through SIE. GLiGuard runs on SIE's hosted API:
+Screen prompts yourself through SIE, with [uv](https://docs.astral.sh/uv/) installed.
+GLiGuard runs on SIE's hosted API:
 
 ```sh
 uv sync

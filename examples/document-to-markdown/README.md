@@ -38,7 +38,8 @@ that page's sources are in its
 different file from the `SOURCES.md` in this directory. Every request,
 response, model revision and timing is in the public Hugging Face dataset
 [`superlinked/sie-task-evidence`](https://huggingface.co/datasets/superlinked/sie-task-evidence),
-so these numbers can be checked rather than taken on trust:
+so these numbers can be checked rather than taken on trust. The `uv` commands
+on this page need [uv](https://docs.astral.sh/uv/):
 
 ```bash
 python3 fetch.py            # standard library only, no key, no token

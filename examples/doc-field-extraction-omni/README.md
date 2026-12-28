@@ -113,7 +113,7 @@ running the example.
 ## Run it
 
 The offline steps need only the Python standard library. Sending needs
-`sie-sdk` 0.9.0 or newer, which `uv run` installs from this folder's
+`sie-sdk` 0.9.0 or newer, which [`uv run`](https://docs.astral.sh/uv/) installs from this folder's
 `pyproject.toml`; `pip install 'sie-sdk>=0.9.0'` also works. Downloads go to
 `data/` (about 200 MB for the confirmation set and 50 MB for the pilot), and
 runs to `runs/<set>/`.
