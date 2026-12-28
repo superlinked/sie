@@ -79,15 +79,12 @@ They do not establish a bill, serving margin or rival-service latency.
 ## Try the cascade
 
 After downloading the assets, choose a SIE deployment that exposes both frozen
-models above. They are in two bundles, `sglang-embedding` and `sglang-cu130`,
-and one `sie-server` container serves one bundle, so a single container can't
-run the example. Load both models first: a request to a model that is still loading
-fails, because the example does not retry. Set the endpoint and your API key
-explicitly, then run a small check:
+models above. Set its endpoint and your API key explicitly, then run a small
+check:
 
 ```sh
 export SIE_API_KEY=your-key
-export SIE_BASE_URL=https://your-cluster.example.com
+export SIE_BASE_URL=http://localhost:8000
 uv run --frozen python run.py
 uv run --frozen python run.py --limit 100 --output run-output/another.jsonl
 ```

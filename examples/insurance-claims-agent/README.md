@@ -64,13 +64,9 @@ separate ports:
 # Terminal 1: Docling, GLiNER2, and reranking
 sie-server serve --port 8080
 
-# Terminal 2: Qwen generation on an 80 GB NVIDIA GPU, from the image that has SGLang
-export SIE_API_KEY=$(openssl rand -hex 24)
-SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8081:8080 -e SIE_AUTH_TOKEN \
-  -v sie-hf-cache:/app/.cache/huggingface \
-  ghcr.io/superlinked/sie-server:latest-cuda12-sglang
+# Terminal 2: Qwen generation
+sie-server serve --models Qwen/Qwen3.6-27B --port 8081
 
-# Terminal 3: the example, with the SIE_API_KEY of terminal 2
 SIE_GENERATION_URL=http://localhost:8081 uv run review-claim --run-id local
 ```
 

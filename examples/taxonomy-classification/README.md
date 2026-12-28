@@ -22,10 +22,6 @@ The runnable example sends all three model calls through SIE's primary SDK
 primitives. The final response uses a two-field JSON schema, so application code receives one selected index
 and one review flag. The published Shopify label never enters the request.
 
-The two models are in two bundles, `default` and `sglang`, and one `sie-server` container serves one bundle. Set
-`SIE_BASE_URL` and `SIE_API_KEY` to SIE Cloud, or to a cluster set up with the
-[Helm chart](../../deploy/helm/sie-cluster/README.md).
-
 Run one real listing:
 
 ```bash
@@ -349,9 +345,9 @@ result = client.score(
 
 for score in result["scores"]:
     print(f"{score['item_id']}: {score['score']:.2f}")
-# Apparel & Accessories > Clothing Accessories > Hats: 6.52
-# Home & Garden > Decor > Coat & Hat Racks: 2.84
-# Sporting Goods > Outdoor Recreation > Camping & Hiking: 0.55
+# Apparel & Accessories > Clothing Accessories > Hats: 1.00
+# Home & Garden > Decor > Coat & Hat Racks: 0.04
+# Sporting Goods > Outdoor Recreation > Camping & Hiking: 0.02
 ```
 
 CLI scripts for running full evaluation and one-off predictions:

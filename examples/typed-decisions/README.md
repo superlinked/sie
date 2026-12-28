@@ -245,7 +245,7 @@ python3 multitask.py --score --calls data/multitask/test.json
 python3 -m unittest discover -s tests -v
 ```
 
-These need only Python 3.11 or newer: they are standard library only, and none of them
+These need nothing installed: they are standard library only, and none of them
 needs an API key, a Hugging Face token or any inference spend. `fetch.py`
 pins a commit SHA, not `main`, and checks every downloaded file against a
 digest. It replaces `--dest` wholesale, so it refuses to touch anything

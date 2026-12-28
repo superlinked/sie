@@ -154,7 +154,7 @@ vector = client.encode("BAAI/bge-m3", Item(text=request))["dense"]
 
 `SIEClient()` reads `SIE_API_KEY` and connects to SIE Serverless. Set
 `SIE_BASE_URL` as well to use your own SIE server instead. That default is
-newer than `sie-sdk` 0.10.0, so `pyproject.toml` pins the SDK to
+newer than the `sie-sdk` release on PyPI, so `pyproject.toml` pins the SDK to
 the [superlinked/sie](https://github.com/superlinked/sie) commit that added it.
 In the study a call was billed 1.3 credits on average, and 1 for most requests;
 longer requests cost more. A credit is $0.00001. From the study's client host

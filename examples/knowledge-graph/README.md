@@ -50,7 +50,7 @@ python3 fetch.py
 python3 score.py
 ```
 
-Look at both requests for one paragraph without sending them, with Python 3.11 or newer:
+Look at both requests for one paragraph without sending them:
 
 ```sh
 python3 run.py --show flex-credit-facility

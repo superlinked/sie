@@ -11,7 +11,7 @@ fit, rather than representing the distribution of all documents.
 
 ## Reproduce scores without inference
 
-From this directory, with Python 3.10 or newer, run the offline checks:
+From this directory, run the offline checks:
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -44,7 +44,7 @@ noninferiority against another model.
 
 ## Collect new native recordings
 
-Install the Python SDK from the repository root, in a virtual environment:
+Install the Python SDK from the repository root:
 
 ```bash
 python3 -m pip install ./packages/sie_sdk

@@ -102,8 +102,6 @@ cd examples/wine-recommender
 cp .env.example .env
 # Set API_KEY in .env to the token you started SIE with.
 # If SIE is not running on your host at port 8080, edit CLUSTER_URL in .env.
-# For a single server, set SIE_GPU= and add OCR_GPU=, both empty. They name a
-# machine profile of a cluster, and a server without that profile answers 400.
 docker compose up --build
 ```
 

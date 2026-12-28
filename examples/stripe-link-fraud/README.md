@@ -330,9 +330,8 @@ stream from the Node server.
   `PaymentIntent.create`. Production wiring would either block the
   intent above a threshold or push the band into Stripe Radar via
   metadata.
-- **Apple Silicon performance is poor** because `compose.yml` sets
-  `platform: linux/amd64`, so the image runs through Rosetta. The CPU image
-  has an arm64 build: remove that line to use it. On Linux x86_64, the
+- **Apple Silicon performance is poor** because the SIE Docker image is
+  `linux/amd64` only and runs through Rosetta. On Linux x86_64, the
   whole `extract+encode+score` chain completes in ~200 ms.
 
 ---

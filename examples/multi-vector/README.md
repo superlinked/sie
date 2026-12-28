@@ -50,13 +50,13 @@ The download is about 4 MB of float arrays.
 Look at both requests for one search without sending them:
 
 ```sh
-uv sync
-uv run python run.py --show mdn-cache-no-store
+python3 run.py --show mdn-cache-no-store
 ```
 
 Encode it yourself, which needs a key and spends credits:
 
 ```sh
+uv sync
 SIE_API_KEY=sk-sie-... uv run python run.py --output run-output
 ```
 

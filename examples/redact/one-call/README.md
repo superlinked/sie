@@ -14,7 +14,7 @@ No newline, normalization, stripping or caller windows are added.
 
 ## Run from the repository root
 
-Use the root frozen Python workspace and its current SDK:
+Use the root frozen Python workspace and its current SDK, version `0.10.0`:
 
 ```sh
 mise exec -- uv run --frozen --project . --package sie-sdk python examples/redact/one-call/run.py --show
@@ -117,7 +117,7 @@ the model; a local CPU server also needs both pinned checkpoints and tokenizers.
 ## Check without credentials or weights
 
 ```sh
-mise exec -- uv run --frozen --project . --package sie-sdk --with pytest pytest examples/redact/one-call/test_one_call.py
+mise exec -- uv run --frozen --project . --package sie-sdk pytest examples/redact/one-call/test_one_call.py
 ```
 
 The tests use the real SDK with HTTPX MockTransport to inspect its MessagePack
