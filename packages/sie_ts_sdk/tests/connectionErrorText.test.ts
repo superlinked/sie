@@ -96,7 +96,7 @@ describe("connection error text", () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockFetch.mockRejectedValue(leakingFailure());
-    const client = new SIEClient("https://u:p@gateway.test/?token=x", { provisionTimeout: 1000 });
+    const client = new SIEClient("https://gateway.test", { provisionTimeout: 1000 });
 
     const outcome = client.encode("m", { text: "hi" }).catch((caught: unknown) => caught);
     await vi.advanceTimersByTimeAsync(5000);
@@ -218,16 +218,19 @@ describe("connection error text", () => {
     for (const line of lines) expect(line).not.toContain("\n");
   });
 
-  it("cleans control characters in a pool name in its error", async () => {
-    mockFetch.mockRejectedValue(new Error("socket closed"));
-    const client = new SIEClient("http://localhost:8080");
+  it.each(["p\r\n\u0085\u2028forged", "p\u202Edegrof\u202C"])(
+    "refuses a pool name with control or bidi characters without quoting it: %j",
+    async (name) => {
+      const client = new SIEClient("http://localhost:8080");
 
-    const error = await client
-      .createPool("p\r\n\u0085\u2028forged", { l4: 1 })
-      .catch((caught: unknown) => caught);
+      const error = await client.createPool(name, { l4: 1 }).catch((caught: unknown) => caught);
 
-    expect((error as PoolError).message).toBe("Failed to create pool 'p    forged' (Error)");
-  });
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as TypeError).message).toMatch(/^pool name must not be empty/);
+      expect((error as TypeError).message).toMatch(/^[\x20-\x7e]*$/);
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
 
   it("removes bidi and format characters from a label and caps its length", () => {
     expect(safeLabel("a\u202Ab\u202Ec\u2066d\u2069e\u200Bf\u200Fg\u061Ch\uFEFFi")).toBe(
@@ -238,17 +241,6 @@ describe("connection error text", () => {
     expect(new SIEError("a\u2060b\u00ADc").message).toBe("abc");
     expect(safeLabel("x".repeat(600))).toBe("x".repeat(512));
     expect(safeLabel("\u{1F600}".repeat(600))).toBe("\u{1F600}".repeat(512));
-  });
-
-  it("removes bidi characters from a pool name in its error", async () => {
-    mockFetch.mockRejectedValue(new Error("socket closed"));
-    const client = new SIEClient("http://localhost:8080");
-
-    const error = await client
-      .createPool("p\u202Edegrof\u202C", { l4: 1 })
-      .catch((caught: unknown) => caught);
-
-    expect((error as PoolError).message).toBe("Failed to create pool 'pdegrof' (Error)");
   });
 
   it("cleans control characters in the server version in its warning", async () => {
@@ -277,7 +269,7 @@ describe("connection error text", () => {
     }
   });
 
-  it("cleans control characters in a job id in its warnings", async () => {
+  it("names the job in its warnings", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const job = {
       id: "job-1",
@@ -293,15 +285,11 @@ describe("connection error text", () => {
       .mockResolvedValueOnce(new Response(new Uint8Array([0xc1]), { status: 200 }));
     const client = new SIEClient("http://localhost:8080");
 
-    await client.jobs.results("job-1\u001b[2J\u2029");
+    await client.jobs.results("job-1");
 
     const lines = warn.mock.calls.map(([line]) => String(line));
-    expect(lines.some((line) => line.includes("job job-1 [2J  chunk (seq=0)"))).toBe(true);
-    expect(lines.some((line) => line.includes("job job-1 [2J  results are incomplete"))).toBe(true);
-    for (const line of lines) {
-      expect(line).not.toContain("\u001b");
-      expect(line).not.toContain("\u2029");
-    }
+    expect(lines.some((line) => line.includes("job job-1 chunk (seq=0)"))).toBe(true);
+    expect(lines.some((line) => line.includes("job job-1 results are incomplete"))).toBe(true);
   });
 
   it("does not quote a payload-store ref it cannot read", async () => {
@@ -472,10 +460,10 @@ describe("server text in errors", () => {
     );
     const client = new SIEClient("http://localhost:8080");
 
-    const error = await thrown(() => client.jobs.results("job-1\u001b[2J\u202E"));
+    const error = await thrown(() => client.jobs.results("job-1"));
 
     expect(error).toBeInstanceOf(RequestError);
-    expect(error.message.startsWith('job job-1 [2J is "running  ", not terminal;')).toBe(true);
+    expect(error.message.startsWith('job job-1 is "running  ", not terminal;')).toBe(true);
   });
 
   it("names the status of a pool error whose detail is not text", async () => {

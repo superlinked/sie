@@ -1,4 +1,4 @@
-"""Kokoro's convolutions run without cuDNN autotuning and leave the process setting alone."""
+"""Convolutions switched away from cuDNN autotuning, Kokoro's among them, leave the process setting alone."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ from typing import Any
 
 import pytest
 import torch
+from sie_server.adapters import _conv_autotuning as conv_autotuning
+from sie_server.adapters._conv_autotuning import cudnn_conv_allows_tf32, skip_conv_autotuning
 from sie_server.adapters.kokoro import model as kokoro_model
 from sie_server.adapters.kokoro.istftnet import AdainResBlk1d
-from sie_server.adapters.kokoro.model import KModel, cudnn_conv_allows_tf32, skip_conv_autotuning
+from sie_server.adapters.kokoro.model import KModel
 from torch import nn
 from torch.nn.utils import weight_norm
 
@@ -38,7 +40,7 @@ def convolution_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
         calls.append(args)
         return real(*args)
 
-    monkeypatch.setattr(kokoro_model.torch, "_convolution", recording)
+    monkeypatch.setattr(torch, "_convolution", recording)
     return calls
 
 
@@ -54,6 +56,8 @@ def _layers() -> nn.ModuleDict:
                 nn.ConvTranspose1d(6, 6, kernel_size=3, stride=2, groups=6, padding=1, output_padding=1)
             ),
             "upsample": weight_norm(nn.ConvTranspose1d(6, 4, 20, 10, padding=5)),
+            "image": nn.Conv2d(3, 4, 3, stride=2, padding=(1, 2)),
+            "image_grouped": nn.Conv2d(4, 4, 3, padding=2, dilation=2, groups=4, bias=False),
         }
     )
 
@@ -67,12 +71,14 @@ def _inputs() -> dict[str, torch.Tensor]:
         "no_bias": torch.randn(1, 6, 29),
         "transposed": torch.randn(1, 6, 23),
         "upsample": torch.randn(1, 6, 17),
+        "image": torch.randn(2, 3, 19, 13),
+        "image_grouped": torch.randn(1, 4, 9, 11),
     }
 
 
 def test_switched_layers_compute_the_same_output_as_torch() -> None:
     reference, switched = _layers(), _layers()
-    assert skip_conv_autotuning(switched) == 6
+    assert skip_conv_autotuning(switched) == 8
     with torch.inference_mode():
         for name, x in _inputs().items():
             torch.testing.assert_close(switched[name](x), reference[name](x), rtol=0, atol=0)
@@ -98,11 +104,11 @@ def test_every_call_turns_the_autotuner_off_and_leaves_the_process_setting_on(
     with torch.inference_mode():
         for name, x in _inputs().items():
             layers[name](x)
-    assert len(convolution_calls) == 6
+    assert len(convolution_calls) == 8
     # Positional arguments of aten::_convolution: ... transposed, output_padding,
     # groups, benchmark, deterministic, cudnn_enabled, allow_tf32.
-    assert [call[9] for call in convolution_calls] == [False] * 6
-    assert [call[6] for call in convolution_calls] == [False, False, False, False, True, True]
+    assert [call[9] for call in convolution_calls] == [False] * 8
+    assert [call[6] for call in convolution_calls] == [False, False, False, False, True, True, False, False]
     assert torch.backends.cudnn.benchmark is True
 
 
@@ -153,18 +159,21 @@ def test_tf32_follows_the_convolution_setting_when_rnn_differs() -> None:
 
 
 def test_layers_outside_the_switch_are_left_alone() -> None:
-    model = nn.Sequential(nn.Conv2d(1, 1, 3), nn.Linear(2, 2), nn.Conv1d(1, 1, 3))
+    model = nn.Sequential(nn.Conv3d(1, 1, 3), nn.Linear(2, 2), nn.Conv1d(1, 1, 3))
     assert skip_conv_autotuning(model) == 1
-    assert type(model[0]) is nn.Conv2d
+    assert type(model[0]) is nn.Conv3d
     assert type(model[1]) is nn.Linear
 
 
-def test_unbatched_input_falls_back_to_torch(convolution_calls: list[tuple[Any, ...]]) -> None:
-    layer = nn.Conv1d(2, 2, 3)
-    reference = nn.Conv1d(2, 2, 3)
+@pytest.mark.parametrize(("kind", "shape"), [(nn.Conv1d, (2, 9)), (nn.Conv2d, (2, 9, 7))])
+def test_unbatched_input_falls_back_to_torch(
+    convolution_calls: list[tuple[Any, ...]], kind: type[nn.Conv1d | nn.Conv2d], shape: tuple[int, ...]
+) -> None:
+    layer = kind(2, 2, 3)
+    reference = kind(2, 2, 3)
     reference.load_state_dict(layer.state_dict())
     skip_conv_autotuning(nn.Sequential(layer))
-    x = torch.randn(2, 9)
+    x = torch.randn(shape)
     torch.testing.assert_close(layer(x), reference(x), rtol=0, atol=0)
     assert convolution_calls == []
 
@@ -176,13 +185,13 @@ def test_kokoro_blocks_have_no_autotuned_convolution_left() -> None:
 
 
 _PRIVATE_API_CHANGED = (
-    "torch changed a private function Kokoro's convolutions call "
+    "torch changed a private function the switched convolutions call "
     "(torch._convolution or torch._C._get_fp32_precision_getter); "
-    "update _convolution / cudnn_conv_allows_tf32 in sie_server.adapters.kokoro.model"
+    "update _convolution / cudnn_conv_allows_tf32 in sie_server.adapters._conv_autotuning"
 )
 
 
-def test_private_convolution_op_keeps_the_signature_kokoro_calls() -> None:
+def test_private_convolution_op_keeps_the_signature_it_is_called_with() -> None:
     schemas = torch._C._jit_get_schemas_for_operator("aten::_convolution")
     default = [s for s in schemas if not s.overload_name]
     assert len(default) == 1, _PRIVATE_API_CHANGED
@@ -203,21 +212,21 @@ def test_private_convolution_op_keeps_the_signature_kokoro_calls() -> None:
     ], _PRIVATE_API_CHANGED
 
 
-def test_private_precision_getter_answers_for_every_level_kokoro_reads() -> None:
+def test_private_precision_getter_answers_for_every_level_read_here() -> None:
     for backend, op in (("cuda", "conv"), ("cuda", "all"), ("generic", "all")):
         assert torch._C._get_fp32_precision_getter(backend, op) in {"none", "ieee", "tf32"}, _PRIVATE_API_CHANGED
 
 
 def test_this_torch_build_supports_the_per_call_path() -> None:
-    assert kokoro_model.per_call_benchmark_supported() is True, _PRIVATE_API_CHANGED
-    assert kokoro_model._PER_CALL_BENCHMARK is True, _PRIVATE_API_CHANGED
+    assert conv_autotuning.per_call_benchmark_supported() is True, _PRIVATE_API_CHANGED
+    assert conv_autotuning._PER_CALL_BENCHMARK is True, _PRIVATE_API_CHANGED
 
 
 @pytest.mark.parametrize("owner_name", ["torch._convolution", "torch._C._get_fp32_precision_getter"])
 def test_a_missing_private_function_is_detected(monkeypatch: pytest.MonkeyPatch, owner_name: str) -> None:
     owner, name = owner_name.rsplit(".", 1)
     monkeypatch.delattr(torch._C if owner == "torch._C" else torch, name)
-    assert kokoro_model.per_call_benchmark_supported() is False
+    assert conv_autotuning.per_call_benchmark_supported() is False
 
 
 def test_a_changed_convolution_signature_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -227,20 +236,16 @@ def test_a_changed_convolution_signature_is_detected(monkeypatch: pytest.MonkeyP
         return torch.zeros(1)
 
     monkeypatch.setattr(torch, "_convolution", twelve_arguments)
-    assert kokoro_model.per_call_benchmark_supported() is False
+    assert conv_autotuning.per_call_benchmark_supported() is False
 
 
-def test_without_the_private_api_kokoro_keeps_torchs_convolutions(
+def test_without_the_private_api_a_model_keeps_torchs_convolutions(
     monkeypatch: pytest.MonkeyPatch, convolution_calls: list[tuple[Any, ...]]
 ) -> None:
-    monkeypatch.setattr(kokoro_model, "_PER_CALL_BENCHMARK", False)
+    monkeypatch.setattr(conv_autotuning, "_PER_CALL_BENCHMARK", False)
     layers, reference = _layers(), _layers()
     assert skip_conv_autotuning(layers) == 0
-    assert not [
-        m
-        for m in layers.modules()
-        if type(m) in (kokoro_model._Conv1dNoAutotune, kokoro_model._ConvTranspose1dNoAutotune)
-    ]
+    assert not [m for m in layers.modules() if type(m) in conv_autotuning._NO_AUTOTUNE.values()]
     with torch.inference_mode():
         for name, x in _inputs().items():
             torch.testing.assert_close(layers[name](x), reference[name](x), rtol=0, atol=0)

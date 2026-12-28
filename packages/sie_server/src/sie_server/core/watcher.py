@@ -45,7 +45,8 @@ class ModelChange:
     """Represents a detected change to a model.
 
     Attributes:
-        model_name: Name of the affected model (directory name).
+        model_name: Config file name without ``.yaml``, or the folder of an adapter.py.
+                    ``org/model`` is ``org__model`` here.
         change_type: Type of change (added, modified, deleted).
         path: Path to the changed file.
         timestamp: Unix timestamp when the change was detected.
@@ -275,7 +276,7 @@ class FileWatcher:
         self._schedule_callback(change)
 
     def _extract_model_name(self, path: Path) -> str | None:
-        """Extract the model name from a file path.
+        """Extract the file system name of a model from a file path.
 
         For flat YAML files directly in models/, the model name is derived from
         the filename (e.g., 'baai-bge-m3.yaml' -> 'baai-bge-m3').

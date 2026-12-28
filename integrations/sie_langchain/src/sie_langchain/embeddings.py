@@ -7,6 +7,8 @@ Provides drop-in replacement for OpenAI embeddings using SIE's inference server:
 
 from __future__ import annotations
 
+from typing import overload
+
 from langchain_core.embeddings import Embeddings
 from sie_sdk import SIEAsyncClient, SIEClient
 from sie_sdk.encoding import dense_embedding, sparse_embedding
@@ -195,7 +197,7 @@ class SIESparseEncoder:
     Provides encode_queries() and encode_documents() methods.
 
     Example:
-        >>> from langchain_pinecone import PineconeHybridSearchRetriever
+        >>> from langchain_community.retrievers import PineconeHybridSearchRetriever
         >>> from sie_langchain import SIEEmbeddings, SIESparseEncoder
         >>>
         >>> retriever = PineconeHybridSearchRetriever(
@@ -241,49 +243,51 @@ class SIESparseEncoder:
             )
         return self._client
 
-    def encode_queries(self, texts: list[str]) -> list[dict[str, list]]:
+    @overload
+    def encode_queries(self, texts: str) -> dict[str, list]: ...
+    @overload
+    def encode_queries(self, texts: list[str]) -> list[dict[str, list]]: ...
+    def encode_queries(self, texts: str | list[str]) -> dict[str, list] | list[dict[str, list]]:
         """Encode query texts to sparse vectors.
 
         Args:
-            texts: List of query texts to encode.
+            texts: One query text, as PineconeHybridSearchRetriever passes it, or a list of them.
 
         Returns:
-            List of dicts with "indices" and "values" keys.
+            A dict with "indices" and "values" keys for one text, or a list of them for a list.
         """
-        if not texts:
-            return []
+        return self._encode(texts, options={"is_query": True})
 
-        from sie_sdk.types import Item
-
-        items = [Item(text=text) for text in texts]
-        results = self.client.encode(
-            self._model,
-            items,
-            output_types=["sparse"],
-            options={"is_query": True},
-        )
-
-        return [sparse_embedding(result) for result in results]
-
-    def encode_documents(self, texts: list[str]) -> list[dict[str, list]]:
+    @overload
+    def encode_documents(self, texts: str) -> dict[str, list]: ...
+    @overload
+    def encode_documents(self, texts: list[str]) -> list[dict[str, list]]: ...
+    def encode_documents(self, texts: str | list[str]) -> dict[str, list] | list[dict[str, list]]:
         """Encode document texts to sparse vectors.
 
         Args:
-            texts: List of document texts to encode.
+            texts: One document text or a list of them.
 
         Returns:
-            List of dicts with "indices" and "values" keys.
+            A dict with "indices" and "values" keys for one text, or a list of them for a list.
         """
-        if not texts:
+        return self._encode(texts, options=None)
+
+    def _encode(
+        self, texts: str | list[str], *, options: dict[str, object] | None
+    ) -> dict[str, list] | list[dict[str, list]]:
+        if not texts and not isinstance(texts, str):
             return []
 
         from sie_sdk.types import Item
 
-        items = [Item(text=text) for text in texts]
+        items = [Item(text=text) for text in ([texts] if isinstance(texts, str) else texts)]
         results = self.client.encode(
             self._model,
             items,
             output_types=["sparse"],
+            options=options,
         )
+        vectors = [sparse_embedding(result) for result in results]
 
-        return [sparse_embedding(result) for result in results]
+        return vectors[0] if isinstance(texts, str) else vectors

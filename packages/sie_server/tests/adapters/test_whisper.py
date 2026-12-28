@@ -12,7 +12,7 @@ from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.whisper.adapter import WhisperAdapter
 from sie_server.core.prepared import AudioPayload, PreparedItem
 from sie_server.core.preprocessor.audio import AudioPreprocessor
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import AudioInput, Item
 
 
 def _payload(*, duration_ms: int = 1_000) -> AudioPayload:
@@ -63,7 +63,7 @@ def test_extract_requires_loaded_prepared_audio() -> None:
         adapter.extract([Item()])
     with pytest.raises(TypeError, match="non-audio prepared item"):
         adapter.extract(
-            [Item()],
+            [Item(audio=AudioInput(data=b"wav"))],
             prepared_items=[SimpleNamespace(payload=object())],
         )
 
