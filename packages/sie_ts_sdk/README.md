@@ -426,6 +426,10 @@ credit balance ran out, and none is billed.
 lists how each response is classified; the TypeScript and Python SDKs
 both test against it.
 
+An error that carries `X-Should-Retry: false` is never retried, whatever its
+status, code or `Retry-After`. The SDK throws its typed error at once, as with
+an exhausted retry budget.
+
 `jobs.submit` and `batches.create` start new work each time the server
 accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or
 `503 KEY_STATE_UNAVAILABLE` that carries `Retry-After`: the gateway sends

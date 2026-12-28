@@ -54,7 +54,12 @@ import {
   readRequestId,
   throwIfModelLoadFailed,
 } from "./parsing.js";
-import { applyRetryJitter, computeOomBackoff, retryAfterOrDefault } from "./retry.js";
+import {
+  applyRetryJitter,
+  computeOomBackoff,
+  mustNotBeRetried,
+  retryAfterOrDefault,
+} from "./retry.js";
 
 /** Options controlling the provisioning retry loop. */
 export interface ProvisioningOptions {
@@ -277,7 +282,8 @@ export async function admissionRetryDelay(
  *
  * A submit is not idempotent. Only a 503 with a code in
  * {@link SUBMIT_RETRY_503_ERROR_CODES} and a usable `Retry-After` is retried,
- * because the gateway sends that before it accepts anything. The wait and the
+ * because the gateway sends that before it accepts anything, and only if the
+ * server does not forbid it (`mustNotBeRetried`). The wait and the
  * give-up are those of {@link admissionRetryDelay}: once the next wait does not
  * fit in the budget, the response is thrown as it is. Mirrors the Python SDK's
  * `submit_retry_delay`.
@@ -289,6 +295,7 @@ export async function submitRetryDelay(
   opts: { startTime: number; provisionTimeoutMs: number },
 ): Promise<number | undefined> {
   if (response.status !== 503 || getRetryAfter(response) === undefined) return undefined;
+  if (mustNotBeRetried(response)) return undefined;
   const code = await getErrorCode(response.clone());
   if (code === undefined || !SUBMIT_RETRY_503_ERROR_CODES.has(code)) return undefined;
   return admissionRetryDelay(response, opts);
@@ -305,7 +312,8 @@ export interface GenerationRetryState {
  *
  * Only explicit pre-execution signals are retried: `503 PROVISIONING`,
  * `503 MODEL_LOADING`, `503 RESOURCE_EXHAUSTED` and the admission rejections
- * of {@link admissionRetryDelay}. Any other answer throws its typed error.
+ * of {@link admissionRetryDelay}. Any other answer, and one that the server
+ * says not to retry, throws its typed error.
  * Shared by the buffered calls and the streams, so a refusal is treated the
  * same whether it is an HTTP status or the first event of a stream. Mirrors
  * the Python SDK's `next_stream_retry_delay`.
@@ -321,6 +329,7 @@ export async function generationRetryDelay(
 
   // 502 MODEL_LOAD_FAILED is terminal — surface immediately.
   await throwIfModelLoadFailed(response, model);
+  if (mustNotBeRetried(response)) await throwFinalRefusal(response, opts, state.oomRetries);
 
   if (response.status === 503) {
     const errorCode = await getErrorCode(response.clone());
@@ -417,21 +426,37 @@ export async function generationRetryDelay(
  */
 async function throwIfAcceptedRefused(
   response: Response,
-  { model, gpu }: ProvisioningOptions,
+  opts: ProvisioningOptions,
   retries: number,
+): Promise<void> {
+  const when = " when the accepted request answered; it is not sent again";
+  await throwFinalRefusal(response, opts, retries, when);
+}
+
+/**
+ * Throw the typed error of a capacity or admission refusal that is not
+ * retried. `why` ends the message of a capacity error. Any other response
+ * returns.
+ *
+ * @internal
+ */
+export async function throwFinalRefusal(
+  response: Response,
+  { model, gpu }: Pick<ProvisioningOptions, "model" | "gpu">,
+  retries: number,
+  why = "; the server says not to retry",
 ): Promise<void> {
   if (response.status !== 503 && response.status !== HTTP_TOO_MANY_REQUESTS) return;
   const errorCode = response.status === 503 ? await getErrorCode(response.clone()) : undefined;
   const retryAfter = getRetryAfter(response);
   const param = await getErrorParam(response.clone());
   const request = parseRequestMetadata(response.headers);
-  const when = "when the accepted request answered; it is not sent again";
   if (errorCode === PROVISIONING_ERROR_CODE) {
-    throw new ProvisioningError(`No capacity ${when}`, gpu, retryAfter, param, request);
+    throw new ProvisioningError(`No capacity${why}`, gpu, retryAfter, param, request);
   }
   if (errorCode === MODEL_LOADING_ERROR_CODE) {
     throw new ModelLoadingError(
-      `Model '${model}' was still loading ${when}`,
+      `Model '${model}' was still loading${why}`,
       model,
       param,
       request,
@@ -439,7 +464,7 @@ async function throwIfAcceptedRefused(
     );
   }
   if (errorCode === RESOURCE_EXHAUSTED_ERROR_CODE) {
-    throw new ResourceExhaustedError(`Server resource exhausted for model '${model}' ${when}`, {
+    throw new ResourceExhaustedError(`Server resource exhausted for model '${model}'${why}`, {
       model,
       retries,
       param,

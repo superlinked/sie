@@ -8,6 +8,7 @@ export const JSON_CONTENT_TYPE = "application/json";
 export const HTTP_CLIENT_ERROR_MIN = 400;
 export const HTTP_CLIENT_ERROR_MAX = 499;
 export const HTTP_GATEWAY_TIMEOUT = 504;
+export const SHOULD_RETRY_HEADER = "X-Should-Retry";
 
 // Default timeouts and delays. The per-attempt timeout must outlast the
 // gateway's default 120 s request deadline, so its typed 504 reaches the caller

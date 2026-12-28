@@ -66,9 +66,10 @@ executable.
 - `retry_classification.json` — how the SDKs classify a non-2xx response to a
   buffered call: `retry` or `terminal` for the idempotent operations (encode,
   score, extract), for generation and for a job or batch submit, keyed by
-  status, error code, and whether a usable `Retry-After` is present. It also
-  pins how a `Retry-After` value is parsed (delay seconds or an HTTP date; a
-  past date means retry now).
+  status, error code, whether a usable `Retry-After` is present, and whether
+  the server says not to retry (`X-Should-Retry: false`). It also pins how a
+  `Retry-After` value is parsed (delay seconds or an HTTP date; a past date
+  means retry now).
 - `sdk_requests.json` — the HTTP request each SDK sends for the same call to
   encode, score, extract, generate, the chat route and the Responses route:
   method, path, the headers that carry meaning, and the decoded body. Each

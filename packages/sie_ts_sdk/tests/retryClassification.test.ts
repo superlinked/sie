@@ -11,7 +11,17 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SIEClient } from "../src/client.js";
-import { IncompleteBatchError, SIEConnectionError, SIEError, ServerError } from "../src/errors.js";
+import {
+  IncompleteBatchError,
+  LoraLoadingError,
+  ModelLoadingError,
+  ProvisioningError,
+  RateLimitError,
+  ResourceExhaustedError,
+  SIEConnectionError,
+  SIEError,
+  ServerError,
+} from "../src/errors.js";
 import { getRetryAfter } from "../src/internal/retry.js";
 import { packMessage } from "../src/msgpack.js";
 
@@ -155,6 +165,38 @@ describe("shared retry classification table", () => {
     idempotent: "retry",
     generation: "terminal",
   };
+
+  const NOT_RETRIED = {
+    provisioning: ProvisioningError,
+    model_loading: ModelLoadingError,
+    resource_exhausted: ResourceExhaustedError,
+    queue_full: ServerError,
+    rate_limit: RateLimitError,
+    gateway_timeout: ServerError,
+    lora_loading: LoraLoadingError,
+  };
+  for (const operation of OPERATIONS) {
+    for (const [name, errorClass] of Object.entries(NOT_RETRIED)) {
+      // The generation calls never retry a loading LoRA.
+      if (name === "lora_loading" && operation !== "encode") continue;
+      it(`${operation}: ${name} that must not be retried throws its typed error at once`, async () => {
+        const testCase = [...fixture.responses, LORA_LOADING].find((entry) => entry.name === name);
+        if (testCase === undefined) throw new Error(`no case ${name}`);
+        mockFetch
+          .mockResolvedValueOnce(
+            fixtureResponse({
+              ...testCase,
+              headers: { ...testCase.headers, "X-Should-Retry": "False" },
+            }),
+          )
+          .mockResolvedValueOnce(successFor(operation));
+        const outcome = await settle(call(new SIEClient("http://localhost:8080"), operation), 0);
+        expect(outcome.ok ? undefined : outcome.error).toBeInstanceOf(errorClass);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+    }
+  }
+
   const withHint = (testCase: ResponseCase, hint: string): Response =>
     fixtureResponse({ ...testCase, headers: { ...testCase.headers, "Retry-After": hint } });
 
