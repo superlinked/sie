@@ -57,6 +57,17 @@ def _freeze_session_heap() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _restore_sie_environment() -> Generator[None]:
+    # ``serve`` writes SIE_* variables for the server process it starts and reads
+    # them as defaults, so one test's values would configure the next test.
+    before = {name: value for name, value in os.environ.items() if name.startswith("SIE_")}
+    yield
+    for name in [name for name in os.environ if name.startswith("SIE_") and name not in before]:
+        del os.environ[name]
+    os.environ.update(before)
+
+
+@pytest.fixture(autouse=True)
 def _restore_logging() -> Generator[None]:
     """Undo ``configure_logging``, which ``serve`` also calls: it changes these loggers for the whole process."""
     loggers = [logging.getLogger(name) for name in (None, "sie_server", "uvicorn.access", "httpx")]
