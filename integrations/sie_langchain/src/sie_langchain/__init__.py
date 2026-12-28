@@ -19,7 +19,7 @@ Example:
     >>> entities = extractor.invoke("John Smith works at Acme Corp")
 
 Hybrid search example:
-    >>> from langchain_pinecone import PineconeHybridSearchRetriever
+    >>> from langchain_community.retrievers import PineconeHybridSearchRetriever
     >>> from sie_langchain import SIEEmbeddings, SIESparseEncoder
     >>>
     >>> retriever = PineconeHybridSearchRetriever(

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from pathlib import Path
 
 import chromadb
 import numpy as np
+from chromadb import Documents, EmbeddingFunction, Embeddings, K, Schema, SparseVector, SparseVectorIndexConfig
 from sie_chroma import SIEEmbeddingFunction, SIESparseEmbeddingFunction
 
 
@@ -157,23 +159,19 @@ class TestSIESparseEmbeddingFunction:
 
         assert isinstance(embeddings, list)
         assert len(embeddings) == len(sample_documents)
-        # Each embedding should be a dict mapping int -> float
         for embedding in embeddings:
-            assert isinstance(embedding, dict)
-            assert len(embedding) > 0
-            # Keys should be ints (token indices), values should be floats (weights)
-            for key, value in embedding.items():
-                assert isinstance(key, int)
-                assert isinstance(value, float)
+            assert isinstance(embedding, SparseVector)
+            assert len(embedding.indices) == len(embedding.values) > 0
 
     def test_embed_empty_list_no_client_call(self, mock_sie_client: object) -> None:
-        """Test that empty input doesn't call the client."""
+        """Test that empty input doesn't call the client (ChromaDB itself refuses an empty result)."""
         embedding_function = SIESparseEmbeddingFunction(model="test-model")
         embedding_function._client = mock_sie_client
 
-        result = embedding_function([])
+        with contextlib.suppress(ValueError):
+            embedding_function([])
 
-        assert result == []
+        assert embedding_function.embed_query([]) == []
         mock_sie_client.encode.assert_not_called()
 
     def test_embed_single_document(self, mock_sie_client: object) -> None:
@@ -184,8 +182,8 @@ class TestSIESparseEmbeddingFunction:
         embeddings = embedding_function(["Single document"])
 
         assert len(embeddings) == 1
-        assert isinstance(embeddings[0], dict)
-        assert len(embeddings[0]) > 0
+        assert isinstance(embeddings[0], SparseVector)
+        assert len(embeddings[0].indices) > 0
 
     def test_deterministic_sparse_embeddings(self, mock_sie_client: object) -> None:
         """Test that same text produces same sparse embedding."""
@@ -246,13 +244,81 @@ class TestSIESparseEmbeddingFunction:
         # Should accept Documents (list[str])
         result = embedding_function(sample_documents)
 
-        # Should return SparseEmbeddings (list[dict[int, float]])
+        # Should return SparseEmbeddings (list[SparseVector])
         assert isinstance(result, list)
-        assert all(isinstance(e, dict) for e in result)
-        for embedding in result:
-            for k, v in embedding.items():
-                assert isinstance(k, int)
-                assert isinstance(v, float)
+        assert all(isinstance(e, SparseVector) for e in result)
+
+    def test_indices_are_put_in_ascending_order(self, mock_sie_client: object) -> None:
+        """The server may answer in any order; SparseVector refuses all but ascending indices."""
+        mock_sie_client.encode.side_effect = None
+        mock_sie_client.encode.return_value = [
+            {"sparse": {"indices": np.array([7, 2, 5]), "values": np.array([0.75, 0.25, 0.5])}}
+        ]
+        embedding_function = SIESparseEmbeddingFunction(model="test-model")
+        embedding_function._client = mock_sie_client
+
+        assert embedding_function(["text"]) == [SparseVector(indices=[2, 5, 7], values=[0.25, 0.5, 0.75])]
+
+    def test_sparse_index_accepts_the_function_and_restores_it(self) -> None:
+        """The documented use: a sparse index that embeds each document."""
+        settings = {"base_url": "https://sie.example.com", "model": "my/model", "timeout_s": 5.0}
+        schema = Schema().create_index(
+            key="sparse_embedding",
+            config=SparseVectorIndexConfig(
+                source_key=K.DOCUMENT, embedding_function=SIESparseEmbeddingFunction(**settings)
+            ),
+        )
+
+        restored = Schema.deserialize_from_json(schema.serialize_to_json())
+
+        function = restored.keys["sparse_embedding"].sparse_vector.sparse_vector_index.config.embedding_function
+        assert isinstance(function, SIESparseEmbeddingFunction)
+        assert function.get_config() == {**settings, "gpu": None, "options": None}
+
+
+class TestReopenedCollection:
+    """ChromaDB stores the function's name and settings with the collection."""
+
+    def test_collection_opened_without_a_function_keeps_the_model(self, tmp_path: Path) -> None:
+        settings = {
+            "base_url": "https://sie.example.com",
+            "model": "my/model",
+            "gpu": "l4",
+            "options": {"normalize": False},
+            "timeout_s": 5.0,
+        }
+        chromadb.PersistentClient(tmp_path).create_collection(
+            "papers", embedding_function=SIEEmbeddingFunction(**settings)
+        )
+
+        reopened = chromadb.PersistentClient(tmp_path).get_collection("papers")
+
+        function = reopened.configuration["embedding_function"]
+        assert isinstance(function, SIEEmbeddingFunction)
+        assert function.get_config() == settings
+
+    def test_collection_stored_without_a_name_still_opens(self, tmp_path: Path, mock_sie_client: object) -> None:
+        """Collections written before the function had a name are stored as ``legacy``."""
+
+        class Unnamed(EmbeddingFunction[Documents]):
+            def __init__(self) -> None:
+                pass
+
+            def __call__(self, input: Documents) -> Embeddings:
+                return [np.ones(384, dtype=np.float32) for _ in input]
+
+        chromadb.PersistentClient(tmp_path).create_collection("papers", embedding_function=Unnamed()).add(
+            ids=["1"], documents=["text"]
+        )
+        embedding_function = SIEEmbeddingFunction(model="test-model")
+        embedding_function._client = mock_sie_client
+
+        reopened = chromadb.PersistentClient(tmp_path).get_or_create_collection(
+            "papers", embedding_function=embedding_function
+        )
+
+        assert reopened.query(query_texts=["text"], n_results=1)["ids"] == [["1"]]
+        assert mock_sie_client.encode.call_args.kwargs["options"] == {"is_query": True}
 
 
 class TestQueryMode:
@@ -297,7 +363,7 @@ class TestQueryMode:
         embeddings = embedding_function.embed_query(["What is machine learning?"])
 
         assert len(embeddings) == 1
-        assert isinstance(embeddings[0], dict)
+        assert isinstance(embeddings[0], SparseVector)
         call_kwargs = mock_sie_client.encode.call_args.kwargs
         assert call_kwargs["output_types"] == ["sparse"]
         assert call_kwargs["options"] == {"is_query": True}

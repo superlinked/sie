@@ -223,7 +223,7 @@ impl LocalWorkerHarness {
             .env("SIE_MACHINE_PROFILE", "l4")
             .env("SIE_BUNDLE", "default")
             .env("SIE_IPC_SOCKET_PATH", ipc_socket)
-            .env("SIE_WORKER_PROBE_PORT", free_tcp_port().to_string())
+            .env("SIE_WORKER_PROBE_PORT", "0")
             .env("SIE_WORKER_ID", "loopback-worker")
             .env("SIE_WORKER_PING_INTERVAL_MS", "500")
             .env("RUST_LOG", "info,sie_server_sidecar=debug")
@@ -242,14 +242,6 @@ impl Drop for LocalWorkerHarness {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
-}
-
-fn free_tcp_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 // ---------------------------------------------------------------------------

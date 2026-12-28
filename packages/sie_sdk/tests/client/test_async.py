@@ -101,6 +101,14 @@ class TestSIEAsyncClientInit:
             await client.close()
 
     @pytest.mark.asyncio
+    async def test_idle_connection_is_given_up_before_uvicorn_closes_it(self) -> None:
+        """A request that is sent while uvicorn closes the connection, after 5 s, is lost."""
+        with patch("sie_sdk.client.async_.aiohttp.TCPConnector", wraps=aiohttp.TCPConnector) as connector:
+            async with SIEAsyncClient("http://localhost:8080") as client:
+                client._ensure_session()
+        assert connector.call_args.kwargs["keepalive_timeout"] < 5
+
+    @pytest.mark.asyncio
     async def test_max_concurrency_creates_semaphore(self) -> None:
         client = SIEAsyncClient("http://localhost:8080", max_concurrency=10)
         assert client._semaphore is not None

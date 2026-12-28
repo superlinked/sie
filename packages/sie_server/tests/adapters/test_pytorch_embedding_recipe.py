@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from sie_server.adapters.pytorch_embedding.adapter import PyTorchEmbeddingAdapter
-from sie_server.types.inputs import AudioInput, Item
+from sie_server.types.inputs import AudioInput, InvalidInputError, Item
 
 QUERY_TEMPLATE = "task: search result | query: {text}"
 DOCUMENT_TEMPLATE = "title: none | text: {text}"
@@ -133,7 +133,7 @@ class TestTextOnly:
     )
     def test_items_carrying_media_are_refused_not_stripped(self, item: Item, modality: str) -> None:
         adapter = _adapter(_wide(4))
-        with pytest.raises(ValueError, match=modality):
+        with pytest.raises(InvalidInputError, match=modality):
             adapter.encode([item], ["dense"])
 
     def test_the_model_encode_path_refuses_media_too(self) -> None:

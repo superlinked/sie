@@ -19,8 +19,9 @@ import json
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from dataclasses import replace
+from itertools import pairwise
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -54,7 +55,7 @@ class _FakeGenAdapter(GenerationAdapter):
 
     spec = AdapterSpec(inputs=("text",), outputs=("tokens",), unload_fields=())
 
-    def __init__(self, script: list[GenerationChunk], *, hold_event: asyncio.Event | None = None) -> None:
+    def __init__(self, script: Iterable[GenerationChunk], *, hold_event: asyncio.Event | None = None) -> None:
         self._device = None
         self._script = script
         self._hold = hold_event
@@ -2883,7 +2884,7 @@ _STRICT_WEATHER_TOOLS = (
 
 
 def _strict_tool_processor(
-    script: list[GenerationChunk], *, backend: str | None, parser: str = "qwen3_coder"
+    script: Iterable[GenerationChunk], *, backend: str | None, parser: str = "qwen3_coder"
 ) -> tuple[StreamingProcessor, AsyncMock, dict[str, Any]]:
     nc = AsyncMock()
     adapter = _FakeGenAdapter(script)
@@ -3021,6 +3022,36 @@ async def test_streaming_valid_strict_arguments_are_released() -> None:
 
     assert _tool_call_deltas(chunks)[1]["function"]["arguments"] == '{"value":1.5}'
     assert [chunk for chunk in chunks if chunk.get("done") is True][-1].get("error") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1, 2])
+async def test_streaming_output_after_a_strict_call_reaches_its_end(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    """The gateway ends a stream without a chunk for ten seconds, also while the worker holds chunks back."""
+    now = 0.0
+    monkeypatch.setattr(streaming_mod, "time", MagicMock(wraps=time, monotonic=lambda: now))
+
+    def script() -> Iterator[GenerationChunk]:
+        nonlocal now
+        yield GenerationChunk(text_delta=_measure_call(("value", "1.5")), is_first=True)
+        for _ in range(30):
+            now += 1.0
+            yield GenerationChunk(text_delta="more ")
+        yield GenerationChunk(text_delta="", done=True, finish_reason="stop")
+
+    proc, nc, _captured = _strict_tool_processor(script(), backend="xgrammar")
+    published: list[float] = []
+    nc.publish.side_effect = lambda *_args: published.append(now)
+    generate = {"prompt": "measure", "max_new_tokens": 64, "tools": list(_STRICT_MEASURE_TOOLS), "stream": True, "n": n}
+
+    await proc.process(_make_msg(_make_work_item(generate=generate)), "test/model")
+
+    assert max(after - before for before, after in pairwise([0.0, *published])) < 10
+    chunks = _decode_chunks(nc)
+    assert _tool_call_deltas(chunks)[1]["function"]["arguments"] == '{"value":1.5}'
+    assert "".join(chunk.get("text_delta") or "" for chunk in chunks) == "more " * 30
+    assert chunks[-1]["done"] is True
+    assert chunks[-1].get("error") is None
 
 
 _QWEN_WEATHER_CALL = (
