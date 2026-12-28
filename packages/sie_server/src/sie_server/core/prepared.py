@@ -220,7 +220,7 @@ class NemoColEmbedPayload(Payload):
         original_size: Original image size (width, height) for debugging.
     """
 
-    pixel_values: Any  # torch.Tensor [num_tiles, 3, 448, 448]
+    pixel_values: Any  # torch.Tensor [num_tiles, 3, 448, 448]; None for an item without an image
     input_ids: Any  # torch.Tensor [seq_len]
     attention_mask: Any  # torch.Tensor [seq_len]
     num_tiles: int

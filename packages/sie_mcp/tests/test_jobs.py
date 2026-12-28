@@ -109,6 +109,17 @@ async def test_rejects_invalid_base64() -> None:
         await jobs.docs_to_markdown(client, document_base64="!!not base64!!", filename="a.pdf")
 
 
+async def test_line_breaks_in_the_base64_are_ignored() -> None:
+    client = _FakeClient({"markdown": "x"})
+    document = b"document bytes " * 20
+
+    await jobs.docs_to_markdown(
+        client, document_base64=base64.encodebytes(document).decode(), max_document_bytes=len(document)
+    )
+
+    assert client.calls[0]["items"] == {"document": {"data": document}}
+
+
 async def test_rejects_oversize_document() -> None:
     client = _FakeClient({"markdown": "x"})
     oversize = base64.b64encode(b"a" * 1024).decode()
@@ -117,6 +128,14 @@ async def test_rejects_oversize_document() -> None:
         await jobs.docs_to_markdown(client, document_base64=oversize, filename="a.pdf", max_document_bytes=512)
     # Rejected at the edge — no cluster call made.
     assert client.calls == []
+
+
+async def test_metadata_names_the_pages_that_docling_could_not_read() -> None:
+    client = _FakeClient({"markdown": "# Title\n\nbody", "document": {}, "missing_pages": [2, 5]})
+
+    result = await jobs.docs_to_markdown(client, document_base64="", filename="report.pdf")
+
+    assert result["metadata"]["missing_pages"] == [2, 5]
 
 
 async def test_metadata_reports_docling_engine() -> None:

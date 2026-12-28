@@ -7,15 +7,14 @@ export const JSON_CONTENT_TYPE = "application/json";
 
 export const HTTP_CLIENT_ERROR_MIN = 400;
 export const HTTP_CLIENT_ERROR_MAX = 499;
-export const HTTP_SERVER_ERROR_MIN = 500;
-export const HTTP_SERVER_ERROR_MAX = 599;
 export const HTTP_GATEWAY_TIMEOUT = 504;
 
 // Default timeouts and delays. The per-attempt timeout must outlast the
-// gateway's default 120 s request deadline so its typed 504 reaches the caller
-// before the client gives up on a request the server is still running
-// (matches the Python SDK's DEFAULT_READ_TIMEOUT_S).
-export const DEFAULT_TIMEOUT = 150_000; // 150 seconds
+// gateway's default 120 s request deadline, so its typed 504 reaches the caller
+// before the client gives up on a request the server is still running, and the
+// 303 that a server on Modal sends a little after 150 s (matches the Python
+// SDK's DEFAULT_READ_TIMEOUT_S).
+export const DEFAULT_TIMEOUT = 180_000; // 180 seconds
 // Floor for long-running POSTs (jobs.submit / files.upload / batches.create) so
 // a large upload / job preflight / batch creation does not abort while the
 // server keeps working. Matches the Python SDK's 120s floor.
@@ -23,6 +22,10 @@ export const DEFAULT_LONG_RUNNING_TIMEOUT = 120_000; // 2 minutes
 export const DEFAULT_PROVISION_TIMEOUT = 900_000; // 15 minutes (900s matches the Python SDK's DEFAULT_PROVISION_TIMEOUT_S)
 export const DEFAULT_RETRY_DELAY = 5_000; // 5 seconds (matches Python SDK)
 export const DEFAULT_MAX_RETRY_DELAY = 30_000; // 30 seconds
+// The shortest wait for a Retry-After hint. A server that keeps answering
+// "Retry-After: 0", or a date in the past, would otherwise get thousands of
+// requests a second from one client for the whole retry budget.
+export const RETRY_AFTER_MIN_DELAY = 100;
 export const DEFAULT_LEASE_RENEWAL_INTERVAL = 60_000; // 1 minute
 
 // jobs.wait() polling — mirrors the Python SDK's jobs.wait defaults.

@@ -18,7 +18,7 @@ from sie_server.core.inference_output import EncodeOutput, ExtractOutput
 from sie_server.core.prepared import LightOnOCR3Payload, LightOnOCRPayload, PreparedItem
 from sie_server.core.preprocessor import LightOnOCRPreprocessor
 from sie_server.core.preprocessor.vision import LightOnOCR3Preprocessor
-from sie_server.types.inputs import InvalidMediaError, decode_image
+from sie_server.types.inputs import InvalidInputError, InvalidMediaError, decode_image
 from sie_server.types.responses import Entity
 
 if TYPE_CHECKING:
@@ -457,7 +457,7 @@ class LightOnOCRAdapter(ModelAdapter):
         """
         images = item.images
         if not images or len(images) == 0:
-            raise ValueError(_ERR_NO_IMAGES)
+            raise InvalidInputError(_ERR_NO_IMAGES)
 
         # decode_image raises InvalidMediaError (-> 400 INVALID_INPUT) on
         # non-bytes or undecodable payloads.

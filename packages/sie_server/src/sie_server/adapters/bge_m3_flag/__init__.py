@@ -26,6 +26,7 @@ from sie_server.adapters._transformers_compat import install_transformers_securi
 from sie_server.adapters._types import ERR_NOT_LOADED, ERR_REQUIRES_TEXT, ComputePrecision
 from sie_server.adapters.bge_m3_score_mixin import BGEM3ScoreMixin
 from sie_server.core.inference_output import EncodeOutput, SparseVector
+from sie_server.types.inputs import InvalidInputError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -231,7 +232,7 @@ class BGEM3FlagAdapter(BGEM3ScoreMixin, BaseAdapter):
         texts = []
         for item in items:
             if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="BGEM3FlagAdapter"))
+                raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="BGEM3FlagAdapter"))
             text = item.text
             if instruction is not None:
                 text = f"{instruction} {text}"

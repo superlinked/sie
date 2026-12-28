@@ -168,6 +168,15 @@ def _pil_to_jpeg_bytes(image: Image.Image, *, quality: int = DEFAULT_JPEG_QUALIT
     Returns:
         JPEG bytes.
     """
+    # The RGB conversion clips these modes to 0-255, as it does an array of
+    # the same depth.
+    if image.mode in ("I", "F") or image.mode.startswith("I;16"):
+        msg = (
+            f"Expected a uint8 image, got mode {image.mode}. "
+            "Scale the pixels to 0-255 and convert with `.astype(np.uint8)`."
+        )
+        raise ValueError(msg)
+
     # Convert to RGB if necessary (JPEG doesn't support alpha)
     if image.mode in ("RGBA", "LA", "P"):
         image = image.convert("RGB")

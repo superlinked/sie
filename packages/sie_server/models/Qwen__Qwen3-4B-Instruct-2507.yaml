@@ -42,10 +42,10 @@ tasks:
       # Validated for code generation before enabling the code alias.
       # Backs the model="code" alias. Informational (not request-gated).
       code: true
-      # Backs the model="sql" alias. NOTE: this profile runs the outlines
-      # backend (no ebnf), so SQL output here relies on the model's native
+      # Backs the model="sql" alias. NOTE: this model does not advertise
+      # ``"ebnf"``, so SQL output here relies on the model's native
       # text-to-SQL ability, NOT an EBNF grammar constraint. Re-add ``"ebnf"``
-      # to ``grammar`` above (behind an xgrammar profile + via-SIE EBNF smoke)
+      # to ``grammar`` above (after a via-SIE EBNF smoke)
       # to enable grammar-constrained SQL. Informational (not request-gated).
       sql: true
     # Forwarded through the bounded template-kwargs contract to
