@@ -20,7 +20,7 @@ from sie_server.adapters._utils import validate_output_types
 from sie_server.adapters.bge_m3_score_mixin import BGEM3ScoreMixin
 from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
 from sie_server.core.inference_output import EncodeOutput, SparseVector
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerFast, XLMRobertaModel
@@ -154,7 +154,13 @@ class BGEM3FlashAdapter(BGEM3ScoreMixin, PEFTLoRAMixin, FlashBaseAdapter):
         # Resolve the actual directory: could be a local path or HF model ID
         base_path = Path(model_path)
         if not base_path.is_dir():
-            base_path = Path(snapshot_download(model_path, revision=self._revision))
+            base_path = Path(
+                snapshot_download(
+                    model_path,
+                    revision=self._revision,
+                    allow_patterns=["colbert_linear.pt", "sparse_linear.pt"],
+                )
+            )
 
         colbert_path = base_path / "colbert_linear.pt"
         if colbert_path.exists():
@@ -450,7 +456,7 @@ class BGEM3FlashAdapter(BGEM3ScoreMixin, PEFTLoRAMixin, FlashBaseAdapter):
         texts = []
         for item in items:
             if item.text is None:
-                raise ValueError("BGEM3FlashAdapter requires text input")
+                raise InvalidInputError("BGEM3FlashAdapter requires text input")
             text = item.text
             if instruction is not None:
                 text = f"{instruction} {text}"

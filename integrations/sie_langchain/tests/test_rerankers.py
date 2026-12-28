@@ -157,6 +157,13 @@ class TestSIEReranker:
         assert result[0].metadata["page"] == 1
         assert "relevance_score" in result[0].metadata
 
+    def test_compress_documents_keeps_the_document_id(self, mock_sie_client: object) -> None:
+        reranker = SIEReranker(client=mock_sie_client, model="test-reranker")
+
+        result = reranker.compress_documents([Document(page_content="text", id="doc-1")], "query")
+
+        assert result[0].id == "doc-1"
+
     def test_custom_model(self, mock_sie_client: object) -> None:
         """Test using a custom model name."""
         reranker = SIEReranker(client=mock_sie_client, model="custom/reranker-model")

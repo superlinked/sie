@@ -651,12 +651,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # haven't surfaced as a typed kwarg yet.
         self._disable_cuda_graph = disable_cuda_graph
         self._attention_backend = attention_backend
-        # SGLang structured-output backend. Defaults to Outlines. A prior
-        # revision forced Qwen3.5 to XGrammar because the worker-side
-        # Outlines preflight crashed on the transformers>=5 tokenizer
-        # ("'TokenizersBackend' object has no attribute 'vocabulary'");
-        # ``compile_outlines`` now wraps the tokenizer in Outlines'
-        # ``TransformerTokenizer`` adapter, so Outlines works again. Model
+        # SGLang structured-output backend. Defaults to Outlines. Model
         # configs advertising grammar support should set this explicitly,
         # e.g. "outlines" or "xgrammar". Pass ``None`` to omit the flag
         # entirely and let SGLang pick its own default.
@@ -1070,6 +1065,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         extra_env["SIE_SGLANG_CHAT_TOOLS_AS_SENT"] = "1"
         if self._grammar_backend == "outlines":
             extra_env["SIE_SGLANG_OUTLINES_MASK_REUSE"] = "1"
+        if self._grammar_backend == "xgrammar":
+            extra_env["SIE_SGLANG_LLGUIDANCE_JSON"] = "1"
         if self._json_number_max_digits is not None:
             extra_env[_JSON_NUMBER_MAX_DIGITS_ENV] = str(self._json_number_max_digits)
         admin_key = self._lora.issue_admin_key(required=self._LORA_ROUTES_NEED_ADMIN_KEY)

@@ -331,6 +331,12 @@ class ModelRegistry:
         # must stay an empty set — collapsing it to None would advertise the
         # ENTIRE catalog to the gateway from a worker that can serve none of it.
         self._model_filter = set(model_filter) if model_filter is not None else None
+        # The filter as given, the ids that it left out at startup, and the
+        # models it left out with all their profiles. ``_model_filter`` follows
+        # later config updates, so it cannot answer that.
+        self._startup_filter = frozenset(model_filter) if model_filter is not None else None
+        self._startup_left_out_ids: frozenset[str] | None = None
+        self._startup_left_out_models: frozenset[str] = frozenset()
         self._device = device
         self._devices = _normalize_devices(device, devices)
         self._device_order = {name: i for i, name in enumerate(self._devices)}
@@ -619,6 +625,13 @@ class ModelRegistry:
         from sie_sdk.storage import is_cloud_path
 
         all_configs = load_model_configs(models_dir)
+        if self._startup_left_out_ids is None:
+            kept = {name for name in all_configs if self._startup_filter is None or name in self._startup_filter}
+            self._startup_left_out_ids = frozenset(all_configs) - kept
+            self._startup_left_out_models = frozenset(
+                {name.partition(":")[0] for name in self._startup_left_out_ids}
+                - {name.partition(":")[0] for name in kept}
+            )
         prospective = {
             name: config
             for name, config in all_configs.items()
@@ -2598,11 +2611,35 @@ class ModelRegistry:
         self._refresh_worker_metric_catalog()
         return updated_ids | removed_ids
 
-    async def add_config_async(self, config: ModelConfig, model_dir: Path | None = None) -> set[str]:
-        """Add a model config, draining removed loaded variants while no load is admitted."""
+    async def add_config_async(
+        self,
+        config: ModelConfig,
+        model_dir: Path | None = None,
+        *,
+        keep_startup_filter: bool = False,
+    ) -> set[str]:
+        """Add a model config, draining removed loaded variants while no load is admitted.
+
+        Args:
+            config: The model configuration.
+            model_dir: Optional directory for custom adapter resolution.
+            keep_startup_filter: Do not add ids that the startup filter left out.
+
+        Returns:
+            Concrete config ids considered by this update. Empty when the
+            startup filter left out all of them.
+        """
+        if keep_startup_filter:
+            # Nothing to change, so do not hold up requests for the lease.
+            _, updated_ids, removed_ids = self._prepare_config_update(config)
+            if not removed_ids and updated_ids == self._left_out_at_startup(updated_ids):
+                return set()
         update_lock = self._get_config_update_lock()
         async with self._config_mutation_lease(), update_lock:
             expanded, updated_ids, removed_ids = self._prepare_config_update(config)
+            left_out = self._left_out_at_startup(updated_ids) if keep_startup_filter else set()
+            expanded = {name: value for name, value in expanded.items() if name not in left_out}
+            updated_ids -= left_out
             await asyncio.to_thread(self._preflight_config_update, expanded, updated_ids, removed_ids)
             changed_ids = {
                 model_id
@@ -2618,7 +2655,7 @@ class ModelRegistry:
                             await self._do_unload(model_id, reason="config_change")
                     for model_id in sorted(removed_ids):
                         self._drop_config_entry(model_id)
-            self._apply_config_entry(config, model_dir)
+            self._apply_config_entry(config, model_dir, left_out=left_out)
             self._loader.update_configs(self._configs)
             self._refresh_worker_metric_catalog()
             return updated_ids | removed_ids
@@ -2645,6 +2682,23 @@ class ModelRegistry:
 
             self._refresh_worker_metric_catalog()
             return removed_ids
+
+    def _left_out_at_startup(self, model_ids: Collection[str]) -> set[str]:
+        """Return the unserved ids that the startup filter left out.
+
+        A profile that is new in the file counts as left out only when the
+        filter left out the whole model. An id that the filter names never does,
+        even when no file had it at startup.
+        """
+        if not self._startup_left_out_ids or self._startup_filter is None:
+            return set()
+        return {
+            model_id
+            for model_id in model_ids
+            if model_id not in self._configs
+            and model_id not in self._startup_filter
+            and (model_id in self._startup_left_out_ids or model_id.partition(":")[0] in self._startup_left_out_models)
+        }
 
     def _prepare_config_update(self, config: ModelConfig) -> tuple[dict[str, ModelConfig], set[str], set[str]]:
         expanded = expand_profile_variants([config])
@@ -2717,7 +2771,13 @@ class ModelRegistry:
             config, device=self.profile_execution_device(config.sie_id), engine_config=self._engine_config
         )
 
-    def _apply_config_entry(self, config: ModelConfig, model_dir: Path | None = None) -> None:
+    def _apply_config_entry(
+        self,
+        config: ModelConfig,
+        model_dir: Path | None = None,
+        *,
+        left_out: Collection[str] = (),
+    ) -> None:
         base_id = (
             config.synthetic_profile_variant_source[0]
             if config.synthetic_profile_variant_source is not None
@@ -2726,7 +2786,7 @@ class ModelRegistry:
         expanded_configs = {
             name: expanded_config
             for name, expanded_config in expand_profile_variants([config]).items()
-            if self.accepts_config_pool(expanded_config)
+            if name not in left_out and self.accepts_config_pool(expanded_config)
         }
         if not expanded_configs:
             stale_ids = {base_id} | self._synthetic_profile_variant_ids_for_base(base_id)

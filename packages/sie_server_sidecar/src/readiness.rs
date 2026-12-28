@@ -148,7 +148,10 @@ impl Readiness {
     /// Stores `Instant::now() - origin` as nanos in the shared
     /// atomic. The first call moves us from "handshake pending" to
     /// "fresh"; subsequent calls just refresh the stamp.
-    pub fn record_ping_success(&self) {
+    ///
+    /// Returns whether the heartbeat was pending or stale until this ping. The
+    /// swap leaves no gap between that check and the new stamp.
+    pub fn record_ping_success(&self) -> bool {
         // `as u64` truncation is a non-issue: `Instant - origin`
         // produces a value bounded by the process uptime, and u64
         // nanos = ~584 years.
@@ -159,7 +162,9 @@ impl Readiness {
         // because 0 is our sentinel). Bump to 1 in that case so the
         // sentinel stays unambiguous.
         let stamp = if nanos == HANDSHAKE_PENDING { 1 } else { nanos };
-        self.last_ping_nanos.store(stamp, Ordering::Relaxed);
+        let previous = self.last_ping_nanos.swap(stamp, Ordering::Relaxed);
+        let age_nanos = (self.origin.elapsed().as_nanos() as u64).saturating_sub(previous);
+        previous == HANDSHAKE_PENDING || age_nanos / 1_000_000 > self.freshness_ms
     }
 
     /// Called when the worker observes its shutdown signal. Once
@@ -322,6 +327,16 @@ mod tests {
             reason.contains("threshold 100 ms"),
             "reason must surface the configured threshold, got {reason:?}"
         );
+    }
+
+    #[test]
+    fn a_ping_reports_that_it_ended_a_pending_or_stale_heartbeat() {
+        let r = Readiness::new(300, 1); // freshness = 300 ms
+        assert!(r.record_ping_success(), "the handshake was pending");
+        assert!(!r.record_ping_success(), "the heartbeat was fresh");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(r.record_ping_success(), "the heartbeat was stale");
+        assert!(!r.record_ping_success(), "the heartbeat was fresh again");
     }
 
     #[test]

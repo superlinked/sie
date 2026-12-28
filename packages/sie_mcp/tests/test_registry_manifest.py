@@ -98,6 +98,16 @@ def test_image_build_has_the_readme_next_to_pyproject() -> None:
         assert f"packages/sie_mcp/{_PYPROJECT['readme']}" in sources
 
 
+def test_image_build_has_the_files_that_the_wheel_adds() -> None:
+    # Also an editable install, as in the builder stage, reads the force-include sources.
+    lines = (_PACKAGE / "Dockerfile").read_text().splitlines()
+    install = next(index for index, line in enumerate(lines) if '-e "."' in line)
+    added = tomllib.loads((_PACKAGE / "pyproject.toml").read_text())["tool"]["hatch"]["build"]["targets"]["wheel"]
+    assert added["force-include"]
+    for source in added["force-include"]:
+        assert f"COPY packages/sie_mcp/{source} {source}/" in lines[:install]
+
+
 def test_pypi_description_links_resolve_off_github() -> None:
     # PyPI renders the readme without the repository, so a relative link breaks there.
     readme = (_PACKAGE / _PYPROJECT["readme"]).read_text()

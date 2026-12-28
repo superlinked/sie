@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import ClientError
 from sie_sdk.storage import (
     AzureBlobBackend,
     GCSBackend,
@@ -198,6 +199,28 @@ class TestLocalBackendHasChildren:
 
         backend = LocalBackend()
         assert backend.has_children(str(target)) is False
+
+
+class TestS3BackendExists:
+    """Only a missing object means that it does not exist."""
+
+    def _backend_with_error(self, code: str, status: int) -> S3Backend:
+        backend = S3Backend()
+        backend._client = MagicMock()
+        backend._client.exceptions.ClientError = ClientError
+        backend._client.head_object.side_effect = ClientError(
+            {"Error": {"Code": code, "Message": ""}, "ResponseMetadata": {"HTTPStatusCode": status}}, "HeadObject"
+        )
+        return backend
+
+    @pytest.mark.parametrize("code", ["404", "NoSuchKey", "NotFound"])
+    def test_a_missing_object_does_not_exist(self, code: str) -> None:
+        assert self._backend_with_error(code, 404).exists("s3://bucket/key") is False
+
+    @pytest.mark.parametrize(("code", "status"), [("403", 403), ("503", 503), ("SlowDown", 503)])
+    def test_any_other_error_is_raised(self, code: str, status: int) -> None:
+        with pytest.raises(ClientError):
+            self._backend_with_error(code, status).exists("s3://bucket/key")
 
 
 class TestS3BackendHasChildren:
