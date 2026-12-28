@@ -52,6 +52,7 @@ from sie_server.core.load_errors import (
 from sie_server.core.loader import (
     expand_profile_variants,
     load_model_configs,
+    reject_unservable_device,
     serves_remotely,
     validate_loadtime_options,
 )
@@ -231,13 +232,18 @@ def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryMa
     return min(required, stats.total_bytes)
 
 
+def _normalize_device(device: str) -> str:
+    """Return ``device`` as torch and the adapters spell it: ``CUDA:0`` becomes ``cuda:0``."""
+    return device.strip().lower()
+
+
 def _normalize_devices(device: str, devices: list[str] | None) -> list[str]:
     """Return a non-empty, de-duplicated device list preserving order."""
     raw_devices = devices or [device]
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in raw_devices:
-        item = raw.strip()
+        item = _normalize_device(raw)
         if not item or item in seen:
             continue
         normalized.append(item)
@@ -337,7 +343,7 @@ class ModelRegistry:
         self._startup_filter = frozenset(model_filter) if model_filter is not None else None
         self._startup_left_out_ids: frozenset[str] | None = None
         self._startup_left_out_models: frozenset[str] = frozenset()
-        self._device = device
+        self._device = _normalize_device(device)
         self._devices = _normalize_devices(device, devices)
         self._device_order = {name: i for i, name in enumerate(self._devices)}
         self._enable_hot_reload = enable_hot_reload
@@ -1164,6 +1170,33 @@ class ModelRegistry:
         )
         raise ModelConfigurationError(msg)
 
+    async def _reject_unservable_device(self, name: str, config: ModelConfig, width: int, device: str) -> None:
+        """Refuse a model that no device it could be placed on can serve, before its download.
+
+        Placement runs after the download and picks a group from this worker's
+        devices, whatever ``device`` says. So a group is judged by one device of
+        each family that has a block of its width. Nothing is claimed or evicted.
+
+        Raises:
+            ModelConfigurationError: When the adapter refuses all of them.
+            _ConfigChangedDuringLoadError: When the refused config is no longer
+                the current one, so that the refusal is not recorded for it.
+        """
+        devices = [device]
+        if width > 1:
+            families: dict[str, str] = {}
+            for anchor, _ in self._group_candidates(width, device):
+                families.setdefault(_device_family(anchor), anchor)
+            devices = list(families.values()) or devices
+        try:
+            await asyncio.to_thread(reject_unservable_device, config, self._model_dirs.get(name, Path()), devices)
+        except Exception as e:
+            async with self._get_config_update_lock():
+                if not _model_configs_semantically_equal(self._configs.get(name), config):
+                    msg = f"Model '{name}' config changed while its device was being checked; retry"
+                    raise _ConfigChangedDuringLoadError(msg) from e
+            raise
+
     def _claimed_members(self, name: str) -> list[str]:
         """Devices this model holds exclusively, anchor first, or empty."""
         members = [device for device, holder in self._device_claims.items() if holder == name]
@@ -1547,6 +1580,7 @@ class ModelRegistry:
 
     def _load_sync(self, name: str, device: str) -> ModelAdapter:
         """Synchronous-only load implementation under ``_sync_lifecycle_lock``."""
+        device = _normalize_device(device)
         # Pre-load validation: config existence + dependency checking
         config, model_dir = self._check_model_loadable(name)
 
@@ -1572,6 +1606,7 @@ class ModelRegistry:
             # post-download timeout in ``ModelLoader`` does not cover the
             # potentially long download — slow networks remain supported via
             # ``HF_HUB_DOWNLOAD_TIMEOUT`` stall detection only.
+            reject_unservable_device(config, model_dir, [load_device])
             self._loader.ensure_weights_cached(config)
 
             # Instantiate the adapter on the resolved concrete device.
@@ -1686,6 +1721,7 @@ class ModelRegistry:
             KeyError: If model not found after rescan.
             RuntimeError: If OOM persists with no unpinned model left to evict.
         """
+        device = _normalize_device(device)
         # Pre-load validation: config discovery
         # Done before acquiring lock to surface errors early
         self._check_model_loadable(name)
@@ -1747,6 +1783,7 @@ class ModelRegistry:
                 # same model from fetching twice.
                 width = declared_tensor_parallel_size(config)
                 self._reject_unservable_width(name, width)
+                await self._reject_unservable_device(name, config, width, device)
                 await self._loader.ensure_weights_cached_async(name, config)
 
                 async with self._get_load_admission_lock():
