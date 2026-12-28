@@ -146,7 +146,7 @@ uv run run.py --set pilot --dry-run
 
 ### Rerun against your own SIE server
 
-On a Linux machine with one 80 GB NVIDIA GPU, serve the measured profile, then
+On a Linux machine with one NVIDIA H100 80 GB, serve the measured profile, then
 send the confirmation set with the same `SIE_API_KEY`:
 
 ```sh

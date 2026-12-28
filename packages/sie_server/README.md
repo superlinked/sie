@@ -75,11 +75,12 @@ pip install sie-server
 
 - **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
   multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
-  The GLiNER2.5-Decide and entity models also need `gliner2` 2.0.0, which `sie-server` installs. Keep the lower limit of
-  `sie-server`: without it, pip can pick an old release.
+  The GLiNER2.5-Decide and entity models also need `gliner2` 2.0.0. Name it in the command: `sie-server` also accepts
+  1.3.2, and pip keeps an accepted version that is already installed. Keep the lower limit of `sie-server` too: without
+  it, pip can pick an old release.
 
   ```bash
-  pip install "sie-server>=0.15.0" "transformers>=5,<6"
+  pip install "sie-server>=0.15.0" "transformers>=5,<6" "gliner2==2.0.0"
   sie-server serve -b transformers5
   ```
 
