@@ -84,8 +84,10 @@ pip install sie-server
   sie-server serve -b transformers5
   ```
 
-  `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. pip cannot install
-  that version next to `sie-server`, because `gliner` does not allow it yet. Use a `transformers5` image for this model.
+  This command installs a `transformers` version below 5.17, because `gliner` does not allow a newer one yet. Use a
+  `transformers5` image for the models that need more: the Perplexity decision models and `hyper3labs/hyper3-embed-deu`,
+  which their authors publish for 5.17.0, and `google/embeddinggemma-2`, whose `EmbeddingGemma2Model` first shipped in
+  5.19.0.
 
   Privacy Filter also requires the official pinned runtime. The bundle installs
   this dependency; for a native installation, use:

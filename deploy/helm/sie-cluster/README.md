@@ -413,14 +413,16 @@ autoscaling:
   pollingInterval: 15
 ```
 
-Autoscaling needs a Prometheus, or the chart does not render. Set
+Autoscaling works only with a running Prometheus. Set
 `kube-prometheus-stack.install=true`, or set two values for your own Prometheus:
 
 - `autoscaling.prometheusAddress`: its query address. KEDA and the health gates
   below ask this address. The default is
-  `http://prometheus-operated.monitoring.svc.cluster.local:9090`.
+  `http://prometheus-operated.monitoring.svc.cluster.local:9090`. The chart also
+  renders with a wrong address; the queries then fail in the cluster.
 - `observability.otel.collector.prometheus.networkPolicy.scrapeNamespaceNames`:
-  the namespaces it scrapes from.
+  the namespaces it scrapes from. The chart does not render while this list is
+  empty.
 
 `autoscaling.enabled=true` is a complete telemetry dependency: it turns on
 canonical OTLP metric emission, the bundled collector's Prometheus exporter,
