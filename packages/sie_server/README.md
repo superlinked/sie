@@ -75,13 +75,16 @@ pip install sie-server
 
 - **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
   multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
-  `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. The GLiNER2.5-Decide
-  and entity models also need `gliner2` 2.0.0, which `sie-server` installs:
+  The GLiNER2.5-Decide and entity models also need `gliner2` 2.0.0, which `sie-server` installs. Keep the lower limit of
+  `sie-server`: without it, pip can pick an old release.
 
   ```bash
-  pip install sie-server "transformers>=5.19,<6"
+  pip install "sie-server>=0.15.0" "transformers>=5,<6"
   sie-server serve -b transformers5
   ```
+
+  `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. pip cannot install
+  that version next to `sie-server`, because `gliner` does not allow it yet. Use a `transformers5` image for this model.
 
   Privacy Filter also requires the official pinned runtime. The bundle installs
   this dependency; for a native installation, use:
