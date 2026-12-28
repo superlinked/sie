@@ -953,7 +953,7 @@ workers:
       # SIE_GATEWAY_REQUEST_TIMEOUT (default 120 s against 180 s); see the
       # chart README, "Work-item deadlines".
       # A sidecar takes work from the queue only when its worker is ready;
-      # SIE_PULL_WAIT_FOR_READY "false" makes it start earlier.
+      # set SIE_PULL_WAIT_FOR_READY to "false" to take work from the start.
       extraEnv: []
       # -- Resource requests/limits for the sidecar. Conservative
       # defaults; the heavy lifting still happens in the adapter worker.
