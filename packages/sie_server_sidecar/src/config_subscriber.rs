@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use async_nats::Client;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Notify, RwLock as AsyncRwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
@@ -54,6 +54,9 @@ pub struct ConfigApplyState {
     applied_export: Mutex<Option<blake3::Hash>>,
     /// The first config export was requested, and its outcome is still open.
     awaits_startup_export: AtomicBool,
+    /// Wakes the health publisher. A gateway sends no work under a new hash
+    /// before it has seen this worker report it.
+    health_publish_now: Arc<Notify>,
     /// Config mutation is exclusive while inference takes a shared guard.
     /// This binds each execution to one stable backend registry revision.
     execution_barrier: AsyncRwLock<()>,
@@ -69,6 +72,7 @@ impl ConfigApplyState {
             loading_models: Arc::new(RwLock::new(Vec::new())),
             applied_export: Mutex::new(None),
             awaits_startup_export: AtomicBool::new(false),
+            health_publish_now: Arc::new(Notify::new()),
             execution_barrier: AsyncRwLock::new(()),
         }
     }
@@ -79,6 +83,10 @@ impl ConfigApplyState {
 
     pub fn bundle_config_hash(&self) -> SharedBundleConfigHash {
         Arc::clone(&self.bundle_config_hash)
+    }
+
+    pub fn health_publish_now(&self) -> Arc<Notify> {
+        Arc::clone(&self.health_publish_now)
     }
 
     pub fn loaded_models(&self) -> SharedLoadedModels {
@@ -200,9 +208,9 @@ impl ConfigApplyState {
         true
     }
 
-    /// Commit a hash and its unsupported models as one pair. Lock order is
-    /// hash, then list, matching the heartbeat encoder, so a heartbeat never
-    /// pairs one apply's hash with another apply's list.
+    /// Commit a hash and its unsupported models as one pair, and publish them
+    /// at once. Lock order is hash, then list, matching the heartbeat encoder,
+    /// so a heartbeat never pairs one apply's hash with another apply's list.
     fn set_applied_view(&self, hash: String, unsupported_models: Vec<String>) {
         let mut hash_guard = self
             .bundle_config_hash
@@ -210,6 +218,8 @@ impl ConfigApplyState {
             .expect("bundle config hash lock poisoned");
         self.set_unsupported_models(unsupported_models);
         *hash_guard = hash;
+        drop(hash_guard);
+        self.health_publish_now.notify_one();
     }
 
     /// Replace the unsupported models after a restore, which leaves the hash
@@ -1402,6 +1412,25 @@ pub(crate) mod tests {
         writer.join().unwrap();
         assert_eq!(hash.read().unwrap().as_str(), "h1");
         assert_eq!(unsupported.read().unwrap().as_slice(), ["org/new"]);
+    }
+
+    #[tokio::test]
+    async fn only_a_committed_hash_wakes_the_health_publisher() {
+        let state = ConfigApplyState::new("h0".into());
+        let publish_now = state.health_publish_now();
+        let woken = || async {
+            tokio::time::timeout(Duration::ZERO, publish_now.notified())
+                .await
+                .is_ok()
+        };
+        assert!(!woken().await);
+        state.mark_applied(2, "h2".into(), Vec::new());
+        assert!(woken().await);
+        state.mark_applied(1, "late".into(), Vec::new());
+        assert!(!state.mark_export_reconciled(1, Some("late".into()), Vec::new(), false));
+        assert!(!woken().await);
+        assert!(state.mark_export_reconciled(3, Some("h3".into()), Vec::new(), false));
+        assert!(woken().await);
     }
 
     #[test]

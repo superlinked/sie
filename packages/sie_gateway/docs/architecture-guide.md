@@ -13,7 +13,7 @@ Top-level summary:
 The gateway's contract with `sie-config` is three shapes. Everything else below elaborates on them.
 
 1. `GET /v1/configs/export` — full snapshot, consumed on cold start and on drift detection.
-2. `GET /v1/configs/epoch` — monotonic integer plus compact fingerprints, polled every 30s to detect drift.
+2. `GET /v1/configs/epoch` — monotonic integer plus compact fingerprints, polled every 30s to detect drift, and at once after a delta that the gateway refused.
 3. `sie.config.models._all` (NATS Core) — live deltas; missed ones are caught by (2).
 
 The gateway's contract with admin tooling for post-write readiness is `GET /v1/configs/models/{id}/status`.
@@ -315,7 +315,7 @@ Startup short-circuits:
 
 1. `GET /v1/configs/epoch` — reads the compact control-plane fingerprints BEFORE we fetch bundles, so the hashes we store reflect the state we're about to catch up from (the pre-fetch ordering is load-bearing — see below). The `bundle_config_hashes_hash` fingerprint covers both worker-parity bundle config hashes and model-level pool ownership, because top-level `pool` changes affect routing/readiness even when the worker-applied profile hash is otherwise unchanged.
 2. `GET /v1/configs/bundles` and per-id `GET /v1/configs/bundles/{id}` — the two-phase bundle fetch. The YAML bodies are parsed into `BundleInfo` values and retained for installation with the model export; this fetch does not install bundles independently.
-3. `GET /v1/configs/export` — parses every exported model config, then installs the bundles and authoritative model set together through `ModelRegistry::replace_authoritative_surface_if_current`, guarded by the captured registry generation. Each parse error increments `failed` and prevents installation. If parsing succeeds but installation is rejected (for example, because a model is unroutable or the captured generation is stale), one installation error is logged and `failed` increments once. A failed export does not mutate the model/bundle surface. Export rows that carry no config body are skipped and are *not* counted as failed.
+3. `GET /v1/configs/export` — parses every exported model config, then installs the bundles and authoritative model set together through `ModelRegistry::replace_authoritative_surface_if_current`, guarded by the captured registry generation. Each parse error increments `failed` and prevents installation. If parsing succeeds but installation is rejected (for example, because a model is unroutable), one installation error is logged and `failed` increments once. If the captured generation is stale, the bootstrap returns `BootstrapError::Superseded` instead. A failed export does not mutate the model/bundle surface. Export rows that carry no config body are skipped and are *not* counted as failed.
 
 Returns `BootstrapOutcome { epoch, bundles_hash, bundle_config_hashes_hash, applied, failed, total }`.
 
@@ -329,7 +329,10 @@ export from erasing a newer model update while leaving the epoch ahead of the
 installed models. The network fetch never holds the registry write lock.
 The poller retains a pending retry after a failed bootstrap, even if a concurrent
 delta makes epochs and fingerprints match. Only a successful bootstrap clears
-that retry; failed epoch reads leave it pending.
+that retry; failed epoch reads leave it pending. An export that a local change
+made stale is fetched again with an early poll (§4.2). So is one that a refused
+delta waits for, when a request to `sie-config` failed. An export that
+arrives but cannot be installed waits for the next regular poll.
 
 - If **any** model entry failed (`outcome.failed > 0`), `bootstrap_once` returns `BootstrapError::PartialApply` and **advances neither `ConfigEpoch`, `BundlesHash`, nor `BundleConfigHashesHash`**. The poller will detect drift on the next tick and retry.
 - If all entries applied, `bootstrap_once` advances `ConfigEpoch` via `set_max(outcome.epoch)`, stores `outcome.bundles_hash` into `BundlesHash`, stores `outcome.bundle_config_hashes_hash` into `BundleConfigHashesHash`, marks the replica bootstrapped (`ConfigEpoch::mark_bootstrapped`, which `/readyz` reads), and the retry task exits.
@@ -362,7 +365,9 @@ During the bootstrap-retry window (before the first successful fetch):
 
 All signals funnel into the same `bootstrap_once` call — that function re-fetches bundles and models together, which is the correct blanket response to any control-plane drift.
 
-Per-tick decisions:
+**Early polls.** A delta that the gateway refuses, such as a changed profile, shows that the gateway is behind. Until it has the change, it expects the old bundle config hash and sends no work to a worker that already reports the new one, for any model of the bundle. So `NatsManager` asks for a poll at once (`ConfigEpoch::request_poll`). Requests that come before the poller answers count as one. After a poll the next early one waits at least 1 s. That wait doubles with each early poll, up to 4 s, until the next regular one. A gateway therefore makes at most nine early polls between two regular ones, however many deltas it refuses. An early poll makes the same decisions as a regular one, so it fetches no export when the two sides already agree.
+
+Per-poll decisions:
 
 - If `remote_epoch > local_epoch`, `remote_bundles_hash != stored_bundles_hash`, `remote_bundle_config_hashes_hash != stored_bundle_config_hashes_hash`, `remote_model_aliases_hash` differs from the digest of the installed aliases, or `remote_adapter_surfaces_hash` differs from the value installed with the last export (with empty-string sentinels skipped), the poller calls `bootstrap_once`. On success, `ConfigEpoch`, `BundlesHash`, and `BundleConfigHashesHash` are updated.
 - If `remote_epoch < local_epoch`, the local counter has run ahead of authority. Most innocent cause: `sie-config` lost its persisted epoch file and restarted at a lower value. Most worrying cause: a forged/untrusted NATS delta wedged the gateway ahead of authority (this is defense-in-depth alongside the producer allowlist — see §4.3). The poller refetches the full export first and only calls `ConfigEpoch::force_set(remote)` if the export succeeded; a failed recovery export keeps `local > remote`, so the next tick re-enters this branch and retries. Successful recovery replaces the gateway model set with the authority's export, including removals. Logged at ERROR.
@@ -379,8 +384,8 @@ Independently of bootstrap and polling, `NatsManager` subscribes to `sie.config.
 - **Transport check first.** A notification with a reply subject or any `Nats-` header is dropped and counted as `rejected_untrusted`. `sie-config` publishes plain core messages, while a NATS user that can manage JetStream streams or consumers can make the server itself deliver stored bytes to any subject past its publish permissions (stream republish and direct-get replies carry `Nats-Stream`/`Nats-Sequence` headers, consumer deliveries carry a `$JS.ACK` reply subject). With the Helm chart's NATS users, only `sie-config` may publish on `sie.config.models.>`, so this check closes the remaining server-side path.
 - **Producer-trust check next.** The `producer_id` (wire key `router_id`) must be in the trusted-producer allowlist. Default allowlist is `["sie-config"]`, configurable via `SIE_NATS_CONFIG_TRUSTED_PRODUCERS=a,b,c`; Helm sets it to the rendered config Deployment name (for example `sie-sie-cluster-config`) so Kubernetes pod names from that Deployment match. Matching is exact equality OR K8s pod-name prefix (`sie-config` also matches `sie-config-5f7b6d8c-kxwvr` and `sie-config-0`, but not `sie-configuration`). Untrusted notifications are dropped before any registry mutation or epoch advance; a log warning names the rejected producer. Set `SIE_NATS_CONFIG_TRUST_ANY_PRODUCER=true` to disable validation (dev/local only — `run.rs` emits a startup warning when this is on).
 - An **empty-or-whitespace `model_config` body** (pure epoch bump) advances `ConfigEpoch` via `set_max(notification.epoch)` and returns.
-- A non-empty body is parsed as `ModelConfig` YAML. If the parse fails, the epoch is NOT advanced and the event is logged. The poller will catch up.
-- On successful parse, `ModelRegistry.add_model_config` is called. If it returns `Ok`, the epoch is advanced. If it returns `Err` (e.g. append-only conflict, unroutable adapter), the epoch is NOT advanced.
+- A non-empty body is parsed as `ModelConfig` YAML. If the parse fails, the epoch is NOT advanced, the event is logged, and the gateway asks for an early poll (§4.2).
+- On successful parse, `ModelRegistry.add_model_config` is called. If it returns `Ok`, the epoch is advanced. If it returns `Err` (e.g. append-only conflict, unroutable adapter), the epoch is NOT advanced and the gateway asks for an early poll. Only an export can replace a profile that the gateway already has.
 
 `ConfigEpoch::set_max` uses a CAS loop over `AtomicU64`. The value only ever moves forward; a late-arriving lower-epoch delta cannot roll it back. `async_nats::Subscriber` survives reconnects transparently, so the config-delta path does not need explicit resubscribe logic — any messages published while the subscriber is disconnected are simply lost, which is the gap the poller closes.
 
