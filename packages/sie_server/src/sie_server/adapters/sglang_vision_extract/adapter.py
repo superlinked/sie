@@ -29,7 +29,7 @@ from sie_server.adapters.sglang_vision_extract._compat.sie_mistral_regex_compat 
     install as install_fix_mistral_regex_compat,
 )
 from sie_server.core.inference_output import ExtractOutput
-from sie_server.types.inputs import InvalidMediaError
+from sie_server.types.inputs import InvalidInputError, InvalidMediaError
 from sie_server.types.responses import Entity
 
 if TYPE_CHECKING:
@@ -306,7 +306,7 @@ class SGLangVisionExtractAdapter(SGLangGenerationAdapter):
         images: list[ImageInput] = []
         for item in items:
             if not item.images:
-                raise ValueError(_ERR_NO_IMAGES)
+                raise InvalidInputError(_ERR_NO_IMAGES)
             images.append(item.images[0])
 
         if instruction and self._allowed_instructions is not None and instruction not in self._allowed_instructions:

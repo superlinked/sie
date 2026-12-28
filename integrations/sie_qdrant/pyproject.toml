@@ -1,12 +1,12 @@
 [project]
 name = "sie-qdrant"
-version = "0.14.0"
+version = "0.15.0"
 description = "SIE integration for Qdrant"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "sie-sdk>=0.1.0",
-    "qdrant-client>=1.7",
+    "qdrant-client>=1.12.0",
 ]
 
 [project.optional-dependencies]

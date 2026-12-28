@@ -24,6 +24,7 @@ class DocsToMarkdownResult(TypedDict):
 
 
 def _decode_base64(document_base64: str, *, max_bytes: int) -> bytes:
+    document_base64 = "".join(document_base64.split())
     # Reject oversize payloads from the base64 length before allocating the decoded
     # buffer (decoded size ≈ 3/4 of the encoded length), then enforce the exact bound.
     if (len(document_base64) // 4) * 3 > max_bytes:
@@ -74,6 +75,8 @@ async def docs_to_markdown(
         pages=result.pages,
         engine=result.engine,
     )
+    if result.missing_pages:
+        metadata["missing_pages"] = list(result.missing_pages)
     if result.ocr_pages:
         # Offsets only: the page text is already in ``markdown``, and the tools that
         # echo this metadata (redact_pii among them) must not hand the text back.

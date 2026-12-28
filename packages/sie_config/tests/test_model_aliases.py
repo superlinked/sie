@@ -58,6 +58,18 @@ def _epoch(client: TestClient) -> dict:
     return client.get("/v1/configs/epoch").json()
 
 
+def test_resolve_expands_an_alias_as_the_gateway_does(root: Path) -> None:
+    client = _client(root)
+    assert client.put("/v1/configs/aliases/live", json={"target": "default:/acme/classifier-v2"}).status_code == 200
+
+    response = client.post("/v1/configs/resolve", json={"model": "Live"})
+
+    assert response.status_code == 200
+    assert response.json() == client.post("/v1/configs/resolve", json={"model": "acme/classifier-v2"}).json()
+    assert client.post("/v1/configs/resolve", json={"model": "other:/live"}).status_code == 409
+    assert client.post("/v1/configs/resolve", json={"model": "acme/none"}).status_code == 404
+
+
 def test_appending_a_profile_cannot_displace_an_independent_alias_route(root: Path) -> None:
     client = _client(root)
     for model in ("acme/base", "acme/base:v1"):

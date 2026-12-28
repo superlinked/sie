@@ -5,8 +5,9 @@
 //! and passes the chat route's comment heartbeats through until the terminal
 //! event. Dropping the returned body drops the chat body with it, so a client
 //! that goes away cancels the generation the same way a chat client does. A
-//! `response.failed` event ends the body the same way, so a stream the
-//! translation cannot follow stops generating.
+//! `response.failed` event ends the body too, so a stream the translation
+//! cannot follow stops generating, and [`StreamConversion`] tells the chat
+//! route that the client did not leave.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -15,6 +16,8 @@ use axum::body::Body;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
+
+use crate::handlers::sse::StreamConversion;
 
 use super::response::{
     custom_input, message_item, output_text, responses_usage, status_for, ResponseShell,
@@ -509,6 +512,7 @@ struct Driver {
     inner: axum::body::BodyDataStream,
     parser: FrameParser,
     machine: StreamMachine,
+    conversion: StreamConversion,
     pending: VecDeque<Bytes>,
     finished: bool,
 }
@@ -531,6 +535,9 @@ impl Driver {
                     let failed = events.iter().any(|event| event.name == FAILED);
                     self.queue(events);
                     if failed {
+                        self.conversion.fail();
+                        // Ends the generation now, however slowly the client reads.
+                        self.inner = Body::empty().into_data_stream();
                         self.finished = true;
                         return;
                     }
@@ -541,12 +548,17 @@ impl Driver {
 }
 
 /// The Responses SSE body for a chat SSE body.
-pub(crate) fn stream_body(inner: Body, mut machine: StreamMachine) -> Body {
+pub(crate) fn stream_body(
+    inner: Body,
+    mut machine: StreamMachine,
+    conversion: StreamConversion,
+) -> Body {
     let start = machine.start();
     let mut driver = Driver {
         inner: inner.into_data_stream(),
         parser: FrameParser::default(),
         machine,
+        conversion,
         pending: VecDeque::new(),
         finished: false,
     };

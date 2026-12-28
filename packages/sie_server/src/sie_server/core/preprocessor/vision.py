@@ -289,7 +289,19 @@ class NemoColEmbedPreprocessor:
 
         for i, item in enumerate(items):
             if not item.images:
-                logger.warning("NemoColEmbedPreprocessor: item %d has no images", i)
+                # Keep the batch aligned with the items: the worker waits for one
+                # result per item. The adapter decides what an item without an
+                # image means.
+                prepared_items.append(
+                    PreparedItem(
+                        payload=NemoColEmbedPayload(
+                            pixel_values=None, input_ids=None, attention_mask=None, num_tiles=0, original_size=(0, 0)
+                        ),
+                        cost=1,
+                        original_index=i,
+                    )
+                )
+                total_cost += 1
                 continue
 
             # Load image from bytes
