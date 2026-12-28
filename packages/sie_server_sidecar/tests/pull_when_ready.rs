@@ -5,7 +5,6 @@
 //! missing.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -15,13 +14,12 @@ use sie_server_sidecar::work_types::WorkResult;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
+#[path = "support/nats.rs"]
+mod nats;
+use nats::{on_path, start_nats};
+
 const MODEL: &str = "BAAI/bge-m3";
 const WORKER_ID: &str = "waiting-worker";
-
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
-}
 
 fn tools_are_missing() -> bool {
     let missing = !on_path("nats-server") || !(on_path("mise") || on_path("uv"));
@@ -37,41 +35,6 @@ fn short_dir() -> tempfile::TempDir {
         .prefix("siepw-")
         .tempdir_in("/tmp")
         .expect("create a directory in /tmp")
-}
-
-async fn start_nats(dir: &Path) -> (Child, String) {
-    let server = Command::new("nats-server")
-        .args(["-a", "127.0.0.1", "-p", "-1", "-js", "-sd"])
-        .arg(dir)
-        .arg("--ports_file_dir")
-        .arg(dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn nats-server");
-    let url = timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(url) = nats_url(dir) {
-                return url;
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("nats-server listens");
-    (server, url)
-}
-
-/// From the `*.ports` file that nats-server writes once it listens.
-fn nats_url(dir: &Path) -> Option<String> {
-    let file = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "ports"))?;
-    let ports: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    Some(ports["nats"][0].as_str()?.to_owned())
 }
 
 fn start_sidecar(nats_url: &str, socket: &Path, pool: &str, env: &[(&str, &str)]) -> Child {

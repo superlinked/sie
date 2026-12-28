@@ -517,7 +517,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
 
     let config_apply_state = Arc::new(ConfigApplyState::new(config.bundle_config_hash.clone()));
     let loaded_models = config_apply_state.loaded_models();
-    let health_publish_now = Arc::new(Notify::new());
+    let health_publish_now = config_apply_state.health_publish_now();
     let batch_cancel_state = BatchCancelState::default();
     let request_cancel_state = RequestCancelState::new(work_cancel_tombstone_ttl());
 
@@ -919,7 +919,7 @@ pub async fn run_local(config: WorkerConfig) -> anyhow::Result<()> {
         Arc::new(crate::scheduler::ProductionSchedulerRegistry::from_env());
     let config_apply_state = Arc::new(ConfigApplyState::new(config.bundle_config_hash.clone()));
     let loaded_models = config_apply_state.loaded_models();
-    let health_publish_now = Arc::new(Notify::new());
+    let health_publish_now = config_apply_state.health_publish_now();
     let latency_tracker = Arc::new(Mutex::new(LatencyTracker::new(200, 10)));
 
     let dispatcher = Arc::new(Dispatcher::new(
