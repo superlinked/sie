@@ -2073,6 +2073,30 @@ fn governed_generation_route(
     checked_governed_route(state, customer_model, intent, route).map(Some)
 }
 
+/// Why no request can dispatch on the lane `route` names, if none can.
+fn governed_lane_drift(state: &AppState, route: &GovernedGenerationRoute) -> Option<&'static str> {
+    if route.bundle.trim().is_empty()
+        || route.pool.trim().is_empty()
+        || route.machine_profile.trim().is_empty()
+    {
+        return Some("route contains an empty physical coordinate");
+    }
+    let configured = state
+        .config
+        .configured_gpus
+        .iter()
+        .any(|configured| configured.eq_ignore_ascii_case(&route.machine_profile));
+    (!configured).then_some("route machine profile is absent from the configured GPU catalog")
+}
+
+/// Whether the registry resolves the bundle of `route` for its model.
+fn governed_bundle_resolves(state: &AppState, route: &GovernedGenerationRoute) -> bool {
+    state
+        .model_registry
+        .resolve_bundle(&route.model, Some(&route.bundle))
+        .is_ok_and(|resolved| resolved == route.bundle)
+}
+
 /// The governed route a bridged generation request dispatches on: the
 /// deployment's remote route, which must still agree with the admitted plan.
 #[allow(clippy::result_large_err)]
@@ -2110,29 +2134,14 @@ fn checked_governed_route(
     intent: GenerationRequestIntent,
     route: GovernedGenerationRoute,
 ) -> Result<GovernedGenerationRoute, Response> {
-    if route.bundle.trim().is_empty()
-        || route.pool.trim().is_empty()
-        || route.machine_profile.trim().is_empty()
-    {
-        return Err(governed_generation_route_failure(
+    match governed_lane_drift(state, &route) {
+        Some(drift) => Err(governed_generation_route_failure(
             customer_model,
             intent,
-            "route contains an empty physical coordinate",
-        ));
+            drift,
+        )),
+        None => Ok(route),
     }
-    if !state
-        .config
-        .configured_gpus
-        .iter()
-        .any(|configured| configured.eq_ignore_ascii_case(&route.machine_profile))
-    {
-        return Err(governed_generation_route_failure(
-            customer_model,
-            intent,
-            "route machine profile is absent from the configured GPU catalog",
-        ));
-    }
-    Ok(route)
 }
 
 /// Check the bundle side of one exact deployment-owned route.
@@ -2164,17 +2173,14 @@ fn check_governed_bundle(
         )
             .into_response());
     }
-    match state
-        .model_registry
-        .resolve_bundle(&route.model, Some(&route.bundle))
-    {
-        Ok(resolved) if resolved == route.bundle => Ok(()),
-        _ => Err(governed_generation_route_failure(
-            customer_model,
-            intent,
-            "compiled bundle is incompatible with the physical model",
-        )),
+    if governed_bundle_resolves(state, route) {
+        return Ok(());
     }
+    Err(governed_generation_route_failure(
+        customer_model,
+        intent,
+        "compiled bundle is incompatible with the physical model",
+    ))
 }
 
 /// Validate caller overrides against one exact deployment-owned route.
@@ -2804,13 +2810,18 @@ fn generation_route_policy(state: &AppState) -> Option<&dyn GenerationRoutePolic
 }
 
 /// Whether generation for `model` has a bundle, a pool and, where the
-/// deployment governs generation, a compiled route. It says nothing about
-/// ready workers: a cold lane starts on demand.
+/// deployment governs generation, a compiled route that passes the checks of a
+/// request. It says nothing about ready workers, or about a lane for the bundle.
 pub(super) async fn generation_has_route(state: &AppState, model: &str) -> bool {
     let registry = &state.model_registry;
     let pool = match generation_route_policy(state) {
         Some(routes) => routes
             .resolve(model, GenerationRequestIntent::Default)
+            .filter(|route| {
+                route.model == model
+                    && governed_lane_drift(state, route).is_none()
+                    && governed_bundle_resolves(state, route)
+            })
             .map(|route| route.pool),
         None => registry.get_model_pool_name(model),
     };

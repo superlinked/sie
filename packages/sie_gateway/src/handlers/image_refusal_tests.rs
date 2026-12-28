@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::handlers::test_support::{TestGateway, LOCAL_LANE};
+use crate::handlers::test_support::{TestGateway, LOCAL_LANE, REMOTE_LANE};
 use crate::observability::metrics::AdmissionOutcomeSlot;
 use crate::server::{
     create_router, GenerationRequestIntent, GenerationRoutePolicy, GovernedGenerationRoute,
@@ -151,7 +151,7 @@ async fn the_refusal_names_only_models_that_chat_and_have_a_bundle_and_a_pool() 
         (&models[..5], ""),
     ] {
         let mut gateway = gateway(models).await;
-        gateway.add_model_alias("acme/alias", "acme/text?lora=v8");
+        gateway.add_model_alias("acme/alias", "acme/vision");
         assert_eq!(
             gateway.state.model_registry.list_models().len(),
             models.len()
@@ -161,7 +161,8 @@ async fn the_refusal_names_only_models_that_chat_and_have_a_bundle_and_a_pool() 
 }
 
 /// Hides `acme/hidden`, shows a model of `other` to `other` only, refuses to serve
-/// `acme/refused`, and governs generation with no route for `acme/no-route`.
+/// `acme/refused`, and governs generation with no route for `acme/no-route` and
+/// with a route that a request refuses for each `acme/drifted-…`.
 struct Policy;
 
 impl ModelAccessPolicy for Policy {
@@ -187,12 +188,20 @@ impl ModelAccessPolicy for Policy {
 impl GenerationRoutePolicy for Policy {
     fn resolve(&self, model: &str, _: GenerationRequestIntent) -> Option<GovernedGenerationRoute> {
         let (pool, machine_profile, bundle) = LOCAL_LANE;
-        (model != "acme/no-route").then(|| GovernedGenerationRoute {
+        let mut route = GovernedGenerationRoute {
             model: model.to_string(),
             bundle: bundle.to_string(),
             pool: pool.to_string(),
             machine_profile: machine_profile.to_string(),
-        })
+        };
+        match model {
+            "acme/no-route" => return None,
+            "acme/drifted-model" => route.model = "acme/text".to_string(),
+            "acme/drifted-bundle" => route.bundle = REMOTE_LANE.2.to_string(),
+            "acme/drifted-machine" => route.machine_profile = "absent".to_string(),
+            _ => {}
+        }
+        Some(route)
     }
 }
 
@@ -216,6 +225,47 @@ async fn the_refusal_names_no_model_the_caller_cannot_use() {
         let mut gateway = gateway(models).await;
         gateway.install_policy(Arc::new(Policy));
         assert_eq!(refusal(&gateway).await, format!("{PLAIN}{hint}"));
+    }
+}
+
+#[tokio::test]
+async fn the_refusal_names_no_model_whose_route_a_request_refuses() {
+    for drifted in [
+        "acme/drifted-model",
+        "acme/drifted-bundle",
+        "acme/drifted-machine",
+    ] {
+        let models = [
+            text_model(),
+            vision_model(drifted),
+            vision_model("acme/vision"),
+        ];
+        let mut gateway = gateway(&models).await;
+        gateway.install_policy(Arc::new(Policy));
+        let named = ". A model that does: 'acme/vision'.";
+        assert_eq!(
+            refusal(&gateway).await,
+            format!("{PLAIN}{named}"),
+            "{drifted}"
+        );
+
+        let body = json!({"model": drifted, "messages": [{"role": "user", "content": "Hi"}]});
+        let request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let config = Arc::clone(&gateway.state.config);
+        let router = create_router(Arc::clone(&gateway.state), config);
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{drifted}"
+        );
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let error = serde_json::from_slice::<Value>(&body).unwrap()["error"].take();
+        let unavailable = "Generation route is unavailable for this deployment";
+        assert_eq!(error["message"], unavailable, "{drifted}");
     }
 }
 

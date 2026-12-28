@@ -354,7 +354,7 @@ pub(crate) fn image_input_refusal(model: &str, readers: &[String]) -> String {
 }
 
 /// Up to [`MAX_SUGGESTIONS`] chat models that read images and that the caller
-/// in `ext` can use, in byte order of their ids.
+/// in `ext` may use, in byte order of their ids.
 pub(crate) async fn image_chat_models(
     state: &AppState,
     ext: &axum::http::Extensions,
