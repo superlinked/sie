@@ -1,11 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import * as errors from "../src/errors.js";
 import {
+  type CascadeOptions,
   type CascadeRequest,
   type DecisionAnswer,
   type DecisionInputResult,
+  InputTooLongError,
   RequestError,
   type SIEClient,
+  SIEConnectionError,
+  type SecondLook,
+  ServerError,
   cascadeDecisions,
+  fitSecondLook,
 } from "../src/index.js";
 
 type Score = number | "refusal" | "not_applicable";
@@ -17,19 +26,20 @@ const QUESTIONS: CascadeRequest["questions"] = {
   length: {},
 };
 
-/** Both models: the first scores by `scores[text]`, the second says 0.99 and counts 10 tokens per call. */
-function fakeClient(scores: Record<string, Score[] | string>, second: Record<string, Error> = {}) {
+/** Both models: the first scores by `scores[text]`, the second by `second[text]`, else 0.99, at 10 tokens. */
+function fakeClient(
+  scores: Record<string, Score[] | string>,
+  second: Record<string, Score | Error | object> = {},
+) {
   const calls: Calls = [];
+  const answer = (name: string, said: Score): DecisionAnswer =>
+    typeof said === "string"
+      ? { type: said, name }
+      : { type: "predicate", name, probability: said };
   const score = (text: string, names: string[]): DecisionInputResult => {
     const row = scores[text];
     if (typeof row === "string") return { error: { code: row, message: "cannot read it" } };
-    const answers = names.map((name, i): DecisionAnswer => {
-      const value = row?.[i] ?? 0;
-      return typeof value === "string"
-        ? { type: value, name }
-        : { type: "predicate", name, probability: value };
-    });
-    return { answers };
+    return { answers: names.map((name, i) => answer(name, row?.[i] ?? 0)) };
   };
   const decisions = async (
     req: {
@@ -46,9 +56,10 @@ function fakeClient(scores: Record<string, Score[] | string>, second: Record<str
       const results = req.inputs.map((entry) => score(entry.input, names));
       return { model: req.model, version: "v7", results, usage: { input_tokens: results.length } };
     }
-    const failure = second[req.input ?? ""];
-    if (failure !== undefined) throw failure;
-    const answers = names.map((name) => ({ type: "predicate", name, probability: 0.99 }));
+    const said = second[req.input ?? ""] ?? 0.99;
+    if (said instanceof Error) throw said;
+    if (typeof said === "object") return said;
+    const answers = names.map((name) => answer(name, said));
     return { model: req.model, answers, usage: { input_tokens: 10 } };
   };
   return { calls, client: { decisions } as unknown as Pick<SIEClient, "decisions"> };
@@ -56,16 +67,24 @@ function fakeClient(scores: Record<string, Score[] | string>, second: Record<str
 
 function run(
   scores: Record<string, Score[] | string>,
-  { second, ...request }: Partial<CascadeRequest> & { second?: Record<string, Error> } = {},
+  {
+    second,
+    ...request
+  }: Partial<CascadeRequest> & { second?: Record<string, Score | Error | object> } = {},
+  options?: CascadeOptions,
 ) {
   const { calls, client } = fakeClient(scores, second);
-  const outcome = cascadeDecisions(client, {
-    inputs: Object.keys(scores).map((input) => ({ input })),
-    questions: QUESTIONS,
-    firstModel: "acme/policy",
-    secondModel: "acme/reader",
-    ...request,
-  });
+  const outcome = cascadeDecisions(
+    client,
+    {
+      inputs: Object.keys(scores).map((input) => ({ input })),
+      questions: QUESTIONS,
+      firstModel: "acme/policy",
+      secondModel: "acme/reader",
+      ...request,
+    },
+    options,
+  );
   return { outcome, calls };
 }
 
@@ -186,4 +205,261 @@ describe("cascadeDecisions", () => {
       expect(calls).toHaveLength(0);
     },
   );
+});
+
+/** The cases that the Python SDK runs too, with their field names in this SDK's spelling. */
+type Named = { name: string };
+type SharedError = { error: string; code?: string; message: string };
+type SharedFit = { first: number[]; second: number[]; readShare: number; flagShare: number };
+interface Shared {
+  fit: Array<SharedFit & SecondLook & Named>;
+  fitRefused: Array<SharedFit & { match: string }>;
+  cascade: Array<
+    Named & {
+      questions: CascadeRequest["questions"];
+      onSecondError?: CascadeOptions["onSecondError"];
+      inputs: Record<string, { first: Score[] | string; second?: Score | SharedError }>;
+      calls: Array<[string, string[]]>;
+      results: Record<string, Record<string, Record<string, unknown>>>;
+    }
+  >;
+  questionsRefused: Array<{ question: CascadeRequest["questions"][string]; match: string }>;
+}
+
+const camel = (_key: string, value: unknown): unknown =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(
+        Object.entries(value).map(([key, inner]) => [
+          key.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+          inner,
+        ]),
+      )
+    : value;
+const FIXTURE = readFileSync(
+  fileURLToPath(new URL("../../wire-fixtures/cascade.json", import.meta.url)),
+  "utf-8",
+);
+const SHARED: Shared = JSON.parse(FIXTURE, camel);
+// The messages name the options as each language spells them.
+const spelled = (match: string) => match.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+
+function failure(said: Score | SharedError): Score | Error {
+  if (typeof said !== "object") return said;
+  if (said.error === "ServerError") return new ServerError(said.message, said.code, 500);
+  if (said.error === "InputTooLongError") return new InputTooLongError(said.message);
+  return new SIEConnectionError(said.message);
+}
+
+/** What a second call does in a shared case, with the field names of the server and of Python. */
+interface SecondFailure {
+  name: string;
+  reply?: object;
+  error?: string;
+  code?: string;
+  status?: number;
+  second_error: string | null;
+}
+const SECOND_FAILURES: SecondFailure[] = JSON.parse(FIXTURE).second_failures;
+
+function secondFailure({ reply, error = "", code, status }: SecondFailure): object {
+  if (reply !== undefined) return reply;
+  if (error === "RequestError") return new RequestError("lost", code, status);
+  if (error === "ServerError") return new ServerError("lost", code, status);
+  if (error === "CancelledError") return new DOMException("lost", "AbortError");
+  const own = { TypeError, ValueError: RangeError, Exception: Error };
+  const kinds = { ...own, ...errors } as unknown as Record<string, new (_: string) => Error>;
+  const Kind = kinds[error];
+  if (Kind === undefined) throw new Error(`unknown error in the fixture: ${error}`);
+  return new Kind("lost");
+}
+
+describe("second look", () => {
+  it.each(SHARED.cascade)("$name", async ({ questions, onSecondError, inputs, ...expected }) => {
+    const { outcome, calls } = run(
+      Object.fromEntries(Object.entries(inputs).map(([text, { first }]) => [text, first])),
+      {
+        questions,
+        second: Object.fromEntries(
+          Object.entries(inputs).flatMap(([text, { second }]) =>
+            second === undefined ? [] : [[text, failure(second)]],
+          ),
+        ),
+      },
+      onSecondError && { onSecondError },
+    );
+    const { results, second } = await outcome;
+    const found = Object.keys(inputs).map((text, i) => [
+      text,
+      Object.fromEntries(
+        [...(results[i] ?? [])].map(([name, { answer, score, ...rest }]) => [
+          name,
+          {
+            ...rest,
+            ...(answer && { answer: "probability" in answer ? answer.probability : answer.type }),
+            ...(score !== undefined && { score: Number(score.toFixed(8)) }),
+          },
+        ]),
+      ),
+    ]);
+    expect(Object.fromEntries(found)).toEqual(expected.results);
+    const seconds = calls
+      .filter((call) => call.model === "acme/reader")
+      .map((call) => [call.input, (call.questions as Named[]).map(({ name }) => name)]);
+    expect(seconds).toHaveLength(expected.calls.length);
+    expect(seconds).toEqual(expect.arrayContaining(expected.calls));
+    expect(second.calls).toBe(expected.calls.length);
+    expect(second.inputs).toBe(new Set(expected.calls.map(([text]) => text)).size);
+  });
+
+  it.each(SHARED.questionsRefused)(
+    "refuses a malformed combine before any call: $match",
+    async ({ question, match }) => {
+      const { outcome, calls } = run({ text: [0.5] }, { questions: { threat: question } });
+      await expect(outcome).rejects.toThrow(RangeError);
+      await expect(outcome).rejects.toThrow(match);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it.each(SHARED.fit)("fits limits: $name", ({ first, second, readShare, flagShare, ...look }) => {
+    const { band, combine } = fitSecondLook(first, second, { readShare, flagShare });
+    expect(band).toEqual(look.band);
+    expect(Object.keys(combine).sort()).toEqual(Object.keys(look.combine).sort());
+    for (const [key, value] of Object.entries(look.combine)) {
+      expect(combine[key as keyof typeof combine]).toBeCloseTo(value, 6);
+    }
+  });
+
+  it.each(SHARED.fitRefused)(
+    "refuses to fit what gives no limits: $match",
+    ({ first, second, match, ...shares }) => {
+      expect(() => fitSecondLook(first, second, shares)).toThrow(RangeError);
+      expect(() => fitSecondLook(first, second, shares)).toThrow(spelled(match));
+    },
+  );
+
+  it("keeps the fitted shares on the inputs they were fitted on", async () => {
+    const texts = Array.from({ length: 200 }, (_, i) => `text ${i}`);
+    const first = texts.map((_, i) => (((i * 37) % 200) + 0.5) / 200);
+    const second = texts.map((_, i) => (((i * 83 + 11) % 200) + 0.5) / 200);
+    const look = fitSecondLook(first, second, { readShare: 0.1, flagShare: 0.05 });
+    const { outcome } = run(Object.fromEntries(texts.map((text, i) => [text, [first[i] ?? 0]])), {
+      questions: { threat: { instructions: "Is it a threat?", ...look } },
+      second: Object.fromEntries(texts.map((text, i) => [text, second[i] ?? 0])),
+    });
+    const { results, second: stage } = await outcome;
+    expect(stage.inputs).toBe(20);
+    expect(results.filter((result) => result.get("threat")?.flagged)).toHaveLength(10);
+  });
+
+  it("lets the second stage have its own client and options", async () => {
+    const other = fakeClient({}, { text: 0.7 });
+    const secondOptions = { waitForCapacity: false };
+    const { outcome, calls } = run(
+      { text: [0.5] },
+      { questions: { spam: QUESTIONS.spam ?? {} } },
+      {
+        gpu: "l4",
+        waitForCapacity: true,
+        secondClient: other.client,
+        secondOptions,
+      },
+    );
+    secondOptions.waitForCapacity = true; // The caller can change its own options between the calls.
+    const { results } = await outcome;
+    expect(results[0]?.get("spam")?.answer).toMatchObject({ probability: 0.7 });
+    expect(calls.map(({ model, options }) => [model, options])).toEqual([
+      ["acme/policy", { gpu: "l4", waitForCapacity: true }],
+    ]);
+    expect(other.calls.map(({ model, options }) => [model, options])).toEqual([
+      ["acme/reader", { gpu: "l4", waitForCapacity: false }],
+    ]);
+  });
+
+  it.each(SECOND_FAILURES)("$name", async (failed) => {
+    const second = { text: secondFailure(failed) };
+    const scores = { text: [0.5, 0.1, 0.5] };
+    const { outcome } = run(scores, { second }, { onSecondError: "first" });
+    if (failed.second_error === null) {
+      await expect(outcome).rejects.toThrow("lost");
+    } else {
+      const { results } = await outcome;
+      expect(results[0]?.get("spam")).toMatchObject({
+        stage: "first",
+        secondError: { code: failed.second_error },
+      });
+    }
+    if (failed.second_error !== "INPUT_TOO_LONG") {
+      await expect(run(scores, { second }).outcome).rejects.toThrow();
+    }
+  });
+
+  it("keeps every error class of the package's other build", async () => {
+    vi.resetModules(); // The other build has classes of its own, as a second copy of the module has.
+    const { isSdkError: _, ...classes } = await import("../src/errors.js");
+    expect(classes.SIEError).not.toBe(errors.SIEError);
+    for (const [name, Kind] of Object.entries(classes)) {
+      const lost = new (Kind as new (...args: unknown[]) => Error)("lost", {}, 500);
+      expect([name, lost instanceof errors.SIEError]).toEqual([lost.name, false]);
+      const { outcome } = run(
+        { text: [0.5, 0.1, 0.5] },
+        { second: { text: lost } },
+        { onSecondError: "first" },
+      );
+      const { results } = await outcome;
+      expect(results[0]?.get("spam")).toMatchObject({
+        stage: "first",
+        secondError: { message: "lost" },
+      });
+    }
+  });
+
+  it("throws an error that only has the name of an SDK error", async () => {
+    const own = Object.assign(new Error("mine"), { name: "ServerError", statusCode: 500 });
+    const { outcome } = run(
+      { text: [0.5, 0.1, 0.5] },
+      { second: { text: own } },
+      { onSecondError: "first" },
+    );
+    await expect(outcome).rejects.toBe(own);
+  });
+
+  it.each([
+    { onSecondError: "throw", field: "error" },
+    { onSecondError: "first", field: "secondError" },
+  ] as const)("gives two results no shared $field", async ({ onSecondError, field }) => {
+    const second = { text: new InputTooLongError("too long") };
+    const { results } = await run({ text: [0.5, 0.5, 0.5] }, { second }, { onSecondError }).outcome;
+    const [spam, abuse] = ["spam", "abuse"].map((name) => results[0]?.get(name)?.[field]);
+    expect(spam).toEqual(abuse);
+    expect(spam).not.toBe(abuse);
+  });
+
+  it("takes a combine of null for none, as in JSON", async () => {
+    const question = { ...QUESTIONS.spam, combine: null as never };
+    const { outcome } = run({ text: [0.5] }, { questions: { spam: question } });
+    expect((await outcome).results[0]?.get("spam")).not.toHaveProperty("flagged");
+  });
+
+  it("refuses a missing probability", () => {
+    const scores = [0.1, 0.2, 0.3, null as unknown as number];
+    expect(() => fitSecondLook(scores, scores, { readShare: 0.5, flagShare: 0.25 })).toThrow(
+      "every probability",
+    );
+  });
+
+  it("does not round a share of whole inputs down", () => {
+    const scores = Array.from({ length: 100 }, (_, i) => (i + 0.5) / 100);
+    const { band, combine } = fitSecondLook(scores, scores, { readShare: 0.57, flagShare: 0.29 });
+    expect(scores.filter((score) => score >= band[0])).toHaveLength(57);
+    expect(scores.filter((score) => score > combine.firstLimit)).toHaveLength(29);
+  });
+
+  it("refuses an unknown choice for second errors before any call", async () => {
+    const { outcome, calls } = run({ text: [0.5] }, {}, {
+      onSecondError: "ignore",
+    } as unknown as CascadeOptions);
+    await expect(outcome).rejects.toThrow("onSecondError");
+    expect(calls).toEqual([]);
+  });
 });
