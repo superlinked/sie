@@ -1088,6 +1088,15 @@ Use one of these patterns deliberately:
 
   `gpuCaps: {}` means uncapped admission for matching workers. Use
   `gpuCaps: {l4: 10}` to cap admission for that machine profile.
+
+  Workers of such a pool serve only models whose config sets the same `pool`. A
+  model without one belongs to `default`, like almost all released models, and
+  the gateway answers `400` when a call for it names `company-a`. To serve a
+  released model there, [write a copy of its config to
+  `sie-config`](../../../docs/model-version-rollout.md#2-add-the-new-version-beside-the-old-one)
+  with a `sie_id` of your own and `pool: company-a`. The workers must run the
+  model's bundle, and `config.configStore.enabled: true` keeps the copy when
+  `sie-config` restarts.
 - **Dynamic isolated pool**: set a worker group's `queuePool` to the dedicated
   physical queue name, declare the same name under
   `queueRouting.staticQueuePools`, keep
