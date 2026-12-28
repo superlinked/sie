@@ -9,9 +9,9 @@
   ],
   "inputs": {
     "requirements_sha256": "cda0d90076b53eb802d40339a238cb9d698958342255409183fdb9e57ad64338",
-    "root_versions_sha256": "4961a50367410523543646c19a1523206495442555c0d61224af55d5c410366f"
+    "root_versions_sha256": "5a2b1f43172946d982cdddc7c747f9d212c2515dfacc1534921ea923a22db8b3"
   },
-  "lock_sha256": "3d22984230660654924d653264db44b563a02b3f331d39933cc6536d6bf448ea",
+  "lock_sha256": "8c91d7ef13b2bc52645fda487bbc26e9fc96a3a5671e6a42fa472e5d08b3e436",
   "policy_sha256": "aed9d8aae983b7670ae0fc1565299d0ad7fd100ba1bc1fd97ff65b02d7355e6b",
   "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,
