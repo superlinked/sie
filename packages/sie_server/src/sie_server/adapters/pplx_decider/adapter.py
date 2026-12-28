@@ -25,7 +25,13 @@ from sie_server.adapters._checkpoint import resolve_checkpoint
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
-from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row, check_token_budget
+from sie_server.adapters.decision.base import (
+    MAX_ITEM_TOKENS,
+    DecisionBatchAdapter,
+    Row,
+    check_token_budget,
+    row_too_long,
+)
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.pplx_decider.model import DecisionModel, checkpoint_config, load_model, validate_tokenizer
 from sie_server.adapters.pplx_decider.questions import (
@@ -159,7 +165,7 @@ class PerplexityDecisionAdapter(DecisionBatchAdapter):
         ids = self._checked(encoded)
         if ids.shape[1] > self._max_seq_length:
             if len(questions) == 1:
-                raise InputTooLongError("A decision question with its state exceeds the window; no input was truncated")
+                raise row_too_long(ids.shape[1], self._max_seq_length)
             middle = len(questions) // 2
             return self._joint_rows(index, state, questions[:middle]) + self._joint_rows(
                 index, state, questions[middle:]
@@ -202,7 +208,7 @@ class PerplexityDecisionAdapter(DecisionBatchAdapter):
         for question, chunk in zip(questions, chunks, strict=True):
             ids = torch.cat([context_ids, context_ids.new_tensor(chunk)])
             if ids.numel() > self._max_seq_length:
-                raise InputTooLongError("A decision question with its state exceeds the window; no input was truncated")
+                raise row_too_long(ids.numel(), self._max_seq_length)
             if int(ids.eq(marker_id).sum()) != 1 or int(ids[-1]) != marker_id:
                 raise ValueError("Readout markers do not match questions after tokenization")
             inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}

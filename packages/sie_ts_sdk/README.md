@@ -273,6 +273,9 @@ client with short time limits: by default a call waits up to 900 seconds for a
 model that is not there. `provisionTimeout` limits the waits and retries, and
 `timeoutMs` limits one attempt. That client can also point to another server.
 
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
+
 ## Generation
 
 Text-only `generate` and `streamGenerate` prompts are raw continuation input:

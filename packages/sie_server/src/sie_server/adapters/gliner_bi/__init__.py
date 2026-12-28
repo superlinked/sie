@@ -418,6 +418,7 @@ class GLiNERBiAdapter(BaseAdapter):
         Returns:
             List of entity dicts per text (same format as ``GLiNER.inference``).
         """
+        labels = list(dict.fromkeys(labels))  # gliner numbers each label once, by position
         cache_key = tuple(labels)
 
         with self._cache_lock:

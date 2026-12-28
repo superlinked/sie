@@ -344,6 +344,9 @@ of `second_client` limits how long an attempt waits for the headers and then for
 the body, so a call normally ends within about `provision_timeout_s` plus twice
 `timeout_s`. That client can also point to another server.
 
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
+
 ## Generation prompts and guard verdicts
 
 `generate` and `stream_generate` treat text-only prompts as raw continuation

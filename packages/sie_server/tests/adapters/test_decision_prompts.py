@@ -2,6 +2,7 @@
 
 import pytest
 from sie_server.adapters.decision import d3, knowline, qev
+from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, check_token_budget
 from sie_server.adapters.decision.questions import describe, parse_questions, spelled_across
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.pplx_decider.questions import messages
@@ -75,12 +76,28 @@ def test_qev_indented_json_is_bounded_before_tokenization():
         qev.entry(state)
 
 
+def test_a_text_over_the_character_limit_is_refused_with_its_length_and_the_limit():
+    assert describe("x" * 64, 64) == "x" * 64
+    with pytest.raises(InputTooLongError, match=r"text of 65 characters is over the limit of 64 characters\."):
+        describe("x" * 65, 64)
+    with pytest.raises(InputTooLongError, match=r"JSON value is over the limit of 64 characters\."):
+        describe(["x" * 65], 64)
+
+
+def test_a_row_over_the_token_limit_is_refused_with_its_length_and_the_limit():
+    assert check_token_budget(8, 3, 8) == 11
+    with pytest.raises(InputTooLongError, match=r"need 9 tokens; the model reads at most 8\."):
+        check_token_budget(9, 0, 8)
+    with pytest.raises(InputTooLongError, match="Decision rows exceed the token budget"):
+        check_token_budget(8, MAX_ITEM_TOKENS, 8)
+
+
 def test_knowline_rejects_indentation_expansion_without_tokenizing_it():
     state = "x\n" * 1000
     for _ in range(60):
         state = {"key": state}
     assert len(describe(state, 10000)) < 10000
-    with pytest.raises(InputTooLongError, match="character budget"):
+    with pytest.raises(InputTooLongError, match=r"rendered text is over the limit of 10000 characters\."):
         knowline.render_value(state, limit=10000)
 
 
