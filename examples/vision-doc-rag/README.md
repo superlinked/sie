@@ -54,10 +54,12 @@ data/multivectors.npz     # page multivectors from ingest.py
 
 ## Run it
 
-You need Python 3.12 and a **GPU-backed SIE deployment**. The `Qwen/Qwen3.5-4B`
-answer model runs on SIE's generation bundle, which is CUDA-only, so the
-`latest-cpu-default` image can't serve it — use a local CUDA image or point
-`SIE_CLUSTER_URL` / `SIE_API_KEY` at a managed GPU cluster.
+You need Python 3.12 and a **GPU-backed SIE deployment**. The retriever is in
+SIE's `default` bundle and the `Qwen/Qwen3.5-4B` answer model in the CUDA-only
+`sglang` bundle. One `sie-server` container serves one bundle: with the
+container below, search returns the pages, but `answer` stays empty. For the
+answers, point `SIE_CLUSTER_URL` / `SIE_API_KEY` at a managed GPU cluster, or
+set one up with the [Helm chart](../../deploy/helm/sie-cluster/README.md).
 
 ```bash
 # 1. SIE on a local NVIDIA GPU, or point SIE_CLUSTER_URL / SIE_API_KEY at a

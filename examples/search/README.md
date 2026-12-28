@@ -47,11 +47,11 @@ The download is about 5 MB of float arrays and the ranking takes a few seconds,
 because it is a plain Python loop over 253 by 12 cosines rather than a matrix
 library.
 
-Look at a request without sending it:
+Look at a request without sending it. This installs the SDK, but needs no key:
 
 ```sh
-python3 run.py --show queries
-python3 run.py --show corpus-000
+uv run python run.py --show queries
+uv run python run.py --show corpus-000
 ```
 
 Encode it yourself, which needs a key and spends credits:

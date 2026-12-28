@@ -29,7 +29,7 @@ Six documents, 20 calls, all against `https://api.superlinked.com` on 2026-09-16
 The code is in this repository. The registered inputs and the recorded responses
 are in the public Hugging Face dataset
 [`superlinked/sie-task-evidence`](https://huggingface.co/datasets/superlinked/sie-task-evidence),
-so a clone alone is no longer enough. Fetch, then score:
+so a clone alone is no longer enough. With Python 3.11 or newer, fetch, then score:
 
 ```sh
 python3 fetch.py         # downloads the pinned revision into data/

@@ -61,6 +61,9 @@ and license details.
 ## Run the agent
 
 You need Python 3.12 and a SIE endpoint that serves the models in `config.yaml`.
+They are in three bundles, `default`, `sglang` and `sglang-embedding`. One
+`sie-server` container serves one bundle, so use SIE Cloud or a cluster set up
+with the [Helm chart](../../deploy/helm/sie-cluster/README.md).
 The example sends every model call to `SIE_CLUSTER_URL`.
 
 ```bash
