@@ -6,6 +6,9 @@
 Both train on train.jsonl. The threshold and TF-IDF's regularization are chosen on
 validation.jsonl. Every reported number is measured on test.jsonl, which nothing else
 reads. The report also lists every comparison the fine-tuned model does not win.
+
+A training row may hold `probability`, a model's chance of the positive class, instead of
+`label`: see ask_clef.py. A training row with neither is left out.
 """
 
 from __future__ import annotations
@@ -48,19 +51,32 @@ def load_rules(path: Path = HERE / "rules.yaml") -> dict[str, Any]:
     return rules
 
 
-def load_rows(path: Path, labels: list[str]) -> Rows:
+def load_rows(path: Path, labels: list[str], *, unlabelled: bool = False) -> Rows:
+    """A split's rows. With ``unlabelled``, a row may lack a label and hold a ``probability`` or nothing instead."""
     rows = []
     with path.open(encoding="utf-8") as lines:
         for number, line in enumerate(lines, 1):
             row = json.loads(line)
             if not isinstance(row.get("text"), str) or not row["text"].strip():
                 raise ValueError(f"{path.name}:{number}: text must be a non-empty string")
-            if row.get("label") not in labels:
-                raise ValueError(f"{path.name}:{number}: label {row.get('label')!r} is not one of {labels}")
+            label, chance = row.get("label"), row.get("probability")
+            if chance is not None and (type(chance) not in (int, float) or not 0 <= chance <= 1 or label is not None):
+                raise ValueError(f"{path.name}:{number}: probability must be between 0 and 1, in a row without a label")
+            if label not in labels and not (unlabelled and label is None):
+                raise ValueError(f"{path.name}:{number}: label {label!r} is not one of {labels}")
             rows.append(row)
-    if {row["label"] for row in rows} != set(labels):
+    if {row["label"] for row in rows if row.get("label") is not None} != set(labels):
         raise ValueError(f"{path.name} needs rows of both labels, {labels}")
     return rows
+
+
+def usable(row: dict[str, Any]) -> bool:
+    return row.get("label") is not None or row.get("probability") is not None
+
+
+def chance(row: dict[str, Any], positive: str) -> float:
+    """What a row says about the positive class: 0 or 1 from a label, or its probability."""
+    return float(row["probability"] if row.get("label") is None else row["label"] == positive)
 
 
 def check_splits(rows: dict[str, Rows]) -> None:
@@ -151,6 +167,12 @@ def tokenize(tokenizer: Any, texts: list[str], device: str) -> Any:
     return tokenizer(texts, padding=True, return_tensors="pt").to(device)
 
 
+def targets(rows: Rows, labels: list[str], positive: str) -> torch.Tensor:
+    """What the loss compares each row with: a probability for each class, in the order of ``labels``."""
+    chances = torch.tensor([chance(row, positive) for row in rows])
+    return torch.stack([chances if name == positive else 1 - chances for name in labels], dim=1)
+
+
 def fine_tune(tokenizer: Any, rows: Rows, rules: dict[str, Any], device: str) -> Any:
     source, train, labels = rules["model"], rules["train"], rules["decision"]["labels"]
     torch.manual_seed(train["seed"])
@@ -165,6 +187,9 @@ def fine_tune(tokenizer: Any, rows: Rows, rules: dict[str, Any], device: str) ->
         attn_implementation="sdpa",
         reference_compile=False,
     ).to(device)
+    # The two losses below round differently, and with few rows that can decide whether a run learns at all.
+    # Rows with labels alone keep the one that the README's first tables were measured with.
+    answered = any(row.get("label") is None for row in rows)
     size = train["batch_size"]
     steps = math.ceil(len(rows) / size) * train["epochs"]
     optimizer = torch.optim.AdamW(model.parameters(), lr=train["learning_rate"], weight_decay=train["weight_decay"])
@@ -176,9 +201,15 @@ def fine_tune(tokenizer: Any, rows: Rows, rules: dict[str, Any], device: str) ->
         for start in range(0, len(shuffled), size):
             chunk = shuffled[start : start + size]
             batch = tokenize(tokenizer, [row["text"] for row in chunk], device)
-            target = torch.tensor([labels.index(row["label"]) for row in chunk], device=device)
-            with autocast(device):
-                loss = model(**batch, labels=target).loss
+            if answered:
+                target = targets(chunk, labels, rules["decision"]["positive"]).to(device)
+                with autocast(device):
+                    logits = model(**batch).logits
+                loss = torch.nn.functional.cross_entropy(logits.float(), target)
+            else:
+                target = torch.tensor([labels.index(row["label"]) for row in chunk], device=device)
+                with autocast(device):
+                    loss = model(**batch, labels=target).loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -331,7 +362,13 @@ def main() -> None:
     if args.seed is not None:
         rules["train"]["seed"] = args.seed
     decision = rules["decision"]
-    rows = {name: load_rows(args.data / f"{name}.jsonl", decision["labels"]) for name in SPLITS}
+    rows = {
+        name: load_rows(args.data / f"{name}.jsonl", decision["labels"], unlabelled=name == "train") for name in SPLITS
+    }
+    found, rows["train"] = len(rows["train"]), [row for row in rows["train"] if usable(row)]
+    left_out = found - len(rows["train"])
+    if left_out:
+        print(f"Left out: {left_out} training rows without a label or a probability")
     check_splits(rows)
     source = rules["model"]
     tokenizer = AutoTokenizer.from_pretrained(source["hf_id"], revision=source["revision"])
@@ -341,8 +378,12 @@ def main() -> None:
     check_lengths(lengths, source["max_length"])
     if args.train_rows:
         rows["train"] = random.Random(rules["train"]["seed"]).sample(rows["train"], args.train_rows)
-    truth = {name: np.array([row["label"] == decision["positive"] for row in part]) for name, part in rows.items()}
+    # A probability counts as the class it favours, here and for TF-IDF. The fine-tuning learns the number itself.
+    truth = {name: np.array([chance(row, decision["positive"]) >= 0.5 for row in part]) for name, part in rows.items()}
     print(f"Training on {len(rows['train'])} rows, {truth['train'].sum()} {decision['positive']}")
+    answered = sum(row.get("label") is None for row in rows["train"])
+    if answered:
+        print(f"  {len(rows['train']) - answered} with a label, {answered} with a probability")
 
     start = time.perf_counter()
     tfidf = fit_tfidf(rows, truth, rules["tfidf"]["alpha"])
@@ -359,6 +400,8 @@ def main() -> None:
         "fine-tuned": {name: predict(model, tokenizer, part, rules, device) for name, part in texts.items()},
     }
     report = {"rules": rules, "device": device, "training_seconds": seconds, **compare(rows, truth, scores, rules)}
+    labelled = len(rows["train"]) - answered
+    report["rows"]["train"] |= {"with_label": labelled, "with_probability": answered, "left_out": left_out}
     show(report, rules)
 
     run = HERE / "runs" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
