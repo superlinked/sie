@@ -36,6 +36,7 @@ from sie_server.core.preprocessor.audio import (
     float_waveform,
     length_chunks,
 )
+from sie_server.types.inputs import InvalidInputError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -155,10 +156,10 @@ class CohereAsrAdapter(BaseAdapter):
             raise RuntimeError(msg)
         if labels:
             msg = "Cohere transcription does not accept entity labels"
-            raise ValueError(msg)
+            raise InvalidInputError(msg)
         if output_schema:
             msg = "Cohere transcription does not accept output_schema"
-            raise ValueError(msg)
+            raise InvalidInputError(msg)
         language = _parse_language(options, instruction)
         payloads = audio_payloads(items, prepared_items, adapter="CohereAsrAdapter")
         rows: list[np.ndarray] = []
@@ -214,21 +215,21 @@ def _parse_language(options: dict[str, Any] | None, instruction: str | None) -> 
     """Validate the request options and return the language to transcribe in, or ``None`` to detect it."""
     if instruction is not None and instruction.strip():
         msg = "this model does not accept a prompt (instruction); omit it"
-        raise ValueError(msg)
+        raise InvalidInputError(msg)
     options = options or {}
     unknown = set(options) - _RUNTIME_OPTIONS
     if unknown:
         msg = f"unsupported Cohere transcription options: {', '.join(sorted(unknown))}"
-        raise ValueError(msg)
+        raise InvalidInputError(msg)
     if options.get("timestamp_granularities"):
-        msg = "this model is served without timestamps; omit timestamp_granularities"
-        raise ValueError(msg)
+        msg = "this model is served without timestamps; omit timestamp_granularities, and do not ask for srt or vtt"
+        raise InvalidInputError(msg)
     temperature = options.get("temperature")
     if temperature is not None and (
         isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature != 0
     ):
         msg = "this model decodes greedily; temperature must be 0 or omitted"
-        raise ValueError(msg)
+        raise InvalidInputError(msg)
     language = options.get("language")
     if language is None:
         return None
@@ -238,5 +239,5 @@ def _parse_language(options: dict[str, Any] | None, instruction: str | None) -> 
             f"language {language!r} is not supported: this model transcribes {len(SUPPORTED_LANGUAGES)} languages "
             f"({', '.join(sorted(SUPPORTED_LANGUAGES))}; ISO 639-1 codes), or omit language to detect it"
         )
-        raise ValueError(msg)
+        raise InvalidInputError(msg)
     return normalized

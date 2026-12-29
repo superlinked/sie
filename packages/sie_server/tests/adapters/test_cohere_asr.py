@@ -19,7 +19,7 @@ from sie_server.adapters.cohere_asr.adapter import SUPPORTED_LANGUAGES, CohereAs
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.core.prepared import AudioPayload, PreparedItem
 from sie_server.core.preprocessor.audio import AudioPreprocessor
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import InvalidInputError, Item
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
 MODELS = SERVER_ROOT / "models"
@@ -115,9 +115,9 @@ def test_extract_requires_loaded_prepared_audio() -> None:
         adapter.extract([Item()])
     with pytest.raises(ValueError, match="requires 16000 Hz audio"):
         adapter.extract([Item()], prepared_items=_prepared(_payload(1, sample_rate=8_000)))
-    with pytest.raises(ValueError, match="entity labels"):
+    with pytest.raises(InvalidInputError, match="entity labels"):
         adapter.extract([Item()], labels=["person"], prepared_items=_prepared(_payload(1)))
-    with pytest.raises(ValueError, match="output_schema"):
+    with pytest.raises(InvalidInputError, match="output_schema"):
         adapter.extract([Item()], output_schema={"type": "object"}, prepared_items=_prepared(_payload(1)))
 
 
@@ -137,7 +137,7 @@ def test_extract_requires_loaded_prepared_audio() -> None:
 def test_extract_rejects_invalid_options(options: dict[str, Any], instruction: str | None, message: str) -> None:
     adapter, processor = _loaded_adapter()
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(InvalidInputError, match=message):
         adapter.extract([Item()], options=options, instruction=instruction, prepared_items=_prepared(_payload(1)))
     assert processor.passes == []
 
