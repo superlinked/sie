@@ -36,6 +36,9 @@ const MIN_COUNTED_BYTES: usize = 1024;
 /// The payload of `results_wanted.{router_id}`.
 #[derive(Deserialize)]
 pub(crate) struct ResultsWanted<'a> {
+    /// The number of missing items. A question can come in several messages.
+    #[serde(default)]
+    pub(crate) total: usize,
     #[serde(borrow)]
     requests: Vec<RequestItems<'a>>,
 }
@@ -133,38 +136,58 @@ impl KeptResults {
     }
 
     /// Mark the results that the gateway `router_id` names by request id and
-    /// item. Returns how many of them were not on their way before.
-    pub(crate) fn want(&mut self, router_id: &str, missing: &HashMap<&str, HashSet<u32>>) -> usize {
+    /// item. It misses `total` items. Returns how many of the results were not on
+    /// their way before.
+    pub(crate) fn want(
+        &mut self,
+        router_id: &str,
+        missing: &HashMap<&str, HashSet<u32>>,
+        total: usize,
+    ) -> usize {
         self.prune();
         let inbox = format!("_INBOX.{router_id}.");
         let already_asked = self.asked.len();
         // The oldest goes first, which is the closest to its timeout. An item
         // that ran twice has two results, and the gateway may refuse one: it
         // takes only the pool's after it gave up on a single worker.
-        let mut found: Vec<(usize, &mut Kept)> = (self.dropped..)
-            .zip(&mut self.kept)
-            .filter(|(_, kept)| {
-                let request_id = kept.subject.strip_prefix(inbox.as_str());
-                request_id
-                    .and_then(|id| missing.get(id))
-                    .is_some_and(|items| items.contains(&kept.item_index))
-            })
+        for (index, kept) in self.kept.iter_mut().enumerate() {
+            let position = self.dropped + index;
+            let request_id = kept.subject.strip_prefix(inbox.as_str());
+            let is_missing = request_id
+                .and_then(|id| missing.get(id))
+                .is_some_and(|items| items.contains(&kept.item_index));
+            let is_coming = kept.resend == Resend::Asked || self.on_its_way == Some(position);
+            if is_missing && !is_coming {
+                kept.resend = Resend::Asked;
+                self.asked.push_back(position);
+            }
+        }
+        self.limit_answer(&inbox, total);
+        self.asked.len() - already_asked
+    }
+
+    /// Limit the rate of all results that are still to be sent to `inbox`, also of
+    /// those that earlier messages of the same question asked for.
+    fn limit_answer(&mut self, inbox: &str, total: usize) {
+        let mut answer: Vec<&mut Kept> = self
+            .kept
+            .iter_mut()
+            .filter(|kept| kept.resend == Resend::Asked && kept.subject.starts_with(inbox))
             .collect();
-        let named: usize = missing.values().map(HashSet::len).sum();
-        let share = ANSWERS_PER_SECOND * found.len() / named.max(1);
-        let bytes: usize = found.iter().map(|(_, kept)| kept.counted).sum();
+        // Both results of an item that ran twice are one missing item.
+        let items = answer
+            .iter()
+            .map(|kept| (kept.subject.as_str(), kept.item_index))
+            .collect::<HashSet<_>>()
+            .len();
+        let share = ANSWERS_PER_SECOND * items / total.max(1);
+        let bytes: usize = answer.iter().map(|kept| kept.counted).sum();
         let limit = share.max(bytes / MAX_ANSWER_SECS);
-        for (position, kept) in &mut found {
+        for kept in &mut answer {
             // A later question does not slow down the rest of the answer.
             let limit = limit.max(kept.counted / MAX_COPY_SECS);
             kept.limit = kept.limit.max(Some(limit));
-            let is_coming = kept.resend == Resend::Asked || self.on_its_way == Some(*position);
-            if !is_coming {
-                kept.resend = Resend::Asked;
-                self.asked.push_back(*position);
-            }
         }
-        self.asked.len() - already_asked
     }
 
     /// The connection was lost at `since` and is back. Mark the results over

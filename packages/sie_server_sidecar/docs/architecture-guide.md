@@ -307,8 +307,11 @@ gateway publishes `results_wanted.{router_id}`, a msgpack map with the encode,
 score, and extract items that it still waits for:
 
 ```json
-{"requests": [{"request_id": "...", "items": [0, 3]}]}
+{"total": 2, "requests": [{"request_id": "...", "items": [0, 3]}]}
 ```
+
+`total` is the number of all missing items. A long list is split into several
+messages with the same total.
 
 It asks at once and 1, 3, 7, and 15 s later, each time only for what is still
 missing. Every sidecar that has one of these results sends it again to the
@@ -322,14 +325,15 @@ subject it was first sent to. For this a sidecar:
   is being sent, a copy of the other kind gets half. A large copy that started
   alone keeps its full rate, so the two can reach 1.5 MiB per second together,
   for the 8 s at most that such a copy takes;
-- sends no more than its share of 32 MiB per second, by the number of missing
-  items that it has. The server closes the connection of a gateway that cannot
-  read the answers of all sidecars besides its other results, and the gateway
-  would ask for even more. A gateway that has less than that to spare can still
-  lose its connection again. It then asks again, for results of the last 30 s at
-  most. The gateway also names items that nobody has finished, so a sidecar goes
-  faster if its answer would take longer than 20 s, or a single result longer
-  than 8 s;
+- sends no more than its share of 32 MiB per second, by how many of the missing
+  items it has. The server closes the connection of a gateway that cannot read
+  the answers of all sidecars besides its other results, and the gateway would
+  ask for even more. The gateway also names items that nobody has finished, so a
+  sidecar goes faster if its answer would take longer than 20 s, or a single
+  result longer than 8 s. Two limits remain. A gateway that has less than 32 MiB
+  per second to spare can still lose its connection again. It then asks again,
+  for results of the last 30 s at most. And an item that ran on two sidecars
+  counts for both, so such items can arrive at twice the rate;
 - sends each result at a random moment of the time that it may take at this rate,
   because every sidecar gets the question at the same moment. The chunks of a
   result are sent together, because the gateway reserves memory for a result from

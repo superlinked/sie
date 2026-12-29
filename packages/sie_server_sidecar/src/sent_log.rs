@@ -177,7 +177,9 @@ impl SentLog {
     ) -> Result<usize, rmp_serde::decode::Error> {
         let question: ResultsWanted<'_> = rmp_serde::from_slice(question)?;
         let items = question.items();
-        let found = self.state().kept.want(router_id, &items);
+        let mut state = self.state();
+        let found = state.kept.want(router_id, &items, question.total);
+        drop(state);
         if found > 0 {
             self.wanted.notify_one();
         }
@@ -358,6 +360,8 @@ mod tests {
 
     use super::*;
 
+    const MIB: usize = 1024 * 1024;
+
     type Copies = Arc<Mutex<Vec<(Instant, Bytes)>>>;
 
     fn start() -> (Arc<SentLog>, Copies) {
@@ -381,11 +385,17 @@ mod tests {
 
     /// The gateway `gw` asks for these items.
     fn ask(log: &SentLog, items: &[(&str, &[u32])]) -> usize {
+        let total = items.iter().map(|(_, items)| items.len()).sum();
+        ask_for_part(log, items, total)
+    }
+
+    /// A message with these items, of a question for `total` items.
+    fn ask_for_part(log: &SentLog, items: &[(&str, &[u32])], total: usize) -> usize {
         let requests: Vec<_> = items
             .iter()
             .map(|(request, items)| serde_json::json!({"request_id": request, "items": items}))
             .collect();
-        let question = serde_json::json!({"requests": requests});
+        let question = serde_json::json!({"total": total, "requests": requests});
         let question = rmp_serde::to_vec_named(&question).unwrap();
         log.want("gw", &question).unwrap()
     }
@@ -691,7 +701,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_results_for_gateways_are_bounded() {
-        const MIB: usize = 1024 * 1024;
         let log = SentLog::default();
         for item in 0..100 {
             log.keep("_INBOX.gw.r".into(), item, vec![Bytes::new()], MIB);
@@ -852,49 +861,64 @@ mod tests {
         }
     }
 
-    /// How long the answer takes if this sidecar has `results` results of
-    /// `size` bytes and the gateway names `named` items.
-    async fn time_to_answer(results: u32, size: usize, named: u32) -> f64 {
+    /// How long the answer takes if this sidecar has results of `size` bytes for
+    /// these items, and the gateway names the items `0..named` in messages of at
+    /// most `per_message`.
+    async fn time_to_answer(items: &[u32], size: usize, named: u32, per_message: usize) -> f64 {
         let (log, copies) = start();
-        for item in 0..results {
+        for item in items {
             let payload = Bytes::from(vec![0; size]);
-            log.keep("_INBOX.gw.r".into(), item, vec![payload], size);
+            log.keep("_INBOX.gw.r".into(), *item, vec![payload], size);
         }
-        let named: Vec<u32> = (0..named).collect();
         let asked_at = Instant::now();
         // The later questions do not slow it down.
         for after in [0, 1, 3, 7, 15] {
             tokio::time::sleep_until(asked_at + Duration::from_secs(after)).await;
-            let arrived = copies.lock().unwrap().len() as u32;
-            let missing: Vec<u32> = named.iter().copied().filter(|n| *n >= arrived).collect();
-            ask(&log, &[("r", &missing)]);
+            let arrived = &items[..copies.lock().unwrap().len()];
+            let missing: Vec<u32> = (0..named).filter(|item| !arrived.contains(item)).collect();
+            for part in missing.chunks(per_message) {
+                ask_for_part(&log, &[("r", part)], missing.len());
+            }
         }
         pass(Duration::from_secs(60)).await;
         // Each copy goes out within its own part of the time.
         let reserved_until = log.state().next_copy_at[WANTED].unwrap();
-        assert!(copies.lock().unwrap().len() >= results as usize);
+        assert_eq!(copies.lock().unwrap().len(), items.len());
         (reserved_until - asked_at).as_secs_f64()
     }
 
     /// Together they would close the connection of a busy gateway again.
     #[tokio::test(start_paused = true)]
     async fn all_sidecars_together_answer_at_one_rate() {
-        const MIB: usize = 1024 * 1024;
         // With 32 sidecars or fewer, each may use its full rate.
-        let taken = time_to_answer(4, MIB, 4 * 32).await;
+        let taken = time_to_answer(&[0, 1, 2, 3], MIB, 4 * 32, 2048).await;
         assert!((3.9..=4.0).contains(&taken), "{taken}");
         // 128 sidecars have 4 results each.
-        let taken = time_to_answer(4, MIB, 4 * 128).await;
+        let taken = time_to_answer(&[0, 1, 2, 3], MIB, 4 * 128, 2048).await;
         assert!((15.9..=16.1).contains(&taken), "{taken}");
+        // Both results of an item that ran twice are sent, at the rate of one item.
+        let ran_twice = [0, 0, 1, 1, 2, 2, 3, 3];
+        let taken = time_to_answer(&ran_twice, MIB / 2, 4 * 128, 2048).await;
+        assert!((15.9..=16.1).contains(&taken), "{taken}");
+    }
+
+    /// It does not matter in which messages the items of this sidecar are.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_in_several_messages_gets_one_answer() {
+        for items in [[0, 1, 2, 3], [0, 128, 256, 384]] {
+            let taken = time_to_answer(&items, MIB, 4 * 128, 128).await;
+            assert!((15.9..=16.1).contains(&taken), "{items:?}: {taken}");
+        }
+        let taken = time_to_answer(&[0, 2048, 4096, 6144], MIB, 100_000, 2048).await;
+        assert!((19.9..=20.1).contains(&taken), "{taken}");
     }
 
     /// The gateway cannot know which items nobody has finished.
     #[tokio::test(start_paused = true)]
     async fn unfinished_items_do_not_hold_up_an_answer() {
-        const MIB: usize = 1024 * 1024;
-        let taken = time_to_answer(4, MIB, 100_000).await;
+        let taken = time_to_answer(&[0, 1, 2, 3], MIB, 100_000, 100_000).await;
         assert!((19.9..=20.1).contains(&taken), "{taken}");
-        let taken = time_to_answer(1, 8 * MIB, 100_000).await;
+        let taken = time_to_answer(&[0], 8 * MIB, 100_000, 100_000).await;
         assert!((7.9..=8.1).contains(&taken), "{taken}");
     }
 

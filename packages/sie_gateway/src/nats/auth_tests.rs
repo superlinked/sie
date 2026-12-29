@@ -563,7 +563,10 @@ async fn gateway_asks_the_workers_for_the_results_it_missed() {
         assert_eq!(question.reply, None);
         rmp_serde::from_slice::<serde_json::Value>(&question.payload).expect("question")
     };
-    let missing = |items: &[u32]| serde_json::json!({"requests": [{"request_id": request_id, "items": items}]});
+    let missing = |items: &[u32]| {
+        let requests = [serde_json::json!({"request_id": request_id, "items": items})];
+        serde_json::json!({"total": items.len(), "requests": requests})
+    };
     assert_eq!(next_question().await, missing(&[1, 2]));
     send_result(1, "sent again").await;
     let mut question = next_question().await;

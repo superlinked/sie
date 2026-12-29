@@ -25,8 +25,11 @@ pub(super) const ASK_AFTER: [Duration; 5] = [
 const MAX_ITEMS_PER_MESSAGE: usize = 2048;
 
 /// The payload of `results_wanted.{router_id}`.
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 struct ResultsWanted<'a> {
+    /// The number of items in all messages of this question. Each sidecar sends
+    /// its share of what this gateway can read.
+    total: usize,
     requests: Vec<RequestItems<'a>>,
 }
 
@@ -41,7 +44,10 @@ pub(super) fn questions(
     missing: &[(&str, Vec<u32>)],
 ) -> Result<Vec<Vec<u8>>, rmp_serde::encode::Error> {
     let mut messages = Vec::new();
-    let mut message = ResultsWanted::default();
+    let mut message = ResultsWanted {
+        total: missing.iter().map(|(_, items)| items.len()).sum(),
+        requests: Vec::new(),
+    };
     let mut room = MAX_ITEMS_PER_MESSAGE;
     for (request_id, items) in missing {
         let mut items = items.as_slice();
@@ -97,6 +103,8 @@ mod tests {
         let mut all = BTreeSet::new();
         for message in &messages {
             assert!(message.len() < 256 * 1024);
+            let total = &rmp_serde::from_slice::<serde_json::Value>(message).unwrap()["total"];
+            assert_eq!(*total, 8000);
             let named = named(message);
             assert!(named.len() <= MAX_ITEMS_PER_MESSAGE);
             for item in named {
