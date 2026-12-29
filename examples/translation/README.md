@@ -96,8 +96,8 @@ token counts and whether the text equals the recorded one:
 
 That is what `run.py` prints for the recorded response. Your text can differ:
 SIE's output is not deterministic even at temperature 0. In the study below,
-which predates Hy-MT3, pairs of identical requests got different outputs 21%
-to 25% of the time. A `false` in `matches_recorded` is not an error.
+pairs of identical Hy-MT3 requests got different outputs 24% of the time (34
+of 144). A `false` in `matches_recorded` is not an error.
 
 To translate something else, pass `--text` and `--into`, the target language
 named in English:
@@ -162,12 +162,12 @@ serves it with SGLang in bfloat16. SIE Serverless also serves
 
 ## How well it translates
 
-One translation does not measure quality. A public WMT24++ study from October
-2026 scores Hy-MT2 1.8B, the model before Hy-MT3, on the same prompt template.
-It has no Hy-MT3 output, so its scores are not Hy-MT3's. Its sample, every
-published output, both score files, the scorer and a script that recomputes
-the scores are public:
-[superlinked/sie-task-evidence @c4add1e0, translation/wmt24pp-study-2026-10](https://huggingface.co/datasets/superlinked/sie-task-evidence/tree/c4add1e09ebffc5f0d0909b88b9671597de0bebc/translation/wmt24pp-study-2026-10).
+One translation does not measure quality. A public WMT24++ study scores Hy-MT3
+1.8B on the same prompt template: 49.93 chrF++ over 1,488 segments in 31
+locales. That run went through SIE's staging environment on 2026-12-21. It is
+not a production recording. The study's sample, every published output, the
+score files, the scorer and a script that recomputes the scores are public:
+[superlinked/sie-task-evidence @293838e8, translation/wmt24pp-study-2026-10](https://huggingface.co/datasets/superlinked/sie-task-evidence/tree/293838e89bcab55154d37bb65336d417dd23ea6c/translation/wmt24pp-study-2026-10).
 
 ## Test without a key
 
