@@ -10,6 +10,7 @@ single-instance HTTP serving.
 from __future__ import annotations
 
 import asyncio
+import threading
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -19,6 +20,7 @@ from sie_server.core.prepared import TextPreparedItem, make_text_item
 from sie_server.core.worker import ModelWorker, WorkerConfig
 from sie_server.core.worker import model_worker as model_worker_module
 from sie_server.core.worker.model_worker import PreformedExtractRequest, PreformedScoreRequest
+from sie_server.core.worker.types import WorkerDrainedError
 from sie_server.types.inputs import InvalidInputError, Item
 
 
@@ -365,3 +367,30 @@ async def test_a_lora_is_refused_by_an_adapter_without_lora_support(
         assert adapter.encode_calls == [(1, None)]
     finally:
         await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_worker_stopped_during_memory_recovery_asks_for_a_retry(prepared_item: TextPreparedItem) -> None:
+    """The rest of a batch that ``stop()`` interrupts has not run, so its requests can run elsewhere."""
+    running, release = threading.Event(), threading.Event()
+
+    class OutOfMemoryAdapter(RecordingAdapter):
+        def encode(self, items, *args, **kwargs) -> EncodeOutput:
+            running.set()
+            release.wait(timeout=5)
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+
+    worker = ModelWorker(OutOfMemoryAdapter(), WorkerConfig(), model_name="test-model")
+    await worker.start()
+    batch = asyncio.create_task(worker.submit_preformed([prepared_item], [Item(text="hello")], ["dense"]))
+    assert await asyncio.to_thread(running.wait, 5)
+    stopping = asyncio.create_task(worker.stop())
+    await asyncio.sleep(0)
+    assert not worker.is_running
+    release.set()
+    await asyncio.wait_for(stopping, 10)
+
+    with pytest.raises(WorkerDrainedError, match="stopped before this request ran; retry"):
+        (await asyncio.wait_for(batch, 10)).result()
+    with pytest.raises(WorkerDrainedError, match="stopped before this request ran; retry"):
+        await worker.submit_preformed([prepared_item], [Item(text="hello")], ["dense"])
