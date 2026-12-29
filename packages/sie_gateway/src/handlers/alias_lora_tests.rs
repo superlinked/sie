@@ -724,6 +724,53 @@ async fn a_profile_that_serves_other_weights_under_the_pinned_source_is_refused(
     }
 }
 
+/// The pinned name is the served name of one LoRA and the id of another one.
+#[tokio::test]
+async fn an_alias_whose_lora_name_stands_for_two_loras_is_refused() {
+    let declared = format!(
+        "{{v7: acme/lora-v7, v8: {{id: acme/lora-v8, revision: {}}}}}",
+        "a".repeat(40)
+    );
+    let models = models();
+    for (name, model, paths, lora, expected) in [
+        (
+            "encode",
+            "encoder",
+            "{v8: acme/lora-v8, acme/lora-v8: acme/lora-v7}",
+            "acme/lora-v8",
+            None,
+        ),
+        (
+            "encode",
+            "encoder",
+            "{v8: acme/lora-v8, acme/lora-v8: acme/lora-v8}",
+            "acme/lora-v8",
+            Some("v8"),
+        ),
+        ("generate", "chat", "{v8: acme/lora-v8, v9: v8}", "v8", None),
+    ] {
+        let index = MODELS.iter().position(|name| *name == model).unwrap();
+        let config = models[index].replace(&declared, paths);
+        assert_ne!(config, models[index]);
+        let id = format!("acme/{model}");
+        let mut gateway = TestGateway::new(&[&config]).await;
+        gateway.add_model_alias(&format!("public/{model}"), &format!("{id}?lora={lora}"));
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &[&id])
+            .await;
+        let routes = routes();
+        let route = routes.iter().find(|route| route.name == name).unwrap();
+        let (status, answer) = send(&gateway, route, &route.body).await;
+        let case = format!("{name} {paths}: {answer}");
+        if expected.is_none() {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            assert!(!answer.contains("lora-v"), "{case}");
+        }
+        let expected: Vec<_> = expected.iter().map(|lora| Some(lora.to_string())).collect();
+        assert_eq!(selected(&gateway), expected, "{case}");
+    }
+}
+
 /// `renamed` has the weights of `v8` as `eight`, and other weights as `v8`.
 #[tokio::test]
 async fn a_caller_names_the_pinned_lora_as_the_profile_it_selects_does() {

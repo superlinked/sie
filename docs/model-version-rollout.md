@@ -505,13 +505,16 @@ All routes are on `sie-config`. Writes need `SIE_ADMIN_TOKEN`; reads accept
 - Any of them may end in `?lora=<name>`, an adapter that the target's profile
   declares, named as a request would name it: a served name in `lora_paths` or,
   for a model that does not generate text, also the adapter's id. For such a
-  model, the id must not be the served name of another adapter. The name may
-  contain letters, digits, `.`, `_`, `/` and `-`. Otherwise the write is refused
-  with `422 alias_lora_not_declared`. If the model sends constrained generation
-  to another profile (`grammar_profile`), that profile must have the same adapter
-  under the same name, or those requests are refused with `400`. `sie-config`
-  checks the declaration, not the model's code: a worker whose serving adapter
-  has no LoRA support refuses the requests.
+  model, the id must not be the served name of another adapter. A name that is
+  the served name of one adapter and the id of another cannot be selected: a
+  model write that would do this to an aliased name is refused with
+  `409 model_aliased`. The name may contain letters, digits, `.`, `_`, `/` and `-`.
+  Otherwise the write is refused with `422 alias_lora_not_declared`. If the
+  model sends constrained generation to another profile (`grammar_profile`),
+  that profile must have the same adapter under the same name, or those
+  requests are refused with `400`. `sie-config` checks the declaration, not the
+  model's code: a worker whose serving adapter has no LoRA support refuses the
+  requests.
 - Writing the current target again changes nothing and keeps the epoch.
 - A bundle-qualified target pins the bundle. `sie-config` does not stop a
   later config change from moving the model out of that bundle; requests

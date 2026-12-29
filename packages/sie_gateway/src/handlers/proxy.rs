@@ -12046,6 +12046,12 @@ fn lora_source<'a>(adapter_options: Option<&'a Value>, name: &'a str) -> &'a str
         .unwrap_or(name)
 }
 
+/// Whether `name` is the served name of one LoRA and the id of another one.
+fn names_two_loras(adapter_options: Option<&Value>, name: &str) -> bool {
+    lora_source(adapter_options, name) != name
+        && adapter_options.is_some_and(|options| profile_declares_lora(options, name, false))
+}
+
 /// The name `/v1/models` lists for the LoRA `resolved` pins: its served name.
 /// A LoRA without one is known by its source only, which is not published.
 pub(crate) fn served_alias_lora(state: &AppState, resolved: &ResolvedModelSpec) -> Option<String> {
@@ -12117,7 +12123,8 @@ impl AliasLoraRefusal {
 ///
 /// # Errors
 ///
-/// The caller selects another LoRA or a profile without this one.
+/// The caller selects another LoRA or a profile without this one, or the
+/// pinned name stands for two LoRAs.
 pub(crate) fn select_alias_lora_option(
     state: &AppState,
     resolved: &ResolvedModelSpec,
@@ -12128,6 +12135,9 @@ pub(crate) fn select_alias_lora_option(
     };
     let entry = state.model_registry.get_model_info(&resolved.model);
     let adapter_options = entry.as_ref().and_then(profile_adapter_options);
+    if names_two_loras(adapter_options, lora) {
+        return Err(AliasLoraRefusal::Profile);
+    }
     let pinned = lora_source(adapter_options, lora);
     // `options.profile` decides which names a worker allows, not which weights
     // they mean: the loaded model, the alias's target, maps names to weights.
@@ -12178,7 +12188,8 @@ pub(crate) fn selected_lora_source(options: Option<&Value>) -> Option<AliasLoraS
 ///
 /// # Errors
 ///
-/// The caller selects another LoRA, or `dispatch_model` does not have this one.
+/// The caller selects another LoRA, `dispatch_model` does not have this one, or
+/// the pinned name stands for two LoRAs.
 fn select_alias_generate_lora(
     state: &AppState,
     resolved: &ResolvedModelSpec,
@@ -12190,6 +12201,9 @@ fn select_alias_generate_lora(
     };
     let entry = state.model_registry.get_model_info(&resolved.model);
     let adapter_options = entry.as_ref().and_then(profile_adapter_options);
+    if names_two_loras(adapter_options, lora) {
+        return Err(AliasLoraRefusal::Profile);
+    }
     let pinned = lora_source(adapter_options, lora);
     let serving = state.model_registry.get_model_info(dispatch_model);
     let serving_options = serving.as_ref().and_then(profile_adapter_options);
