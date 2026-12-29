@@ -420,7 +420,7 @@ class ModelWorker:
 
         # Background task and control
         self._running = False
-        self._stopping = False  # True when graceful stop has begun
+        self._stopping = False  # True once stop() has begun
         self._process_task: asyncio.Task[None] | None = None
         self._work_available = asyncio.Event()
         self._stats = WorkerStats()
@@ -559,6 +559,7 @@ class ModelWorker:
             return
 
         self._running = False
+        self._stopping = True
         self._work_available.set()
 
         try:
@@ -644,6 +645,11 @@ class ModelWorker:
             with contextlib.suppress(BaseException):
                 await asyncio.shield(join)
             raise
+
+    @property
+    def has_batch_in_flight(self) -> bool:
+        """Whether a batch is running, or recovering from running out of memory."""
+        return bool(self._in_flight)
 
     async def release_optional_memory(self) -> int:
         """Drop optional device memory on an inference thread.
@@ -783,10 +789,11 @@ class ModelWorker:
         seen.add(meta_id)
         if metadata.future.done():
             return 0
-        metadata.future.set_exception(
-            WorkerDrainedError(f"Model '{self._model_name or 'unknown'}' stopped before this request ran; retry")
-        )
+        metadata.future.set_exception(WorkerDrainedError(self._drained_message()))
         return 1
+
+    def _drained_message(self) -> str:
+        return f"Model '{self._model_name or 'unknown'}' stopped before this request ran; retry"
 
     def _select_lora(self, batch: FormattedBatch[HasCost, RequestMetadata], lora: str | None) -> bool:
         """Make ``lora`` active for ``batch``, or fail its requests and return False.
@@ -1306,9 +1313,7 @@ class ModelWorker:
         Raises:
             QueueFullError: If queue is full and cannot accept more items.
         """
-        if not self._running:
-            msg = "ModelWorker is not running"
-            raise RuntimeError(msg)
+        self._check_running()
         error = self.queue_full_error(n_items)
         if error is not None:
             raise error
@@ -1362,9 +1367,12 @@ class ModelWorker:
             )
 
     def _check_running(self) -> None:
-        if not self._running:
-            msg = "ModelWorker is not running"
-            raise RuntimeError(msg)
+        if self._running:
+            return
+        if self._stopping:
+            raise WorkerDrainedError(self._drained_message())
+        msg = "ModelWorker is not running"
+        raise RuntimeError(msg)
 
     async def _submit_preformed_batch(
         self,
@@ -2194,7 +2202,14 @@ class ModelWorker:
 
         Returns:
             Typed output from handler.
+
+        Raises:
+            WorkerDrainedError: If the worker stopped before this part of the
+                batch ran: ``stop()`` waits for a running forward, not for the
+                next one of the same batch or of its memory recovery.
         """
+        if not self._running:
+            raise WorkerDrainedError(self._drained_message())
         loop = asyncio.get_running_loop()
 
         inference_fn = functools.partial(
