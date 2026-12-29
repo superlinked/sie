@@ -493,13 +493,14 @@ def selectable_loras(config: dict[str, Any], profile_name: str) -> set[str]:
     served = {name: ref.get("id") if isinstance(ref, dict) else ref for name, ref in _mapping(paths).items()}
     ids: list[object] = list(paths if isinstance(paths, list) else served.values())
     ids.append(_mapping(options.get("runtime")).get("lora_id"))
+    string_ids = {id_ for id_ in ids if isinstance(id_, str)}
 
     def id_of(name: str) -> str:
         lora_id = served.get(name)
         return lora_id if isinstance(lora_id, str) else name
 
     def names_one_lora(name: str) -> bool:
-        return id_of(name) == name or name not in ids
+        return id_of(name) == name or name not in string_ids
 
     if _mapping(config.get("tasks")).get("generate") is not None:
         return {name for name in served if isinstance(name, str) and names_one_lora(name)}
