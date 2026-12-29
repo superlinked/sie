@@ -34,8 +34,9 @@ inference, with the same cases paired against archived GPT-6 Luna and Claude
 Sonnet 5 answers. Those baselines see the full route list and the available
 training examples, capped at ten per route. The verifier uses the supplied frozen classifier directly.
 
-From this directory, install the locked environment and download the immutable
-evidence revision for the recorded comparison:
+From this directory, install the locked environment with
+[uv](https://docs.astral.sh/uv/) and download the immutable evidence revision for the
+recorded comparison:
 
 ```sh
 uv sync --frozen
@@ -79,12 +80,15 @@ They do not establish a bill, serving margin or rival-service latency.
 ## Try the cascade
 
 After downloading the assets, choose a SIE deployment that exposes both frozen
-models above. Set its endpoint and your API key explicitly, then run a small
-check:
+models above. They are in two bundles, `sglang-embedding` and `sglang-cu130`,
+and one `sie-server` container serves one bundle, so a single container can't
+run the example. Load both models first: a request to a model that is still loading
+fails, because the example does not retry. Set the endpoint and your API key
+explicitly, then run a small check:
 
 ```sh
 export SIE_API_KEY=your-key
-export SIE_BASE_URL=http://localhost:8000
+export SIE_BASE_URL=https://your-cluster.example.com
 uv run --frozen python run.py
 uv run --frozen python run.py --limit 100 --output run-output/another.jsonl
 ```

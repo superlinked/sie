@@ -50,15 +50,15 @@ python3 score.py         # reproduces both figures offline
 python3 run.py --check   # rebuilds all 62 recorded requests from the inputs
 ```
 
-These three need nothing installed: they are standard library only, and none
+These three need only Python 3.11 or newer: they are standard library only, and none
 of them needs an API key, a Hugging Face token or any inference spend.
 `fetch.py` pins a commit SHA, not `main`, and checks every downloaded file
 against a digest. It replaces `--dest` wholesale, so it refuses to touch
 anything without the `.sie-evidence` marker it writes, and it swaps the new
 directory in by rename rather than deleting the old one first.
 
-To call the API yourself. This is the only part that needs the SDK, and the
-only command here that spends anything:
+To call the API yourself, install [uv](https://docs.astral.sh/uv/). This is the only part
+that needs the SDK, and the only command here that spends anything:
 
 ```sh
 uv sync
@@ -71,7 +71,7 @@ missing.
 
 `run.py` sends through `sie_sdk.SIEClient`. The import is deferred into
 `main()`, so `--check` and `--show` keep working on a bare `python3` with
-nothing installed. `python3 run.py --show <id>` prints a request without
+no packages installed. `python3 run.py --show <id>` prints a request without
 sending it.
 
 ## What to expect

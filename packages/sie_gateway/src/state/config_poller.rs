@@ -30,6 +30,10 @@
 //! re-fetches bundles and models together, which is the correct blanket
 //! response to any control-plane drift we observe.
 //!
+//! A delta that the gateway receives but refuses, such as a changed profile,
+//! asks for the next poll at once (`ConfigEpoch::request_poll`). See
+//! [`next_poll`] for how often that can happen.
+//!
 //! Design notes:
 //!
 //! - The poller always compares local vs remote, even while the local epoch
@@ -72,6 +76,56 @@ use crate::state::config_epoch::ConfigEpoch;
 use crate::state::model_registry::ModelRegistry;
 
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// The least wait between a poll and an early one after it.
+const MIN_EARLY_POLL_GAP: Duration = Duration::from_secs(1);
+/// The most that this wait doubles to.
+const MAX_EARLY_POLL_GAP: Duration = Duration::from_secs(4);
+
+/// Wait for the next regular poll or for an early one, which a refused delta
+/// asks for. Returns whether something waits for this poll: such a delta, or
+/// `owed`, an earlier poll that has to be repeated early.
+///
+/// `sie-config` builds one export at a time, and writes wait for it. So `gap`
+/// doubles with each early poll until the next regular one. That makes nine
+/// early polls at most per [`DEFAULT_POLL_INTERVAL`], however many deltas are
+/// refused.
+async fn next_poll(
+    ticker: &mut tokio::time::Interval,
+    gap: &mut Duration,
+    config_epoch: &ConfigEpoch,
+    owed: bool,
+) -> bool {
+    let waited = *gap;
+    let early = async {
+        tokio::time::sleep(waited).await;
+        if !owed {
+            config_epoch.poll_requested().await;
+        }
+    };
+    tokio::select! {
+        _ = ticker.tick() => {
+            *gap = MIN_EARLY_POLL_GAP;
+            owed
+        }
+        () = early => {
+            *gap = (waited * 2).clamp(MIN_EARLY_POLL_GAP, MAX_EARLY_POLL_GAP);
+            true
+        }
+    }
+}
+
+/// Whether to repeat a failed poll early. An export that another change
+/// overtook is worth it, and so is a failed request that a refused delta waits
+/// for. An export that this gateway cannot install stays the same.
+fn repeat_early(error: &BootstrapError, awaited: bool) -> bool {
+    match error {
+        BootstrapError::Superseded => true,
+        BootstrapError::PartialApply { .. } => false,
+        BootstrapError::Http(_)
+        | BootstrapError::BadStatus { .. }
+        | BootstrapError::TornRead { .. } => awaited,
+    }
+}
 
 /// Spawn the periodic epoch-poll reconciliation loop.
 ///
@@ -116,8 +170,11 @@ pub fn spawn(
         ticker.tick().await;
 
         let mut retry_bootstrap = false;
+        let mut poll_owed = false;
+        let mut early_gap = Duration::ZERO;
         loop {
-            ticker.tick().await;
+            let awaited = next_poll(&mut ticker, &mut early_gap, &config_epoch, poll_owed).await;
+            poll_owed = false;
             let local_epoch_val = config_epoch.get();
             let local_bundles_hash = bundles_hash.get();
             let local_bundle_config_hashes_hash = bundle_config_hashes_hash.get();
@@ -129,6 +186,7 @@ pub fn spawn(
                         ConfigOutcome::FetchError,
                     );
                     warn!(status = status, "epoch poll returned non-success");
+                    poll_owed = awaited;
                     continue;
                 }
                 Err(e) => {
@@ -137,6 +195,7 @@ pub fn spawn(
                         ConfigOutcome::FetchError,
                     );
                     warn!(error = %e, "epoch poll failed");
+                    poll_owed = awaited;
                     continue;
                 }
             };
@@ -237,13 +296,14 @@ pub fn spawn(
                     }
                     Err(e) => {
                         retry_bootstrap = true;
+                        poll_owed = repeat_early(&e, awaited);
                         telemetry::record_config_operation(
                             ConfigOperation::Reconcile,
                             telemetry_outcome(&e),
                         );
                         warn!(
                             error = %e,
-                            "recovery export fetch failed; keeping stale local epoch and retrying next tick"
+                            "recovery export fetch failed; keeping stale local epoch and retrying next poll"
                         );
                     }
                 }
@@ -294,11 +354,12 @@ pub fn spawn(
                     }
                     Err(e) => {
                         retry_bootstrap = true;
+                        poll_owed = repeat_early(&e, awaited);
                         telemetry::record_config_operation(
                             ConfigOperation::Reconcile,
                             telemetry_outcome(&e),
                         );
-                        warn!(error = %e, "catch-up bootstrap failed; will retry next tick");
+                        warn!(error = %e, "catch-up bootstrap failed; will retry next poll");
                     }
                 }
             } else {
@@ -379,6 +440,65 @@ mod tests {
             })))
             .mount(server)
             .await;
+    }
+
+    #[test]
+    fn only_a_failure_that_a_new_request_can_end_is_repeated_early() {
+        let failed_request = BootstrapError::BadStatus {
+            status: 503,
+            url: String::new(),
+            body: String::new(),
+        };
+        assert!(repeat_early(&failed_request, true));
+        assert!(!repeat_early(&failed_request, false));
+        assert!(repeat_early(&BootstrapError::Superseded, false));
+        let not_installed = BootstrapError::PartialApply {
+            epoch: 2,
+            applied: 1,
+            failed: 1,
+            total: 2,
+        };
+        assert!(!repeat_early(&not_installed, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_refused_deltas_ask_for_few_early_polls() {
+        let config_epoch = ConfigEpoch::new();
+        let refused = config_epoch.clone();
+        let deltas = tokio::spawn(async move {
+            loop {
+                refused.request_poll();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(DEFAULT_POLL_INTERVAL);
+        ticker.tick().await;
+        let mut gap = Duration::ZERO;
+        let mut polls = Vec::new();
+        for _ in 0..19 {
+            let early = next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+            let at = start.elapsed().as_secs();
+            assert_eq!(early, at == 0 || !at.is_multiple_of(30));
+            polls.push(at);
+        }
+        assert_eq!(polls[..10], [0, 1, 3, 7, 11, 15, 19, 23, 27, 30]);
+        assert_eq!(polls[10..], [31, 33, 37, 41, 45, 49, 53, 57, 60]);
+
+        // Once they stop, only regular polls are left, and the next refused
+        // delta is answered at once.
+        deltas.abort();
+        next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+        next_poll(&mut ticker, &mut gap, &config_epoch, false).await;
+        assert_eq!(start.elapsed().as_secs(), 90);
+        tokio::join!(
+            next_poll(&mut ticker, &mut gap, &config_epoch, false),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                config_epoch.request_poll();
+            }
+        );
+        assert_eq!(start.elapsed().as_secs(), 95);
     }
 
     /// The load-bearing test for the whole point of the bundles_hash

@@ -1,5 +1,5 @@
 {
-  "description": "How the SDKs classify one non-2xx response to a buffered call. Each case is served verbatim, followed by a success; 'retry' means the SDK sends the request again and returns that success, 'terminal' means it raises after one request. 'idempotent' covers encode, score and extract; 'generation' covers buffered generate, chat completions and responses. 'submit' covers the job and batch submits, which start new work and so retry only a refusal sent before the request is accepted. Decisions assume the default wait_for_capacity=true.",
+  "description": "How the SDKs classify one non-2xx response to a buffered call. Each case is served verbatim, followed by a success; 'retry' means the SDK sends the request again and returns that success, 'terminal' means it raises after one request. 'idempotent' covers encode, score and extract; 'generation' covers buffered generate, chat completions and responses. 'submit' covers the job and batch submits, which start new work and so retry only a refusal sent before the request is accepted. Decisions assume the default wait_for_capacity=true. 'X-Should-Retry: false' makes every error terminal; any other value of that header changes nothing.",
   "responses": [
     {
       "name": "provisioning",
@@ -231,6 +231,96 @@
       "status": 403,
       "headers": {},
       "body": {"error": {"code": "ACCOUNT_SUSPENDED", "message": "Account suspended"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "provisioning_should_retry_false",
+      "status": 503,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "PROVISIONING", "message": "Provisioning capacity"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "model_loading_should_retry_false",
+      "status": 503,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "MODEL_LOADING", "message": "Model is loading"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "resource_exhausted_should_retry_false",
+      "status": 503,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "RESOURCE_EXHAUSTED", "message": "Out of memory"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "queue_full_should_retry_false",
+      "status": 503,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "QUEUE_FULL", "message": "Queue is full"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "queue_unavailable_backpressure_should_retry_false",
+      "status": 503,
+      "headers": {"Retry-After": "5", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "QUEUE_UNAVAILABLE", "message": "Queue publish failed: backpressure"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "rate_limit_should_retry_false",
+      "status": 429,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "false"},
+      "body": {"error": {"code": "RATE_LIMIT", "message": "Rate limited"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "gateway_timeout_should_retry_false",
+      "status": 504,
+      "headers": {"Retry-After": "5", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "GATEWAY_TIMEOUT", "message": "Timed out waiting for a worker result"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "lora_loading_should_retry_false",
+      "status": 503,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "false"},
+      "body": {"detail": {"code": "LORA_LOADING", "message": "The selected LoRA is loading"}},
+      "idempotent": "terminal",
+      "generation": "terminal",
+      "submit": "terminal"
+    },
+    {
+      "name": "resource_exhausted_should_retry_true",
+      "status": 503,
+      "headers": {"Retry-After": "1", "X-Should-Retry": "true"},
+      "body": {"detail": {"code": "RESOURCE_EXHAUSTED", "message": "Out of memory"}},
+      "idempotent": "retry",
+      "generation": "retry",
+      "submit": "terminal"
+    },
+    {
+      "name": "internal_error_should_retry_true",
+      "status": 500,
+      "headers": {"X-Should-Retry": "true"},
+      "body": {"detail": {"code": "INTERNAL_SERVER_ERROR", "message": "Internal error"}},
       "idempotent": "terminal",
       "generation": "terminal",
       "submit": "terminal"

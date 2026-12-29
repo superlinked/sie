@@ -92,8 +92,8 @@ GPU correctness, kernel performance or model quality.
 
 ```sh
 mise run test -- tools/benchmarks/stream_decode
-mise exec -- ruff check tools/benchmarks/stream_decode
-mise exec -- ruff format --check tools/benchmarks/stream_decode
+mise exec -- uv run --frozen --no-sync ruff check tools/benchmarks/stream_decode
+mise exec -- uv run --frozen --no-sync ruff format --check tools/benchmarks/stream_decode
 ```
 
 Reviewed upstream boundary: [SGLang 0.5.20 TokenizerManager](https://github.com/sgl-project/sglang/blob/v0.5.20/python/sglang/srt/managers/tokenizer_manager.py)

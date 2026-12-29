@@ -21,7 +21,9 @@ def describe(value: Any, limit: int, *, indent: int | None = None) -> str:
     """Render the reference's JSON representation, rejecting oversized/invalid input."""
     if isinstance(value, str):
         if len(value) > limit:
-            raise InputTooLongError("Decision input exceeds the character budget; no input was truncated")
+            raise InputTooLongError(
+                f"A text of {len(value)} characters is over the limit of {limit} characters. No input was truncated"
+            )
         return value
     if not isinstance(value, (dict, list)):
         raise InvalidInputError("Decision content must be text, a JSON object or a JSON list")
@@ -31,7 +33,7 @@ def describe(value: Any, limit: int, *, indent: int | None = None) -> str:
         for piece in json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=indent).iterencode(value):
             length += len(piece)
             if length > limit:
-                raise InputTooLongError("Decision input exceeds the character budget; no input was truncated")
+                raise InputTooLongError(f"A JSON value is over the limit of {limit} characters. No input was truncated")
             pieces.append(piece)
     except InputTooLongError:
         raise

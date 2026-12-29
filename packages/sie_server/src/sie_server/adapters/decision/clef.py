@@ -9,7 +9,9 @@ Model YAML (``adapter_options.loadtime``):
 - ``linear``: ``bf16``, or ``fp8_triton`` (FP8 weights and activations with per-channel and per-token scales);
 - ``packed``: ``false`` runs the backbone with Transformers, one padded row per item, as does any device but CUDA;
   unset, CUDA runs the packed kernels of ``_qwen3_5_fast`` when they are installed; ``true`` requires them;
-- ``max_forward_tokens``: tokens per forward, the longest row times the number of rows.
+- ``max_forward_tokens``: tokens per forward, the longest row times the number of rows;
+- ``clean_text``: put an item's state into plain letters before tokenizing (see ``text_cleanup``); off by default,
+  because it changes what the model reads.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from sie_server.adapters._types import ERR_NOT_LOADED, ComputePrecision
 from sie_server.adapters.decision.base import MAX_ITEM_TOKENS, DecisionBatchAdapter, Row
 from sie_server.adapters.decision.clef_head import Field, HeadLayout, JointSchemaHead, load_head
 from sie_server.adapters.decision.questions import MAX_QUESTION_CHARS, Question, describe, neutralize
+from sie_server.adapters.decision.text_cleanup import clean_text
 from sie_server.types.inputs import InvalidInputError, Item
 
 logger = logging.getLogger(__name__)
@@ -88,6 +91,15 @@ def render(value: Any, limit: int = MAX_QUESTION_CHARS) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def _in_plain_letters(value: Any) -> Any:
+    """``value`` with every text in it cleaned on its own: JSON's escapes and an object's keys are not its text."""
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, dict):
+        return {key: _in_plain_letters(item) for key, item in value.items()}
+    return [_in_plain_letters(item) for item in value] if isinstance(value, list) else value
+
+
 def _options(question: Question) -> list[tuple[int, Any]]:
     """``(index in question.keys, description)`` in prompt order: true before false, choices sorted by key."""
     criteria = question.source.get("criteria") or {}
@@ -107,8 +119,9 @@ class Encoder:
     text. ``all_special_tokens`` is not enough to find them: this checkpoint's leaves out ``<|im_start|>``.
     """
 
-    def __init__(self, tokenizer: Any) -> None:
+    def __init__(self, tokenizer: Any, *, clean_text: bool = False) -> None:
         self.tokenizer = tokenizer
+        self.clean_text = clean_text
         special = {str(token) for token in tokenizer.all_special_tokens}
         special |= {str(token) for token in tokenizer.added_tokens_decoder.values() if token.special}
         self.escapes = sorted(special, key=lambda token: (-len(token), token))
@@ -154,6 +167,12 @@ class Encoder:
 
     def row(self, state: Any, schema: Schema, limit: int = 16384 * 64) -> tuple[list[int], tuple[Field, ...]]:
         """An item's token ids, and where its questions are in them. ``limit`` bounds the state's characters."""
+        if self.clean_text:
+            describe(state, limit)
+            try:
+                state = _in_plain_letters(state)
+            except RecursionError as exc:
+                raise InvalidInputError("Decision content is nested too deeply") from exc
         text = self._content(render(state, limit))
         ids = schema.prefix + self.tokenizer(text, add_special_tokens=False)["input_ids"]
         offset = len(ids)
@@ -229,6 +248,7 @@ class ClefDecisionAdapter(DecisionBatchAdapter):
         packed: bool | None = None,
         max_seq_length: int | None = None,
         max_forward_tokens: int = 16384,
+        clean_text: bool = False,
         compute_precision: ComputePrecision = "bfloat16",
         revision: str | None = None,
         **kwargs: Any,
@@ -238,6 +258,8 @@ class ClefDecisionAdapter(DecisionBatchAdapter):
             raise ValueError("linear must be bf16 or fp8_triton")
         if packed is not None and type(packed) is not bool:
             raise ValueError("packed must be a boolean or None")
+        if type(clean_text) is not bool:
+            raise ValueError("clean_text must be true or false")
         if compute_precision not in ("bfloat16", "float32"):
             raise ValueError("Clef decisions require bfloat16 or float32")
         if compute_precision == "float32" and (packed or linear != "bf16"):
@@ -254,6 +276,7 @@ class ClefDecisionAdapter(DecisionBatchAdapter):
         self._linear, self._compute_precision = linear, compute_precision
         self._packed = True if linear == "fp8_triton" else packed
         self._max_seq_length, self._max_forward_tokens = max_seq_length, max_forward_tokens
+        self._clean_text = clean_text
         self._backbone: _NativeBackbone | _PackedBackbone | None = None
         self._head: JointSchemaHead | None = None
         self._tokenizer: Any = None
@@ -305,7 +328,7 @@ class ClefDecisionAdapter(DecisionBatchAdapter):
         with self._schemas_lock:
             self._schemas.clear()
         self._head, self._backbone, self._device = head, backbone, device
-        self._tokenizer, self._encoder = tokenizer, Encoder(tokenizer)
+        self._tokenizer, self._encoder = tokenizer, Encoder(tokenizer, clean_text=self._clean_text)
         if device.startswith("cuda"):
             # The first forwards build kernels and allocator blocks; a request should not wait for them.
             schema = {"warm up": {"type": "choice", "criteria": {"a": "first", "b": "second"}}}

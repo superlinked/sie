@@ -26,6 +26,8 @@ import time
 
 import torch
 
+from sie_server.core.oom import is_oom_error
+
 logger = logging.getLogger(__name__)
 
 # Re-probing forces a CUDA device sync, so cache the result briefly. The
@@ -60,23 +62,24 @@ def _probe_all_devices() -> bool:
 
     Returns:
         True if every device runs the probe kernel; False if any device's context
-        is wedged. A transient ``OutOfMemoryError`` is treated as healthy: the
+        is wedged. A transient out-of-memory error is treated as healthy: the
         device is full, not wedged, and inference back-pressure must not escalate
         to a not-ready/restart.
     """
     for index in range(torch.cuda.device_count()):
         try:
             _run_gpu_probe(f"cuda:{index}")
-        except torch.cuda.OutOfMemoryError:
-            # Out of memory is not a wedge — the device can still run kernels once
-            # memory frees, and the memory manager handles eviction. Reporting
-            # not-ready here would needlessly depool/restart a recoverable worker.
-            logger.warning(
-                "GPU health probe hit OutOfMemoryError on cuda:%d; treating as "
-                "healthy (memory pressure, not a wedged context).",
-                index,
-            )
-        except Exception:
+        except Exception as exc:
+            if is_oom_error(exc):
+                # Out of memory is not a wedge — the device can still run kernels once
+                # memory frees, and the memory manager handles eviction. Reporting
+                # not-ready here would needlessly depool/restart a recoverable worker.
+                logger.warning(
+                    "GPU health probe ran out of memory on cuda:%d; treating as "
+                    "healthy (memory pressure, not a wedged context).",
+                    index,
+                )
+                continue
             # Catch broadly: a sticky device-side assert, a driver/context fault,
             # or any non-RuntimeError CUDA error all mean this device cannot run
             # kernels. Catching everything also guarantees the probe never escapes

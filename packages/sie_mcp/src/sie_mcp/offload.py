@@ -390,7 +390,7 @@ async def extract_entities(
 
     ``page_spans`` is the ``page_spans`` metadata of the ``docs_to_markdown`` result
     that ``content`` is the markdown of. With it, each entity with a ``start`` also
-    gets the 1-based ``page`` that offset falls on.
+    gets the 1-based ``page`` that offset falls on, where that page is known.
     """
     if not content.strip():
         raise OffloadError("content contains no text to extract from")
@@ -417,24 +417,32 @@ async def extract_entities(
 def assign_pages(entities: Iterable[dict[str, Any]], page_spans: Sequence[Mapping[str, Any]]) -> None:
     """Set each entity's ``page`` to the span its ``start`` offset falls in.
 
-    ``page_spans`` are ``{page, start, end}`` in page order. An offset in the separator
-    between two pages counts toward the page before it.
+    ``page_spans`` are ``{page, start, end}`` in text order. An offset in the separator
+    between two pages counts toward the page before it. In a span whose ``page`` is
+    ``None`` an entity gets no page.
     """
     starts = [int(span["start"]) for span in page_spans]
     for entity in entities:
         start = entity.get("start")
         if start is None:
             continue
-        index = max(bisect_right(starts, int(start)) - 1, 0)
-        entity["page"] = int(page_spans[index]["page"])
+        page = page_spans[max(bisect_right(starts, int(start)) - 1, 0)]["page"]
+        if page is not None:
+            entity["page"] = int(page)
+
+
+def _table_cell(value: Any) -> str:
+    """Keep ``value`` in one markdown cell: a line break or a bare ``|`` would end it."""
+    # Backslashes right before a ``|`` are doubled, or they would escape the escape.
+    return re.sub(r"(?<!\\)(\\*)\|", r"\1\1\\|", " ".join(str(value).split()))
 
 
 def entities_table(entities: Sequence[Mapping[str, Any]], labels: list[str]) -> str:
     """Render extracted entities as a markdown table."""
     lines = ["| Entity | Label | Score |", "| --- | --- | --- |"]
     for entity in entities:
-        text = str(entity.get("text", ""))
-        label = str(entity.get("label", ""))
+        text = _table_cell(entity.get("text", ""))
+        label = _table_cell(entity.get("label", ""))
         score = float(entity.get("score", 0.0))
         lines.append(f"| {text} | {label} | {score:.2f} |")
     header = f"# Extracted entities ({', '.join(labels)})\n"

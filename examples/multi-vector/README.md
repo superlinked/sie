@@ -47,16 +47,17 @@ python3 score.py
 
 The download is about 4 MB of float arrays.
 
-Look at both requests for one search without sending them:
+Look at both requests for one search without sending them. This needs [uv](https://docs.astral.sh/uv/),
+which installs the SDK, but no key:
 
 ```sh
-python3 run.py --show mdn-cache-no-store
+uv sync
+uv run python run.py --show mdn-cache-no-store
 ```
 
 Encode it yourself, which needs a key and spends credits:
 
 ```sh
-uv sync
 SIE_API_KEY=sk-sie-... uv run python run.py --output run-output
 ```
 

@@ -95,7 +95,7 @@ clients behave differently.
 
 | Package | What changed | What to do |
 | --- | --- | --- |
-| `sie-llamaindex` | `SIEEmbedding` and `SIEMultiModalEmbedding` refuse an argument they do not know, such as `model`. Before, they ignored it and used the default model. The new check also refuses the `class_name` in the output of `model_dump()` | Use `model_name`. Embed the documents again that you stored with `model=`, unless it named the default model. Copy an embedding with `from_dict(e.to_dict())` instead of `model_dump()` |
+| `sie-llamaindex` | `SIEEmbedding` and `SIEMultiModalEmbedding` refuse an argument they do not know, such as `model`. Before, they ignored it and used the default model. In 0.15.0 only, this check also refuses the `class_name` in the output of `model_dump()` | Use `model_name`. Embed the documents again that you stored with `model=`, unless it named the default model. In 0.15.0, copy an embedding with `from_dict(e.to_dict())` instead of `model_dump()` |
 | `sie-haystack` | Pipelines are saved with their address and model. The sparse text embedder returns Haystack's `SparseEmbedding` instead of a `dict` | Build a saved pipeline again and save it: the old file holds the default address and model. Declare `SparseEmbedding` in your own component that takes the output. `["indices"]` and `["values"]` still work; call `.to_dict()` where your code needs a real `dict` |
 | `sie-chroma` | The sparse function returns Chroma's `SparseVector` instead of a `dict`. A new collection keeps its model: code that imports `sie_chroma` can open it without the function | Read `indices` and `values` instead of the keys and values of the `dict`. Do not open a collection that this version created with an older `sie-chroma`. Keep passing the function when you open a collection that an older version created: it has no stored one |
 | `sie-lancedb` | With the dense function `sie`, a search text is encoded as a query, no longer as a document, so results can change. LanceDB repeats a failed call 2 times instead of 7 | Stored vectors stay valid. For another number, give `max_retries` to `create()` for a new table. For searches in an existing table, set `table.embedding_functions["vector"].function.max_retries` each time you open it (`vector` is the name of the vector column). `add()` to that table keeps the number that is stored with it, or 2 |
@@ -365,6 +365,15 @@ To remove it for good, send the same complete config with `PUT` again after the
 upgrade. From 0.14.0, `sie-config` marks a complete config stored by `PUT` with a
 first comment line and restores it exactly. Older versions ignore this line, and
 drop it when they store the model again.
+
+## Image vectors of SigLIP models
+
+Since 0.14.0, the SIE images use Pillow 13, which resizes tall pictures slightly
+differently. In our test with 1,408 portrait photos, vectors of three SigLIP
+models changed by less than 0.004 (cosine distance), and 99% of the changed ones
+by less than 0.0008. Searches found the right photo as often as before. From
+0.16.0, SIE resizes pictures as before 0.14.0 again, so you do not need to encode
+them again.
 
 This document defines SIE's compatibility commitments: what constitutes a breaking change, how deprecations are communicated, and what must be true before declaring 1.0.
 

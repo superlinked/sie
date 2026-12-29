@@ -22,7 +22,7 @@ import math
 import threading
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -52,11 +52,12 @@ from sie_server.core.load_errors import (
 from sie_server.core.loader import (
     expand_profile_variants,
     load_model_configs,
+    reject_unservable_device,
     serves_remotely,
     validate_loadtime_options,
 )
 from sie_server.core.memory import MemoryConfig, MemoryManager
-from sie_server.core.model_loader import DEFAULT_MAX_LORAS, LoadedModel, LoraLoadFailure, ModelLoader
+from sie_server.core.model_loader import DEFAULT_MAX_LORAS, LoadedLora, LoadedModel, LoraLoadFailure, ModelLoader
 from sie_server.core.oom import is_oom_error
 from sie_server.core.pool_isolation import (
     counts_toward_pool_isolation,
@@ -231,13 +232,18 @@ def _adapter_load_required_bytes(adapter: ModelAdapter, memory_manager: MemoryMa
     return min(required, stats.total_bytes)
 
 
+def _normalize_device(device: str) -> str:
+    """Return ``device`` as torch and the adapters spell it: ``CUDA:0`` becomes ``cuda:0``."""
+    return device.strip().lower()
+
+
 def _normalize_devices(device: str, devices: list[str] | None) -> list[str]:
     """Return a non-empty, de-duplicated device list preserving order."""
     raw_devices = devices or [device]
     normalized: list[str] = []
     seen: set[str] = set()
     for raw in raw_devices:
-        item = raw.strip()
+        item = _normalize_device(raw)
         if not item or item in seen:
             continue
         normalized.append(item)
@@ -337,7 +343,7 @@ class ModelRegistry:
         self._startup_filter = frozenset(model_filter) if model_filter is not None else None
         self._startup_left_out_ids: frozenset[str] | None = None
         self._startup_left_out_models: frozenset[str] = frozenset()
-        self._device = device
+        self._device = _normalize_device(device)
         self._devices = _normalize_devices(device, devices)
         self._device_order = {name: i for i, name in enumerate(self._devices)}
         self._enable_hot_reload = enable_hot_reload
@@ -1164,6 +1170,33 @@ class ModelRegistry:
         )
         raise ModelConfigurationError(msg)
 
+    async def _reject_unservable_device(self, name: str, config: ModelConfig, width: int, device: str) -> None:
+        """Refuse a model that no device it could be placed on can serve, before its download.
+
+        Placement runs after the download and picks a group from this worker's
+        devices, whatever ``device`` says. So a group is judged by one device of
+        each family that has a block of its width. Nothing is claimed or evicted.
+
+        Raises:
+            ModelConfigurationError: When the adapter refuses all of them.
+            _ConfigChangedDuringLoadError: When the refused config is no longer
+                the current one, so that the refusal is not recorded for it.
+        """
+        devices = [device]
+        if width > 1:
+            families: dict[str, str] = {}
+            for anchor, _ in self._group_candidates(width, device):
+                families.setdefault(_device_family(anchor), anchor)
+            devices = list(families.values()) or devices
+        try:
+            await asyncio.to_thread(reject_unservable_device, config, self._model_dirs.get(name, Path()), devices)
+        except Exception as e:
+            async with self._get_config_update_lock():
+                if not _model_configs_semantically_equal(self._configs.get(name), config):
+                    msg = f"Model '{name}' config changed while its device was being checked; retry"
+                    raise _ConfigChangedDuringLoadError(msg) from e
+            raise
+
     def _claimed_members(self, name: str) -> list[str]:
         """Devices this model holds exclusively, anchor first, or empty."""
         members = [device for device, holder in self._device_claims.items() if holder == name]
@@ -1547,6 +1580,7 @@ class ModelRegistry:
 
     def _load_sync(self, name: str, device: str) -> ModelAdapter:
         """Synchronous-only load implementation under ``_sync_lifecycle_lock``."""
+        device = _normalize_device(device)
         # Pre-load validation: config existence + dependency checking
         config, model_dir = self._check_model_loadable(name)
 
@@ -1572,6 +1606,7 @@ class ModelRegistry:
             # post-download timeout in ``ModelLoader`` does not cover the
             # potentially long download — slow networks remain supported via
             # ``HF_HUB_DOWNLOAD_TIMEOUT`` stall detection only.
+            reject_unservable_device(config, model_dir, [load_device])
             self._loader.ensure_weights_cached(config)
 
             # Instantiate the adapter on the resolved concrete device.
@@ -1686,6 +1721,7 @@ class ModelRegistry:
             KeyError: If model not found after rescan.
             RuntimeError: If OOM persists with no unpinned model left to evict.
         """
+        device = _normalize_device(device)
         # Pre-load validation: config discovery
         # Done before acquiring lock to surface errors early
         self._check_model_loadable(name)
@@ -1747,6 +1783,7 @@ class ModelRegistry:
                 # same model from fetching twice.
                 width = declared_tensor_parallel_size(config)
                 self._reject_unservable_width(name, width)
+                await self._reject_unservable_device(name, config, width, device)
                 await self._loader.ensure_weights_cached_async(name, config)
 
                 async with self._get_load_admission_lock():
@@ -2876,20 +2913,22 @@ class ModelRegistry:
                         engine_config=self._engine_config,
                     )
 
+            removed = set(self._configs) - set(new_configs)
+            changed = {
+                name
+                for name, config in new_configs.items()
+                if not _model_configs_semantically_equal(self._configs.get(name), config)
+            }
+            if model_dir is not None:
+                changed.update(name for name in new_configs if self._model_dirs.get(name) != model_dir)
+            invalidated = removed | changed
+
+            # Requests of every model wait for this lease, so an unchanged
+            # snapshot must not hold it until a running load has finished.
+            if not invalidated:
+                return set()
+
             async with self._get_load_admission_lock():
-                removed = set(self._configs) - set(new_configs)
-                changed = {
-                    name
-                    for name, config in new_configs.items()
-                    if not _model_configs_semantically_equal(self._configs.get(name), config)
-                }
-                if model_dir is not None:
-                    changed.update(name for name in new_configs if self._model_dirs.get(name) != model_dir)
-                invalidated = removed | changed
-
-                if not invalidated:
-                    return set()
-
                 for name in sorted(invalidated):
                     if name in self._loaded:
                         await self._do_unload(name, reason="config_change")
@@ -3477,9 +3516,10 @@ class ModelRegistry:
         before any model is unloaded. Adapters with nothing to drop are not
         locked. A busy model is skipped rather than draining its in-flight
         batches. A model is evicted only if pressure remains after those
-        releases. A release that times out is not itself a reason to unload,
-        and a model whose release is still running is left resident so the
-        monitor does not join that inference thread.
+        releases, and not in the middle of its batch. A release that times out
+        is not itself a reason to unload, and a model whose release is still
+        running is left resident so the monitor does not join that inference
+        thread.
         """
         while self._monitor_running:
             try:
@@ -3536,6 +3576,14 @@ class ModelRegistry:
                                 )
                                 manager.unregister_model(lru_model)
                                 continue
+
+                            worker = self._loaded[lru_model].worker
+                            if worker is not None and worker.has_batch_in_flight:
+                                # The pressure may be this batch's own passing
+                                # peak, and an unload would end its recovery
+                                # from running out of memory. Look again at the
+                                # next check.
+                                break
 
                             stats = manager.get_stats()
                             logger.info(
@@ -3751,6 +3799,100 @@ class ModelRegistry:
         self._raise_if_lora_broken(loaded_model, model, requested)
         return (self.is_lora_loaded(model, lora), self.lora_load_failed(model, lora))
 
+    @staticmethod
+    async def _settle_lora_step[T](step: Awaitable[T]) -> tuple[bool, T | None, BaseException | None]:
+        """Wait for one LoRA load step to finish even if this task is cancelled.
+
+        Fetch, eviction and attach run synchronous adapter work on an executor thread that keeps
+        running after the awaiting coroutine is cancelled. Cleanup must wait for that step to end
+        or it can race the step and act on stale registry state. Each step runs in its own
+        shielded task: a cancellation of the caller is recorded here and the step is awaited to
+        completion. Returns ``(cancelled, value, error)``.
+        """
+        task = asyncio.ensure_future(step)
+        cancelled = False
+        while True:
+            try:
+                return cancelled, await asyncio.shield(task), None
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    return cancelled, None, asyncio.CancelledError()
+                cancelled = True
+            except Exception as error:  # noqa: BLE001 - returned to the caller, which re-raises it
+                return cancelled, None, error
+
+    @staticmethod
+    def _record_lora_failure(loaded_model: LoadedModel, lora: str, victim: str | None, error: Exception) -> None:
+        # An uncertain backend mutation retains its reservation until reload.
+        uncertain = isinstance(error, LoraStateUncertainError)
+        if not uncertain or victim in loaded_model.loras:
+            loaded_model.loras.pop(lora, None)
+        if victim is not None and victim in loaded_model.loras:
+            victim_state = loaded_model.loras[victim]
+            victim_state.unloading = False
+            victim_state.loading = uncertain
+        previous = loaded_model.lora_failures.get(lora)
+        attempts = previous.attempts + 1 if previous is not None else 1
+        delay_s = min(_LORA_RETRY_BASE_S * 2 ** (attempts - 1), _LORA_RETRY_MAX_S)
+        loaded_model.lora_failures[lora] = LoraLoadFailure(
+            attempts=attempts,
+            retry_at=time.monotonic() + delay_s,
+            permanent_reason=permanent_lora_failure(error),
+        )
+
+    async def _cleanup_cancelled_lora_load(
+        self,
+        loaded_model: LoadedModel,
+        model: str,
+        lora: str,
+        *,
+        victim: str | None,
+        victim_removed: bool,
+        attached: bool,
+        failure: Exception | None,
+    ) -> None:
+        """Release what a cancelled load reserved, once its running step has settled."""
+        lora_cap = loaded_model.adapter.lora_capability()
+        if attached and self._loaded.get(model) is loaded_model and model not in self._unloading:
+            # The engine attached the adapter before cancellation. Remove it again so the engine
+            # does not keep one the registry is about to drop.
+            _, _, unload_error = await self._settle_lora_step(self._unload_lora(loaded_model, lora))
+            if unload_error is None:
+                attached = False
+            else:
+                logger.error(
+                    "Could not unload LoRA '%s' for model '%s' after cancelling its load; "
+                    "keeping its slot reserved until the model reloads",
+                    lora,
+                    model,
+                    exc_info=unload_error,
+                )
+        if lora_cap is not None:
+            with contextlib.suppress(Exception):
+                lora_cap.discard_lora_source(lora)
+        if self._loaded.get(model) is not loaded_model:
+            return
+        async with loaded_model.get_lora_lock():
+            if attached:
+                if victim is not None and victim_removed:
+                    loaded_model.loras.pop(victim, None)
+                lora_state = loaded_model.loras.get(lora)
+                if lora_state is None:
+                    loaded_model.loras[lora] = LoadedLora(adapter_id=lora, loading=True)
+                else:
+                    lora_state.loading = True
+                    lora_state.unloading = False
+                return
+            if failure is not None:
+                self._record_lora_failure(loaded_model, lora, victim, failure)
+                return
+            loaded_model.loras.pop(lora, None)
+            if victim is not None:
+                if victim_removed:
+                    loaded_model.loras.pop(victim, None)
+                elif (victim_state := loaded_model.loras.get(victim)) is not None:
+                    victim_state.unloading = False
+
     async def _load_lora(
         self, model: str, lora: str, *, loaded_model: LoadedModel | None = None, victim: str | None = None
     ) -> None:
@@ -3766,11 +3908,14 @@ class ModelRegistry:
             lora: LoRA adapter name/path.
         """
         loaded_model = loaded_model or self._loaded.get(model)
-        try:
-            if loaded_model is None:
-                logger.warning("Model '%s' unloaded during LoRA load", model)
-                return
+        if loaded_model is None:
+            logger.warning("Model '%s' unloaded during LoRA load", model)
+            return
 
+        victim_removed = False
+        attached = False
+        failure: Exception | None = None
+        try:
             lora_cap = loaded_model.adapter.lora_capability()
             if lora_cap is None:
                 msg = f"Model '{model}' does not support LoRA"
@@ -3781,9 +3926,17 @@ class ModelRegistry:
             # reintroduce the drift the pin exists to prevent.
             revision = loaded_model.config.lora_revisions().get(lora)
             if lora_cap.supports_hot_lora_reload():
-                source = await asyncio.get_running_loop().run_in_executor(
-                    None, functools.partial(lora_cap.fetch_lora, lora, revision)
+                cancelled, source, error = await self._settle_lora_step(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, functools.partial(lora_cap.fetch_lora, lora, revision)
+                    )
                 )
+                if cancelled:
+                    if isinstance(error, Exception):
+                        failure = error
+                    raise asyncio.CancelledError
+                if error is not None:
+                    raise error
                 attach = functools.partial(lora_cap.load_lora, lora, revision=revision, source=source)
             else:
                 attach = functools.partial(lora_cap.load_lora, lora, revision=revision)
@@ -3792,7 +3945,15 @@ class ModelRegistry:
                 return
 
             if victim is not None:
-                await self._unload_lora(loaded_model, victim, model=model)
+                cancelled, _, error = await self._settle_lora_step(self._unload_lora(loaded_model, victim, model=model))
+                if error is None:
+                    victim_removed = True
+                if cancelled:
+                    if isinstance(error, Exception):
+                        failure = error
+                    raise asyncio.CancelledError
+                if error is not None:
+                    raise error
                 async with loaded_model.get_lora_lock():
                     loaded_model.loras.pop(victim, None)
 
@@ -3801,7 +3962,19 @@ class ModelRegistry:
                     raise RuntimeError("Model unloaded before LoRA attach")
                 return attach()
 
-            memory_bytes = await self._run_lora_mutation(loaded_model, attach_current)
+            cancelled, memory_bytes, error = await self._settle_lora_step(
+                self._run_lora_mutation(loaded_model, attach_current)
+            )
+            if error is None:
+                attached = True
+            if cancelled:
+                if isinstance(error, Exception):
+                    failure = error
+                raise asyncio.CancelledError
+            if error is not None:
+                raise error
+            if memory_bytes is None:
+                raise RuntimeError("LoRA attach finished without a memory result")
 
             async with loaded_model.get_lora_lock():
                 if self._loaded.get(model) is not loaded_model or model in self._unloading:
@@ -3810,7 +3983,13 @@ class ModelRegistry:
                 lora_state = loaded_model.loras.get(lora)
                 if lora_state is None:
                     logger.info("LoRA '%s' for model '%s' was evicted while it loaded", lora, model)
-                    await self._unload_lora(loaded_model, lora)
+                    cancelled, _, unload_error = await self._settle_lora_step(self._unload_lora(loaded_model, lora))
+                    if unload_error is None:
+                        attached = False
+                    if cancelled:
+                        raise asyncio.CancelledError
+                    if unload_error is not None:
+                        raise unload_error
                     return
                 lora_state.loading = False
                 lora_state.memory_bytes = memory_bytes
@@ -3821,28 +4000,30 @@ class ModelRegistry:
                     memory_bytes / 1024 / 1024,
                 )
 
+        except asyncio.CancelledError:
+            # A cancelled load must settle its running step, then release the staged source and
+            # the reservations it took, before propagating. Leaving the placeholder behind would
+            # make every later request wait for a load that is gone.
+            try:
+                await self._cleanup_cancelled_lora_load(
+                    loaded_model,
+                    model,
+                    lora,
+                    victim=victim,
+                    victim_removed=victim_removed,
+                    attached=attached,
+                    failure=failure,
+                )
+            except Exception:
+                logger.exception("Error cleaning up cancelled LoRA load for model '%s': %s", model, lora)
+            raise
         except Exception as error:
             logger.exception("Error loading LoRA '%s' for model '%s'", lora, model)
-            if loaded_model is not None and (capability := loaded_model.adapter.lora_capability()) is not None:
+            if (capability := loaded_model.adapter.lora_capability()) is not None:
                 capability.discard_lora_source(lora)
-            # Never mutate a newly loaded incarnation of the same model. An
-            # uncertain backend mutation retains its reservation until reload.
-            if loaded_model is not None and self._loaded.get(model) is loaded_model:
-                uncertain = isinstance(error, LoraStateUncertainError)
-                if not uncertain or victim in loaded_model.loras:
-                    loaded_model.loras.pop(lora, None)
-                if victim is not None and victim in loaded_model.loras:
-                    victim_state = loaded_model.loras[victim]
-                    victim_state.unloading = False
-                    victim_state.loading = uncertain
-                previous = loaded_model.lora_failures.get(lora)
-                attempts = previous.attempts + 1 if previous is not None else 1
-                delay_s = min(_LORA_RETRY_BASE_S * 2 ** (attempts - 1), _LORA_RETRY_MAX_S)
-                loaded_model.lora_failures[lora] = LoraLoadFailure(
-                    attempts=attempts,
-                    retry_at=time.monotonic() + delay_s,
-                    permanent_reason=permanent_lora_failure(error),
-                )
+            # Never mutate a newly loaded incarnation of the same model.
+            if self._loaded.get(model) is loaded_model:
+                self._record_lora_failure(loaded_model, lora, victim, error)
 
     @staticmethod
     def _lora_backoff_s(loaded_model: LoadedModel, lora: str) -> int | None:

@@ -39,8 +39,8 @@ The cluster recipe also reads the model and its window, which must match what
 the gateway's `GET /v1/models` declares for the model:
 
 ```sh
-export SIE_MODEL=zai-org/GLM-5.3-Flash:relay
-export SIE_CONTEXT_TOKENS=131072
+export SIE_MODEL=Qwen/Qwen3.8-27B-FP8:h100-256k-batch
+export SIE_CONTEXT_TOKENS=262144
 export SIE_OUTPUT_TOKENS=32768
 source recipes/cluster.sh
 ```
@@ -48,11 +48,19 @@ source recipes/cluster.sh
 Claude Code's system prompt and tool schemas take tens of thousands of tokens,
 so a profile with a window under about 64K tokens runs out early in a session.
 
-The conformance check, from this directory:
+The conformance check needs [uv](https://docs.astral.sh/uv/). From this directory, on
+the model the cloud recipe configures:
 
 ```sh
 uv run --project ../coding-agent-opencode python ../coding-agent-opencode/conformance.py \
     --api messages --base-url "$SIE_BASE_URL/v1" --model zai-org/GLM-5.3-Flash:relay
+```
+
+On your gateway, on the model the cluster recipe configures:
+
+```sh
+uv run --project ../coding-agent-opencode python ../coding-agent-opencode/conformance.py \
+    --api messages --base-url "$SIE_BASE_URL/v1" --model "$SIE_MODEL"
 ```
 
 The seeded gate, which needs `claude` and `uv` on `PATH`:

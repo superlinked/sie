@@ -96,7 +96,7 @@ It does not preload LightOnOCR or GLM-OCR.
 
 - **First start**: the image downloads the PaddleOCR-VL, Donut, and GLiNER weights from Hugging Face into a Docker volume.
 - **Subsequent restarts**: weights are cached in `/app/.cache/huggingface` inside the `sie-cache` Docker volume.
-- **Apple Silicon**: the image is `linux/amd64` and runs through Rosetta, so calls are slower than on native x86_64.
+- **Apple Silicon**: `compose.yml` asks for the `linux/amd64` image, which runs through Rosetta, so calls are slower than on native x86_64. A container on macOS has no access to the GPU.
 
 ```bash
 docker compose down   # when done
@@ -277,8 +277,8 @@ HTML + CSS + JavaScript driven by `EventSource` for the SSE stream from SIE.
 
 ## Honest scope and known limits
 
-- **Apple Silicon runs the CPU image through Rosetta.** That image is
-  `linux/amd64` only, so PaddleOCR-VL, Donut, and GLiNER are slower than on
+- **Apple Silicon runs the CPU image through Rosetta.** `compose.yml` asks
+  for `linux/amd64`, so PaddleOCR-VL, Donut, and GLiNER are slower than on
   native x86_64. The transformers profile runs, using fp32 off CUDA.
 - **LightOnOCR and GLM-OCR are the GPU-only sglang choices.** Their default
   profile is `sglang_vision_extract`, which the CPU image does not ship.

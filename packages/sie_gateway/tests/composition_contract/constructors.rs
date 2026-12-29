@@ -211,6 +211,10 @@ fn types_with_only_required_fields_are_built_field_by_field() {
         adapter_path: "module:Class".to_string(),
         labels: vec!["unsafe".to_string()],
     };
+    let _ = server::SealedGeneration {
+        grammar: vec!["json_schema".to_string()],
+        tools: true,
+    };
     let _ = server::SealedRoute {
         engine: "sealed".to_string(),
         bundle: "sealed".to_string(),

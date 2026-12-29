@@ -19,6 +19,7 @@ pub mod health_publisher;
 pub mod ipc_client;
 pub mod ipc_mux;
 pub mod ipc_types;
+mod kept_results;
 pub mod latency;
 pub mod local_ingest;
 pub mod log_util;
@@ -257,6 +258,19 @@ pub(crate) fn health_publish_enabled() -> bool {
     )
 }
 
+/// Whether a pull loop takes its first work only when the worker is ready.
+///
+/// Work pulled earlier is handed back and returns only after the NAK delay.
+/// `SIE_PULL_WAIT_FOR_READY=false` pulls from the start.
+fn pull_waits_for_ready() -> bool {
+    !std::env::var("SIE_PULL_WAIT_FOR_READY").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 /// Max number of `handle_batch` tasks the pull loop may have in flight at
 /// once. Each in-flight task holds a full NATS fetch in memory and a
 /// model-group IPC request against Python, so this bounds both memory and
@@ -431,6 +445,12 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         let publisher = Arc::clone(&publisher);
         tokio::spawn(async move { publisher.repeat_results().await })
     };
+    let results_wanted_handle = spawn_results_wanted_subscriber(
+        nats_client.clone(),
+        Arc::clone(&publisher),
+        Duration::from_secs(300),
+    )
+    .await?;
 
     // --- Adaptive fetch / latency tracker (shared across dispatcher + loop).
     // 200-sample window, 10-sample warm-up before p50 is reported.
@@ -504,7 +524,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
 
     let config_apply_state = Arc::new(ConfigApplyState::new(config.bundle_config_hash.clone()));
     let loaded_models = config_apply_state.loaded_models();
-    let health_publish_now = Arc::new(Notify::new());
+    let health_publish_now = config_apply_state.health_publish_now();
     let batch_cancel_state = BatchCancelState::default();
     let request_cancel_state = RequestCancelState::new(work_cancel_tombstone_ttl());
 
@@ -531,6 +551,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         config.clone(),
         Arc::clone(&dispatcher),
         shutdown.clone(),
+        Arc::clone(&readiness),
         fetch_ctrl.clone(),
         Arc::clone(&latency_tracker),
         pool_admission.clone(),
@@ -650,6 +671,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
         &nats_consumer,
         dispatcher.clone(),
         shutdown.clone(),
+        &readiness,
         &fetch_ctrl,
         Arc::clone(&latency_tracker),
         pool_admission.clone(),
@@ -809,6 +831,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
     }
 
     repeat_handle.abort();
+    results_wanted_handle.abort();
     probe_handle.abort();
     info!("sie-server-sidecar shutdown complete");
     Ok(())
@@ -904,7 +927,7 @@ pub async fn run_local(config: WorkerConfig) -> anyhow::Result<()> {
         Arc::new(crate::scheduler::ProductionSchedulerRegistry::from_env());
     let config_apply_state = Arc::new(ConfigApplyState::new(config.bundle_config_hash.clone()));
     let loaded_models = config_apply_state.loaded_models();
-    let health_publish_now = Arc::new(Notify::new());
+    let health_publish_now = config_apply_state.health_publish_now();
     let latency_tracker = Arc::new(Mutex::new(LatencyTracker::new(200, 10)));
 
     let dispatcher = Arc::new(Dispatcher::new(
@@ -1051,6 +1074,7 @@ struct GenerationDirectDispatch {
     config: WorkerConfig,
     dispatcher: Arc<Dispatcher>,
     shutdown: Arc<Shutdown>,
+    readiness: Arc<Readiness>,
     fetch_ctrl: FetchExpiryController,
     latency_tracker: Arc<Mutex<LatencyTracker>>,
     pool_admission: Option<Arc<PoolAdmissionGate>>,
@@ -1101,6 +1125,7 @@ impl GenerationDirectDispatch {
         config: WorkerConfig,
         dispatcher: Arc<Dispatcher>,
         shutdown: Arc<Shutdown>,
+        readiness: Arc<Readiness>,
         fetch_ctrl: FetchExpiryController,
         latency_tracker: Arc<Mutex<LatencyTracker>>,
         pool_admission: Option<Arc<PoolAdmissionGate>>,
@@ -1115,6 +1140,7 @@ impl GenerationDirectDispatch {
             config,
             dispatcher,
             shutdown,
+            readiness,
             fetch_ctrl,
             latency_tracker,
             pool_admission,
@@ -1184,6 +1210,7 @@ impl GenerationDirectDispatch {
         let direct_fetch_ctrl = self.fetch_ctrl.clone();
         let direct_dispatcher = Arc::clone(&self.dispatcher);
         let direct_shutdown = Arc::clone(&self.shutdown);
+        let direct_readiness = Arc::clone(&self.readiness);
         let direct_latency_tracker = Arc::clone(&self.latency_tracker);
         let direct_pool_admission = self.pool_admission.clone();
         let pull = tokio::spawn(async move {
@@ -1191,6 +1218,7 @@ impl GenerationDirectDispatch {
                 &nats_worker_consumer,
                 direct_dispatcher,
                 direct_shutdown,
+                &direct_readiness,
                 &direct_fetch_ctrl,
                 direct_latency_tracker,
                 direct_pool_admission,
@@ -1231,6 +1259,7 @@ impl GenerationDirectDispatch {
     ) -> JoinHandle<()> {
         let dispatcher = Arc::clone(&self.dispatcher);
         let shutdown = Arc::clone(&self.shutdown);
+        let readiness = Arc::clone(&self.readiness);
         let fetch_ctrl = self.fetch_ctrl.clone();
         let latency_tracker = Arc::clone(&self.latency_tracker);
         let pool_admission = self.pool_admission.clone();
@@ -1261,6 +1290,7 @@ impl GenerationDirectDispatch {
                 &NatsConsumer::new(consumer),
                 dispatcher,
                 shutdown,
+                &readiness,
                 &fetch_ctrl,
                 latency_tracker,
                 pool_admission,
@@ -1400,7 +1430,7 @@ async fn spawn_work_cancel_subscriber(
                         }
                         continue;
                     };
-                    let Some(subject) = cancel_signal_subject(&msg, "work_cancel") else {
+                    let Some(subject) = client_signal_subject(&msg, "work_cancel") else {
                         continue;
                     };
                     let Some((router_id, request_id)) = request_id_from_work_cancel_subject(&subject) else {
@@ -1414,6 +1444,47 @@ async fn spawn_work_cancel_subscriber(
                         "work-cancel: recorded request-wide cancellation tombstone"
                     );
                 }
+            }
+        }
+    }))
+}
+
+/// A gateway that lost its NATS connection publishes the items it still waits
+/// for on `results_wanted.{router_id}` after its reconnect. Results that this
+/// sidecar published lately are sent again, also while it shuts down.
+async fn spawn_results_wanted_subscriber(
+    nats_client: async_nats::Client,
+    publisher: Arc<WorkPublisher>,
+    renew_after: Duration,
+) -> anyhow::Result<JoinHandle<()>> {
+    let mut sub = nats_client
+        .subscribe("results_wanted.>")
+        .await
+        .context("subscribe to results_wanted.>")?;
+
+    Ok(tokio::spawn(async move {
+        loop {
+            let Ok(msg) = tokio::time::timeout(renew_after, sub.next()).await else {
+                // A server that gets the permission for this subject only after
+                // the sidecar's start keeps the connection, but not the refused
+                // subscription.
+                match nats_client.subscribe("results_wanted.>").await {
+                    Ok(renewed) => sub = renewed,
+                    Err(e) => warn!(error = %e, "results-wanted: cannot subscribe again"),
+                }
+                continue;
+            };
+            // The client restores the subscription after a reconnect. It ends
+            // only with the client.
+            let Some(msg) = msg else {
+                warn!("results-wanted: subscription ended");
+                return;
+            };
+            let Some(subject) = client_signal_subject(&msg, "results_wanted") else {
+                continue;
+            };
+            if let Some(router_id) = subject.strip_prefix("results_wanted.") {
+                publisher.results_wanted(router_id, &msg.payload);
             }
         }
     }))
@@ -1448,7 +1519,7 @@ fn spawn_generation_cancel_subscriber(
                         warn!("generation: cancel subscription ended");
                         return;
                     };
-                    let Some(subject) = cancel_signal_subject(&msg, "cancel") else {
+                    let Some(subject) = client_signal_subject(&msg, "cancel") else {
                         continue;
                     };
                     if let Some((router_id, request_id)) =
@@ -1522,7 +1593,7 @@ async fn spawn_batch_direct_cancel_subscriber(
                         }
                         continue;
                     };
-                    let Some(subject) = cancel_signal_subject(&msg, "batch_cancel") else {
+                    let Some(subject) = client_signal_subject(&msg, "batch_cancel") else {
                         continue;
                     };
                     let Some(request_id) =
@@ -1543,15 +1614,15 @@ async fn spawn_batch_direct_cancel_subscriber(
     }))
 }
 
-/// The subject of a cancel signal, or `None` when the NATS server delivered it
-/// on another user's behalf.
-fn cancel_signal_subject(msg: &async_nats::Message, kind: &'static str) -> Option<String> {
+/// The subject of a gateway's signal, or `None` when the NATS server delivered
+/// it on another user's behalf.
+fn client_signal_subject(msg: &async_nats::Message, kind: &'static str) -> Option<String> {
     if let Some(reason) = config_subscriber::server_originated(msg) {
         warn!(
             subject = %msg.subject,
             kind,
             reason,
-            "dropping cancel signal that was not published directly by a client"
+            "dropping signal that was not published directly by a client"
         );
         return None;
     }
@@ -1981,6 +2052,8 @@ async fn acquire_pull_admission_permit(
 
 /// Pull messages in a loop and dispatch each batch through the Dispatcher.
 ///
+/// The first pull waits until the worker is ready, see [`pull_waits_for_ready`].
+///
 /// # Why one long-lived [`async_nats::jetstream::consumer::pull::Stream`]
 ///
 /// async-nats' [`pull::Stream`] issues background pull requests to the
@@ -2023,10 +2096,19 @@ async fn run_pull_loop(
     consumer: &NatsConsumer,
     dispatcher: Arc<Dispatcher>,
     shutdown: Arc<Shutdown>,
+    readiness: &Readiness,
     fetch_ctrl: &FetchExpiryController,
     latency_tracker: Arc<Mutex<LatencyTracker>>,
     pool_admission: Option<Arc<PoolAdmissionGate>>,
 ) {
+    if pull_waits_for_ready() {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait() => return,
+            _ = readiness.handshake() => {}
+        }
+    }
+
     let fetch_batch = fetch_batch_size();
     let pull_expires = pull_stream_expires();
     let rebuild_backoff = Duration::from_millis(500);
@@ -2277,6 +2359,50 @@ async fn run_pull_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As after a permission that the NATS server gets later than the sidecar.
+    #[tokio::test]
+    async fn a_refused_subscription_for_questions_is_renewed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().0.into_split();
+            let info = "INFO {\"server_id\":\"test\",\"version\":\"2.11.0\",\"proto\":1,\"max_payload\":1024}\r\n";
+            write.write_all(info.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut refused = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let answer = match line.split(' ').next() {
+                    Some("PING") => "PONG\r\n",
+                    Some("SUB") if refused => return line,
+                    Some("SUB") => {
+                        refused = true;
+                        "-ERR 'Permissions Violation for Subscription to \"results_wanted.>\"'\r\n"
+                    }
+                    _ => continue,
+                };
+                write.write_all(answer.as_bytes()).await.unwrap();
+            }
+            panic!("the client left");
+        });
+        let client = async_nats::connect(url).await.unwrap();
+        let publisher = Arc::new(WorkPublisher::new(
+            client.clone(),
+            Arc::new(SentLog::default()),
+            "w",
+            crate::observability::metrics::SidecarTelemetry::default(),
+        ));
+        let renew_after = Duration::from_millis(50);
+        let subscriber = spawn_results_wanted_subscriber(client, publisher, renew_after);
+        let subscriber = subscriber.await.unwrap();
+        let renewed = tokio::time::timeout(Duration::from_secs(10), server).await;
+        assert!(renewed
+            .unwrap()
+            .unwrap()
+            .starts_with("SUB results_wanted.> "));
+        subscriber.abort();
+    }
 
     #[test]
     fn only_continuous_silence_means_that_the_consumer_leader_is_gone() {
@@ -2570,17 +2696,17 @@ mod tests {
                 length: 0,
             };
         assert_eq!(
-            cancel_signal_subject(&message(None, None), "work_cancel").as_deref(),
+            client_signal_subject(&message(None, None), "work_cancel").as_deref(),
             Some("work_cancel.gw.req-1")
         );
         assert_eq!(
-            cancel_signal_subject(&message(Some("$JS.ACK.S.c.1.1.1.1.0"), None), "work_cancel"),
+            client_signal_subject(&message(Some("$JS.ACK.S.c.1.1.1.1.0"), None), "work_cancel"),
             None
         );
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("Nats-Stream", "COPY");
         assert_eq!(
-            cancel_signal_subject(&message(None, Some(headers)), "work_cancel"),
+            client_signal_subject(&message(None, Some(headers)), "work_cancel"),
             None
         );
     }

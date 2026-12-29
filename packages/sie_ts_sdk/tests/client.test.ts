@@ -1659,6 +1659,30 @@ describe("pool requests that fail", () => {
       await client.close();
     }
   });
+
+  it.each([
+    ["false", 1],
+    ["true", 5],
+  ])(
+    "sends a refused renewal with X-Should-Retry: %s %i time(s) in one round",
+    async (value, posts) => {
+      vi.useFakeTimers();
+      const client = new SIEClient("http://h");
+      try {
+        mockFetch.mockResolvedValueOnce(createMockResponse({ name: "p" }));
+        await client.createPool("p", { l4: 1 });
+        mockFetch.mockReset();
+        mockFetch.mockImplementation(
+          async () => new Response("{}", { status: 503, headers: { "X-Should-Retry": value } }),
+        );
+        await vi.advanceTimersByTimeAsync(60_000 + 30_000);
+        expect(mockFetch).toHaveBeenCalledTimes(posts);
+      } finally {
+        await client.close();
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("SIEClient.waitForCapacity()", () => {

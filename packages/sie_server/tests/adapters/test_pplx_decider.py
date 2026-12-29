@@ -467,6 +467,8 @@ def test_joint_single_question_over_the_window_fails_without_truncation():
     instance = joint_adapter(window=200)
     out = instance.extract([Item(text="x" * 300), Item(text="ok")], output_schema={"q": choice()})
     assert out.errors[0].code == "INPUT_TOO_LONG"
+    [row] = joint_adapter(window=4000)._item_rows(0, Item(text="x" * 300), parse_questions({"q": choice()}))
+    assert f"need {row.length} tokens; the model reads at most 200." in out.errors[0].message
     assert out.errors[1] is None
     assert out.input_token_counts[0] == 0
 
@@ -583,5 +585,7 @@ def test_chunked_question_over_the_window_fails_without_truncation():
     instance = chunked_adapter(window=400, budget=400)
     out = instance.extract([Item(text="x" * 400), Item(text="ok")], output_schema={"q": choice()})
     assert out.errors[0].code == "INPUT_TOO_LONG"
+    [row] = chunked_adapter(window=4000)._item_rows(0, Item(text="x" * 400), parse_questions({"q": choice()}))
+    assert f"need {row.length} tokens; the model reads at most 400." in out.errors[0].message
     assert out.errors[1] is None
     assert out.input_token_counts[0] == 0
