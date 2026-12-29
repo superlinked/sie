@@ -31,6 +31,21 @@ _RUNTIME_OPTIONS = frozenset({"language", "temperature", "timestamp_granularitie
 _SENTENCE_END_RE = re.compile(r"[.!?][\"')\]]*$")
 
 
+def _without_attention_weights(
+    module: torch.nn.Module,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Forward pre-hook: run the encoder without returning its attention weights.
+
+    For word timestamps Whisper's ``generate()`` asks both halves of the model
+    for them and reads only the decoder's. The encoder's take 2.7 GiB per
+    30-second clip for large-v3-turbo in float16.
+    """
+    del module
+    return args, {**kwargs, "output_attentions": False}
+
+
 class WhisperAdapter(BaseAdapter):
     """Batched long-form transcription for Whisper large-v3-turbo."""
 
@@ -99,6 +114,7 @@ class WhisperAdapter(BaseAdapter):
         )
         self._model.to(device)
         self._model.eval()
+        self._model.get_encoder().register_forward_pre_hook(_without_attention_weights, with_kwargs=True)
         self._pipeline = pipeline(
             "automatic-speech-recognition",
             model=self._model,

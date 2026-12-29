@@ -2454,9 +2454,7 @@ def _inference_exception_outcome(
         # The model was evicted before this item ran. Same answer as the
         # "model evicted mid-batch" checks above: NAK so the work is
         # redelivered, rather than publishing a terminal ``inference_error``
-        # for work that never started. The sidecar's preformed path does not
-        # park items in a batcher today, so this arm is a contract guard
-        # against a future caller that submits through the queueing path.
+        # for work that never ran.
         return _nak_outcome(bi)
     if isinstance(exc, UpstreamUnavailableError):
         return _upstream_refusal_outcome(bi, exc)
