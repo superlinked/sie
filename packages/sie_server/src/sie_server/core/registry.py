@@ -3514,9 +3514,10 @@ class ModelRegistry:
         before any model is unloaded. Adapters with nothing to drop are not
         locked. A busy model is skipped rather than draining its in-flight
         batches. A model is evicted only if pressure remains after those
-        releases. A release that times out is not itself a reason to unload,
-        and a model whose release is still running is left resident so the
-        monitor does not join that inference thread.
+        releases, and not in the middle of its batch. A release that times out
+        is not itself a reason to unload, and a model whose release is still
+        running is left resident so the monitor does not join that inference
+        thread.
         """
         while self._monitor_running:
             try:
@@ -3573,6 +3574,14 @@ class ModelRegistry:
                                 )
                                 manager.unregister_model(lru_model)
                                 continue
+
+                            worker = self._loaded[lru_model].worker
+                            if worker is not None and worker.has_batch_in_flight:
+                                # The pressure may be this batch's own passing
+                                # peak, and an unload would end its recovery
+                                # from running out of memory. Look again at the
+                                # next check.
+                                break
 
                             stats = manager.get_stats()
                             logger.info(
