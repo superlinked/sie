@@ -312,7 +312,7 @@ score, and extract items that it still waits for:
 
 `total` is the number of all missing items. A long list is split into several
 messages with the same total. A sidecar drops a message over 256 KiB, or one that
-it cannot decode, and logs only which of the two it was.
+it cannot decode, and logs the gateway's id and which of the two it was.
 
 It asks at once and 1, 3, 7, and 15 s later, each time only for what is still
 missing. Every sidecar that has one of these results sends it again to the
@@ -322,14 +322,15 @@ subject it was first sent to. For this a sidecar:
   several chunks are kept too, up to 8 MiB each. The large results that are sent
   again after a reconnect come from here as well, after those that the same
   gateway asks for. A result that gets too old, or has to make room, before it was
-  sent again is dropped, and the sidecar logs how many were;
+  sent again is dropped, and the sidecar logs how many were, once a second at most;
 - answers several gateways side by side, each at its own pace and all together
-  within the 1 MiB per second. A slow answer to one gateway does not hold up the
-  others;
+  within the 1 MiB per second. So a slow answer to one gateway does not hold up the
+  others. They take turns by copies, not by bytes: a gateway with several large
+  results still does;
 - shares the 1 MiB per second of the repeats above between both. While one kind
   is being sent, a copy of the other kind gets half. A large copy that started
   alone keeps its full rate, so the two can reach 1.5 MiB per second together,
-  for the 8 s at most that such a copy takes;
+  for the 8 s at most that such a copy takes, or longer with several gateways;
 - aims at its share of 32 MiB per second for each gateway, by how many of the
   missing items it has. The server closes the connection of a gateway that cannot
   read the answers of all sidecars besides its other results, and the gateway
@@ -351,7 +352,7 @@ subject it was first sent to. For this a sidecar:
   can be asked for again at once. What the NATS client still had in its queue
   goes out at once after the reconnect, as it does for every result.
 
-The 32 MiB per second, the 20 s, and the 8 s are targets, not limits:
+The rates and times above are targets, not limits:
 
 - All sidecars together send more than 32 MiB per second when many of them have
   few but large results, because the 20 s and the 8 s come first. 100 sidecars with
@@ -363,6 +364,18 @@ The 32 MiB per second, the 20 s, and the 8 s are targets, not limits:
   one gateway or to several, because it never goes faster than 1 MiB per second.
   What gets older than 30 s meanwhile is dropped. While the repeats above take
   half, all this takes twice as long, and a result of 8 MiB takes 16 s.
+- With several gateways an answer can take longer than 20 s for less than 20 MiB.
+  While one gateway gets several results of 8 MiB, each of the others gets only one
+  copy, also a small one, in the 8 s that such a result takes. Their results can
+  then get older than 30 s too.
+- The next copy to each gateway gets its time at once, at the rate of that moment.
+  If three gateways each have a result of 8 MiB, and repeats start just after that,
+  both kinds reach 1.5 MiB per second together for up to 24 s. If the copies got
+  their time during repeats, they keep half the rate also when the repeats end. The
+  third copy then has its time 32 s later, and is dropped.
+- After its own connection was lost, a sidecar can go over the 1 MiB per second for
+  up to about 8 s, because it uses the time of the copies that it could not send
+  for the next ones. The pace for each gateway stays the same.
 - The more items a gateway waits for, also unfinished ones, the smaller is each
   sidecar's share, and the longer its missed results take, up to the 8 s and 20 s.
 - A gateway that has less to spare than the sidecars send can lose its connection

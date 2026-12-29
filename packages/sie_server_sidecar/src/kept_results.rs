@@ -11,7 +11,6 @@ use async_nats::Subject;
 use bytes::Bytes;
 use serde::Deserialize;
 use tokio::time::Instant;
-use tracing::warn;
 
 use crate::sent_log::random_fraction;
 
@@ -97,8 +96,9 @@ struct Planned {
 }
 
 /// What is to be sent again to one gateway. Each gateway has its own pace, so
-/// that a slow answer to one does not hold up the others until their results are
-/// too old.
+/// that a slow answer to one does not hold up the others. They take turns by
+/// copies, not by bytes: one with several large results still holds the others up,
+/// and their results can get too old.
 #[derive(Default)]
 struct Answer {
     /// Positions of the results that the gateway asks for.
@@ -159,7 +159,7 @@ pub(crate) struct KeptResults {
     /// The number of results dropped so far, which is the position of the first
     /// one in `kept`.
     dropped: usize,
-    /// How many of them were still to be sent again, since the last warning.
+    /// How many of them were still to be sent again, since the last `plan`.
     unsent: usize,
     /// By the inbox of the gateway.
     answers: HashMap<String, Answer>,
@@ -269,16 +269,15 @@ impl KeptResults {
 
     /// Plan the next copy to each gateway, at no more than `bytes_per_second`
     /// together. Returns when to `take` a copy or to plan again, or `None` if
-    /// there is nothing to send. Time before `earliest` is not made up for.
-    pub(crate) fn plan(&mut self, bytes_per_second: usize, earliest: Instant) -> Option<Instant> {
+    /// there is nothing to send, and how many results were dropped since the last
+    /// time although they were still to be sent. Time before `earliest` is not made
+    /// up for.
+    pub(crate) fn plan(
+        &mut self,
+        bytes_per_second: usize,
+        earliest: Instant,
+    ) -> (Option<Instant>, usize) {
         self.prune();
-        if self.unsent > 0 {
-            warn!(
-                results = self.unsent,
-                "dropped results that were still to be sent again"
-            );
-            self.unsent = 0;
-        }
         let now = Instant::now();
         let mut wake_at: Option<Instant> = None;
         for answer in self.answers.values_mut() {
@@ -318,7 +317,7 @@ impl KeptResults {
             };
             wake_at = [wake_at, at].into_iter().flatten().min();
         }
-        wake_at
+        (wake_at, std::mem::take(&mut self.unsent))
     }
 
     /// The next copy whose moment has come. It is on its way until its time is
@@ -333,10 +332,13 @@ impl KeptResults {
             .filter(|answer| answer.next.as_ref().is_some_and(|next| next.send_at <= now))
             .min_by_key(|answer| answer.next.as_ref().map(|next| next.send_at))?;
         let next = answer.next.take()?;
+        let index = next.position.checked_sub(self.dropped);
+        let Some(kept) = index.and_then(|index| self.kept.get_mut(index)) else {
+            // It was dropped meanwhile. The next one need not wait for its time.
+            self.free_at = self.free_at.map(|at| at - next.shared);
+            return None;
+        };
         answer.free_at = Some(next.until);
-        let kept = self
-            .kept
-            .get_mut(next.position.checked_sub(self.dropped)?)?;
         kept.resend = Resend::No;
         answer.last = Some(next.position);
         Some((kept.subject.clone(), kept.messages.clone()))

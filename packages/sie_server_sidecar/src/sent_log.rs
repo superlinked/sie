@@ -21,7 +21,7 @@ use async_nats::{Event, Subject};
 use bytes::Bytes;
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::kept_results::{KeptResults, ResultsWanted, MAX_QUESTION_BYTES};
 use crate::nats_consumer::PING_INTERVAL;
@@ -56,8 +56,12 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Shared by all copies: the repeated results and those a gateway asks for.
 /// While one kind is sent, the other gets half, so that large copies do not hold
 /// up the small ones. A copy that has its time already keeps it, so both together
-/// can reach 1.5 times this rate until that ends. That is 8 s at most.
+/// can reach 1.5 times this rate until that ends. That is 8 s at most for one
+/// gateway, and longer if several have large results, because the next copy to
+/// each of them gets its time at once.
 const BYTES_PER_SECOND: usize = 1024 * 1024;
+/// Many small results can get too old at the same time.
+const WARNING_INTERVAL: Duration = Duration::from_secs(1);
 /// How far a late timer may be made up for.
 const MAX_CATCH_UP: Duration = Duration::from_millis(10);
 /// A smaller result counts as this much, which also bounds the message rate.
@@ -112,6 +116,31 @@ impl State {
             .drop_older_than(LOSS_WINDOW, self.disconnected_at.unwrap_or(now));
         self.repeated.drop_older_than(MAX_AGE, now);
         self.kept.prune();
+    }
+}
+
+/// Results that were dropped before they were sent again, until a warning tells it.
+#[derive(Default)]
+struct Unsent {
+    results: usize,
+    next_warning_at: Option<Instant>,
+}
+
+impl Unsent {
+    /// Add `dropped` results. Returns the number for a warning, if one is due.
+    fn add(&mut self, dropped: usize) -> Option<usize> {
+        self.results += dropped;
+        let now = Instant::now();
+        if self.results == 0 || self.next_warning_at.is_some_and(|at| at > now) {
+            return None;
+        }
+        self.next_warning_at = Some(now + WARNING_INTERVAL);
+        Some(std::mem::take(&mut self.results))
+    }
+
+    /// When the warning about the rest is due.
+    fn due_at(&self) -> Option<Instant> {
+        self.next_warning_at.filter(|_| self.results > 0)
     }
 }
 
@@ -288,8 +317,16 @@ impl SentLog {
         &self,
         mut send: impl FnMut(Subject, Bytes) -> F,
     ) {
+        let mut unsent = Unsent::default();
         loop {
-            let Some(wake_at) = self.plan_wanted() else {
+            let (wake_at, dropped) = self.plan_wanted();
+            // Only here, where the lock is free again: writing can block, and every
+            // result needs the lock.
+            if let Some(results) = unsent.add(dropped) {
+                warn!(results, "dropped results that were still to be sent again");
+            }
+            let wake_at = [wake_at, unsent.due_at()].into_iter().flatten().min();
+            let Some(wake_at) = wake_at else {
                 self.wanted.notified().await;
                 continue;
             };
@@ -313,11 +350,11 @@ impl SentLog {
 
     /// While disconnected, the client would queue the copies. They are then the
     /// first ones after the reconnect.
-    fn plan_wanted(&self) -> Option<Instant> {
+    fn plan_wanted(&self) -> (Option<Instant>, usize) {
         let mut state = self.state();
         if state.disconnected_at.is_some() {
             state.kept.put_back();
-            return None;
+            return (None, 0);
         }
         let earliest = Instant::now() - MAX_CATCH_UP;
         let is_shared = state.next_repeat_at.is_some_and(|at| at >= earliest);
@@ -723,7 +760,7 @@ mod tests {
         assert_eq!(log.state().kept.unsent(), 16);
         pass(Duration::from_secs(1)).await;
         assert_eq!(payloads(&copies).len(), 48);
-        assert_eq!(log.state().kept.unsent(), 0, "a warning has told it");
+        assert_eq!(log.state().kept.unsent(), 0);
 
         log.keep("_INBOX.gw.large".into(), 0, vec![Bytes::new()], 8 * MIB + 1);
         assert_eq!(ask(&log, &[("large", &[0])]), 0);
@@ -962,6 +999,44 @@ mod tests {
         pass(Duration::from_secs(12)).await;
         assert_eq!([count(1), count(2), count(3)], [20, 20, 1]);
         assert_eq!(log.state().kept.unsent(), 0);
+    }
+
+    /// The first copy has 8 s, but its result is dropped before the moment comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_result_does_not_hold_up_the_next_one() {
+        const SIDECARS: usize = 100;
+        let large = Bytes::from(vec![0; 8 * MIB]);
+        let sidecars: Vec<_> = (0..SIDECARS).map(|_| start()).collect();
+        for (log, _) in &sidecars {
+            log.keep("_INBOX.gw.r".into(), 0, vec![large.clone()], large.len());
+            keep(log, "gw.r", 1, &["next"]);
+            assert_eq!(ask_as(log, "gw", 2, 2), 2);
+        }
+        tokio::task::yield_now().await;
+        for (log, _) in &sidecars {
+            for item in 2..9 {
+                log.keep("_INBOX.gw.r".into(), item, vec!["new".into()], 8 * MIB);
+            }
+        }
+        // The moments are spread over the 8 s.
+        pass(Duration::from_secs(6)).await;
+        let sent = sidecars
+            .iter()
+            .filter(|(_, copies)| count(copies, "next") == 1);
+        let sent = sent.count();
+        assert!(sent >= SIDECARS / 2, "{sent}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_results_are_told_once_a_second_at_most() {
+        let mut unsent = Unsent::default();
+        assert_eq!((unsent.add(0), unsent.due_at()), (None, None));
+        assert_eq!((unsent.add(3), unsent.due_at()), (Some(3), None));
+        let due_at = Instant::now() + WARNING_INTERVAL;
+        assert_eq!((unsent.add(2), unsent.due_at()), (None, Some(due_at)));
+        assert_eq!((unsent.add(4), unsent.due_at()), (None, Some(due_at)));
+        tokio::time::advance(WARNING_INTERVAL).await;
+        assert_eq!((unsent.add(0), unsent.due_at()), (Some(6), None));
     }
 
     #[tokio::test(start_paused = true)]
