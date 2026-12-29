@@ -318,8 +318,18 @@ subject it was first sent to. For this a sidecar:
   several chunks are kept too, up to 8 MiB each. The large results that are sent
   again after a reconnect come from here as well, after those that a gateway asks
   for;
-- sends these copies and the repeats above at no more than 1 MiB per second
-  together. While both are being sent, each gets half;
+- shares the 1 MiB per second of the repeats above between both. While one kind
+  is being sent, a copy of the other kind gets half. A large copy that started
+  alone keeps its full rate, so the two can reach 1.5 MiB per second together,
+  for the 8 s at most that such a copy takes;
+- sends no more than its share of 32 MiB per second, by the number of missing
+  items that it has. The server closes the connection of a gateway that cannot
+  read the answers of all sidecars besides its other results, and the gateway
+  would ask for even more. A gateway that has less than that to spare can still
+  lose its connection again. It then asks again, for results of the last 30 s at
+  most. The gateway also names items that nobody has finished, so a sidecar goes
+  faster if its answer would take longer than 20 s, or a single result longer
+  than 8 s;
 - sends each result at a random moment of the time that it may take at this rate,
   because every sidecar gets the question at the same moment. The chunks of a
   result are sent together, because the gateway reserves memory for a result from
@@ -331,7 +341,8 @@ subject it was first sent to. For this a sidecar:
   it takes only the pool's result;
 - keeps what is still to be sent when its own connection is lost, and goes on
   after the reconnect. A copy sent right before the loss may be lost too, so it
-  can be asked for again at once.
+  can be asked for again at once. What the NATS client still had in its queue
+  goes out at once after the reconnect, as it does for every result.
 
 A gateway or a sidecar without this feature ignores the other's, so they can be
 upgraded in any order. The NATS users need the permission for `results_wanted.>`,

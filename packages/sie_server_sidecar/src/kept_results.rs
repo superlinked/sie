@@ -21,6 +21,15 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// A larger result would push out most of the others and take longer to send
 /// again than a request can usually wait.
 pub(crate) const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+/// Shared by the sidecars that answer a gateway, by the number of missing items
+/// that each has. If the answers and the gateway's other results are more than
+/// its connection can take, the server closes it again.
+const ANSWERS_PER_SECOND: usize = 32 * 1024 * 1024;
+/// A sidecar's answer goes faster than its share if it would take longer. The
+/// gateway also names items that nobody has finished, so a share can be too small.
+const MAX_ANSWER_SECS: usize = 20;
+/// The share does not slow down a single copy to more than this.
+const MAX_COPY_SECS: usize = 8;
 /// Smaller results count as this much, which also bounds their number.
 const MIN_COUNTED_BYTES: usize = 1024;
 
@@ -68,6 +77,8 @@ struct Kept {
     messages: Vec<Bytes>,
     counted: usize,
     resend: Resend,
+    /// Bytes per second for its copies, set when a gateway asks for it.
+    limit: Option<usize>,
 }
 
 #[derive(Default)]
@@ -106,6 +117,7 @@ impl KeptResults {
             messages,
             counted,
             resend: Resend::No,
+            limit: None,
         });
         self.prune();
     }
@@ -129,16 +141,27 @@ impl KeptResults {
         // The oldest goes first, which is the closest to its timeout. An item
         // that ran twice has two results, and the gateway may refuse one: it
         // takes only the pool's after it gave up on a single worker.
-        for (index, kept) in self.kept.iter_mut().enumerate() {
-            let position = self.dropped + index;
-            let request_id = kept.subject.strip_prefix(inbox.as_str());
-            let is_missing = request_id
-                .and_then(|id| missing.get(id))
-                .is_some_and(|items| items.contains(&kept.item_index));
-            let is_coming = kept.resend == Resend::Asked || self.on_its_way == Some(position);
-            if is_missing && !is_coming {
+        let mut found: Vec<(usize, &mut Kept)> = (self.dropped..)
+            .zip(&mut self.kept)
+            .filter(|(_, kept)| {
+                let request_id = kept.subject.strip_prefix(inbox.as_str());
+                request_id
+                    .and_then(|id| missing.get(id))
+                    .is_some_and(|items| items.contains(&kept.item_index))
+            })
+            .collect();
+        let named: usize = missing.values().map(HashSet::len).sum();
+        let share = ANSWERS_PER_SECOND * found.len() / named.max(1);
+        let bytes: usize = found.iter().map(|(_, kept)| kept.counted).sum();
+        let limit = share.max(bytes / MAX_ANSWER_SECS);
+        for (position, kept) in &mut found {
+            // A later question does not slow down the rest of the answer.
+            let limit = limit.max(kept.counted / MAX_COPY_SECS);
+            kept.limit = kept.limit.max(Some(limit));
+            let is_coming = kept.resend == Resend::Asked || self.on_its_way == Some(*position);
+            if !is_coming {
                 kept.resend = Resend::Asked;
-                self.asked.push_back(position);
+                self.asked.push_back(*position);
             }
         }
         self.asked.len() - already_asked
@@ -157,9 +180,9 @@ impl KeptResults {
         }
     }
 
-    /// The next result to send again, and its position, for `sending` or
-    /// `put_back`.
-    pub(crate) fn next_wanted(&mut self) -> Option<(usize, Subject, Vec<Bytes>)> {
+    /// The next result to send again, with its position for `sending` or
+    /// `put_back`, and the limit on its rate.
+    pub(crate) fn next_wanted(&mut self) -> Option<(usize, Option<usize>, Subject, Vec<Bytes>)> {
         self.prune();
         loop {
             let (position, marked) = match self.asked.pop_front() {
@@ -169,7 +192,8 @@ impl KeptResults {
             // It may have been dropped, or asked for since it was marked.
             if let Some(kept) = self.get_mut(position).filter(|kept| kept.resend == marked) {
                 kept.resend = Resend::Asked;
-                return Some((position, kept.subject.clone(), kept.messages.clone()));
+                let (subject, messages) = (kept.subject.clone(), kept.messages.clone());
+                return Some((position, kept.limit, subject, messages));
             }
         }
     }
