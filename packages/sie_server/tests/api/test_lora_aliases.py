@@ -76,9 +76,9 @@ def test_bad_lora_options_stop_before_routing_loading_or_worker(endpoint, wire, 
 @pytest.mark.parametrize(
     ("selection", "expected"),
     [
-        ({}, "org/legal"),
-        ({"lora_adapter": "legal"}, "org/legal"),
-        ({"lora": "legal"}, "org/legal"),
+        ({}, "legal"),
+        ({"lora_adapter": "legal"}, "legal"),
+        ({"lora": "legal"}, "legal"),
         ({"lora_adapter": None}, None),
         ({"lora": None}, None),
         ({"lora_id": None}, None),

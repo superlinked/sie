@@ -492,9 +492,8 @@ class ModelStateChecker:
     async def ensure_lora_loaded(self, lora: str, request_options: dict[str, Any] | None) -> None:
         """Start loading a LoRA adapter if needed, raise 503 to retry.
 
-        The error text names ``lora`` only when the caller's own options carry
-        that value. Otherwise ``lora`` is the selected profile's declared
-        source, and the text names the profile instead.
+        The error text names the caller's explicit selector if supplied.
+        Otherwise it names the profile, not the configured source.
 
         Args:
             lora: LoRA id selected by the resolved profile or request options.
@@ -507,7 +506,7 @@ class ModelStateChecker:
                 at runtime, does not declare ``lora``, or its load failed for a
                 reason a retry does not fix.
         """
-        subject = lora_subject(lora, request_options)
+        subject = lora_subject(request_options)
         try:
             is_ready, is_loading = await self.registry.ensure_lora_loaded_async(self.model, lora)
             if is_loading:

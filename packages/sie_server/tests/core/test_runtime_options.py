@@ -105,7 +105,7 @@ def test_a_request_may_select_a_lora_its_profile_declares(request_options: dict[
 
     for key in ("lora_adapter", "lora", "lora_id"):
         if key in request_options:
-            assert merged["lora"] == ("org/legal-lora" if request_options[key] == "legal" else request_options[key])
+            assert merged["lora"] == request_options[key]
     assert "lora_adapter" not in merged
     assert "lora_id" not in merged
 
@@ -155,16 +155,16 @@ def _served_lora_config(runtime: dict[str, Any], *, pinned: bool = False) -> Mod
 @pytest.mark.parametrize(
     ("runtime", "expected"),
     [
-        ({"lora": "legal", "lora_id": "org/legal-lora"}, "org/legal-lora"),
-        ({"lora_adapter": "legal", "lora_id": "org/legal-lora"}, "org/legal-lora"),
-        ({"lora_adapter": "legal", "lora": "org/legal-lora", "lora_id": "org/legal-lora"}, "org/legal-lora"),
+        ({"lora": "legal", "lora_id": "org/legal-lora"}, "legal"),
+        ({"lora_adapter": "legal", "lora_id": "org/legal-lora"}, "legal"),
+        ({"lora_adapter": "legal", "lora": "org/legal-lora", "lora_id": "org/legal-lora"}, "legal"),
         ({"lora": None, "lora_id": "org/legal-lora"}, None),
-        ({"lora": "legal", "lora_id": None}, "org/legal-lora"),
+        ({"lora": "legal", "lora_id": None}, "legal"),
         ({"lora_adapter": None, "lora": None, "lora_id": "org/legal-lora"}, None),
         ({"lora_id": "org/legal-lora"}, "org/legal-lora"),
     ],
 )
-def test_profile_lora_defaults_resolve_served_selection(runtime: dict[str, Any], expected, pinned: bool) -> None:
+def test_profile_lora_defaults_preserve_served_selection(runtime: dict[str, Any], expected, pinned: bool) -> None:
     config = _served_lora_config(runtime, pinned=pinned)
     before = config.model_dump()
 

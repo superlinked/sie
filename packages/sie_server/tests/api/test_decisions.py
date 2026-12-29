@@ -393,7 +393,7 @@ def test_served_lora_alias_is_admitted_on_decision_routes(dispatch, endpoint, se
     body = copy.deepcopy(case["request"] if endpoint == "decisions" else case["systemone"])
     response = dispatch.client.post(f"/v1/{endpoint}", json={**body, **selectors})
     assert response.status_code == 200, response.text
-    assert dispatch.worker.call_args.kwargs["options"]["lora"] == "org/legal"
+    assert dispatch.worker.call_args.kwargs["options"]["lora"] == "legal"
 
 
 @pytest.mark.parametrize(

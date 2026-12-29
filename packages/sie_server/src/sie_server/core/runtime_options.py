@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -121,7 +121,7 @@ def _check_declared_lora(
 
 
 def _lora_selection_source(resolved: ResolvedProfile, selection: LoraSelection) -> str | None:
-    """Resolve a validated selector to the source ID understood by every adapter."""
+    """Resolve a validated selector to the source ID used by ordinary PEFT adapters."""
     value = selection.value
     if value is None or selection.fields == ("lora_id",):
         return value
@@ -193,15 +193,42 @@ def merge_runtime_options_with_profile(
             raise InvalidLoraOptionError(str(exc)) from exc
     merged |= {key: value for key, value in request.items() if key != "profile"}
     if selection.provided:
-        # Ordinary PEFT adapters track loaded LoRAs by source, not served name.
-        # Resolve only after profile-scoped admission, before either the
-        # registry's loading check or the worker's adapter selection sees it.
+        # Validate ambiguity without replacing the public selector. Adapters
+        # with their own LoRA runtime must keep the served name.
         try:
-            merged["lora"] = _lora_selection_source(resolved, selection)
+            _lora_selection_source(resolved, selection)
+            merged["lora"] = selection.value
         except InvalidLoraSelectionError as exc:
             raise InvalidLoraOptionError(str(exc)) from exc
     check_overflow_policy(merged)
     return merged, resolved
+
+
+def resolve_peft_lora_options(
+    options: dict[str, Any],
+    resolved: ResolvedProfile,
+    request_options: dict[str, Any] | None,
+    get_adapter: Callable[[], object],
+) -> None:
+    """Normalize an admitted LoRA selection only for a loaded ordinary PEFT adapter.
+
+    Call after profile admission and routing, before loading or dispatching.
+    Other adapters have their own served-name runtime; leave their options
+    untouched. Resolve against the selected profile, not a model-wide map:
+    distinct profiles may use the same served name for different sources.
+    """
+    if options.get("lora") is None:
+        return
+    from sie_server.adapters.peft_lora_mixin import PEFTLoRAMixin
+
+    # Do not fall back to an unresolved alias if the model was evicted;
+    # a later load could interpret it as another profile's source ID.
+    if not isinstance(get_adapter(), PEFTLoRAMixin):
+        return
+    selection, _ = split_lora_selection(request_options or {})
+    if not selection.provided:
+        selection = _profile_lora_selection(resolved)
+    options["lora"] = _lora_selection_source(resolved, selection)
 
 
 def merge_runtime_options(

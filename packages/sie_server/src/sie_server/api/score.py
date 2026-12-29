@@ -13,12 +13,13 @@ from sie_server.api.helpers import (
     ensure_finite_scores,
     oom_retry_after_from_registry,
 )
-from sie_server.api.options import resolve_runtime_options
+from sie_server.api.options import resolve_runtime_options_with_profile
 from sie_server.api.routing import remote_routing, route_request
 from sie_server.api.serialization import MsgPackResponse
 from sie_server.api.validation import validate_machine_profile_header
 from sie_server.core.inference_output import ScoreOutput
 from sie_server.core.profile_identity import runtime_instance_id
+from sie_server.core.runtime_options import resolve_peft_lora_options
 from sie_server.core.score_cost import build_score_prepared_items_timed
 from sie_server.core.worker import QueueFullError, WorkerResult
 from sie_server.observability.tracing import tracer
@@ -238,7 +239,7 @@ async def score(
         # so ValueError from invalid profiles returns 400, not 500)
         instruction = request.instruction
         profile_name = str(request.options.get("profile") or "default") if request.options else "default"
-        options = resolve_runtime_options(config, request.options, span)
+        options, selected_profile = resolve_runtime_options_with_profile(config, request.options, span)
 
         # Request-level instruction takes precedence; fall back to profile instruction
         if instruction is None:
@@ -255,6 +256,8 @@ async def score(
             request_options=request.options,
             instruction=request.instruction,
         )
+
+        resolve_peft_lora_options(options, selected_profile, request.options, lambda: registry.get(route.key))
 
         # Score using worker with batching
         error_handler = InferenceErrorHandler(
