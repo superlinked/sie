@@ -92,6 +92,8 @@ struct Planned {
     position: usize,
     send_at: Instant,
     until: Instant,
+    /// How much of the time that all gateways share it takes.
+    shared: Duration,
 }
 
 /// What is to be sent again to one gateway. Each gateway has its own pace, so
@@ -297,12 +299,14 @@ impl KeptResults {
                     let free_at = self.free_at.max(answer.free_at);
                     let start = free_at.map_or(earliest, |at| at.max(earliest));
                     let time = time_for(size, bytes_per_second.min(limit.unwrap_or(usize::MAX)));
-                    self.free_at = Some(start + time_for(size, bytes_per_second));
+                    let shared = time_for(size, bytes_per_second);
+                    self.free_at = Some(start + shared);
                     answer.next = Some(Planned {
                         position,
                         // Every sidecar gets the question at the same time.
                         send_at: start + time.mul_f64(random_fraction()),
                         until: start + time,
+                        shared,
                     });
                     break;
                 }
@@ -343,6 +347,8 @@ impl KeptResults {
         for answer in self.answers.values_mut() {
             if let Some(next) = answer.next.take() {
                 answer.asked.push_front(next.position);
+                // They get new time, so the others need not wait for the old one.
+                self.free_at = self.free_at.map(|at| at - next.shared);
             }
         }
     }

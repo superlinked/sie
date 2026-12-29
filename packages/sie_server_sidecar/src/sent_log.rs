@@ -1063,6 +1063,28 @@ mod tests {
         assert_eq!(copies.lock().unwrap().len(), 2);
     }
 
+    /// The three copies take 15 s, and the results are too old at 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn copies_that_could_not_be_sent_do_not_delay_the_next_ones() {
+        const SIZE: usize = 5 * MIB;
+        let (log, copies) = start();
+        let gateways = ["a", "b", "c"];
+        for gateway in gateways {
+            let subject = format!("_INBOX.{gateway}.r");
+            log.keep(subject.into(), 0, vec![vec![0; SIZE].into()], SIZE);
+        }
+        pass(Duration::from_secs(6)).await;
+        for gateway in gateways {
+            assert_eq!(ask_as(&log, gateway, 1, 1), 1);
+        }
+        tokio::task::yield_now().await;
+        log.observe(&Event::Disconnected);
+        pass(Duration::from_secs(6)).await;
+        log.observe(&Event::Connected);
+        pass(Duration::from_secs(16)).await;
+        assert_eq!(copies.lock().unwrap().len(), gateways.len());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_copy_that_waits_for_its_turn_is_not_doubled_by_a_reconnect() {
         let (log, copies) = start();
