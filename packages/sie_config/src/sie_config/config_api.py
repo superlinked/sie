@@ -1247,7 +1247,10 @@ async def add_model(request: Request) -> Response:
                             "error": "model_aliased",
                             "model_id": model_id,
                             "aliases": broken_aliases,
-                            "message": "The new routes may take over an alias target. Move the aliases first.",
+                            "message": (
+                                "The new routes may take over an alias target, or an alias selects a LoRA name "
+                                "that stands for two LoRAs. Move the aliases first."
+                            ),
                         },
                     )
 
@@ -1648,7 +1651,10 @@ async def replace_model(request: Request, model_id: str) -> Response:
                             "error": "model_aliased",
                             "model_id": model_id,
                             "aliases": broken_aliases,
-                            "message": "The replacement may remove or redirect an alias target. Move the aliases first.",
+                            "message": (
+                                "The replacement may remove or redirect an alias target, or leave its LoRA name "
+                                "standing for two LoRAs. Move the aliases first."
+                            ),
                         },
                     )
                 # The registry takes this config as it is, sie_id included.
