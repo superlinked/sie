@@ -747,6 +747,13 @@ async fn an_alias_whose_lora_name_stands_for_two_loras_is_refused() {
             "acme/lora-v8",
             Some("v8"),
         ),
+        (
+            "systemone",
+            "decide",
+            "{v8: acme/lora-v8, acme/lora-v8: acme/lora-v7}",
+            "acme/lora-v8",
+            None,
+        ),
         ("generate", "chat", "{v8: acme/lora-v8, v9: v8}", "v8", None),
     ] {
         let index = MODELS.iter().position(|name| *name == model).unwrap();
@@ -763,7 +770,9 @@ async fn an_alias_whose_lora_name_stands_for_two_loras_is_refused() {
         let (status, answer) = send(&gateway, route, &route.body).await;
         let case = format!("{name} {paths}: {answer}");
         if expected.is_none() {
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            let refused = if name == "systemone" { 422 } else { 400 };
+            assert_eq!(status, refused, "{case}");
+            assert!(answer.contains("stands for two adapters"), "{case}");
             assert!(!answer.contains("lora-v"), "{case}");
         }
         let expected: Vec<_> = expected.iter().map(|lora| Some(lora.to_string())).collect();
