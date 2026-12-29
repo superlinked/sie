@@ -173,6 +173,143 @@ async def test_failed_fetch_restores_unmodified_victim(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_load_waits_for_fetch_before_releasing_placeholder_and_restoring_victim(monkeypatch):
+    registry, loaded, adapter = registry_with_loras(monkeypatch, capacity=1)
+    await registry.ensure_lora_loaded_async("base", "a")
+    await finish_loads(registry)
+    adapter._lora._mutate.reset_mock()
+
+    entered, release = threading.Event(), threading.Event()
+
+    def fetch(name, revision=None):
+        entered.set()
+        assert release.wait(5)
+        return validated_snapshot(adapter, name)
+
+    monkeypatch.setattr(adapter, "fetch_lora", Mock(side_effect=fetch))
+    assert await registry.ensure_lora_loaded_async("base", "b") == (False, True)
+    await asyncio.to_thread(entered.wait, 1)
+    assert loaded.loras["org/a"].unloading
+    assert loaded.loras["org/b"].loading
+
+    task = next(iter(registry._background_tasks))
+    task.cancel()
+    await asyncio.sleep(0.05)
+    # Cleanup waits for the fetch thread: it can still stage the source after cancellation.
+    assert not task.done()
+    adapter.discard_lora_source.assert_not_called()
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The fetch settled first, then the cancelled load frees its slot and hands the victim back.
+    assert list(loaded.loras) == ["org/a"]
+    assert not loaded.loras["org/a"].unloading
+    assert registry.is_lora_loaded("base", "a")
+    assert registry.loaded_lora_names("base") == ["a"]
+    adapter.discard_lora_source.assert_called_once_with("org/b")
+    adapter._lora._mutate.assert_not_called()
+    assert "org/b" not in adapter._lora._snapshots
+
+    assert await registry.ensure_lora_loaded_async("base", "b") == (False, True)
+    await finish_loads(registry)
+    assert registry.is_lora_loaded("base", "b")
+    assert registry.loaded_lora_names("base") == ["b"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_load_waits_for_eviction_and_drops_the_evicted_victim(monkeypatch):
+    registry, loaded, adapter = registry_with_loras(monkeypatch, capacity=1)
+    await registry.ensure_lora_loaded_async("base", "a")
+    await finish_loads(registry)
+    entered, release = threading.Event(), threading.Event()
+    mutations: list[tuple[str, str | None]] = []
+
+    def mutate(endpoint, payload):
+        mutations.append((endpoint, payload.get("lora_name")))
+        if endpoint == "unload_lora_adapter" and payload.get("lora_name") == "a":
+            entered.set()
+            assert release.wait(5)
+
+    monkeypatch.setattr(adapter._lora, "_mutate", mutate)
+    assert await registry.ensure_lora_loaded_async("base", "b") == (False, True)
+    await asyncio.to_thread(entered.wait, 1)
+    assert loaded.loras["org/a"].unloading
+    assert loaded.loras["org/b"].loading
+
+    task = next(iter(registry._background_tasks))
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert list(loaded.loras) == ["org/a", "org/b"]
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Eviction completed in the engine, so the victim must be dropped, not restored.
+    assert list(loaded.loras) == []
+    assert registry.loaded_lora_names("base") == []
+    assert adapter._lora._loaded == set()
+    adapter.discard_lora_source.assert_called_once_with("org/b")
+    assert mutations == [("unload_lora_adapter", "a")]
+    assert "org/a" not in adapter._lora._snapshots
+    assert "org/b" not in adapter._lora._snapshots
+
+    assert await registry.ensure_lora_loaded_async("base", "b") == (False, True)
+    await finish_loads(registry)
+    assert registry.is_lora_loaded("base", "b")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_load_waits_for_attach_then_unloads_the_attached_adapter(monkeypatch):
+    registry, loaded, adapter = registry_with_loras(monkeypatch, capacity=1)
+    await registry.ensure_lora_loaded_async("base", "a")
+    await finish_loads(registry)
+    entered, release = threading.Event(), threading.Event()
+    mutations: list[tuple[str, str | None]] = []
+
+    def mutate(endpoint, payload):
+        mutations.append((endpoint, payload.get("lora_name")))
+        if endpoint == "load_lora_adapter" and payload.get("lora_name") == "b":
+            entered.set()
+            assert release.wait(5)
+
+    monkeypatch.setattr(adapter._lora, "_mutate", mutate)
+    assert await registry.ensure_lora_loaded_async("base", "b") == (False, True)
+    await asyncio.to_thread(entered.wait, 1)
+    assert list(loaded.loras) == ["org/b"]
+    assert loaded.loras["org/b"].loading
+
+    task = next(iter(registry._background_tasks))
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    assert list(loaded.loras) == ["org/b"]
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Attach had completed, so cleanup unloads the engine adapter and drops the placeholder.
+    assert list(loaded.loras) == []
+    assert registry.loaded_lora_names("base") == []
+    assert adapter._lora._loaded == set()
+    assert mutations == [
+        ("unload_lora_adapter", "a"),
+        ("load_lora_adapter", "b"),
+        ("unload_lora_adapter", "b"),
+    ]
+    assert "org/a" not in adapter._lora._snapshots
+    assert "org/b" not in adapter._lora._snapshots
+
+    assert await registry.ensure_lora_loaded_async("base", "b") == (False, True)
+    await finish_loads(registry)
+    assert registry.is_lora_loaded("base", "b")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_fetch", [False, True])
 async def test_delayed_old_fetch_never_attaches_or_changes_replacement_model(monkeypatch, fail_fetch):
     registry, old, adapter = registry_with_loras(monkeypatch)
