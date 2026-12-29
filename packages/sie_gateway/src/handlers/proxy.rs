@@ -11008,6 +11008,10 @@ async fn proxy_completions_inner(state: Arc<AppState>, req: Request) -> Response
         return response;
     }
 
+    if alias_lora_is_ambiguous(&state, &resolved) {
+        return AliasLoraRefusal::Ambiguous.response("chat", &params.model, false);
+    }
+
     let ResolvedRoute {
         dispatch_model,
         require_execution_authority_v1,
@@ -12050,6 +12054,15 @@ fn lora_source<'a>(adapter_options: Option<&'a Value>, name: &'a str) -> &'a str
 fn names_two_loras(adapter_options: Option<&Value>, name: &str) -> bool {
     lora_source(adapter_options, name) != name
         && adapter_options.is_some_and(|options| profile_declares_lora(options, name, false))
+}
+
+/// Whether the LoRA an alias pins has the ambiguity [`names_two_loras`] names.
+fn alias_lora_is_ambiguous(state: &AppState, resolved: &ResolvedModelSpec) -> bool {
+    let Some(lora) = resolved.lora.as_deref() else {
+        return false;
+    };
+    let entry = state.model_registry.get_model_info(&resolved.model);
+    names_two_loras(entry.as_ref().and_then(profile_adapter_options), lora)
 }
 
 /// The name `/v1/models` lists for the LoRA `resolved` pins: its served name.

@@ -780,6 +780,36 @@ async fn an_alias_whose_lora_name_stands_for_two_loras_is_refused() {
     }
 }
 
+/// A cold lane must not turn the ambiguity refusal into provisioning demand.
+#[tokio::test]
+async fn completions_refuses_an_ambiguous_alias_before_cold_lane_demand() {
+    let declared = format!(
+        "{{v7: acme/lora-v7, v8: {{id: acme/lora-v8, revision: {}}}}}",
+        "a".repeat(40)
+    );
+    let models = models();
+    let index = MODELS.iter().position(|name| *name == "chat").unwrap();
+    let config = models[index].replace(&declared, "{v8: acme/lora-v8, v9: v8}");
+    assert_ne!(config, models[index]);
+    let routes = routes();
+
+    for name in ["completions", "streamed completions"] {
+        let mut gateway = TestGateway::new(&[&config]).await;
+        gateway.add_model_alias("public/chat", "acme/chat?lora=v8");
+        let route = routes.iter().find(|route| route.name == name).unwrap();
+
+        let (status, answer) = send(&gateway, route, &route.body).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {answer}");
+        assert!(answer.contains("stands for two adapters"), "{answer}");
+        assert!(
+            gateway.state.demand_tracker.active_lanes().is_empty(),
+            "{name} recorded cold-lane demand"
+        );
+        assert!(gateway.dispatcher.dispatched().is_empty(), "{name}");
+    }
+}
+
 /// `renamed` has the weights of `v8` as `eight`, and other weights as `v8`.
 #[tokio::test]
 async fn a_caller_names_the_pinned_lora_as_the_profile_it_selects_does() {
