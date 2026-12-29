@@ -11,6 +11,9 @@ use async_nats::Subject;
 use bytes::Bytes;
 use serde::Deserialize;
 use tokio::time::Instant;
+use tracing::warn;
+
+use crate::sent_log::random_fraction;
 
 /// The gateway asks for the last time 15 s after its reconnect.
 const MAX_AGE: Duration = Duration::from_secs(30);
@@ -21,6 +24,8 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// A larger result would push out most of the others and take longer to send
 /// again than a request can usually wait.
 pub(crate) const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+/// The gateway splits a longer question.
+pub(crate) const MAX_QUESTION_BYTES: usize = 256 * 1024;
 /// Shared by the sidecars that answer a gateway, by the number of missing items
 /// that each has. If the answers and the gateway's other results are more than
 /// its connection can take, the server closes it again.
@@ -80,8 +85,69 @@ struct Kept {
     messages: Vec<Bytes>,
     counted: usize,
     resend: Resend,
-    /// Bytes per second for its copies, set when a gateway asks for it.
+}
+
+/// A copy that has its time: it goes out at a random moment before `until`.
+struct Planned {
+    position: usize,
+    send_at: Instant,
+    until: Instant,
+}
+
+/// What is to be sent again to one gateway. Each gateway has its own pace, so
+/// that a slow answer to one does not hold up the others until their results are
+/// too old.
+#[derive(Default)]
+struct Answer {
+    /// Positions of the results that the gateway asks for.
+    asked: VecDeque<usize>,
+    /// Positions of the other results to send again, which come after those.
+    unasked: VecDeque<usize>,
+    /// The number of items that the gateway misses, when it has asked since the
+    /// last copy was planned.
+    missing: Option<usize>,
+    /// Bytes per second for the results that the gateway asks for.
     limit: Option<usize>,
+    next: Option<Planned>,
+    /// Position of the last copy. It is on its way until `free_at`.
+    last: Option<usize>,
+    /// When the next copy may be planned.
+    free_at: Option<Instant>,
+}
+
+impl Answer {
+    /// Compute the limit from all that is still to be sent. This runs once for all
+    /// questions since the last copy, however many there are.
+    fn update_limit(&mut self, kept: &VecDeque<Kept>, dropped: usize) {
+        let Some(missing) = self.missing.take() else {
+            return;
+        };
+        // Both results of an item that ran twice are one missing item.
+        let mut items = HashSet::new();
+        let mut bytes = 0;
+        for position in &self.asked {
+            let index = position.checked_sub(dropped);
+            if let Some(kept) = index.and_then(|index| kept.get(index)) {
+                items.insert((kept.subject.as_str(), kept.item_index));
+                bytes += kept.counted;
+            }
+        }
+        let share = ANSWERS_PER_SECOND * items.len() / missing.max(1);
+        // A later question does not slow down the rest of the answer.
+        self.limit = self.limit.max(Some(share.max(bytes / MAX_ANSWER_SECS)));
+    }
+
+    fn pop(&mut self) -> Option<(usize, Resend)> {
+        let asked = self.asked.pop_front().map(|at| (at, Resend::Asked));
+        asked.or_else(|| self.unasked.pop_front().map(|at| (at, Resend::Unasked)))
+    }
+
+    fn is_done(&self, now: Instant) -> bool {
+        self.asked.is_empty()
+            && self.unasked.is_empty()
+            && self.next.is_none()
+            && self.free_at.is_none_or(|at| at <= now)
+    }
 }
 
 #[derive(Default)]
@@ -91,12 +157,12 @@ pub(crate) struct KeptResults {
     /// The number of results dropped so far, which is the position of the first
     /// one in `kept`.
     dropped: usize,
-    /// Positions of the results that gateways ask for.
-    asked: VecDeque<usize>,
-    /// Positions of the other results to send again, which come after those.
-    unasked: VecDeque<usize>,
-    /// Position of the result that is being sent.
-    on_its_way: Option<usize>,
+    /// How many of them were still to be sent again, since the last warning.
+    unsent: usize,
+    /// By the inbox of the gateway.
+    answers: HashMap<String, Answer>,
+    /// When the next copy to any gateway may be planned.
+    free_at: Option<Instant>,
 }
 
 impl KeptResults {
@@ -120,7 +186,6 @@ impl KeptResults {
             messages,
             counted,
             resend: Resend::No,
-            limit: None,
         });
         self.prune();
     }
@@ -132,6 +197,9 @@ impl KeptResults {
         {
             self.bytes -= oldest.counted;
             self.dropped += 1;
+            if oldest.resend != Resend::No {
+                self.unsent += 1;
+            }
         }
     }
 
@@ -145,107 +213,172 @@ impl KeptResults {
         total: usize,
     ) -> usize {
         self.prune();
-        let inbox = format!("_INBOX.{router_id}.");
-        let already_asked = self.asked.len();
+        let now = Instant::now();
+        self.answers.retain(|_, answer| !answer.is_done(now));
+        let inbox = format!("_INBOX.{router_id}");
+        let on_its_way = self
+            .answers
+            .get(&inbox)
+            .filter(|answer| answer.free_at.is_some_and(|at| at > now))
+            .and_then(|answer| answer.last);
         // The oldest goes first, which is the closest to its timeout. An item
         // that ran twice has two results, and the gateway may refuse one: it
         // takes only the pool's after it gave up on a single worker.
+        let mut found = Vec::new();
         for (index, kept) in self.kept.iter_mut().enumerate() {
             let position = self.dropped + index;
-            let request_id = kept.subject.strip_prefix(inbox.as_str());
-            let is_missing = request_id
-                .and_then(|id| missing.get(id))
+            let is_missing = split_subject(&kept.subject)
+                .filter(|(of_gateway, _)| *of_gateway == inbox)
+                .and_then(|(_, request_id)| missing.get(request_id))
                 .is_some_and(|items| items.contains(&kept.item_index));
-            let is_coming = kept.resend == Resend::Asked || self.on_its_way == Some(position);
+            let is_coming = kept.resend == Resend::Asked || on_its_way == Some(position);
             if is_missing && !is_coming {
                 kept.resend = Resend::Asked;
-                self.asked.push_back(position);
+                found.push(position);
             }
         }
-        self.limit_answer(&inbox, total);
-        self.asked.len() - already_asked
-    }
-
-    /// Limit the rate of all results that are still to be sent to `inbox`, also of
-    /// those that earlier messages of the same question asked for.
-    fn limit_answer(&mut self, inbox: &str, total: usize) {
-        let mut answer: Vec<&mut Kept> = self
-            .kept
-            .iter_mut()
-            .filter(|kept| kept.resend == Resend::Asked && kept.subject.starts_with(inbox))
-            .collect();
-        // Both results of an item that ran twice are one missing item.
-        let items = answer
-            .iter()
-            .map(|kept| (kept.subject.as_str(), kept.item_index))
-            .collect::<HashSet<_>>()
-            .len();
-        let share = ANSWERS_PER_SECOND * items / total.max(1);
-        let bytes: usize = answer.iter().map(|kept| kept.counted).sum();
-        let limit = share.max(bytes / MAX_ANSWER_SECS);
-        for kept in &mut answer {
-            // A later question does not slow down the rest of the answer.
-            let limit = limit.max(kept.counted / MAX_COPY_SECS);
-            kept.limit = kept.limit.max(Some(limit));
+        let count = found.len();
+        if count > 0 || self.answers.contains_key(&inbox) {
+            let answer = self.answers.entry(inbox).or_default();
+            answer.asked.extend(found);
+            answer.missing = Some(total);
         }
+        count
     }
 
     /// The connection was lost at `since` and is back. Mark the results over
     /// `size` bytes published after that, or up to `margin` before it.
     pub(crate) fn want_larger_than(&mut self, size: usize, since: Instant, margin: Duration) {
-        self.on_its_way = None;
+        let now = Instant::now();
+        self.answers.retain(|_, answer| !answer.is_done(now));
+        for answer in self.answers.values_mut() {
+            answer.last = None;
+        }
         for (index, kept) in self.kept.iter_mut().enumerate() {
             let is_recent = since.saturating_duration_since(kept.at) <= margin;
             if is_recent && kept.counted > size && kept.resend == Resend::No {
                 kept.resend = Resend::Unasked;
-                self.unasked.push_back(self.dropped + index);
+                let inbox = split_subject(&kept.subject).map_or("", |(inbox, _)| inbox);
+                let answer = self.answers.entry(inbox.to_string()).or_default();
+                answer.unasked.push_back(self.dropped + index);
             }
         }
     }
 
-    /// The next result to send again, with its position for `sending` or
-    /// `put_back`, and the limit on its rate.
-    pub(crate) fn next_wanted(&mut self) -> Option<(usize, Option<usize>, Subject, Vec<Bytes>)> {
+    /// Plan the next copy to each gateway, at no more than `bytes_per_second`
+    /// together. Returns when to `take` a copy or to plan again, or `None` if
+    /// there is nothing to send. Time before `earliest` is not made up for.
+    pub(crate) fn plan(&mut self, bytes_per_second: usize, earliest: Instant) -> Option<Instant> {
         self.prune();
-        loop {
-            let (position, marked) = match self.asked.pop_front() {
-                Some(position) => (position, Resend::Asked),
-                None => (self.unasked.pop_front()?, Resend::Unasked),
+        if self.unsent > 0 {
+            warn!(
+                results = self.unsent,
+                "dropped results that were still to be sent again"
+            );
+            self.unsent = 0;
+        }
+        let now = Instant::now();
+        let mut wake_at: Option<Instant> = None;
+        for answer in self.answers.values_mut() {
+            if answer.next.is_none() && answer.free_at.is_none_or(|at| at <= now) {
+                answer.update_limit(&self.kept, self.dropped);
+                while let Some((position, marked)) = answer.pop() {
+                    let index = position.checked_sub(self.dropped);
+                    let kept = index.and_then(|index| self.kept.get_mut(index));
+                    // It may have been dropped, or asked for since it was marked.
+                    let Some(kept) = kept.filter(|kept| kept.resend == marked) else {
+                        continue;
+                    };
+                    kept.resend = Resend::Asked;
+                    let size: usize = kept.messages.iter().map(Bytes::len).sum();
+                    let size = size.max(MIN_COUNTED_BYTES);
+                    let limit = answer.limit.filter(|_| marked == Resend::Asked);
+                    let limit = limit.map(|limit| limit.max(size / MAX_COPY_SECS));
+                    let free_at = self.free_at.max(answer.free_at);
+                    let start = free_at.map_or(earliest, |at| at.max(earliest));
+                    let time = time_for(size, bytes_per_second.min(limit.unwrap_or(usize::MAX)));
+                    self.free_at = Some(start + time_for(size, bytes_per_second));
+                    answer.next = Some(Planned {
+                        position,
+                        // Every sidecar gets the question at the same time.
+                        send_at: start + time.mul_f64(random_fraction()),
+                        until: start + time,
+                    });
+                    break;
+                }
+            }
+            let is_waiting = !answer.asked.is_empty() || !answer.unasked.is_empty();
+            let at = match &answer.next {
+                Some(next) => Some(next.send_at),
+                None => answer.free_at.filter(|_| is_waiting),
             };
-            // It may have been dropped, or asked for since it was marked.
-            if let Some(kept) = self.get_mut(position).filter(|kept| kept.resend == marked) {
-                kept.resend = Resend::Asked;
-                let (subject, messages) = (kept.subject.clone(), kept.messages.clone());
-                return Some((position, kept.limit, subject, messages));
+            wake_at = [wake_at, at].into_iter().flatten().min();
+        }
+        wake_at
+    }
+
+    /// The next copy whose moment has come. It is on its way until its time is
+    /// over, and nobody has to ask for it. If the connection is lost before that,
+    /// it can be marked again.
+    pub(crate) fn take(&mut self) -> Option<(Subject, Vec<Bytes>)> {
+        self.prune();
+        let now = Instant::now();
+        let answer = self
+            .answers
+            .values_mut()
+            .filter(|answer| answer.next.as_ref().is_some_and(|next| next.send_at <= now))
+            .min_by_key(|answer| answer.next.as_ref().map(|next| next.send_at))?;
+        let next = answer.next.take()?;
+        answer.free_at = Some(next.until);
+        let kept = self
+            .kept
+            .get_mut(next.position.checked_sub(self.dropped)?)?;
+        kept.resend = Resend::No;
+        answer.last = Some(next.position);
+        Some((kept.subject.clone(), kept.messages.clone()))
+    }
+
+    /// The planned copies cannot be sent now. They are the next ones again.
+    pub(crate) fn put_back(&mut self) {
+        for answer in self.answers.values_mut() {
+            if let Some(next) = answer.next.take() {
+                answer.asked.push_front(next.position);
             }
         }
     }
 
-    /// The result is on its way until `sent`, and nobody has to ask for it. If
-    /// the connection is lost before that, it can be marked again.
-    pub(crate) fn sending(&mut self, position: usize) {
-        if let Some(kept) = self.get_mut(position) {
-            kept.resend = Resend::No;
-        }
-        self.on_its_way = Some(position);
+    /// Whether a copy has its time at `at`.
+    pub(crate) fn is_sending(&self, at: Instant) -> bool {
+        self.answers.values().any(|answer| {
+            answer.next.is_some() || answer.free_at.is_some_and(|free_at| free_at >= at)
+        })
     }
 
-    /// A gateway that still misses the result may ask for it again.
-    pub(crate) fn sent(&mut self) {
-        self.on_its_way = None;
+    /// When the time of the last copy ends.
+    #[cfg(test)]
+    pub(crate) fn sending_until(&self) -> Option<Instant> {
+        self.answers
+            .values()
+            .filter_map(|answer| answer.free_at)
+            .max()
     }
 
-    /// The result cannot be sent now. It is the next one again.
-    pub(crate) fn put_back(&mut self, position: usize) {
-        self.asked.push_front(position);
-    }
-
-    fn get_mut(&mut self, position: usize) -> Option<&mut Kept> {
-        self.kept.get_mut(position.checked_sub(self.dropped)?)
+    #[cfg(test)]
+    pub(crate) fn unsent(&self) -> usize {
+        self.unsent
     }
 
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
+}
+
+/// The gateway's inbox and the request id.
+fn split_subject(subject: &Subject) -> Option<(&str, &str)> {
+    subject.rsplit_once('.')
+}
+
+fn time_for(bytes: usize, bytes_per_second: usize) -> Duration {
+    Duration::from_secs_f64(bytes as f64 / bytes_per_second as f64)
 }

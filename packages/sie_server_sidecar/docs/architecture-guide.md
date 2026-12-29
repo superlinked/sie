@@ -311,7 +311,8 @@ score, and extract items that it still waits for:
 ```
 
 `total` is the number of all missing items. A long list is split into several
-messages with the same total.
+messages with the same total. A sidecar drops a message over 256 KiB, or one that
+it cannot decode, and logs only which of the two it was.
 
 It asks at once and 1, 3, 7, and 15 s later, each time only for what is still
 missing. Every sidecar that has one of these results sends it again to the
@@ -319,27 +320,29 @@ subject it was first sent to. For this a sidecar:
 
 - keeps the results of the last 30 s, at most 64 MiB, the newest ones. Results in
   several chunks are kept too, up to 8 MiB each. The large results that are sent
-  again after a reconnect come from here as well, after those that a gateway asks
-  for;
+  again after a reconnect come from here as well, after those that the same
+  gateway asks for. A result that gets too old, or has to make room, before it was
+  sent again is dropped, and the sidecar logs how many were;
+- answers several gateways side by side, each at its own pace and all together
+  within the 1 MiB per second. A slow answer to one gateway does not hold up the
+  others;
 - shares the 1 MiB per second of the repeats above between both. While one kind
   is being sent, a copy of the other kind gets half. A large copy that started
   alone keeps its full rate, so the two can reach 1.5 MiB per second together,
   for the 8 s at most that such a copy takes;
-- sends no more than its share of 32 MiB per second, by how many of the missing
-  items it has. The server closes the connection of a gateway that cannot read
-  the answers of all sidecars besides its other results, and the gateway would
-  ask for even more. The gateway also names items that nobody has finished, so a
-  sidecar goes faster if its answer would take longer than 20 s, or a single
-  result longer than 8 s. Two limits remain. A gateway that has less than 32 MiB
-  per second to spare can still lose its connection again. It then asks again,
-  for results of the last 30 s at most. And an item that ran on two sidecars
-  counts for both, so such items can arrive at twice the rate;
+- aims at its share of 32 MiB per second for each gateway, by how many of the
+  missing items it has. The server closes the connection of a gateway that cannot
+  read the answers of all sidecars besides its other results, and the gateway
+  would ask for even more. The gateway also names items that nobody has finished,
+  so a sidecar goes faster if its answer would take longer than 20 s, or a single
+  result longer than 8 s;
 - sends each result at a random moment of the time that it may take at this rate,
   because every sidecar gets the question at the same moment. The chunks of a
   result are sent together, because the gateway reserves memory for a result from
   its first chunk to its last;
-- sends a result once for a question, also when the gateway asks again before the
-  copy has arrived;
+- does not send a result twice when the gateway asks again while the copy still
+  waits or has its time. A gateway that asks after that, because the copy has not
+  arrived yet, gets another one;
 - sends both results of an item that ran twice, the older one first. The gateway
   can refuse one of them: after it moved an item from a single worker to the pool,
   it takes only the pool's result;
@@ -347,6 +350,23 @@ subject it was first sent to. For this a sidecar:
   after the reconnect. A copy sent right before the loss may be lost too, so it
   can be asked for again at once. What the NATS client still had in its queue
   goes out at once after the reconnect, as it does for every result.
+
+The 32 MiB per second, the 20 s, and the 8 s are targets, not limits:
+
+- All sidecars together send more than 32 MiB per second when many of them have
+  few but large results, because the 20 s and the 8 s come first. 100 sidecars with
+  one result of 8 MiB each would send 100 MiB per second for 8 s. An item that ran
+  on two sidecars counts for both, so such items can arrive at twice the rate. The
+  large results that a sidecar sends after its own reconnect, without a question,
+  have no share at all, only the 1 MiB per second of the sidecar.
+- An answer takes longer than 20 s when a sidecar has more than 20 MiB to send, to
+  one gateway or to several, because it never goes faster than 1 MiB per second.
+  What gets older than 30 s meanwhile is dropped. While the repeats above take
+  half, all this takes twice as long, and a result of 8 MiB takes 16 s.
+- The more items a gateway waits for, also unfinished ones, the smaller is each
+  sidecar's share, and the longer its missed results take, up to the 8 s and 20 s.
+- A gateway that has less to spare than the sidecars send can lose its connection
+  again. It then asks again at once, for results of the last 30 s at most.
 
 A gateway or a sidecar without this feature ignores the other's, so they can be
 upgraded in any order. The NATS users need the permission for `results_wanted.>`,

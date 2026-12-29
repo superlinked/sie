@@ -352,7 +352,7 @@ impl WorkPublisher {
                 "a gateway asks for results that are not here or on their way"
             ),
             Ok(results) => info!(router_id, results, "a gateway asks for results again"),
-            Err(error) => warn!(router_id, error = %error, "undecodable request for results"),
+            Err(reason) => warn!(router_id, reason, "dropped a request for results"),
         }
     }
 
