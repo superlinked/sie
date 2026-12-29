@@ -1234,8 +1234,8 @@ async fn smoke_generate_direct_dispatch_round_trips_through_rust_worker() {
 }
 
 /// Worker direct-dispatch is not gated by WorkerCapabilities. The harness hides
-/// generation capability from the first probe, but the worker-specific stream
-/// must still be available for direct generation work immediately.
+/// generation capability from every probe of this test, but the worker-specific
+/// stream must still be available for direct generation work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smoke_generation_direct_dispatch_is_active_before_capability_reconcile() {
     if skip_unless_tools_available() {
@@ -1251,7 +1251,7 @@ async fn smoke_generation_direct_dispatch_is_active_before_capability_reconcile(
     let python = PythonHarness::start_with_fake_generate_after_capability_polls(
         sock.path.clone(),
         model_id,
-        1,
+        1000,
     )
     .await;
     eprintln!("python harness: socket={}", python.socket_path.display());
@@ -2782,6 +2782,79 @@ async fn no_answer_is_lost_when_a_gateway_reconnects_after_the_sidecar() {
         assert_no_answer_is_lost("gateway-two-dead-attempts", current, 2),
         assert_no_answer_is_lost("gateway-older", older, 0),
     );
+}
+
+/// A gateway that alone lost its server missed results whose work is already
+/// acknowledged, so JetStream does not redeliver it. The gateway asks for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_gets_the_results_it_missed_when_it_asks() {
+    if skip_unless_tools_available() {
+        return;
+    }
+    let _guard = smoke_test_guard().await;
+
+    let nats = NatsHarness::start().await;
+    let sock = ShortSocket::new("ipc.sock");
+    let _python = PythonHarness::start(sock.path.clone()).await;
+    let (pool, bundle, model_id) = ("missed", "default", "BAAI/bge-m3");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
+    sleep(Duration::from_millis(500)).await;
+
+    let client = async_nats::connect(&nats.url)
+        .await
+        .expect("client connect");
+    let js = async_nats::jetstream::new(client.clone());
+    let subject = pool_work_subject(pool, pool, bundle, model_id);
+    for reply in ["_INBOX.gw.r0", "_INBOX.gw.r1", "_INBOX.other.r1"] {
+        let request_id = reply.rsplit('.').next().expect("request id");
+        publish_work_item(&js, &subject, request_id, model_id, "", pool, reply).await;
+    }
+    let mut stream = js
+        .get_stream(format!("WORK_POOL_{pool}"))
+        .await
+        .expect("stream");
+    timeout(Duration::from_secs(10), async {
+        while stream.info().await.expect("stream info").state.messages > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all work is acknowledged");
+
+    let mut answers = client.subscribe("_INBOX.*.*").await.expect("subscribe");
+    let question = rmp_serde::to_vec_named(&serde_json::json!({
+        "requests": [
+            {"request_id": "r1", "items": [0]},
+            {"request_id": "unknown", "items": [0, 1]},
+        ]
+    }))
+    .expect("encode");
+    // The NATS server delivers stored messages with a reply subject. Only the
+    // gateway may ask.
+    client
+        .publish_with_reply(
+            "results_wanted.gw",
+            "_INBOX.forged.x",
+            question.clone().into(),
+        )
+        .await
+        .expect("publish");
+    let mut answer = async |seconds| timeout(Duration::from_secs(seconds), answers.next()).await;
+    assert!(answer(1).await.is_err(), "nobody asked");
+
+    client
+        .publish("results_wanted.gw", question.into())
+        .await
+        .expect("publish");
+    let again = answer(10)
+        .await
+        .expect("the result is sent again")
+        .expect("answer");
+    assert_eq!(again.subject.as_str(), "_INBOX.gw.r1");
+    let result: WorkResult = rmp_serde::from_slice(&again.payload).expect("WorkResult");
+    assert!(result.success);
+    assert_eq!((result.request_id.as_str(), result.item_index), ("r1", 0));
+    assert!(answer(1).await.is_err(), "only what the gateway named");
 }
 
 /// Sustained-load variant: many publishes spread over a few seconds (so

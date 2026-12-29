@@ -1491,20 +1491,22 @@ to the subjects that component uses:
 | User | Publish | Subscribe |
 | --- | --- | --- |
 | `sie-config` | `sie.config.models.>` | nothing |
-| `sie-gateway` | `sie.work.>`, `sie.dlq.>`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.INFO.*.*` | `sie.config.models._all`, `sie.health.>`, `_INBOX.>`, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>` |
-| `sie-worker` | `_INBOX.>` (results), `sie.health.>`, `$JS.ACK.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.LIST.*`, `$JS.API.CONSUMER.INFO.*.*`, `$JS.API.CONSUMER.CREATE.*.>`, `$JS.API.CONSUMER.DELETE.*.*`, `$JS.API.CONSUMER.MSG.NEXT.*.*` | `sie.config.models.*`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `_INBOX_WORKER.>` |
+| `sie-gateway` | `sie.work.>`, `sie.dlq.>`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `results_wanted.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.INFO.*.*` | `sie.config.models._all`, `sie.health.>`, `_INBOX.>`, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>` |
+| `sie-worker` | `_INBOX.>` (results), `sie.health.>`, `$JS.ACK.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.LIST.*`, `$JS.API.CONSUMER.INFO.*.*`, `$JS.API.CONSUMER.CREATE.*.>`, `$JS.API.CONSUMER.DELETE.*.*`, `$JS.API.CONSUMER.MSG.NEXT.*.*` | `sie.config.models.*`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `results_wanted.>`, `_INBOX_WORKER.>` |
 | `sie-route` | Routes between NATS members, when `nats.config.cluster.enabled=true` | |
 
 - Only `sie-config` can publish on `sie.config.models.>`, and only the
-  gateway can publish work and cancel signals.
+  gateway can publish work, cancel signals, and requests for results that it
+  missed.
 - A user that may manage JetStream streams or consumers can make the server
   itself deliver stored messages to any subject: through a stream's republish
   setting, a consumer's delivery subject, or the reply subject of a pull or
   direct-get request. Subject permissions do not apply to those deliveries.
-  Each of them carries a reply subject or a `Nats-` header, and sie-config and
-  the gateway send neither on these subjects. The gateway and the worker
-  sidecars therefore drop config notifications and cancel signals that carry
-  either, and the gateway drops max-deliveries advisories that do.
+  A stored message that is delivered in one of these ways carries a reply
+  subject or a `Nats-` header. sie-config and the gateway send neither with
+  config notifications, cancel signals, and requests for results, so the gateway
+  and the worker sidecars drop those that carry either. The gateway also drops
+  max-deliveries advisories that do.
 - The worker sidecars drop work that carries a `Nats-` header other than
   `Nats-Msg-Id`, which the gateway sets for deduplication. This rejects work
   that a stream republish or a stream source copied into a work stream.
@@ -1548,6 +1550,9 @@ compromised sidecar process, can therefore:
 - read gateway results and JetStream API replies, by creating a stream that
   captures `_INBOX.>` and reading it through a consumer. A stream created with
   `no_ack` can capture `$JS.API.>` and `$JS.ACK.>` the same way.
+- see on `results_wanted.>`, without creating a stream, what each gateway still
+  waits for after a reconnect: the gateway's id, the ids of its open requests in
+  all pools, and the numbers of their missing items.
 - read, settle, and redeliver work queued for any pool, and create, change,
   or delete any pool's durable consumers.
 - change any stream's configuration. Lowering `max_msgs` drops queued work,
