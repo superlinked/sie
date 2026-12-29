@@ -1,16 +1,21 @@
 import asyncio
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import numpy as np
 import pytest
 from sie_server.config.model import EmbeddingDim, EncodeTask, ModelConfig, ProfileConfig, Tasks
+from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.memory import MemoryConfig, MemoryStats
+from sie_server.core.prepared import make_text_item
 from sie_server.core.registry import ModelRegistry
 from sie_server.core.residency import EvictionResult
+from sie_server.types.inputs import Item
 
 
 def _make_config(
@@ -1273,6 +1278,94 @@ class TestProactiveEviction:
         assert not registry.is_loaded("model-a")
         assert registry.is_loaded("model-b")
         adapter_a.release_optional_memory.assert_not_called()
+
+    @patch("sie_server.core.model_loader.load_adapter")
+    async def test_memory_monitor_lets_a_batch_recover_from_running_out_of_memory(
+        self,
+        mock_load_adapter: MagicMock,
+        mock_adapter_factory: Callable[[], MagicMock],
+    ) -> None:
+        """Under pressure, a model is evicted after its batch has recovered, not in the middle of it."""
+        registry = ModelRegistry(
+            pinned_models=["model-pinned"],
+            memory_config=MemoryConfig(pressure_threshold=0.95, memory_check_interval_s=0.005),
+        )
+        for name in ("model-pinned", "model-busy"):
+            registry.add_config(_make_config(name=name, hf_id=f"org/{name}"))
+        check_pressure = registry._memory_manager.check_pressure = MagicMock(return_value=False)
+        batch_sizes: list[int] = []
+
+        def encode(items: list[Item], *_args: object, **_kwargs: object) -> EncodeOutput:
+            batch_sizes.append(len(items))
+            # The monitor completes a pass during every forward, also the failing ones.
+            seen, deadline = check_pressure.call_count, time.monotonic() + 5
+            while check_pressure.call_count < seen + 10 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            if len(items) > 1:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+            return EncodeOutput(dense=np.zeros((1, 3), dtype=np.float32), batch_size=1)
+
+        adapter_busy = mock_adapter_factory()
+        adapter_busy.max_concurrent_dispatch.return_value = 1
+        adapter_busy.encode.side_effect = encode
+        mock_load_adapter.side_effect = [mock_adapter_factory(), adapter_busy]
+        unloaded = _record_unload(adapter_busy)
+        await registry.load_async("model-pinned", "cpu")
+        await registry.load_async("model-busy", "cpu")
+        worker = await registry.start_worker("model-busy")
+        check_pressure.return_value = True
+
+        batch = asyncio.create_task(
+            worker.submit_preformed(
+                [make_text_item([1], 0), make_text_item([2], 1)],
+                [Item(text="a"), Item(text="b")],
+                ["dense"],
+            )
+        )
+        await _wait_until(lambda: worker.has_batch_in_flight, "the batch never started")
+        await registry.start_memory_monitor()
+        try:
+            result = (await asyncio.wait_for(batch, 60)).result()
+            await _wait_until(unloaded.is_set, "the idle model was never evicted")
+        finally:
+            await registry.stop_memory_monitor()
+
+        assert result.output.batch_size == 2
+        assert batch_sizes[-2:] == [1, 1]
+        assert registry.is_loaded("model-pinned")
+
+    @patch("sie_server.core.model_loader.load_adapter")
+    async def test_memory_monitor_waits_for_the_batch_of_the_lru_model(
+        self,
+        mock_load_adapter: MagicMock,
+        mock_adapter_factory: Callable[[], MagicMock],
+    ) -> None:
+        """No model that was used later is evicted in its place."""
+        registry = ModelRegistry(
+            memory_config=MemoryConfig(pressure_threshold=0.95, memory_check_interval_s=0.005),
+        )
+        for name in ("model-busy", "model-recent"):
+            registry.add_config(_make_config(name=name, hf_id=f"org/{name}"))
+        adapter_busy, adapter_recent = mock_adapter_factory(), mock_adapter_factory()
+        mock_load_adapter.side_effect = [adapter_busy, adapter_recent]
+        await registry.load_async("model-busy", "cpu")
+        await registry.load_async("model-recent", "cpu")
+        worker = MagicMock(has_batch_in_flight=True, stop=AsyncMock())
+        registry._loaded["model-busy"].worker = worker
+        check_pressure = registry._memory_manager.check_pressure = MagicMock(return_value=True)
+        unloaded = _record_unload(adapter_busy)
+
+        await registry.start_memory_monitor()
+        try:
+            await _wait_until(lambda: check_pressure.call_count >= 12, "the monitor never completed a pass")
+            assert registry.is_loaded("model-busy")
+            assert registry.is_loaded("model-recent")
+            worker.has_batch_in_flight = False
+            await _wait_until(unloaded.is_set, "the LRU model was never evicted")
+        finally:
+            await registry.stop_memory_monitor()
+
+        assert registry.is_loaded("model-recent")
 
     async def test_nonblocking_release_does_not_wait_behind_a_lock_waiter(self) -> None:
         """Release returns when a waiter already owns the next turn of the lock."""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -23,6 +24,13 @@ _OOM_INDICATORS: tuple[str, ...] = (
 )
 
 
+# PyTorch failing to report a CUDA out-of-memory error. The CUDA allocator asks
+# NVML which processes use the card only while it words that error. When NVML
+# does not know the card, for example after the process was restored on another
+# machine, an assertion in this step replaces the out-of-memory error.
+_UNREPORTED_CUDA_OOM = re.compile(r"nvml[^\n]*internal assert failed at[^\n]*cudacachingallocator\.cpp")
+
+
 def is_oom_error(error: BaseException) -> bool:
     """Return True if ``error`` looks like an out-of-memory error.
 
@@ -38,6 +46,8 @@ def is_oom_error(error: BaseException) -> bool:
        - Plain ``RuntimeError("CUDA out of memory ...")``
        - ``RuntimeError("MPS backend out of memory ...")``
        - Generic OS-level allocation failures
+       - The assertion that replaces a CUDA out-of-memory error which
+         PyTorch cannot report
 
     The same matcher is used at load time, at dispatch time, and on the
     HTTP / queue error paths so behaviour is consistent.
@@ -45,7 +55,7 @@ def is_oom_error(error: BaseException) -> bool:
     if isinstance(error, ResourceExhaustedError):
         return True
     error_str = str(error).lower()
-    return any(indicator in error_str for indicator in _OOM_INDICATORS)
+    return any(indicator in error_str for indicator in _OOM_INDICATORS) or bool(_UNREPORTED_CUDA_OOM.search(error_str))
 
 
 class OomRecoveryAction(StrEnum):
