@@ -26,7 +26,8 @@ _LAUNCH_ARGS = [
     "--mm-process-config",
     '{"image":{"min_pixels":200704,"max_pixels":8294400}}',
 ]
-_TASKS = ("markdown", "structured", "layout", "plain_ocr")
+_LABELS = {"markdown": "markdown", "structured": "structured", "layout": "layout", "plain_ocr": "text"}
+_TASKS = tuple(_LABELS)
 _PROMPT_TOKENS = 130
 
 
@@ -79,10 +80,10 @@ def test_loader_builds_pinned_sglang_default(monkeypatch: pytest.MonkeyPatch) ->
     assert adapter._extra_launch_args == _LAUNCH_ARGS
     markdown_prompt = adapter._task_prompts["markdown"]
     assert adapter._resolve_prompt_and_label(None, {}) == (markdown_prompt, "markdown")
-    for task in _TASKS:
+    for task, expected_label in _LABELS.items():
         prompt, label = adapter._resolve_prompt_and_label(None, {"task": task})
         assert prompt == adapter._task_prompts[task]
-        assert label == "markdown"
+        assert label == expected_label
     with pytest.raises(ValueError, match="must be one of"):
         adapter._resolve_prompt_and_label(None, {"task": "cross_page"})
     engine_load.assert_not_called()

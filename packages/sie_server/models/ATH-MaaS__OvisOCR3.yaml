@@ -28,6 +28,9 @@ tasks:
 # two images per request, which this adapter does not accept, so it is not
 # offered.
 #
+# Output label: each entity's `label` names its format. markdown returns Markdown;
+# structured and layout return a JSON array as text; plain_ocr returns plain text.
+#
 # Page image: the card processes images between 448x448 (200,704) and
 # 2880x2880 (8,294,400) pixels, at most 8,100 visual tokens (one per 32x32 px).
 # The processor's own range is 65,536-16,777,216 pixels.
@@ -75,6 +78,10 @@ profiles:
           structured: "Analyze the document structure and extract text content. Return a single JSON array in natural reading order.\n\nEach element follows this schema:\n`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\", \"content\": \"string\"}`\n\nRules:\n1. The bbox coordinates are integers scaled to [0, 1000).\n2. The category is exactly one of:\n[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", \"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", \"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", \"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", \"vision_footnote\"].\n3. The content formatting depends on category:\n- For \"footer_image\", \"header_image\", \"image\", or \"chart\": write as an HTML image tag <img src=\"images/bbox_{x_min}_{y_min}_{x_max}_{y_max}.jpg\" />.\n- For \"display_formula\" or \"inline_formula\": write in LaTeX.\n- For \"table\": write as a standard HTML `<table>...</table>`.\n- Otherwise: write in Markdown.\n4. Output must be strictly valid JSON. Properly escape quotes and special characters inside content."
           layout: "Analyze the document structure and return a single JSON array in natural reading order.\n\nEach element follows this schema:\n`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\"}`\n\nRules:\n1. The bbox coordinates are integers scaled to [0, 1000).\n2. The category is exactly one of:\n[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", \"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", \"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", \"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", \"vision_footnote\"]."
           plain_ocr: "Read all the text in the image. Directly output the content.\n\nRules:\n1. Preserve the original text exactly without translation, paraphrasing, correction, or completion.\n2. Follow the natural human reading order.\n3. Output plain text only. Use spaces and line breaks only to preserve text separation and reading order.\n4. Do not output Markdown, HTML, JSON, bounding boxes, category labels, explanations, or code fences."
+        task_labels:
+          structured: structured
+          layout: layout
+          plain_ocr: text
         extra_launch_args:
           - --disable-radix-cache
           - --mm-process-config
