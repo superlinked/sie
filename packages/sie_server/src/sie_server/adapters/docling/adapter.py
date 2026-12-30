@@ -5,8 +5,6 @@ import logging
 import math
 import re
 import unicodedata
-from collections.abc import Iterator
-from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -257,6 +255,7 @@ class DoclingAdapter(BaseAdapter):
                 warm_converter,
                 _TINY_PDF_BYTES,
                 format_hint="pdf",
+                timeout_s=self._document_timeout_s,
             )
             if warm_error is not None:
                 raise RuntimeError(warm_error.message)
@@ -278,6 +277,7 @@ class DoclingAdapter(BaseAdapter):
                 ocr_converter,
                 _TINY_PDF_BYTES,
                 format_hint="pdf",
+                timeout_s=self._document_timeout_s,
             )
             if ocr_warm_error is not None:
                 raise RuntimeError(ocr_warm_error.message)
@@ -432,8 +432,7 @@ class DoclingAdapter(BaseAdapter):
             format_hint = first_image.get("format") or "png"
         try:
             converter = self._get_converter(ocr_enabled=ocr_enabled)
-            with self._time_limit(converter, timeout_s):
-                return self._convert_bytes(converter, payload, format_hint=format_hint, timeout_s=timeout_s)
+            return self._convert_bytes(converter, payload, format_hint=format_hint, timeout_s=timeout_s)
         except Exception as exc:  # noqa: BLE001 - per-item failure must not poison the batch
             logger.warning("Docling conversion raised error_type=%s", type(exc).__name__)
             return {}, 0, ExtractItemError(code=ErrorCode.INFERENCE_ERROR.value, message=_ERR_CONVERSION_FAILED)
@@ -447,40 +446,13 @@ class DoclingAdapter(BaseAdapter):
         self._converters[ocr_enabled] = converter
         return converter
 
-    @contextmanager
-    def _time_limit(self, converter: Any, timeout_s: float) -> Iterator[None]:
-        """Run one conversion with another time limit than the converter's own.
-
-        Docling reads the limit from its loaded pipeline. A converter with other
-        options would load the models a second time.
-        """
-        if timeout_s == self._document_timeout_s:
-            yield
-            return
-        from docling.datamodel.base_models import InputFormat  # ty: ignore[unresolved-import]
-
-        from sie_server.adapters.docling.pipeline import NoAutotunePdfPipeline
-
-        # A format that does not use this pipeline converts without it. A PDF
-        # meets the same error in its conversion.
-        with suppress(Exception):
-            converter.initialize_pipeline(InputFormat.PDF)
-        pipelines = [p for p in converter.initialized_pipelines.values() if isinstance(p, NoAutotunePdfPipeline)]
-        try:
-            for pipeline in pipelines:
-                pipeline.pipeline_options.document_timeout = timeout_s
-            yield
-        finally:
-            for pipeline in pipelines:
-                pipeline.pipeline_options.document_timeout = self._document_timeout_s
-
     def _convert_bytes(
         self,
         converter: Any,
         data: bytes,
         *,
         format_hint: str | None,
-        timeout_s: float | None = None,
+        timeout_s: float,
     ) -> tuple[dict[str, Any], int, ExtractItemError | None]:
         from docling.datamodel.base_models import (  # ty: ignore[unresolved-import]
             ConversionStatus,
@@ -488,10 +460,13 @@ class DoclingAdapter(BaseAdapter):
             InputFormat,
         )
 
+        from sie_server.adapters.docling.pipeline import document_timeout_s
+
         # Docling auto-detects format from bytes; the hint becomes the source name
         # (used for logging + extension-based fallback when sniffing is ambiguous).
         source_name = f"document.{format_hint}" if format_hint else "document"
         stream = DocumentStream(name=source_name, stream=io.BytesIO(data))
+        document_timeout_s.set(timeout_s)
         result = converter.convert(
             stream,
             raises_on_error=False,
@@ -515,7 +490,7 @@ class DoclingAdapter(BaseAdapter):
                 total = result.input.page_count
                 message = (
                     f"Only {total - len(missing_pages)} of {total} pages were read in the "
-                    f"{timeout_s or self._document_timeout_s:g} seconds that a document may take."
+                    f"{timeout_s:g} seconds that a document may take."
                 )
                 if total > 1:
                     message += " Send it in smaller parts."

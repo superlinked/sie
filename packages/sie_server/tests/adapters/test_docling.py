@@ -17,6 +17,7 @@ from docling_core.types.doc import BoundingBox, DocItemLabel, DoclingDocument, T
 from huggingface_hub.utils import filter_repo_objects
 from sie_sdk.cache import HF_IGNORE_PATTERNS, HF_LEGACY_WEIGHT_PATTERNS
 from sie_server.adapters.docling.adapter import _RAPIDOCR_PP_OCRV4_DETECTOR, _TINY_PDF_BYTES, DoclingAdapter
+from sie_server.adapters.docling.pipeline import NoAutotunePdfPipeline, document_timeout_s
 from sie_server.config.model import ModelConfig
 from sie_server.types.inputs import Item
 
@@ -145,16 +146,38 @@ class TestDocumentReadInPart:
         assert _error({"document_timeout_s": 30}) is None
         assert "in the 0.2 seconds" in (_error(None) or "")
         assert "in the 0.1 seconds" in (_error({"document_timeout_s": 0.1}) or "")
-        with monkeypatch.context() as patched:
-            patched.setattr(adapter._converters[False], "convert", MagicMock(side_effect=RuntimeError("broken")))
-            assert _error({"document_timeout_s": 30}) == "Document conversion failed"
-        assert _error(None) is not None, "the limit goes back after a conversion that raises"
         adapter._max_document_timeout_s = 0.3
         assert "in the 0.3 seconds" in (_error({"document_timeout_s": 600}) or "")
         for unusable in (0, -1, True, "90", float("nan"), 10**400):
             assert _error({"document_timeout_s": unusable}) == "document_timeout_s must be a positive finite number"
         (converter,) = adapter._converters.values()
         assert len(converter.initialized_pipelines) == 1, "the models are loaded once"
+
+    def test_a_request_keeps_its_limit_when_loading_the_models_failed_before(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        adapter = _docling_with_layout(
+            monkeypatch, lambda _page: time.sleep(1), document_timeout_s=0.2, max_document_timeout_s=30
+        )
+        items = [Item(document={"data": _pdf(1), "format": "pdf"})]
+        load = NoAutotunePdfPipeline.__init__
+        faults = [RuntimeError("out of memory")]
+
+        def _load(pipeline: NoAutotunePdfPipeline, pipeline_options: Any) -> None:
+            if faults:
+                raise faults.pop()
+            load(pipeline, pipeline_options)
+
+        monkeypatch.setattr(NoAutotunePdfPipeline, "__init__", _load)
+
+        failed = adapter.extract(items, options={"document_timeout_s": 30})
+        read = adapter.extract(items, options={"document_timeout_s": 30})
+
+        assert failed.errors is not None
+        assert failed.errors[0] is not None
+        assert failed.errors[0].message == "Document conversion failed"
+        assert read.errors is None
+        assert read.pages == [1]
 
     def test_html_with_a_limit_converts_without_the_pdf_models(self, monkeypatch: pytest.MonkeyPatch) -> None:
         adapter = DoclingAdapter(max_document_timeout_s=150)
@@ -795,6 +818,29 @@ class TestDoclingSpec:
     def test_conversion_limits_fail_closed(self, kwargs: dict[str, Any]) -> None:
         with pytest.raises(ValueError, match="must be a positive"):
             DoclingAdapter(**kwargs)
+
+    @pytest.mark.parametrize("ocr", [False, True])
+    def test_the_profile_lets_a_document_or_image_ask_for_150_seconds(self, ocr: bool) -> None:
+        config = ModelConfig.model_validate(yaml.safe_load(DOCLING_CONFIG.read_text(encoding="utf-8")))
+        adapter = DoclingAdapter(**config.profiles["default"].adapter_options.loadtime)
+        adapter._loaded = True
+        converter = _stub_converter("any")
+        convert = converter.convert.side_effect
+        limits = []
+
+        def _convert(stream: Any, **kwargs: Any) -> MagicMock:
+            limits.append(document_timeout_s.get())
+            return convert(stream, **kwargs)
+
+        converter.convert.side_effect = _convert
+        adapter._make_converter = MagicMock(return_value=converter)  # type: ignore[method-assign]
+        pdf = Item(document={"data": _TINY_PDF_BYTES, "format": "pdf"})
+        image = Item(images=[{"data": b"image", "format": "png"}])
+
+        adapter.extract([pdf, image], options={"ocr": ocr, "document_timeout_s": 600})
+        adapter.extract([pdf, image], options={"ocr": ocr})
+
+        assert limits == [150, 150, 90, 90]
 
     def test_the_cap_is_not_below_the_limit(self) -> None:
         with pytest.raises(ValueError, match="at least document_timeout_s"):
