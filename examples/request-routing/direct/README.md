@@ -13,17 +13,18 @@ CLINC150 test row 3982, `calendar_update`, from revision
 
 ## Run one request
 
-From this directory:
+From this directory, with [uv](https://docs.astral.sh/uv/) installed:
 
 ```sh
 uv sync --frozen
-SIE_BASE_URL=http://localhost:8000 uv run --frozen python run.py
+SIE_BASE_URL=http://localhost:8080 uv run --frozen python run.py
 ```
 
 The endpoint must expose `fastino/GLiNER2.5-Decide`. To use a hosted endpoint,
 set `SIE_BASE_URL` and `SIE_API_KEY` for that deployment. The call can spend its
 API credits. It makes at most one inference send and blocks automatic SDK
-retries.
+retries. When the model is not loaded yet, the call fails and starts the load:
+wait a minute, then repeat the command.
 
 You can run the same native contract with the instruction-tuned GLiClass model:
 

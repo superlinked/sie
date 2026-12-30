@@ -38,6 +38,7 @@ from typing import Any, cast
 
 import msgpack
 
+from sie_server.core.readiness import mark_ready
 from sie_server.ipc_server import IpcServer
 from sie_server.ipc_types import (
     AdaptiveBatchingOverrides,
@@ -415,6 +416,8 @@ async def _main(
         server._streaming_processor = _FakeGenerateProcessor()
 
     async with server:
+        # Pings report it, and the sidecar takes no work before that.
+        mark_ready()
         # Ready marker the test can grep for on stdout.
         print(f"HARNESS_READY socket={socket_path}", flush=True)
         while not stop.is_set():

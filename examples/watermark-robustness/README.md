@@ -51,7 +51,7 @@ uv run --frozen python run_paraphrase.py --sie-url http://localhost:8080 \
   --limit 1 --arms rt_ar paraphrase_1x --output runs/local-sie-demo.json
 ```
 
-An unauthenticated local server needs no key. Use the port where your
+An unauthenticated local server needs no key. The Docker images require a token: set `SIE_API_KEY` to it. Use the port where your
 generation server actually runs (the documented Apple Silicon setup uses
 8081). A different model is a new comparison, not a reproduction of the
 archived cloud table.

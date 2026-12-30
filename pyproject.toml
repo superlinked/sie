@@ -8,7 +8,7 @@ dependencies = []
 [dependency-groups]
 dev = [
     "docker>=7.1.0",
-    "huggingface-hub>=0.26,<2",
+    "huggingface-hub>=0.26,<3",
     "pre-commit~=4.0",
     "pytest>=9.0.3",
     "pytest-asyncio",
@@ -32,6 +32,11 @@ dev = [
 # The repository root is a development environment, not a distribution.
 package = false
 index-strategy = "unsafe-best-match"
+constraint-dependencies = [
+    # FlagEmbedding requires ir-datasets. Releases before 0.6 install warc3-wet and
+    # warc3-wet-clueweb09, which are GPLv2; later ones have them in an extra.
+    "ir-datasets>=0.6.3",
+]
 # docling -> rapidocr requests the GUI OpenCV wheel. The server declares the
 # headless wheel, which exposes the same Python API without X11/GL libraries.
 override-dependencies = [
@@ -42,6 +47,10 @@ override-dependencies = [
     # moves to a docling release that admits pillow 13.
     "pillow>=13,<14",
     "opencv-python; sys_platform == 'never'",
+    # sie-crewai needs crewai 0.201 or newer. No such release fits next to sie-cognee,
+    # sie-chroma and sie-server[top] in one environment, so the shared lock keeps an older
+    # one. tools/mise_tasks/test-integrations.bash runs the sie-crewai suite on 0.201.0.
+    "crewai==0.95.0",
 ]
 
 [[tool.uv.index]]

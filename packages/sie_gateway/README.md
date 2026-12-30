@@ -256,7 +256,6 @@ src/
   run.rs                 CLI parsing, startup and shutdown
   server.rs              Axum routes and AppState
   config.rs              Config loading from env/CLI
-  metrics.rs             Compatibility aliases for canonical telemetry types
   observability/metrics.rs  Canonical OpenTelemetry metric facade
   handlers/
     health.rs            Health and status endpoints
@@ -287,7 +286,6 @@ src/
     manager.rs           NATS connection and config-delta subscription
   queue/
     publisher.rs         JetStream work publishing
-    consumer.rs          Work consumption helpers
     dlq.rs               Dead-letter queue handling
     payload_store.rs     Payload offload storage
 ```

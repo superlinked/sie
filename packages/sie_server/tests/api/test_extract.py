@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
@@ -37,12 +38,12 @@ from sie_server.core.extract_cost import (
     output_schema_shape_error,
 )
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
-from sie_server.core.prepared import ExtractPreparedItem
+from sie_server.core.prepared import ExtractPreparedItem, ImagePayload, PreparedBatch, PreparedItem
 from sie_server.core.registry import ModelRegistry
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import WorkerResult
 from sie_server.core.worker.handlers.extract import ExtractHandler
-from sie_server.types.inputs import MAX_ITEM_TEXT_BYTES, ImageInput, Item
+from sie_server.types.inputs import MAX_ITEM_TEXT_BYTES, ImageInput, InvalidInputError, Item
 from sie_server.types.responses import Classification, Entity
 
 # Patch msgpack for numpy support
@@ -1340,6 +1341,20 @@ class TestEngineBatchedExtractItemsRunAlone:
 
         assert [batcher._extract_batch().metadata for _ in items] == [[0], [1], [2]]
         assert batcher.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_an_item_without_an_image_is_refused_before_the_worker() -> None:
+    registry, worker = _cost_capture_registry(_PlainExtractAdapter())
+    prepared = PreparedItem(payload=ImagePayload(pixel_values=None, original_size=(1, 1)), cost=1, original_index=0)
+    batch = PreparedBatch(items=[prepared], total_cost=1, modality="image")
+    registry.preprocessor_registry = SimpleNamespace(
+        has_preprocessor=lambda _model, modality: modality == "image", prepare=AsyncMock(return_value=batch)
+    )
+
+    with pytest.raises(InvalidInputError, match="requires image input on every item"):
+        await _extract_via_worker(registry, "m", [Item(images=[ImageInput(data=b"image")]), Item(text="no image")])
+    worker.submit_extract.assert_not_awaited()
 
 
 class TestExtractItemCostHook:

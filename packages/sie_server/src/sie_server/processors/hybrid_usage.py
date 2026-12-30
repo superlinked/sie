@@ -5,7 +5,8 @@ model's chat template and counts the prompt with the model's tokenizer. This
 wrapper counts every generated text the upstream returned, private reasoning
 included, with the same tokenizer. The terminal chunk then reports that count
 with the upstream's cached prompt tokens and the counted reasoning, and the
-upstream's own counts ride beside it in ``upstream_usage``.
+upstream's own counts ride beside it in ``upstream_usage``. Chunks before it
+report the count of the text so far.
 """
 
 from __future__ import annotations
@@ -20,6 +21,10 @@ from sie_server.adapters.remote._http import RemoteUpstreamError, generation_err
 
 logger = logging.getLogger(__name__)
 
+# A text is counted again once it has grown by this factor, so that all the
+# running counts of an answer together stay proportional to its length.
+_RECOUNT_GROWTH = 1.1
+
 
 @dataclass(frozen=True, slots=True)
 class HybridCount:
@@ -30,12 +35,15 @@ class HybridCount:
     report, over all of its choices. With ``upstream_image_tokens`` the
     prompt's image tokens are the upstream's reported count, added to
     ``prompt_tokens``, which then excludes the images' placeholder tokens.
+    ``count_so_far`` counts like ``count_tokens`` while the answer still runs. It
+    is separate so that its failure leaves the terminal's count intact.
     """
 
     prompt_tokens: int
     completion_limit: int
     count_tokens: Callable[[str], Awaitable[int]]
     upstream_image_tokens: bool = False
+    count_so_far: Callable[[str], Awaitable[int]] | None = None
 
 
 def _candidate_texts(candidate: dict[str, Any]) -> list[str]:
@@ -63,16 +71,25 @@ async def count_hybrid_usage(
     completion, replacing any reasoning count the upstream reported; it stays
     absent when the upstream returned no reasoning and reported no count, or
     when counting the reasoning fails.
-    Any other terminal passes through.
+    Any other terminal passes through. With ``count.count_so_far``, a chunk
+    before the terminal reports ``count.prompt_tokens`` and its choice's counted
+    completion when the text has grown enough for a new count, and otherwise no
+    counts. With ``count.upstream_image_tokens`` the prompt is known only at the
+    terminal, so no chunk before it reports counts.
     ``keep_reasoning`` leaves the counted reasoning on the chunks; otherwise a
     chunk that carried only reasoning stays in the stream, empty, as progress.
     """
     texts: dict[int, list[str]] = {}
     reasoning: dict[int, list[str]] = {}
+    lengths: dict[int, int] = {}
+    counted_lengths: dict[int, int] = {}
+    completions: dict[int, int] = {}
+    count_so_far = None if count.upstream_image_tokens else count.count_so_far
     outcome_selected = False
     try:
         async for chunk in chunks:
             choice = texts.setdefault(chunk.choice_index, [])
+            seen_parts = len(choice)
             choice.extend((chunk.reasoning_delta, chunk.text_delta))
             if chunk.reasoning_delta:
                 reasoning.setdefault(chunk.choice_index, []).append(chunk.reasoning_delta)
@@ -82,6 +99,24 @@ async def count_hybrid_usage(
                 texts.setdefault(index, []).extend(_candidate_texts(candidate))
             if chunk.reasoning_delta and not keep_reasoning:
                 chunk = replace(chunk, reasoning_delta="")
+            if not chunk.done:
+                length = lengths.get(chunk.choice_index, 0) + sum(map(len, choice[seen_parts:]))
+                lengths[chunk.choice_index] = length
+                prompt = completion = None
+                if count_so_far is not None and length > _RECOUNT_GROWTH * counted_lengths.get(chunk.choice_index, 0):
+                    counted_lengths[chunk.choice_index] = length
+                    try:
+                        completion = await count_so_far("".join(choice))
+                    except Exception:  # noqa: BLE001 - the terminal still reports its own count
+                        logger.debug("Running token count failed; it stays at the last one", exc_info=True)
+                        count_so_far = None
+                    else:
+                        # A longer text can have fewer tokens.
+                        completion = max(completion, completions.pop(chunk.choice_index, 0))
+                        completion = min(completion, count.completion_limit - sum(completions.values()))
+                        completions[chunk.choice_index] = completion
+                        prompt = count.prompt_tokens
+                chunk = replace(chunk, prompt_tokens=prompt, completion_tokens=completion, cached_tokens=None)
             if chunk.done and chunk.prompt_tokens is not None and chunk.completion_tokens is not None:
                 prompt = count.prompt_tokens
                 if count.upstream_image_tokens:

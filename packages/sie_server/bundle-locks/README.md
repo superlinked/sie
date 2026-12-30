@@ -35,8 +35,10 @@ exception policy. After installation it
 checks the actual distribution set, versions, dependency metadata, requested
 extras, and recorded direct-source identities without importing package code.
 Missing, additional, duplicate, incompatible, or substituted distributions fail
-the build. The runtime image retains both `/app/bundle-libs-inventory.json` and
-the existing `/app/bundle-libs-freeze.txt`.
+the build. The CUDA 13 build also fails when files that two distributions share,
+with different content, are installed as a mix of both, or when the shared cutlass
+files are not from `nvidia-cutlass-dsl-libs-cu13`. The runtime image retains both
+`/app/bundle-libs-inventory.json` and the existing `/app/bundle-libs-freeze.txt`.
 
 The installer verifies artifact hashes. Installed PEP610 metadata is a separate
 check: uv 0.9.28 records a direct archive URL with an empty `archive_info` hash

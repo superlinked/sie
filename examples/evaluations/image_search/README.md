@@ -19,7 +19,7 @@ python3 fetch.py
 python3 score.py
 ```
 
-Both commands use only the Python standard library. Fetch downloads the
+Both commands use only the Python standard library (3.10 or newer). Fetch downloads the
 [public evidence](https://huggingface.co/datasets/superlinked/sie-task-evidence/tree/3ca626712b086958963cfa5741b3993e1d81614e/evaluations/2026-10-06/image-search-0fe605cb2953dd92)
 at commit `3ca626712b086958963cfa5741b3993e1d81614e`. The archive, its manifest,
 every retained file and the corrected cost companion are checked against
@@ -67,7 +67,8 @@ ranking and application costs are excluded equally. They are not invoices.
 
 ## Record a new native run
 
-Install the standalone project's locked dependencies, then inspect the plan:
+Install the standalone project's locked dependencies with
+[uv](https://docs.astral.sh/uv/), then inspect the plan:
 
 ```sh
 uv sync --frozen

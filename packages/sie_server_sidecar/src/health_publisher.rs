@@ -516,8 +516,9 @@ async fn publish_heartbeat(
 /// is owned by `run()` so shutdown can `.abort()` it after the
 /// pull loop exits — same lifecycle as `crate::spawn_heartbeat`.
 ///
-/// `config.publish_now` republishes the same payload as soon as the
-/// in-progress load set changes. That is not a second broker subject.
+/// `config.publish_now` publishes the same payload before the interval ends:
+/// when the in-progress load set changes, when the worker becomes ready, and
+/// when a config is applied. That is not a second broker subject.
 ///
 /// Failure modes (non-fatal):
 ///

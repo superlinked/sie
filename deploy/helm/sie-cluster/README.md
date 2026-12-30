@@ -413,6 +413,17 @@ autoscaling:
   pollingInterval: 15
 ```
 
+Autoscaling works only with a running Prometheus. Set
+`kube-prometheus-stack.install=true`, or set two values for your own Prometheus:
+
+- `autoscaling.prometheusAddress`: its query address. KEDA and the health gates
+  below ask this address. The default is
+  `http://prometheus-operated.monitoring.svc.cluster.local:9090`. The chart also
+  renders with a wrong address; the queries then fail in the cluster.
+- `observability.otel.collector.prometheus.networkPolicy.scrapeNamespaceNames`:
+  the namespaces it scrapes from. The chart does not render while this list is
+  empty.
+
 `autoscaling.enabled=true` is a complete telemetry dependency: it turns on
 canonical OTLP metric emission, the bundled collector's Prometheus exporter,
 and the collector ServiceMonitor. `keda.install` controls only whether this
@@ -859,7 +870,7 @@ workers:
         default:
           minReplicas: 0  # Scale to zero
           maxReplicas: 10
-    rtx6000:
+    a100-80gb:
       enabled: true
       bundles:
         default:          # embedding/rerank baseline
@@ -879,6 +890,10 @@ gateway:
 autoscaling:
   enabled: true
   cooldownPeriod: 600  # 10 min before scale-down
+keda:
+  install: true
+kube-prometheus-stack:
+  install: true
 ```
 
 ### Worker init containers and volumes
@@ -949,6 +964,13 @@ workers:
       gpu:
         count: 4
         product: NVIDIA-L4
+      resources:
+        requests:
+          cpu: "16"
+          memory: "64Gi"
+        limits:
+          cpu: "32"
+          memory: "128Gi"
       bundles:
         default:
           minReplicas: 0
@@ -1066,6 +1088,15 @@ Use one of these patterns deliberately:
 
   `gpuCaps: {}` means uncapped admission for matching workers. Use
   `gpuCaps: {l4: 10}` to cap admission for that machine profile.
+
+  Workers of such a pool serve only models whose config sets the same `pool`. A
+  model without one belongs to `default`, like almost all released models, and
+  the gateway answers `400` when a call for it names `company-a`. To serve a
+  released model there, [write a copy of its config to
+  `sie-config`](../../../docs/model-version-rollout.md#2-add-the-new-version-beside-the-old-one)
+  with a `sie_id` of your own and `pool: company-a`. The workers must run the
+  model's bundle, and `config.configStore.enabled: true` keeps the copy when
+  `sie-config` restarts.
 - **Dynamic isolated pool**: set a worker group's `queuePool` to the dedicated
   physical queue name, declare the same name under
   `queueRouting.staticQueuePools`, keep
@@ -1460,20 +1491,22 @@ to the subjects that component uses:
 | User | Publish | Subscribe |
 | --- | --- | --- |
 | `sie-config` | `sie.config.models.>` | nothing |
-| `sie-gateway` | `sie.work.>`, `sie.dlq.>`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.INFO.*.*` | `sie.config.models._all`, `sie.health.>`, `_INBOX.>`, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>` |
-| `sie-worker` | `_INBOX.>` (results), `sie.health.>`, `$JS.ACK.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.LIST.*`, `$JS.API.CONSUMER.INFO.*.*`, `$JS.API.CONSUMER.CREATE.*.>`, `$JS.API.CONSUMER.DELETE.*.*`, `$JS.API.CONSUMER.MSG.NEXT.*.*` | `sie.config.models.*`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `_INBOX_WORKER.>` |
+| `sie-gateway` | `sie.work.>`, `sie.dlq.>`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `results_wanted.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.INFO.*.*` | `sie.config.models._all`, `sie.health.>`, `_INBOX.>`, `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>` |
+| `sie-worker` | `_INBOX.>` (results), `sie.health.>`, `$JS.ACK.>`, `$JS.API.STREAM.INFO.*`, `$JS.API.STREAM.CREATE.*`, `$JS.API.STREAM.UPDATE.*`, `$JS.API.CONSUMER.LIST.*`, `$JS.API.CONSUMER.INFO.*.*`, `$JS.API.CONSUMER.CREATE.*.>`, `$JS.API.CONSUMER.DELETE.*.*`, `$JS.API.CONSUMER.MSG.NEXT.*.*` | `sie.config.models.*`, `cancel.>`, `work_cancel.>`, `batch_cancel.>`, `results_wanted.>`, `_INBOX_WORKER.>` |
 | `sie-route` | Routes between NATS members, when `nats.config.cluster.enabled=true` | |
 
 - Only `sie-config` can publish on `sie.config.models.>`, and only the
-  gateway can publish work and cancel signals.
+  gateway can publish work, cancel signals, and requests for results that it
+  missed.
 - A user that may manage JetStream streams or consumers can make the server
   itself deliver stored messages to any subject: through a stream's republish
   setting, a consumer's delivery subject, or the reply subject of a pull or
   direct-get request. Subject permissions do not apply to those deliveries.
-  Each of them carries a reply subject or a `Nats-` header, and sie-config and
-  the gateway send neither on these subjects. The gateway and the worker
-  sidecars therefore drop config notifications and cancel signals that carry
-  either, and the gateway drops max-deliveries advisories that do.
+  A stored message that is delivered in one of these ways carries a reply
+  subject or a `Nats-` header. sie-config and the gateway send neither with
+  config notifications, cancel signals, and requests for results, so the gateway
+  and the worker sidecars drop those that carry either. The gateway also drops
+  max-deliveries advisories that do.
 - The worker sidecars drop work that carries a `Nats-` header other than
   `Nats-Msg-Id`, which the gateway sets for deduplication. This rejects work
   that a stream republish or a stream source copied into a work stream.
@@ -1517,6 +1550,9 @@ compromised sidecar process, can therefore:
 - read gateway results and JetStream API replies, by creating a stream that
   captures `_INBOX.>` and reading it through a consumer. A stream created with
   `no_ack` can capture `$JS.API.>` and `$JS.ACK.>` the same way.
+- see on `results_wanted.>`, without creating a stream, what each gateway still
+  waits for after a reconnect: the gateway's id, the ids of its open requests in
+  all pools, and the numbers of their missing items.
 - read, settle, and redeliver work queued for any pool, and create, change,
   or delete any pool's durable consumers.
 - change any stream's configuration. Lowering `max_msgs` drops queued work,
@@ -2987,9 +3023,9 @@ mise run serve
 Pass the token as an environment variable:
 
 ```bash
-docker run -e HF_TOKEN=hf_your_token_here \
+docker run --gpus all -e HF_TOKEN=hf_your_token_here \
   -p 8080:8080 \
-  sie-server:cuda12-default
+  ghcr.io/superlinked/sie-server:latest-cuda12-default
 ```
 
 ## Telemetry

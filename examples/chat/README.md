@@ -73,14 +73,14 @@ python3 fetch.py
 python3 score.py
 ```
 
-Look at a request without sending it:
+Look at a request without sending it, with Python 3.11 or newer:
 
 ```sh
 python3 run.py --show yose 1     # turn one: a system message and a question
 python3 run.py --show yose 10    # turn ten: the same rules, nine exchanges later
 ```
 
-Send the calls yourself, which needs a key and spends credits:
+Send the calls yourself, which needs [uv](https://docs.astral.sh/uv/) and a key, and spends credits:
 
 ```sh
 uv sync

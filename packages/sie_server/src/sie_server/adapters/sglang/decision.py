@@ -20,6 +20,7 @@ import math
 import re
 import threading
 from collections import deque
+from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, ClassVar, cast
@@ -39,6 +40,7 @@ from sie_server.adapters.decision.questions import Question, entropy_confidence
 from sie_server.adapters.sglang._lora import SGLangLoraMixin
 from sie_server.adapters.sglang.cuda13 import SGLangCuda13Adapter
 from sie_server.core.inference_output import ExtractOutput
+from sie_server.core.load_errors import ModelConfigurationError
 from sie_server.types.inputs import InvalidInputError, Item
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -224,6 +226,13 @@ class SGLangDecisionAdapter(SGLangLoraMixin, DecisionBatchAdapter):
         self._device: str | None = None
         self._primed: dict[int, tuple[list[Item], ExtractOutput]] = {}
         self._primed_lock = threading.Lock()
+
+    @classmethod
+    def reject_unservable_device(cls, device: str, loadtime: Mapping[str, Any], *, model_name: str) -> None:
+        """Refuse every device without CUDA."""
+        if not device.startswith("cuda"):
+            msg = f"Model '{model_name}' needs an NVIDIA GPU, got device {device!r}"
+            raise ModelConfigurationError(msg)
 
     def load(self, device: str) -> None:
         from transformers import AutoTokenizer

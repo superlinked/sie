@@ -245,7 +245,7 @@ python3 multitask.py --score --calls data/multitask/test.json
 python3 -m unittest discover -s tests -v
 ```
 
-These need nothing installed: they are standard library only, and none of them
+These need only Python 3.11 or newer: they are standard library only, and none of them
 needs an API key, a Hugging Face token or any inference spend. `fetch.py`
 pins a commit SHA, not `main`, and checks every downloaded file against a
 digest. It replaces `--dest` wholesale, so it refuses to touch anything
@@ -259,8 +259,8 @@ without sending them.
 
 ### Record it yourself
 
-This needs an SIE server that serves these models. The server image depends on
-the backend:
+This needs [uv](https://docs.astral.sh/uv/) and an SIE server that serves these models.
+The server image depends on the backend:
 - The encoders run in the default image.
 - GLiNER2.5-Decide needs the transformers5 bundle.
 - The LLMs need a server built with SGLang (the
@@ -269,7 +269,8 @@ the backend:
 From 0.14.0 a server in Docker requires a token. Run
 `export SIE_API_KEY=$(openssl rand -hex 24)`, start the server with
 `SIE_AUTH_TOKEN=$SIE_API_KEY docker run -e SIE_AUTH_TOKEN ...`, and set the same
-`SIE_API_KEY` in the terminal that runs the commands below.
+`SIE_API_KEY` in the terminal that runs the commands below. `echo "$SIE_API_KEY"`
+before the start prints the value.
 
 The steps are the ones PREREGISTRATION.md fixes: every phrasing on dev, then
 the tuned configuration on dev, then the test slice once.

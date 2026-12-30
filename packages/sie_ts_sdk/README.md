@@ -41,7 +41,8 @@ An omitted `apiKey` selects `SIE_API_KEY` only for a base URL with the same
 origin as `SIE_BASE_URL`, or as SIE Serverless while `SIE_BASE_URL` is unset;
 a client for any other URL, such as `http://localhost:8080`, does not pick it
 up. An explicit value always wins; `apiKey: ""` sends no credential and does
-not select SIE Serverless.
+not select SIE Serverless. A base URL must not hold a user name, a password, a
+query or a fragment.
 
 > **Warning:** only pass `apiKey` in server-side code. Shipping it in a
 > browser bundle exposes the bearer key to anyone who loads the page.
@@ -138,6 +139,9 @@ Images are bytes (`Uint8Array`, `ArrayBuffer`, `Blob`) or a base64 or `data:`
 URL string. A string is never read as a file path, unlike in the Python SDK;
 read the file and pass its bytes.
 
+`encode()` also takes a `video` for models that accept one: the bytes of an
+MP4/MOV, WebM/Matroska or AVI file as a `Uint8Array`, or `{ data, format }`.
+
 ## Decisions
 
 `client.decisions` calls `POST /v1/decisions`. A free-question model reads each
@@ -172,10 +176,12 @@ request again.
 
 ### Two-stage decisions
 
-`cascadeDecisions` scores every input with a cheap fixed-question model and asks
-a second model, which reads `instructions`, only about the inputs the first is
-unsure of. Both stages are `/v1/decisions` calls; nothing is configured on the
-server.
+`cascadeDecisions` scores every input with a cheap first model and asks a second
+model only about the inputs the first is unsure of. The first is trained for its
+questions, for example a text classifier, and never sees `instructions`. The
+second reads them, for example `Cloudflare/clef-flash`. For a model trained as a
+LoRA adapter, pass `firstLoraAdapter` or `secondLoraAdapter`. Both stages are
+`/v1/decisions` calls; nothing is configured on the server.
 
 ```typescript
 import { cascadeDecisions } from "@superlinked/sie-sdk";
@@ -203,6 +209,72 @@ the weights it was measured on, which `first.versions` names. A question without
 neither model could answer. The second model gets one request per uncertain
 input, up to `maxConcurrency` at once. Any other failure rejects and no partial
 result is returned.
+
+#### Decide by both scores
+
+The second answer replaces the first unless the question has `combine`. Then
+each model's log-odds are divided by their spread and added, and the input is
+`flagged` when the sum is over a limit. `fitSecondLook` sets the spreads and
+limits from both models' probabilities for the same earlier inputs, without
+labels. A band of `[0, 1]` sends every input to both models and so collects them.
+Collect one question at a time, because a model can score a question differently
+beside others, and a question with `combine` is asked alone:
+
+```typescript
+import { SIEClient, cascadeDecisions, fitSecondLook } from "@superlinked/sie-sdk";
+
+const models = { firstModel: "acme/policy-classifier", secondModel: "acme/rule-reader" };
+const instructions = "Does the message threaten someone with violence?";
+
+const earlier = await cascadeDecisions(client, {
+  inputs: earlierInputs,
+  questions: { threat: { band: [0, 1], instructions } },
+  ...models,
+});
+// Leave out an input that one of the models could not score.
+const scored = earlier.results.flatMap((result) => {
+  const threat = result.get("threat");
+  return threat?.firstProbability !== undefined && threat.answer?.type === "predicate"
+    ? [{ first: threat.firstProbability, second: threat.answer.probability }]
+    : [];
+});
+const look = fitSecondLook(
+  scored.map(({ first }) => first),
+  scored.map(({ second }) => second),
+  { readShare: 0.08, flagShare: 0.01 },
+);
+
+const { results } = await cascadeDecisions(
+  client,
+  { inputs, questions: { threat: { instructions, ...look } }, ...models },
+  {
+    onSecondError: "first",
+    secondClient: new SIEClient(url, { timeoutMs: 5_000, provisionTimeout: 5_000 }),
+  },
+);
+for (const result of results) {
+  const threat = result.get("threat");
+  console.log(threat?.flagged, threat?.secondError);
+}
+```
+
+The second model reads the inputs with the highest first scores, about
+`readShare` of all, and those that are too long for the first model or that it
+declines. An input below that is never flagged. About `flagShare` of all inputs
+are flagged: leave the inputs that break the policy out of `earlierInputs`, and
+it is the false-alarm rate. `look` is plain data that you can keep as JSON. Fit
+it again when a model's weights or the kind of inputs change.
+
+With `onSecondError: "first"` the first model's result stands when the second
+model fails, is down or finds the input too long. `secondError` then holds the
+reason, and with `combine` the first model's own limit decides `flagged`. A call
+that the client refuses before sending it still throws. Give the second stage a
+client with short time limits: by default a call waits up to 900 seconds for a
+model that is not there. `provisionTimeout` limits the waits and retries, and
+`timeoutMs` limits one attempt. That client can also point to another server.
+
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
 
 ## Generation
 
@@ -322,12 +394,17 @@ Retry semantics for transient `503` codes:
   `waitForCapacity: false` it throws `ProvisioningError` immediately.
 - `MODEL_LOADING` — the worker is cold-loading the model. The SDK
   retries automatically until `provisionTimeout` (default 900000 ms),
-  then throws `ModelLoadingError`.
+  then throws `ModelLoadingError`; with `waitForCapacity: false` it
+  throws at once.
 - `LORA_LOADING` — the requested LoRA adapter is still loading. Retried
   a bounded number of times, then throws `LoraLoadingError`.
 - `RESOURCE_EXHAUSTED` — server-side GPU OOM. Retried with bounded
   exponential backoff; throws `ResourceExhaustedError` (a `ServerError`
-  subclass) when retries run out.
+  subclass) when retries run out, or at once with `waitForCapacity: false`.
+
+A stream treats `PROVISIONING`, `MODEL_LOADING` or `RESOURCE_EXHAUSTED` as its
+first event like the same `503`. The error that is thrown for these three
+carries the server's `Retry-After` as `retryAfter`, in milliseconds.
 
 Admission rejections happen before any work is dispatched, so every
 inference call retries them within `provisionTimeout`, honouring
@@ -336,8 +413,10 @@ without retrying): `429 RATE_LIMIT`, `503 QUEUE_FULL`,
 `503 BILLING_CAPACITY_UNAVAILABLE`, the gateway's queue backpressure, a
 `503 QUEUE_UNAVAILABLE` that carries `Retry-After`, and a
 `503 KEY_STATE_UNAVAILABLE` that carries `Retry-After`. Either code without
-`Retry-After` is terminal. On SIE Cloud, `429 RATE_LIMIT` means the API key
-or its account has reached its limit on requests in flight or per second,
+`Retry-After` is terminal. After a `Retry-After` below 0.1 s, such as `0` or a
+date in the past, the SDK waits about 0.1 s. On SIE Cloud, `429 RATE_LIMIT`
+means the API key or its account has reached its limit on requests in flight
+or per second,
 `503 BILLING_CAPACITY_UNAVAILABLE` means the gateway could not reserve
 billing capacity for the request in time, and `503 KEY_STATE_UNAVAILABLE`
 means the gateway has not yet decided whether the API key is valid, as on
@@ -346,6 +425,10 @@ credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the TypeScript and Python SDKs
 both test against it.
+
+An error that carries `X-Should-Retry: false` is never retried, whatever its
+status, code or `Retry-After`. The SDK throws its typed error at once, as with
+an exhausted retry budget.
 
 `jobs.submit` and `batches.create` start new work each time the server
 accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or
@@ -369,20 +452,25 @@ retries it. Branch on `.code`:
   the API key's region. `.keyRegion` and `.deploymentRegion` name the
   regions when the response includes them.
 
-Each attempt waits up to `timeoutMs` (default 150000 ms, longer than the
+Each attempt waits up to `timeoutMs` (default 180000 ms, longer than the
 gateway's default 120 s request deadline) for a response. A timed-out
 request is never retried, because the server may still be processing it.
 `generate`, `chatCompletions` and `responses` accept a per-call
 `timeoutMs`; set it to at least the model profile's `overall_timeout_s`
-for long generations.
+for long generations. Node's `fetch` itself ends a request after 300 s
+without an answer, whatever `timeoutMs` is. For a longer generation use
+streaming, or raise `headersTimeout` and `bodyTimeout` with undici's
+`setGlobalDispatcher`.
 Connection failures are classified by their cause: refused, unreachable
 or reset connections are retried under `waitForCapacity`, while DNS name,
-TLS and certificate failures fail immediately.
+TLS and certificate failures fail immediately. Generation is retried only
+after a refused connection, because then nothing was sent.
 
-When a batch response carries fewer items than were sent, `encode` and
-`extract` throw `IncompleteBatchError`. Its `results` holds the items
-that did come back (match them by `id`), and `missingIds` names the
-dropped items when every submitted item carried an `id`.
+When a batch response carries fewer items than were sent, `encode`, `score`
+and `extract` throw `IncompleteBatchError`. For `encode` and `extract` its
+`results` holds the items that did come back (match them by `id`).
+`missingIds` names the dropped items when every submitted item carried an
+`id`.
 
 Streaming calls throw `SIEStreamError` for mid-stream error chunks —
 the HTTP connection was healthy but the worker or gateway emitted an

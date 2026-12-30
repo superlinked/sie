@@ -4,6 +4,9 @@
 //! A refused group comes back only after the NAK delay (5 s by default), so a
 //! refusal shows as a slow request. The sidecar runs in local-ingest mode
 //! against a fake worker whose config replace is slow.
+//!
+//! One test runs it against a real `nats-server`, to see what a gateway hears
+//! of the change. It is skipped when `nats-server` is missing.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,6 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sie_server_sidecar::ipc_types::IPC_VERSION;
@@ -21,6 +25,9 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinSet;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+#[path = "support/nats.rs"]
+mod nats;
 
 const MODEL: &str = "org/model";
 const REPLACE_TIME: Duration = Duration::from_millis(500);
@@ -63,10 +70,14 @@ async fn serve(mut stream: UnixStream, worker: Arc<FakeWorker>) {
             "Ping" => json!({"timestamp_ms": 0.0, "worker_id": "fake", "ready": true}),
             "EnsureModelReady" => json!({"state": "ready"}),
             "ReplaceModelConfigs" => {
-                worker.replaces.fetch_add(1, Ordering::AcqRel);
+                let replaces = worker.replaces.fetch_add(1, Ordering::AcqRel) + 1;
                 tokio::time::sleep(REPLACE_TIME).await;
                 worker.finished_replaces.fetch_add(1, Ordering::AcqRel);
-                json!({"applied": true, "bundle_config_hash": "", "applied_models": [MODEL]})
+                json!({
+                    "applied": true,
+                    "bundle_config_hash": format!("hash-{replaces}"),
+                    "applied_models": [MODEL],
+                })
             }
             "RunBatch" | "ProcessEncodeBatch" => {
                 let outcomes: Vec<Value> = body["items"]
@@ -151,6 +162,14 @@ impl ConfigService {
         }
     }
 
+    fn change_model(&self) {
+        self.model_config
+            .lock()
+            .unwrap()
+            .push_str("description: changed\n");
+        self.epoch.store(8, Ordering::Release);
+    }
+
     async fn exports(&self) -> usize {
         let requests = self.server.received_requests().await.unwrap();
         requests
@@ -160,6 +179,26 @@ impl ConfigService {
     }
 }
 
+fn sidecar_command(ipc: &Path, config_url: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sie-server-sidecar"));
+    command
+        .env("SIE_POOL", "default")
+        .env("SIE_MACHINE_PROFILE", "l4")
+        .env("SIE_BUNDLE", "default")
+        .env("SIE_IPC_SOCKET_PATH", ipc)
+        .env("SIE_CONFIG_SERVICE_URL", config_url)
+        .env("NO_PROXY", "127.0.0.1")
+        .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
+        .env("SIE_WORKER_PROBE_PORT", "0")
+        .env("SIE_WORKER_ID", "apply-worker")
+        .env("RUST_LOG", "info")
+        .env_remove("SIE_NAK_DELAY_S")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    command
+}
+
 struct Sidecar {
     _child: Child,
     ingest: PathBuf,
@@ -167,29 +206,11 @@ struct Sidecar {
 
 impl Sidecar {
     fn spawn(dir: &Path, ipc: &Path, config_url: &str) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let ingest = dir.join("ingest.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_sie-server-sidecar"))
+        let child = sidecar_command(ipc, config_url)
             .env("SIE_SIDECAR_INGEST", "local")
             .env("SIE_SIDECAR_LOCAL_SOCKET", &ingest)
-            .env("SIE_POOL", "default")
-            .env("SIE_MACHINE_PROFILE", "l4")
-            .env("SIE_BUNDLE", "default")
-            .env("SIE_IPC_SOCKET_PATH", ipc)
-            .env("SIE_CONFIG_SERVICE_URL", config_url)
-            .env("SIE_WORKER_CONFIG_POLL_INTERVAL_MS", "200")
-            .env("SIE_WORKER_PROBE_PORT", port.to_string())
-            .env("SIE_WORKER_ID", "apply-worker")
-            .env("RUST_LOG", "info")
             .env_remove("SIE_NATS_URL")
-            .env_remove("SIE_NAK_DELAY_S")
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
             .spawn()
             .expect("spawn sie-server-sidecar");
         Self {
@@ -306,11 +327,16 @@ struct Setup {
     sidecar: Sidecar,
 }
 
-async fn setup() -> Setup {
-    let dir = tempfile::Builder::new()
+/// Unix socket paths are limited to about 100 bytes, so not in `$TMPDIR`.
+fn short_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
         .prefix("siecal-")
         .tempdir_in("/tmp")
-        .expect("create short socket dir");
+        .expect("create short socket dir")
+}
+
+async fn setup() -> Setup {
+    let dir = short_dir();
     let ipc = dir.path().join("ipc.sock");
     let worker = FakeWorker::start(&ipc);
     let config = ConfigService::start().await;
@@ -365,15 +391,49 @@ async fn epoch_increase_without_a_config_change_does_not_touch_the_worker() {
 #[tokio::test]
 async fn work_that_arrives_during_a_config_apply_is_not_refused() {
     let setup = setup().await;
-    let slowest = slowest_request_during(&setup, |config| {
-        config
-            .model_config
-            .lock()
-            .unwrap()
-            .push_str("description: changed\n");
-        config.epoch.store(8, Ordering::Release);
-    })
-    .await;
+    let slowest = slowest_request_during(&setup, ConfigService::change_model).await;
     assert_eq!(setup.worker.finished_replaces.load(Ordering::Acquire), 2);
     assert!(slowest < MAX_LATENCY, "slowest request took {slowest:?}");
+}
+
+/// Until a gateway has heard of the new hash, it sends the worker nothing, for
+/// any model. The interval here is a minute, so only a heartbeat that the
+/// change itself sends can arrive in time.
+#[tokio::test]
+async fn the_gateway_hears_of_a_new_config_hash_before_the_next_heartbeat_is_due() {
+    if !nats::on_path("nats-server") {
+        eprintln!("config_apply_under_load: skipping, nats-server is missing");
+        return;
+    }
+    let dir = short_dir();
+    let ipc = dir.path().join("ipc.sock");
+    let _worker = FakeWorker::start(&ipc);
+    let config = ConfigService::start().await;
+    let (_nats, nats_url) = nats::start_nats(dir.path()).await;
+    let client = async_nats::connect(&nats_url).await.expect("connect");
+    let mut heartbeats = client.subscribe("sie.health.>").await.expect("subscribe");
+    client.flush().await.expect("subscribed");
+    let _sidecar = sidecar_command(&ipc, &config.server.uri())
+        .env("SIE_NATS_URL", &nats_url)
+        .env("SIE_HEALTH_PUBLISH_INTERVAL_MS", "60000")
+        .spawn()
+        .expect("spawn sie-server-sidecar");
+
+    let mut ready_with = async |hash: &str| {
+        let heard = async {
+            loop {
+                let message = heartbeats.next().await.expect("the heartbeats go on");
+                let heartbeat: Value = serde_json::from_slice(&message.payload).unwrap();
+                if heartbeat["bundle_config_hash"] == hash && heartbeat["ready_gpu_slots"] == 1 {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), heard)
+            .await
+            .unwrap_or_else(|_| panic!("no heartbeat with {hash}"));
+    };
+    ready_with("hash-1").await;
+    config.change_model();
+    ready_with("hash-2").await;
 }

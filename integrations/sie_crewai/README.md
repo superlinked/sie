@@ -21,7 +21,8 @@ export SIE_API_KEY="<token>"   # the server's SIE_AUTH_TOKEN
 
 ### Embeddings (via OpenAI-compatible API)
 
-SIE provides an OpenAI-compatible `/v1/embeddings` endpoint, so you can use it directly with CrewAI's OpenAI provider:
+SIE provides an OpenAI-compatible `/v1/embeddings` endpoint, so you can use it directly with CrewAI's OpenAI provider.
+This needs CrewAI 0.201 or newer, because older versions read this configuration differently:
 
 ```python
 import os
@@ -37,7 +38,7 @@ crew = Crew(
     embedder={
         "provider": "openai",
         "config": {
-            "model": "BAAI/bge-m3",
+            "model_name": "BAAI/bge-m3",
             "api_base": f"{base_url}/v1",
             # The OpenAI client needs a value even when the server requires no token.
             "api_key": os.environ.get("SIE_API_KEY", "not-needed"),
@@ -53,6 +54,7 @@ Use `SIERerankerTool` to rerank documents in agent workflows:
 ```python
 import os
 
+from crewai import Agent
 from sie_crewai import SIERerankerTool
 
 reranker = SIERerankerTool(
@@ -62,8 +64,9 @@ reranker = SIERerankerTool(
 
 agent = Agent(
     role="Research Analyst",
+    goal="Find the most relevant information",
+    backstory="Expert at judging which documents answer a question.",
     tools=[reranker],
-    ...
 )
 ```
 
@@ -74,6 +77,7 @@ Use `SIEExtractorTool` to extract entities from text:
 ```python
 import os
 
+from crewai import Agent
 from sie_crewai import SIEExtractorTool
 
 extractor = SIEExtractorTool(
@@ -84,7 +88,8 @@ extractor = SIEExtractorTool(
 
 agent = Agent(
     role="Information Extractor",
+    goal="Extract key entities from documents",
+    backstory="Expert at finding names in text.",
     tools=[extractor],
-    ...
 )
 ```

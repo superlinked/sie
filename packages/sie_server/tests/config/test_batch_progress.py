@@ -104,6 +104,18 @@ def test_shipped_gliclass_profiles_enable_bounded_progress() -> None:
     _assert_worker_batchers(configs, "knowledgator/gliclass-base-v3.0:multi-label", expected=True)
 
 
+def test_shipped_knowline_profiles_do_not_hold_back_expensive_requests() -> None:
+    configs = load_model_configs(_SHIPPED_MODELS)
+    knowline = [config for config in configs.values() if (config.hf_id or "").startswith("PelaAI/KnowLine-")]
+    assert knowline
+    for config in knowline:
+        for name in config.profiles:
+            profile = config.resolve_profile(name)
+            assert profile.bounded_batch_progress is True, (config.sie_id, name)
+            assert profile.loadtime["max_concurrent_dispatch"] == 64, (config.sie_id, name)
+        _assert_worker_batchers(configs, config.sie_id, expected=True)
+
+
 @pytest.mark.parametrize("invalid", [0, 1, -1, 0.0, 1.0, "true", "false", "yes", "", [], {}])
 def test_invalid_option_is_rejected_by_worker_and_config_service(invalid: object) -> None:
     payload = _payload(invalid)

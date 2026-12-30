@@ -1,4 +1,5 @@
 import base64
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -108,6 +109,17 @@ async def test_rejects_invalid_base64() -> None:
         await jobs.docs_to_markdown(client, document_base64="!!not base64!!", filename="a.pdf")
 
 
+async def test_line_breaks_in_the_base64_are_ignored() -> None:
+    client = _FakeClient({"markdown": "x"})
+    document = b"document bytes " * 20
+
+    await jobs.docs_to_markdown(
+        client, document_base64=base64.encodebytes(document).decode(), max_document_bytes=len(document)
+    )
+
+    assert client.calls[0]["items"] == {"document": {"data": document}}
+
+
 async def test_rejects_oversize_document() -> None:
     client = _FakeClient({"markdown": "x"})
     oversize = base64.b64encode(b"a" * 1024).decode()
@@ -118,6 +130,14 @@ async def test_rejects_oversize_document() -> None:
     assert client.calls == []
 
 
+async def test_metadata_names_the_pages_that_docling_could_not_read() -> None:
+    client = _FakeClient({"markdown": "# Title\n\nbody", "document": {}, "missing_pages": [2, 5]})
+
+    result = await jobs.docs_to_markdown(client, document_base64="", filename="report.pdf")
+
+    assert result["metadata"]["missing_pages"] == [2, 5]
+
+
 async def test_metadata_reports_docling_engine() -> None:
     client = _FakeClient({"markdown": "# Title\n\nbody", "document": {"pages": {"1": {}}}})
 
@@ -125,6 +145,39 @@ async def test_metadata_reports_docling_engine() -> None:
 
     assert result["metadata"]["engine"] == "docling"
     assert "page_spans" not in result["metadata"]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"body": {"children": [None]}},
+        {"body": {"children": [{"$ref": "#/texts/0"}]}, "texts": [None]},
+        {"body": {"children": [{"$ref": "#/tables/0"}]}, "tables": [{"data": {"grid": [[None]]}}]},
+        {"body": {"children": []}, "tables": [None]},
+    ],
+)
+async def test_malformed_docling_document_costs_only_the_pages(
+    caplog: pytest.LogCaptureFixture, document: dict[str, Any]
+) -> None:
+    client = _FakeClient({"markdown": "Acme pays", "document": document})
+
+    result = await jobs.docs_to_markdown(client, document_base64="", filename="report.pdf")
+
+    assert result["markdown"] == "Acme pays"
+    assert "page_spans" not in result["metadata"]
+    [record] = [record for record in caplog.records if record.name == "sie_mcp.jobs"]
+    assert "Acme" not in record.getMessage()
+    assert record.exc_info is None
+
+
+async def test_docling_pages_are_found_outside_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    threads = []
+    monkeypatch.setattr(jobs, "markdown_page_spans", lambda *_: threads.append(threading.current_thread()) or [])
+
+    await jobs.docs_to_markdown(_FakeClient({"markdown": "x"}), document_base64="", filename="report.pdf")
+
+    assert threads != [threading.current_thread()]
+    assert len(threads) == 1
 
 
 async def test_engine_vl_ocr_renders_pdf_and_stitches_pages(make_pdf: Callable[[int], bytes]) -> None:

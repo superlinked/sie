@@ -19,7 +19,7 @@ on:
         description: Failed artifact family to retry on the original run
         type: choice
         default: all
-        options: [all, python, npm, docker, helm, audio, native]
+        options: [all, python, npm, docker, helm, audio, native, sbom]
 
 permissions:
   contents: read
@@ -490,8 +490,19 @@ jobs:
       tag_name: ${{ needs.prepare.outputs.tag_name }}
       sha: ${{ needs.prepare.outputs.sha }}
 
+  sbom-build:
+    needs: [prepare, docker-build]
+    if: github.event_name == 'release' && needs.prepare.result == 'success'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-sbom.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      tag_name: ${{ needs.prepare.outputs.tag_name }}
+      sha: ${{ needs.prepare.outputs.sha }}
+
   artifacts-ready:
-    needs: [prepare, python, npm, docker-build, helm-build, audio-build, native-build]
+    needs: [prepare, python, npm, docker-build, helm-build, audio-build, native-build, sbom-build]
     if: always() && github.event_name == 'release' && needs.prepare.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -567,8 +578,22 @@ jobs:
       sha: ${{ needs.prepare.outputs.sha }}
       publish: true
 
+  sbom:
+    needs: [prepare, artifacts-ready]
+    if: >-
+      github.event_name == 'release' && needs.prepare.result == 'success' &&
+      needs.artifacts-ready.result == 'success'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-sbom.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      tag_name: ${{ needs.prepare.outputs.tag_name }}
+      sha: ${{ needs.prepare.outputs.sha }}
+      publish: true
+
   complete:
-    needs: [prepare, artifacts-ready, python-publish, npm-publish, docker, helm, audio, native]
+    needs: [prepare, artifacts-ready, python-publish, npm-publish, docker, helm, audio, native, sbom]
     if: >-
       always() && github.event_name == 'release' &&
       github.event.action == 'published' &&
