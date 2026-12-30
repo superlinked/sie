@@ -453,10 +453,11 @@ described above.
 
 Chat checks an upstream answer against the request's tools on a single node
 and in a cluster, streamed and buffered. The answer fails as an upstream error
-when it calls a function the request did not declare, calls any function under
-`tool_choice: "none"`, calls a function other than the one `tool_choice` names,
-makes several calls under `parallel_tool_calls: false`, or makes no call when
-`tool_choice` is `"required"` or names a function. Before output, a single node
+when it calls any function under `tool_choice: "none"` or without declared
+tools, calls a function other than the one `tool_choice` names, calls a function
+the request did not declare under `"required"`, makes several calls under
+`parallel_tool_calls: false`, or makes no call when `tool_choice` is
+`"required"` or names a function. Before output, a single node
 answers that failure with `502` `upstream_error` and a cluster with `500`
 `inference_error`, as each answers any other upstream failure, and the reason
 is `upstream_invalid_response`. A stream that
@@ -464,8 +465,14 @@ has already started ends with an error event. A streamed function name is
 checked as OpenAI clients assemble it, by concatenating the fragments of each
 call index. A fragment is delivered while the name so far begins a permitted
 name, so a stream can deliver the start of a name before the call fails. An
-upstream that repeats the whole name on every delta fails, because the
+upstream that repeats a declared name on every delta fails, because the
 concatenated name is not one the request declared.
+
+When `tool_choice` is `"auto"` or absent, a call to a function the request did
+not declare reaches the caller unchanged, as it does in a cluster from a model
+with local weights. Compare the name with your own tools before you run
+anything, and answer an unknown one with a `tool` message that says so, so that
+the model can correct itself.
 
 Tool function names must match `^[a-zA-Z0-9_-]{1,64}$`, the pattern
 OpenAI-compatible APIs accept, so a local and a remote profile accept the same

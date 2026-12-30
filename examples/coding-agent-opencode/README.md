@@ -216,7 +216,7 @@ cause on a `WARNING` line, `remote chat for zai-org/GLM-5.3-Flash failed:
 | `upstream answered 404` | `the upstream has no route for the configured model` | OpenRouter found no endpoint for the request, for example under the account's provider or data-policy settings |
 | `upstream answered` another `4xx` | `the upstream refused the request` | OpenRouter refused the request with that status |
 | `upstream sent an error instead of a chat answer` | `the upstream could not be reached, timed out or failed` | OpenRouter accepted the request, then sent an error, as it does when the provider it picked fails. An error whose `code` is an HTTP status is logged as `upstream sent error <status> instead of a chat answer` and gets that status's message |
-| anything else | `the upstream answered with something the server cannot accept` | OpenRouter's answer broke a rule the server holds every upstream to, for example a call to a function the request did not declare, or usage above the request's `max_tokens` |
+| anything else | `the upstream answered with something the server cannot accept` | OpenRouter's answer broke a rule the server holds every upstream to, for example several tool calls under `parallel_tool_calls: false`, or usage above the request's `max_tokens` |
 
 Pointed at OpenRouter directly, OpenCode would get the same model. Through SIE
 it uses one API and one model name, `zai-org/GLM-5.3-Flash`, which the cluster
@@ -260,10 +260,16 @@ The two server files:
 
 On this path OpenRouter parses the model's tool calls and reasoning. The server
 checks that each streamed tool call arrives with an id, a function name and
-arguments, that the calls keep to the request's `tools`, `tool_choice` and
+arguments, that the calls keep to the request's `tool_choice` and
 `parallel_tool_calls`, that every answer finishes with exact usage inside the
-declared window and the request's output cap, and reports that usage. OpenRouter
-returns reasoning in a `reasoning` field; the server passes it on as
+declared window and the request's output cap, and reports that usage. When the
+request declares tools and `tool_choice` is `"auto"` or absent, a call to a
+function that is not among them reaches the client, which must compare the name
+with its own tools before it runs anything. The server still refuses a call when
+the request declares no tools, and a name that only repeats a declared one, such
+as `read_fileread_file` (see
+[Controls and failure behavior](../../packages/sie_server/REMOTE_BACKENDS.md#controls-and-failure-behavior)).
+OpenRouter returns reasoning in a `reasoning` field; the server passes it on as
 `reasoning_content` when the request sets `include_reasoning`, as the recipe's
 `options` do, and drops it otherwise. OpenCode sends each earlier turn's
 reasoning back as `reasoning_content`, which the server forwards and OpenRouter
