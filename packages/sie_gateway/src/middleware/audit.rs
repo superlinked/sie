@@ -24,6 +24,7 @@ use tower::{Layer, Service};
 use tracing::info;
 
 use super::auth::request_token_id;
+use crate::http_error::error_reason;
 use crate::observability::metrics::AdmissionOutcomeSlot;
 
 #[derive(Clone)]
@@ -117,6 +118,9 @@ where
 
             let elapsed = start.elapsed();
             let status = response.status().as_u16();
+            // The error's stable code and a field name from a closed list, never
+            // its message: the message may repeat what the caller sent.
+            let (response, reason) = error_reason(response).await;
             // Never a raw reason string: a bounded enum label, or empty when no
             // gate recorded a verdict.
             let admission = admission_slot
@@ -138,6 +142,8 @@ where
                     method = %method,
                     endpoint = %path,
                     status = status,
+                    error_code = %reason.code,
+                    error_field = %reason.field,
                     admission = %admission,
                     token_id = %token_id,
                     model = %model,
@@ -238,12 +244,6 @@ mod tests {
         router: Router,
         slot: Option<AdmissionOutcomeSlot>,
     ) -> (StatusCode, Option<serde_json::Value>) {
-        let events = CapturedEvents::default();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(events.clone())
-            .finish();
-
         let mut request = Request::builder()
             .method("POST")
             .uri("/v1/embeddings")
@@ -252,13 +252,26 @@ mod tests {
         if let Some(slot) = slot {
             request.extensions_mut().insert(slot);
         }
+        let (response, record) = audit_request(router, request).await;
+        (response.status(), record)
+    }
+
+    async fn audit_request(
+        router: Router,
+        request: Request<Body>,
+    ) -> (Response, Option<serde_json::Value>) {
+        let events = CapturedEvents::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(events.clone())
+            .finish();
 
         let response = router
             .oneshot(request)
             .with_subscriber(subscriber)
             .await
             .expect("response");
-        (response.status(), events.api_request())
+        (response, events.api_request())
     }
 
     /// The placement contract in miniature: an admission layer that replaces
@@ -331,5 +344,82 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(record["status"], 200);
         assert_eq!(record["admission"], "");
+    }
+
+    /// A refused chat request through the real handler: the record names the
+    /// code and the field, holds nothing the caller wrote, and the caller gets
+    /// the answer as it was.
+    #[tokio::test]
+    async fn a_refusal_is_recorded_by_code_and_field_only() {
+        use crate::handlers::proxy::proxy_chat;
+        use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL};
+
+        let gateway = TestGateway::new(&[HYBRID_GENERATE_MODEL]).await;
+        let router = Router::new()
+            .route("/v1/chat/completions", post(proxy_chat))
+            .layer(AuditLayer::new())
+            .with_state(Arc::clone(&gateway.state));
+
+        for (field, value, code, recorded) in [
+            ("temperature", "zanzibar", "invalid_request", "temperature"),
+            ("verbosity", "zanzibar", "unsupported_field", "verbosity"),
+            ("thinking", "zanzibar", "unsupported_field", "thinking"),
+            ("zanzibar", "zanzibar", "unsupported_field", "other"),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "acme/chat",
+                        "messages": [{"role": "user", "content": "zanzibar"}],
+                        field: value,
+                    })
+                    .to_string(),
+                ))
+                .expect("request");
+            let (response, record) = audit_request(router.clone(), request).await;
+            let record = record.expect("audit record");
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{field}");
+            assert_eq!(record["status"], 400, "{field}");
+            assert_eq!(record["error_code"], code, "{field}");
+            assert_eq!(record["error_field"], recorded, "{field}");
+            assert!(!record.to_string().contains("zanzibar"), "{record}");
+
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(body["error"]["param"], field);
+        }
+    }
+
+    /// An error answer of unknown length is passed on without being read.
+    #[tokio::test]
+    async fn a_streamed_error_is_not_read() {
+        let router = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(|| async {
+                    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(
+                        r#"{"error":{"code":"invalid_request"}}"#,
+                    )]);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        [("content-type", "application/json")],
+                        Body::from_stream(chunks),
+                    )
+                }),
+            )
+            .layer(AuditLayer::new());
+
+        let (status, record) = audit_one_request(router, None).await;
+        let record = record.expect("audit record");
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(record["error_code"], "");
+        assert_eq!(record["error_field"], "");
     }
 }

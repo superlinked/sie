@@ -1116,6 +1116,8 @@ X-Payload-Fetch-Time: 0.0    # optional; only when payload-ref indirection was u
 
 Every 4xx and 5xx answer also carries `X-SIE-Request-Id`. A refusal from dispatched work keeps the id of that work; any other error, such as an auth refusal, an unknown route or a request refused before it was queued, gets a new id that the gateway logs at `info` with the method, path and status (`http_error::request_id_on_error`).
 
+The audit record of a request (`event="api_request"`, `middleware/audit.rs`) says why it was refused: `error_code` is the stable code of the error body, and `error_field` is the top-level request field that the error names. Neither holds anything the caller wrote. A caller can send any name as a field, so only names from a fixed list are logged, and any other name is logged as `other`. Both are empty for a success, and for an error whose body gives no code or names no field.
+
 ### 16.3 Pools and capacity isolation
 
 A **pool** is a group of GPU workers reserved for a specific workload — the answer to "I need guaranteed GPU capacity that isn't shared with other traffic." Every cluster has a `default` pool that uses all available workers. Custom pools are opt-in:
