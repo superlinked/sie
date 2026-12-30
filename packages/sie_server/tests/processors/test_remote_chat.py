@@ -761,7 +761,10 @@ async def test_usage_over_context_or_output_cap_fails_closed(remote: tuple, usag
     assert chunks[-1]["finish_reason"] == "error"
 
 
-async def test_unrequested_tool_is_rejected(remote: tuple) -> None:
+@pytest.mark.parametrize(("choice", "served"), [(None, True), ("auto", True), ("required", False)])
+async def test_an_undeclared_tool_call_is_served_only_when_the_model_chooses(
+    remote: tuple, choice: str | None, served: bool
+) -> None:
     respond(
         remote,
         frames=[
@@ -775,19 +778,22 @@ async def test_unrequested_tool_is_rejected(remote: tuple) -> None:
                                     "index": 0,
                                     "id": "call-a",
                                     "type": "function",
-                                    "function": {"name": "unrequested", "arguments": "{}"},
+                                    "function": {"name": "undeclared", "arguments": "{}"},
                                 }
                             ]
                         },
-                        "finish_reason": None,
+                        "finish_reason": "tool_calls",
                     }
                 ]
-            }
+            },
+            {"choices": [], "usage": USAGE},
+            "[DONE]",
         ],
     )
-    _msg, chunks = await run(remote, tools=[TOOL])
-    assert chunks[-1]["finish_reason"] == "error"
-    assert not any(chunk.get("tool_calls") for chunk in chunks)
+    _msg, chunks = await run(remote, tools=[TOOL], **({"tool_choice": choice} if choice else {}))
+    assert chunks[-1]["finish_reason"] == ("tool_calls" if served else "error")
+    names = [chunk["tool_calls"][0]["function"]["name"] for chunk in chunks if chunk.get("tool_calls")]
+    assert names == (["undeclared"] if served else [])
 
 
 @pytest.mark.parametrize(("fragments", "success"), [(["look", "up"], True), (["lookup", "lookup"], False)])

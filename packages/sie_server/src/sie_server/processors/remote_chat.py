@@ -67,18 +67,28 @@ def refuse_buffered_reasoning_logprobs(adapter: object, config: Any, *, logprobs
 
 
 def _check_tools(calls: dict[int, str], body: dict[str, Any], *, finished: bool) -> None:
+    """Raise when the ``calls`` of an upstream answer break the request's tool settings.
+
+    With ``tool_choice: "auto"`` a call to a function the request did not declare
+    is the model's mistake, which the caller can answer, so it is passed on.
+    """
     mode, name = normalize_tool_choice(body.get("tool_choice"))
-    allowed = {tool["function"]["name"] for tool in body.get("tools") or []}
-    if calls and (mode == "none" or not allowed or (not body.get("parallel_tool_calls", True) and len(calls) > 1)):
+    declared = {tool["function"]["name"] for tool in body.get("tools") or []}
+    if calls and (mode == "none" or not declared or (not body.get("parallel_tool_calls", True) and len(calls) > 1)):
         raise RemoteUpstreamError("upstream chat did not honor the requested tools")
-    permitted = {name} if name is not None and name in allowed else allowed if name is None else set()
+    permitted = declared if name is None else declared & {name}
     for value in calls.values():
-        if (finished and value not in permitted) or (
-            not finished and not any(candidate.startswith(value) for candidate in permitted)
-        ):
+        if value in permitted or (not finished and any(candidate.startswith(value) for candidate in permitted)):
+            continue
+        if mode != "auto" or _repeats_a_name(value, declared):
             raise RemoteUpstreamError("upstream chat called an unrequested tool")
     if finished and mode in ("required", "named") and not calls:
         raise RemoteUpstreamError("upstream chat omitted the required tool call")
+
+
+def _repeats_a_name(value: str, names: set[str]) -> bool:
+    """Whether ``value`` is one of ``names`` several times, as when a stream sends the whole name on every delta."""
+    return any(value.count(name) * len(name) == len(value) for name in names)
 
 
 def _terminal(usage: dict[str, Any], reasons: list[str], **kwargs: Any) -> GenerationChunk:

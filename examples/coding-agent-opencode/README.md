@@ -216,7 +216,7 @@ cause on a `WARNING` line, `remote chat for zai-org/GLM-5.3-Flash failed:
 | `upstream answered 404` | `the upstream has no route for the configured model` | OpenRouter found no endpoint for the request, for example under the account's provider or data-policy settings |
 | `upstream answered` another `4xx` | `the upstream refused the request` | OpenRouter refused the request with that status |
 | `upstream sent an error instead of a chat answer` | `the upstream could not be reached, timed out or failed` | OpenRouter accepted the request, then sent an error, as it does when the provider it picked fails. An error whose `code` is an HTTP status is logged as `upstream sent error <status> instead of a chat answer` and gets that status's message |
-| anything else | `the upstream answered with something the server cannot accept` | OpenRouter's answer broke a rule the server holds every upstream to, for example a call to a function the request did not declare, or usage above the request's `max_tokens` |
+| anything else | `the upstream answered with something the server cannot accept` | OpenRouter's answer broke a rule the server holds every upstream to, for example several tool calls under `parallel_tool_calls: false`, or usage above the request's `max_tokens` |
 
 Pointed at OpenRouter directly, OpenCode would get the same model. Through SIE
 it uses one API and one model name, `zai-org/GLM-5.3-Flash`, which the cluster
