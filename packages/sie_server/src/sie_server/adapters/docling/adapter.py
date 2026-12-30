@@ -132,7 +132,10 @@ def _positive_finite_float(name: str, value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         msg = f"{name} must be a positive finite number"
         raise ValueError(msg)
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except OverflowError:
+        parsed = math.inf
     if not math.isfinite(parsed) or parsed <= 0:
         msg = f"{name} must be a positive finite number"
         raise ValueError(msg)
@@ -175,7 +178,9 @@ class DoclingAdapter(BaseAdapter):
 
     A PDF or image that is not finished within ``document_timeout_s`` fails with
     ``INPUT_TOO_LONG`` rather than being returned in part. Docling has no time
-    limit for the other formats.
+    limit for the other formats. A request may ask for another limit with
+    ``options={"document_timeout_s": 120}``, and gets at most the adapter's
+    ``max_document_timeout_s``, which is ``document_timeout_s`` when not set.
 
     OCR is disabled by default for speed and predictability. Pass
     ``options={"ocr": True}`` per request to enable it.
@@ -208,6 +213,7 @@ class DoclingAdapter(BaseAdapter):
         max_num_pages: int = 100,
         max_file_size_bytes: int = 16 * 1024 * 1024,
         document_timeout_s: float = 90.0,
+        max_document_timeout_s: float | None = None,
         package_artifact_root: str | Path | None = None,
         package_artifact_manifest_sha256: str | None = None,
         **kwargs: Any,
@@ -218,6 +224,13 @@ class DoclingAdapter(BaseAdapter):
         self._max_num_pages = _positive_int("max_num_pages", max_num_pages)
         self._max_file_size_bytes = _positive_int("max_file_size_bytes", max_file_size_bytes)
         self._document_timeout_s = _positive_finite_float("document_timeout_s", document_timeout_s)
+        self._max_document_timeout_s = (
+            self._document_timeout_s
+            if max_document_timeout_s is None
+            else _positive_finite_float("max_document_timeout_s", max_document_timeout_s)
+        )
+        if self._max_document_timeout_s < self._document_timeout_s:
+            raise ValueError("max_document_timeout_s must be at least document_timeout_s")
         self._loaded = False
         self._device: str | None = None
         self._converters: dict[bool, Any] = {}
@@ -242,6 +255,7 @@ class DoclingAdapter(BaseAdapter):
                 warm_converter,
                 _TINY_PDF_BYTES,
                 format_hint="pdf",
+                timeout_s=self._document_timeout_s,
             )
             if warm_error is not None:
                 raise RuntimeError(warm_error.message)
@@ -263,6 +277,7 @@ class DoclingAdapter(BaseAdapter):
                 ocr_converter,
                 _TINY_PDF_BYTES,
                 format_hint="pdf",
+                timeout_s=self._document_timeout_s,
             )
             if ocr_warm_error is not None:
                 raise RuntimeError(ocr_warm_error.message)
@@ -321,7 +336,18 @@ class DoclingAdapter(BaseAdapter):
             raise RuntimeError(msg)
 
         ocr_enabled = bool(options and options.get("ocr"))
-        results = self._run_extract(items, ocr_enabled=ocr_enabled)
+        asked = options.get("document_timeout_s") if options else None
+        try:
+            timeout_s = (
+                self._document_timeout_s
+                if asked is None
+                else min(_positive_finite_float("document_timeout_s", asked), self._max_document_timeout_s)
+            )
+        except ValueError as exc:
+            error = ExtractItemError(code=ErrorCode.INVALID_INPUT.value, message=str(exc))
+            results: list[tuple[dict[str, Any], int, ExtractItemError | None]] = [({}, 0, error) for _ in items]
+        else:
+            results = self._run_extract(items, ocr_enabled=ocr_enabled, timeout_s=timeout_s)
 
         data = [result for result, _pages, _error in results]
         # Unit-meter seam (§7): the canonical parse/OCR billing dimension is
@@ -347,6 +373,7 @@ class DoclingAdapter(BaseAdapter):
         items: list[Item],
         *,
         ocr_enabled: bool,
+        timeout_s: float,
     ) -> list[tuple[dict[str, Any], int, ExtractItemError | None]]:
         """Run extract per-item, serially.
 
@@ -359,13 +386,14 @@ class DoclingAdapter(BaseAdapter):
         is the number of document pages Docling processed, including for partial
         conversions and export failures, and 0 for a document that ran out of time.
         """
-        return [self._extract_one(item, ocr_enabled=ocr_enabled) for item in items]
+        return [self._extract_one(item, ocr_enabled=ocr_enabled, timeout_s=timeout_s) for item in items]
 
     def _extract_one(
         self,
         item: Item,
         *,
         ocr_enabled: bool,
+        timeout_s: float,
     ) -> tuple[dict[str, Any], int, ExtractItemError | None]:
         # Prefer document when both are provided: PDF/DOCX/HTML carry layout
         # that Docling's pipeline exploits; an image is the rasterized
@@ -404,7 +432,7 @@ class DoclingAdapter(BaseAdapter):
             format_hint = first_image.get("format") or "png"
         try:
             converter = self._get_converter(ocr_enabled=ocr_enabled)
-            return self._convert_bytes(converter, payload, format_hint=format_hint)
+            return self._convert_bytes(converter, payload, format_hint=format_hint, timeout_s=timeout_s)
         except Exception as exc:  # noqa: BLE001 - per-item failure must not poison the batch
             logger.warning("Docling conversion raised error_type=%s", type(exc).__name__)
             return {}, 0, ExtractItemError(code=ErrorCode.INFERENCE_ERROR.value, message=_ERR_CONVERSION_FAILED)
@@ -424,6 +452,7 @@ class DoclingAdapter(BaseAdapter):
         data: bytes,
         *,
         format_hint: str | None,
+        timeout_s: float,
     ) -> tuple[dict[str, Any], int, ExtractItemError | None]:
         from docling.datamodel.base_models import (  # ty: ignore[unresolved-import]
             ConversionStatus,
@@ -431,10 +460,13 @@ class DoclingAdapter(BaseAdapter):
             InputFormat,
         )
 
+        from sie_server.adapters.docling.pipeline import document_timeout_s
+
         # Docling auto-detects format from bytes; the hint becomes the source name
         # (used for logging + extension-based fallback when sniffing is ambiguous).
         source_name = f"document.{format_hint}" if format_hint else "document"
         stream = DocumentStream(name=source_name, stream=io.BytesIO(data))
+        document_timeout_s.set(timeout_s)
         result = converter.convert(
             stream,
             raises_on_error=False,
@@ -458,7 +490,7 @@ class DoclingAdapter(BaseAdapter):
                 total = result.input.page_count
                 message = (
                     f"Only {total - len(missing_pages)} of {total} pages were read in the "
-                    f"{self._document_timeout_s:g} seconds that a document may take."
+                    f"{timeout_s:g} seconds that a document may take."
                 )
                 if total > 1:
                     message += " Send it in smaller parts."
