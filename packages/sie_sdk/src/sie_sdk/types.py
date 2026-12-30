@@ -372,6 +372,8 @@ class ModelCapabilities(TypedDict, total=False):
     """
 
     streaming: bool | None
+    chat: bool | None
+    """``False`` for a generation model that takes a prompt but no chat messages."""
     grammar: list[str]
     tools: bool
     lora_adapters: list[str]

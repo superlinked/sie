@@ -3351,6 +3351,13 @@
       "ModelCapabilitiesWire": {
         "description": "Capability summary surfaced on each entry of ``GET /v1/models``.\n\nMirrors the JSON shape constructed in\n``types/model.rs::to_model_info_value``. All fields are optional —\ntheir presence depends on what the model config declares.\n\nThese flags indicate that a model *supports* a task — they are NOT a\nprecision-independent quality SLA. A flag is true at the model level even\nwhen quality is profile/precision-dependent (e.g. ``sql`` quality regresses\nunder FP8; route SQL-critical traffic to a BF16 bundle via the ``sql``\nalias). Treat them as \"can do this\", not \"guaranteed to score X\".",
         "properties": {
+          "chat": {
+            "description": "Whether the model answers chat requests. ``false`` for a generation\nmodel that only takes a prompt: send it to ``/v1/generate`` or\n``/v1/completions``. Defaults to true for generation models when omitted\nfrom older configs.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "code": {
             "description": "Whether the model is validated for code generation — backs the\n``model=\"code\"`` alias. Informational only; never request-gated.",
             "type": "boolean"

@@ -17,6 +17,7 @@ tasks:
     capabilities:
       grammar: []
       streaming: true
+      chat: false
       tools: false
     chat_template_kwargs: {}
 max_sequence_length: 2560

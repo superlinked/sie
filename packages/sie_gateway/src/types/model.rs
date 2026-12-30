@@ -139,6 +139,12 @@ pub struct ModelInfoExtras {
     /// means the model has no generation task; a generation task with no
     /// explicit capability inherits the worker default of ``true``.
     pub streaming_supported: Option<bool>,
+    /// Resolved ``tasks.generate.capabilities.chat`` value. ``None`` means
+    /// the model has no generation task; a generation task with no explicit
+    /// capability chats. A chat request to a model that declares ``false`` is
+    /// refused before dispatch, because the worker could only refuse it after
+    /// loading the model.
+    pub chat_supported: Option<bool>,
     /// ``tasks.generate.grammar_profile`` from the model YAML — the name of a
     /// profile that grammar-constrained requests must be served on. When set,
     /// the chat/completions/generate handlers rewrite a grammar request's model
@@ -377,6 +383,12 @@ impl ModelInfoExtras {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true),
                 );
+                extras.chat_supported = Some(
+                    capabilities
+                        .and_then(|m| m.get("chat"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                );
                 // ``tasks.generate.grammar_profile: <name>`` — optional profile
                 // that grammar requests are routed to (the gateway rewrites the
                 // model id to ``{model}:{name}``). Absent => no rewrite.
@@ -575,6 +587,7 @@ impl ModelInfoExtras {
                 declares_no_reasoning: false,
                 grammar_capabilities: None,
                 streaming_supported: None,
+                chat_supported: None,
                 grammar_profile: None,
                 profile_parents: HashMap::new(),
                 tools_supported: None,
@@ -1044,6 +1057,7 @@ impl ModelEntry {
                 "profile_lora_adapters": self.info_extras.profile_lora_adapters,
                 "grammar": self.info_extras.grammar_capabilities,
                 "streaming": self.info_extras.streaming_supported,
+                "chat": self.info_extras.chat_supported,
                 "tools": self.info_extras.tools_supported,
                 "code": self.info_extras.code,
                 "sql": self.info_extras.sql,
@@ -1965,6 +1979,21 @@ tasks:
         .unwrap();
         let extras = ModelInfoExtras::from_yaml_raw(&raw);
         assert_eq!(extras.tools_supported, Some(true));
+    }
+
+    #[test]
+    fn test_model_info_extras_chat_capability_defaults_to_true() {
+        let chat = |tasks: &str| {
+            let raw: serde_json::Value =
+                serde_saphyr::from_str(&format!("name: m\ntasks:\n{tasks}")).unwrap();
+            ModelInfoExtras::from_yaml_raw(&raw).chat_supported
+        };
+        assert_eq!(chat("  generate: {}\n"), Some(true));
+        assert_eq!(
+            chat("  generate:\n    capabilities:\n      chat: false\n"),
+            Some(false)
+        );
+        assert_eq!(chat("  score: {}\n"), None);
     }
 
     #[test]

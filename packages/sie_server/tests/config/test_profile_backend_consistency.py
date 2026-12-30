@@ -128,6 +128,21 @@ def test_guardian_task_pins_harm_risk() -> None:
     }
 
 
+def test_models_without_a_plain_chat_template_declare_it() -> None:
+    """The gateway loads a model for a chat request unless its config says ``chat: false``.
+
+    MADLAD-400 has no chat template. TranslateGemma's template refuses a plain
+    message: it needs a source and a target language, which chat cannot carry.
+    """
+    declared = set()
+    for path in MODELS_DIR.glob("*.yaml"):
+        data = yaml.safe_load(path.read_text()) or {}
+        generate = (data.get("tasks") or {}).get("generate") or {}
+        if (generate.get("capabilities") or {}).get("chat") is False:
+            declared.add(data["sie_id"])
+    assert declared == {"google/madlad400-3b-mt", "google/translategemma-4b-it"}
+
+
 QWEN3GUARD_PROFILES = sorted(MODELS_DIR.glob("Qwen__Qwen3Guard-Gen-*.yaml"))
 
 

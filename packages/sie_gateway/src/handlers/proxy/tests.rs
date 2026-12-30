@@ -14737,6 +14737,7 @@ fn entry_with_per_profile_adapters() -> crate::types::model::ModelEntry {
         declares_no_reasoning: false,
         grammar_capabilities: None,
         streaming_supported: None,
+        chat_supported: None,
         grammar_profile: None,
         profile_parents: std::collections::HashMap::new(),
         tools_supported: None,

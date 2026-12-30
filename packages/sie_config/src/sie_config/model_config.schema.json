@@ -99,6 +99,11 @@
           "title": "Streaming",
           "type": "boolean"
         },
+        "chat": {
+          "default": true,
+          "title": "Chat",
+          "type": "boolean"
+        },
         "tools": {
           "default": false,
           "title": "Tools",
@@ -140,6 +145,7 @@
           "default": {
             "grammar": [],
             "streaming": true,
+            "chat": true,
             "tools": false,
             "code": false,
             "sql": false,
