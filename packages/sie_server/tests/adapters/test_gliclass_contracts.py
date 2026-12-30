@@ -1,12 +1,18 @@
+import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
+from gliclass import GLiClassModel
+from sie_server.adapters import gliclass as gliclass_adapter
 from sie_server.adapters.errors import InputTooLongError
 from sie_server.adapters.gliclass import GLiClassAdapter
+from sie_server.core.load_errors import LoadErrorClass, classify_load_error
 from sie_server.types.inputs import Item
+from tokenizers import Tokenizer, models, pre_tokenizers
 
 
 class _CountingTokenizer:
@@ -121,6 +127,17 @@ def test_fewer_class_slots_than_labels_is_an_overflow() -> None:
         adapter.extract([Item(text="hello")], labels=["positive", "negative"])
 
 
+def _tokenizer_checkpoint(path: Path, **config: object) -> Path:
+    """Tokenizer files of a checkpoint: a word-level vocabulary and ``config`` as tokenizer_config.json."""
+    words = ["[UNK]", "[PAD]", "[CLS]", "[SEP]", "<<LABEL>>", "<<SEP>>", "positive", "good"]
+    backend = Tokenizer(models.WordLevel({word: index for index, word in enumerate(words)}, unk_token="[UNK]"))  # noqa: S106
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    backend.save(str(path / "tokenizer.json"))
+    special = {"unk_token": "[UNK]", "pad_token": "[PAD]", "cls_token": "[CLS]", "sep_token": "[SEP]"}
+    (path / "tokenizer_config.json").write_text(json.dumps({**special, **config}), encoding="utf-8")
+    return path
+
+
 class TestTokenizerLoading:
     def test_transformers5_tokenizer_class_falls_back_to_fast_tokenizer(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import transformers
@@ -134,6 +151,7 @@ class TestTokenizerLoading:
             calls.append((name, kwargs))
             return "fast-tokenizer"
 
+        monkeypatch.setattr(gliclass_adapter, "get_tokenizer_config", lambda name, **kwargs: {})
         monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", auto)
         monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained", fast)
         adapter = GLiClassAdapter("org/model", revision="abc123")
@@ -147,10 +165,81 @@ class TestTokenizerLoading:
         def auto(name: str, **kwargs: object) -> object:
             raise ValueError("Unrecognized model identifier")
 
+        monkeypatch.setattr(gliclass_adapter, "get_tokenizer_config", lambda name, **kwargs: {})
         monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", auto)
 
         with pytest.raises(ValueError, match="Unrecognized model identifier"):
             GLiClassAdapter("org/model")._load_tokenizer({})
+
+    @pytest.mark.parametrize("tokenizer_class", ["DebertaV2Tokenizer", "TokenizersBackend"])
+    @pytest.mark.parametrize(
+        "extra", [["<<LABEL>>", "<<SEP>>"], {"label_token": "<<LABEL>>", "sep_token_2": "<<SEP>>"}]
+    )
+    def test_extra_special_tokens_load_as_a_list_or_a_mapping(
+        self, tmp_path: Path, tokenizer_class: str, extra: list[str] | dict[str, str]
+    ) -> None:
+        checkpoint = _tokenizer_checkpoint(tmp_path, tokenizer_class=tokenizer_class, extra_special_tokens=extra)
+
+        tokenizer = GLiClassAdapter(str(checkpoint))._load_tokenizer({})
+
+        assert {"<<LABEL>>", "<<SEP>>"} <= set(tokenizer.all_special_tokens)
+        ids = tokenizer("<<LABEL>>positive<<SEP>>good")["input_ids"]
+        assert tokenizer.convert_ids_to_tokens(ids)[:4] == ["<<LABEL>>", "positive", "<<SEP>>", "good"]
+
+    def test_a_missing_tokenizer_config_keeps_its_own_error(self, tmp_path: Path) -> None:
+        with pytest.raises((OSError, ValueError)):
+            GLiClassAdapter(str(tmp_path))._load_tokenizer({})
+
+
+class TestCalibrationHead:
+    """The bundled gliclass library ignores a checkpoint's calibration head."""
+
+    @pytest.fixture
+    def loaded(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """Names of the weights a load reads; the config comes from the checkpoint directory."""
+        names: list[str] = []
+
+        def weights(name: str, **_: object) -> object:
+            names.append(name)
+            raise RuntimeError("weights were read")
+
+        monkeypatch.setattr(GLiClassModel, "from_pretrained", weights)
+        return names
+
+    @staticmethod
+    def _checkpoint(path: Path, **overrides: object) -> str:
+        config = {
+            "model_type": "GLiClass",
+            "architecture_type": "uni-encoder",
+            "encoder_config": {"model_type": "deberta-v2", "hidden_size": 8, "num_hidden_layers": 1},
+            **overrides,
+        }
+        (path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        return str(path)
+
+    @pytest.mark.parametrize("encoder", ["deberta-v2", "unknown-to-this-transformers"])
+    def test_a_checkpoint_with_a_calibration_head_is_refused_before_its_weights_load(
+        self, tmp_path: Path, loaded: list[str], encoder: str
+    ) -> None:
+        checkpoint = self._checkpoint(tmp_path, use_calibrator=True, encoder_config={"model_type": encoder})
+
+        with pytest.raises(ValueError, match="use_calibrator") as refused:
+            GLiClassAdapter(checkpoint).load("cpu")
+
+        assert loaded == []
+        assert checkpoint in str(refused.value)
+        assert classify_load_error(refused.value).error_class is LoadErrorClass.CONFIG
+
+    @pytest.mark.parametrize("overrides", [{}, {"use_calibrator": False}])
+    def test_a_checkpoint_without_one_loads(
+        self, tmp_path: Path, loaded: list[str], overrides: dict[str, object]
+    ) -> None:
+        checkpoint = self._checkpoint(tmp_path, **overrides)
+
+        with pytest.raises(RuntimeError, match="weights were read"):
+            GLiClassAdapter(checkpoint).load("cpu")
+
+        assert loaded == [checkpoint]
 
 
 class TestModernBertRopeCompatibility:
