@@ -275,6 +275,7 @@ def test_a_request_sent_just_before_the_end_of_stdin_is_answered() -> None:
         ({"SIE_BASE_URL": f"https://user:pw@{_HOST}", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must not carry credentials"),
         ({"SIE_BASE_URL": f"https://<{_HOST}>", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must name a host"),
         ({"SIE_BASE_URL": f"https://my {_HOST}", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must name a host"),
+        ({"SIE_BASE_URL": f"https://user:pw@my {_HOST}"}, "SIE_BASE_URL must name a host"),
         ({"SIE_API_KEY": f"\u201c{_KEY}\u201d"}, "SIE_API_KEY must be ASCII"),
         ({"SIE_API_KEY": f"{_KEY}\x01"}, "SIE_API_KEY contains a control character"),
     ],
@@ -288,6 +289,12 @@ def test_unusable_settings_end_with_one_line_on_stderr(variables: dict[str, str]
     assert result.stderr.count("\n") == 1
     assert _KEY not in result.stderr
     assert _HOST not in result.stderr
+
+
+def test_a_url_with_a_user_and_password_needs_no_key() -> None:
+    result = _run(_env(SIE_BASE_URL=f"https://user:pw@{_HOST}"))
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_env_file_of_the_project_is_not_read(tmp_path: Path) -> None:
@@ -334,11 +341,11 @@ class _Session:
     async def receive(self) -> Any:
         return (await self.answers.receive()).message.root
 
-    async def start_call(self) -> None:
-        await self.send(id=1, method="initialize", params=_INITIALIZE)
-        assert (await self.receive()).id == 1
+    async def start_call(self, request_id: int = 2) -> None:
+        await self.send(id="initialize", method="initialize", params=_INITIALIZE)
+        assert (await self.receive()).id == "initialize"
         await self.send(method="notifications/initialized")
-        await self.send(id=2, method="tools/call", params=_CALL)
+        await self.send(id=request_id, method="tools/call", params=_CALL)
 
     async def cancel_call(self) -> None:
         await self.send(method="notifications/cancelled", params={"requestId": 2})
@@ -375,6 +382,18 @@ async def test_cancel_ends_a_running_call(fake_sie: _FakeSIE, monkeypatch: pytes
         await session.assert_still_serves()
 
 
+async def test_a_cancel_right_after_its_call_ends_the_call(fake_sie: _FakeSIE, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", fake_sie.url)
+    async with _session() as session:
+        await session.start_call()
+
+        await session.cancel_call()
+
+        assert (await session.receive()).error.message == "Request cancelled"
+        assert not fake_sie.received.is_set()
+        await session.assert_still_serves()
+
+
 async def test_cancel_during_the_answer_leaves_the_server_running(
     fake_sie: _FakeSIE, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -400,5 +419,23 @@ async def test_a_cancel_that_names_no_request_is_dropped(
 
         await session.send(method="notifications/cancelled", params=params)
 
+        assert "Paid in full." in str((await session.receive()).result)
+        await session.assert_still_serves()
+
+
+@pytest.mark.parametrize(("request_id", "equal"), [(1, True), (0, False)])
+async def test_a_boolean_cancels_no_call(
+    fake_sie: _FakeSIE, monkeypatch: pytest.MonkeyPatch, request_id: int, equal: bool
+) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", fake_sie.url)
+    fake_sie.answer.clear()
+    async with _session() as session:
+        await session.start_call(request_id)
+        assert await anyio.to_thread.run_sync(fake_sie.received.wait, _TIMEOUT_S)
+
+        await session.send(method="notifications/cancelled", params={"requestId": equal})
+        await anyio.wait_all_tasks_blocked()
+
+        fake_sie.answer.set()
         assert "Paid in full." in str((await session.receive()).result)
         await session.assert_still_serves()

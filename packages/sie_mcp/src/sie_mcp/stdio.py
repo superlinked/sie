@@ -10,7 +10,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
-from mcp.types import CallToolRequest, ErrorData, JSONRPCNotification, RequestId, ServerResult
+from mcp.types import CallToolRequest, ErrorData, JSONRPCNotification, JSONRPCRequest, RequestId, ServerResult
 
 from sie_mcp.config import MCPConfig
 from sie_mcp.server import build_server
@@ -28,9 +28,11 @@ class _MessagesWithoutCancels:
     """The client's messages for the MCP session, without its cancel notifications.
 
     The session stops for good when a cancel reaches it while the answer to the same request
-    is on its way out. So it never sees one: a cancel ends its running tool call here, and one
-    for any other request is dropped. The session reads directly from ``incoming``, because a
-    stream in between would tell it that the client left before it has answered the last request.
+    is on its way out. So it never sees one: a cancel ends its tool call here, and one for any
+    other request is dropped. Each call gets its scope before the session sees it, because the
+    session reads on, perhaps a cancel, before the call runs. The session reads directly from
+    ``incoming``, because a stream in between would tell it that the client left before it has
+    answered the last request.
     """
 
     def __init__(
@@ -51,12 +53,14 @@ class _MessagesWithoutCancels:
     async def __anext__(self) -> SessionMessage | Exception:
         while True:
             message = await anext(self._incoming)
-            notification = message.message.root if isinstance(message, SessionMessage) else None
-            if not isinstance(notification, JSONRPCNotification) or notification.method != "notifications/cancelled":
+            content = message.message.root if isinstance(message, SessionMessage) else None
+            if isinstance(content, JSONRPCRequest) and content.method == "tools/call":
+                self._calls[content.id] = anyio.CancelScope()
+            if not isinstance(content, JSONRPCNotification) or content.method != "notifications/cancelled":
                 return message
-            request_id = (notification.params or {}).get("requestId")
-            # The client can send any JSON value here, also one that cannot be a key.
-            call = self._calls.get(request_id) if isinstance(request_id, str | int) else None
+            request_id = (content.params or {}).get("requestId")
+            # The client can send any JSON value here: one that cannot be a key, or ``true``, which equals 1.
+            call = self._calls.get(request_id) if type(request_id) in (str, int) else None
             if call is not None:
                 call.cancel()
 
@@ -77,8 +81,7 @@ async def serve(
 
     async def handle_cancellable_call(request: CallToolRequest) -> ServerResult:
         request_id = server.request_context.request_id
-        with anyio.CancelScope() as scope:
-            calls[request_id] = scope
+        with calls[request_id]:
             try:
                 return await handle_call(request)
             finally:

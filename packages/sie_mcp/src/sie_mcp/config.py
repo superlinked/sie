@@ -345,9 +345,11 @@ class MCPConfig:
             reason = str(exc).partition(", got ")[0]
             msg = reason.replace("base_url", "SIE_BASE_URL").replace("api_key", "SIE_API_KEY")
             raise ValueError(msg) from None
-        url = config.sie_base_url
+        url = urlsplit(config.sie_base_url)
         # To such a host the SDK sends no User-Agent of ours, so the server could not start.
-        if urlsplit(url).scheme.lower() == "https" and not base_url_accepts_origin_credentials(url):
+        # With a user and password in the URL it sends none anyway, so only the host counts here.
+        host = url.netloc.rpartition("@")[2]
+        if url.scheme.lower() == "https" and not base_url_accepts_origin_credentials(f"https://{host}"):
             msg = (
                 "SIE_BASE_URL must name a host without spaces or characters such as '<', as in https://sie.example.com"
             )
