@@ -11,8 +11,9 @@
 //! ``detail`` refusals that reach an OpenAI-compatible route from outside its
 //! handler, such as the auth middleware's.
 
-use axum::body::{to_bytes, Body, HttpBody};
+use axum::body::{to_bytes, Body, Bytes, HttpBody};
 use axum::extract::Request;
+use axum::http::response::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -418,28 +419,9 @@ fn is_json(headers: &HeaderMap) -> bool {
 /// OpenAI-compatible routes applies it to theirs. Successes pass through
 /// untouched.
 pub async fn openai_error_response(response: Response) -> Response {
-    let status = response.status();
-    if !(status.is_client_error() || status.is_server_error()) {
-        return response;
-    }
-    let fits = response
-        .body()
-        .size_hint()
-        .upper()
-        .is_some_and(|len| len <= MAX_ERROR_BODY as u64);
-    if !fits || !is_json(response.headers()) || !is_unencoded(response.headers()) {
-        return response;
-    }
-    let (mut parts, body) = response.into_parts();
-    let bytes = match to_bytes(body, MAX_ERROR_BODY).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let failed = futures_util::stream::once(std::future::ready(Err::<
-                axum::body::Bytes,
-                axum::Error,
-            >(error)));
-            return Response::from_parts(parts, Body::from_stream(failed));
-        }
+    let (mut parts, bytes) = match read_json_error(response).await {
+        Ok(read) => read,
+        Err(response) => return *response,
     };
     let rendered = serde_json::from_slice::<Value>(&bytes)
         .ok()
@@ -452,6 +434,212 @@ pub async fn openai_error_response(response: Response) -> Response {
         .headers
         .insert(header::CONTENT_LENGTH, HeaderValue::from(rendered.len()));
     Response::from_parts(parts, Body::from(rendered))
+}
+
+/// The parts and the bytes of a 4xx or 5xx JSON answer, or the answer as it
+/// was when it is no error, no plain JSON, of unknown length or over 1 MiB.
+/// An answer whose body fails while it is read fails again for the next reader.
+async fn read_json_error(response: Response) -> Result<(Parts, Bytes), Box<Response>> {
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return Err(Box::new(response));
+    }
+    let fits = response
+        .body()
+        .size_hint()
+        .upper()
+        .is_some_and(|len| len <= MAX_ERROR_BODY as u64);
+    if !fits || !is_json(response.headers()) || !is_unencoded(response.headers()) {
+        return Err(Box::new(response));
+    }
+    let (parts, body) = response.into_parts();
+    match to_bytes(body, MAX_ERROR_BODY).await {
+        Ok(bytes) => Ok((parts, bytes)),
+        Err(error) => {
+            let failed =
+                futures_util::stream::once(std::future::ready(Err::<Bytes, axum::Error>(error)));
+            Err(Box::new(Response::from_parts(
+                parts,
+                Body::from_stream(failed),
+            )))
+        }
+    }
+}
+
+/// Why an error answer refused its request, in words that are safe in a log.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ErrorReason {
+    /// The answer's stable code, or empty when it carries none.
+    pub(crate) code: String,
+    /// The request field the answer names: one of [`LOGGED_FIELDS`],
+    /// `"other"` for any other name, or empty when it names none.
+    pub(crate) field: &'static str,
+}
+
+/// The request fields a log line may name. A caller can send any name as a
+/// field, so a name outside this list is caller text and is never logged.
+const LOGGED_FIELDS: &[&str] = &[
+    "add_generation_prompt",
+    "audio",
+    "background",
+    "best_of",
+    "bundle",
+    "cache_control",
+    "chat_template_kwargs",
+    "client_metadata",
+    "context_management",
+    "continue_final_message",
+    "conversation",
+    "dimensions",
+    "documents",
+    "echo",
+    "enable_thinking",
+    "encoding_format",
+    "extra_body",
+    "file",
+    "frequency_penalty",
+    "function_call",
+    "functions",
+    "gpu_caps",
+    "gpus",
+    "grammar",
+    "guided_choice",
+    "guided_grammar",
+    "guided_json",
+    "guided_regex",
+    "ignore_eos",
+    "images",
+    "include",
+    "include_reasoning",
+    "input",
+    "inputs",
+    "instruction",
+    "instructions",
+    "items",
+    "language",
+    "length_penalty",
+    "logit_bias",
+    "logprobs",
+    "lora",
+    "lora_adapter",
+    "lora_id",
+    "max_completion_tokens",
+    "max_new_tokens",
+    "max_output_tokens",
+    "max_tokens",
+    "max_tokens_per_doc",
+    "messages",
+    "metadata",
+    "min_p",
+    "min_tokens",
+    "minimum_worker_count",
+    "mm_processor_kwargs",
+    "modalities",
+    "model",
+    "n",
+    "name",
+    "options",
+    "output_config",
+    "parallel_tool_calls",
+    "params",
+    "pinned_models",
+    "prediction",
+    "presence_penalty",
+    "previous_response_id",
+    "priority",
+    "prompt",
+    "prompt_cache_key",
+    "provider",
+    "query",
+    "questions",
+    "queue_pool",
+    "reasoning",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "return_documents",
+    "routing_key",
+    "safety_identifier",
+    "schema_in_prompt",
+    "seed",
+    "segment",
+    "service_tier",
+    "skip_special_tokens",
+    "speed",
+    "state",
+    "stop",
+    "stop_sequences",
+    "store",
+    "stream",
+    "stream_format",
+    "stream_options",
+    "structured_outputs",
+    "suffix",
+    "system",
+    "temperature",
+    "text",
+    "thinking",
+    "timestamp_granularities",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_n",
+    "top_p",
+    "truncation",
+    "ttl_seconds",
+    "typical_p",
+    "user",
+    "verbosity",
+    "voice",
+    "web_search_options",
+];
+
+/// The [`ErrorReason`] of an answer, and the answer itself, unchanged.
+pub(crate) async fn error_reason(response: Response) -> (Response, ErrorReason) {
+    let (parts, bytes) = match read_json_error(response).await {
+        Ok(read) => read,
+        Err(response) => return (*response, ErrorReason::default()),
+    };
+    let reason = serde_json::from_slice::<Value>(&bytes)
+        .map(|body| reason_from_body(&body))
+        .unwrap_or_default();
+    (Response::from_parts(parts, Body::from(bytes)), reason)
+}
+
+/// Reads the `error` envelopes of the OpenAI-compatible and Messages routes
+/// and the `detail` envelope of the others.
+fn reason_from_body(body: &Value) -> ErrorReason {
+    let Some(error) = body.get("error").or_else(|| body.get("detail")) else {
+        return ErrorReason::default();
+    };
+    let text = |key: &str| error.get(key).and_then(Value::as_str);
+    ErrorReason {
+        code: ["code", "sie_code", "type"]
+            .into_iter()
+            .find_map(text)
+            .filter(|code| is_stable_code(code))
+            .unwrap_or_default()
+            .to_string(),
+        field: text("param").map(logged_field).unwrap_or_default(),
+    }
+}
+
+fn is_stable_code(code: &str) -> bool {
+    code.len() <= 64
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The top-level field of `param`: `messages` for `messages[0].content`.
+fn logged_field(param: &str) -> &'static str {
+    let name = param.split(['.', '[']).next().unwrap_or_default();
+    LOGGED_FIELDS
+        .iter()
+        .find(|field| **field == name)
+        .copied()
+        .unwrap_or("other")
 }
 
 /// Middleware that gives every `detail` error answer on the OpenAI-compatible
@@ -632,6 +820,119 @@ mod tests {
         assert_eq!(err["type"], "server_error");
         assert_eq!(err["code"], "transport_failure");
         assert!(err["param"].is_null());
+    }
+
+    mod error_reasons {
+        use super::*;
+        use std::collections::BTreeSet;
+
+        fn reason(body: Value) -> ErrorReason {
+            reason_from_body(&body)
+        }
+
+        fn of(code: &str, field: &'static str) -> ErrorReason {
+            ErrorReason {
+                code: code.to_string(),
+                field,
+            }
+        }
+
+        #[test]
+        fn every_envelope_gives_its_code_and_its_top_level_field() {
+            for (body, expected) in [
+                (
+                    json!({"error": {"code": "unsupported_field", "param": "reasoning_effort"}}),
+                    of("unsupported_field", "reasoning_effort"),
+                ),
+                (
+                    json!({"error": {"code": "invalid_request", "param": "messages[3].content[0].text"}}),
+                    of("invalid_request", "messages"),
+                ),
+                (
+                    json!({"error": {"code": "invalid_request", "param": null}}),
+                    of("invalid_request", ""),
+                ),
+                (
+                    json!({"detail": {"code": "INVALID_REQUEST", "message": "bad"}}),
+                    of("INVALID_REQUEST", ""),
+                ),
+                (
+                    json!({"type": "error", "error": {"type": "invalid_request_error"}}),
+                    of("invalid_request_error", ""),
+                ),
+                (json!({"detail": "a sentence"}), of("", "")),
+                (json!({"ok": true}), of("", "")),
+                (json!(["error"]), of("", "")),
+            ] {
+                assert_eq!(reason(body.clone()), expected, "{body}");
+            }
+        }
+
+        #[test]
+        fn text_of_the_caller_never_becomes_a_reason() {
+            for param in [
+                "Jane Doe",
+                "jane_doe",
+                "Messages",
+                "reasoning_effort ",
+                "",
+                "response_format2.schema",
+            ] {
+                let body = json!({"error": {"code": "unsupported_field", "param": param}});
+                assert_eq!(reason(body), of("unsupported_field", "other"), "{param:?}");
+            }
+            // The path below a known field may hold names from the caller's schema.
+            let body = json!({"error": {
+                "code": "invalid_request",
+                "param": "response_format.json_schema.schema.properties.jane_doe",
+            }});
+            assert_eq!(reason(body), of("invalid_request", "response_format"));
+            for code in ["Model 'jane' not found", "", &"x".repeat(65)] {
+                let body = json!({"error": {"code": code}});
+                assert_eq!(reason(body).code, "", "{code:?}");
+            }
+        }
+
+        /// Properties of a request schema, through its references and unions.
+        fn properties(spec: &Value, schema: &Value, out: &mut BTreeSet<String>) {
+            if let Some(name) = schema["$ref"]
+                .as_str()
+                .and_then(|path| path.rsplit('/').next())
+            {
+                properties(spec, &spec["components"]["schemas"][name], out);
+            }
+            if let Some(fields) = schema["properties"].as_object() {
+                out.extend(fields.keys().cloned());
+            }
+            for union in ["oneOf", "anyOf", "allOf"] {
+                for part in schema[union].as_array().into_iter().flatten() {
+                    properties(spec, part, out);
+                }
+            }
+        }
+
+        #[test]
+        fn every_documented_request_field_may_be_logged() {
+            let spec: Value = serde_json::from_str(include_str!("../openapi.json")).unwrap();
+            let mut documented = BTreeSet::new();
+            for operation in spec["paths"]
+                .as_object()
+                .unwrap()
+                .values()
+                .flat_map(|path| path.as_object().unwrap().values())
+            {
+                let bodies = operation["requestBody"]["content"].as_object();
+                for body in bodies.into_iter().flat_map(|content| content.values()) {
+                    properties(&spec, &body["schema"], &mut documented);
+                }
+            }
+            assert!(documented.contains("messages"), "{documented:?}");
+            let missing: Vec<_> = documented
+                .iter()
+                .filter(|field| !LOGGED_FIELDS.contains(&field.trim_end_matches("[]")))
+                .collect();
+            assert!(missing.is_empty(), "add to LOGGED_FIELDS: {missing:?}");
+        }
     }
 
     mod openai_envelope {

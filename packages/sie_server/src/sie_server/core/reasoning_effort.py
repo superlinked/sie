@@ -40,7 +40,7 @@ def parse_reasoning_effort(raw: Any) -> str | None:
 def unsupported_message(model: str, accepted: tuple[str, ...], value: str) -> str:
     """The refusal text for ``value`` on a model that accepts ``accepted``, shared by every ingress."""
     if not accepted:
-        return f"Model '{model}' does not support reasoning_effort"
+        return f"Model '{model}' does not support reasoning_effort; send the request without it"
     return f"Model '{model}' does not support reasoning_effort '{value}'. Supported values: {', '.join(accepted)}"
 
 

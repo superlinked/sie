@@ -2843,6 +2843,11 @@
             "title": "Streaming",
             "default": true
           },
+          "chat": {
+            "type": "boolean",
+            "title": "Chat",
+            "default": true
+          },
           "grammar": {
             "items": {
               "type": "string"

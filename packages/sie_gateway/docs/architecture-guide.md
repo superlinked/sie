@@ -782,7 +782,7 @@ Config (read-side only):
 Pools and operator:
 
 - `GET /v1/pools`, `POST /v1/pools`, `GET /v1/pools/{name}`, `POST /v1/pools/{name}/renew`, `DELETE /v1/pools/{name}`
-- `GET /v1/models`, `GET /v1/models/{*model}` — model catalogue. JSON objects mirror `sie_server` **`ModelInfo`** shape (including `inputs`, `outputs`, `dims`, `profiles`, worker-derived `loaded` / `state`, optional `last_error`, …). `context_length` and `max_output_tokens` are the limits the route admits, and `capabilities.reasoning` lists the `reasoning_effort` values it accepts and, as `grammar_effort`, the value a grammar-constrained request (a `response_format` other than `text`) runs at when it names none, read from the same model config the chat gate checks. The worker runs such a request that names no value at `grammar_effort`, and one that names an accepted value at that value. An unknown `model` id returns **`404`** with **`{"error":{"message":"…","type":"invalid_request_error","param":null,"code":"MODEL_NOT_FOUND"}}`**, the OpenAI envelope of the OpenAI-compatible routes.
+- `GET /v1/models`, `GET /v1/models/{*model}` — model catalogue. JSON objects mirror `sie_server` **`ModelInfo`** shape (including `inputs`, `outputs`, `dims`, `profiles`, worker-derived `loaded` / `state`, optional `last_error`, …). `context_length` and `max_output_tokens` are the limits the route admits, and `capabilities.reasoning` lists the `reasoning_effort` values it accepts and, as `grammar_effort`, the value a grammar-constrained request (a `response_format` other than `text`) runs at when it names none, read from the same model config the chat gate checks. The worker runs such a request that names no value at `grammar_effort`, and one that names an accepted value at that value. `capabilities.chat` is `false` for a generation model that takes a prompt but no chat messages (`tasks.generate.capabilities.chat` in its config). The gateway answers **`400`** to a chat request for such a model on every chat route, before it dispatches any work. An unknown `model` id returns **`404`** with **`{"error":{"message":"…","type":"invalid_request_error","param":null,"code":"MODEL_NOT_FOUND"}}`**, the OpenAI envelope of the OpenAI-compatible routes.
 - `GET /healthz`, `GET /readyz`, `GET /health`
 - `GET /ws/cluster-status`
 - `GET /` — HTML status page (operator-facing, not a programmatic API).
@@ -1109,6 +1109,8 @@ X-Payload-Fetch-Time: 0.0    # optional; only when payload-ref indirection was u
 (HTTP header names are case-insensitive; the server emits them lowercase.)
 
 Every 4xx and 5xx answer also carries `X-SIE-Request-Id`. A refusal from dispatched work keeps the id of that work; any other error, such as an auth refusal, an unknown route or a request refused before it was queued, gets a new id that the gateway logs at `info` with the method, path and status (`http_error::request_id_on_error`).
+
+The audit record of a request (`event="api_request"`, `middleware/audit.rs`) says why it was refused: `error_code` is the stable code of the error body, and `error_field` is the top-level request field that the error names. Neither holds anything the caller wrote. A caller can send any name as a field, so only names from a fixed list are logged, and any other name is logged as `other`. Both are empty for a success, for an error whose body gives no code or names no field, and for an error body that the gateway passes on without reading it: one that is streamed or of unknown length, encoded, not JSON, or larger than 1 MiB.
 
 ### 16.3 Pools and capacity isolation
 
