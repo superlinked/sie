@@ -263,6 +263,7 @@ pub async fn build_sse_response(params: SseParams<'_>) -> Response {
             // Pre-stream publish failure — surface as a regular JSON
             // error response (mirrors `build_streaming_error_response`
             // for the `Provisioning` and `PublishFailed` arms).
+            tracing::error!(error = %e, "failed to publish generate work");
             let lower = e.to_lowercase();
             if lower.contains("no consumers") {
                 telemetry::record_rejected_request(
@@ -2270,6 +2271,77 @@ mod tests {
                 "teardown still runs"
             );
             assert_eq!(recorder.disconnect_drops.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// A generation the dispatcher refuses is logged with its reason, whether
+    /// the caller asked for a stream or not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_generation_logs_its_reason_streamed_or_not() {
+        use std::sync::Mutex;
+
+        use axum::extract::{Request, State};
+
+        use crate::handlers::proxy::proxy_chat;
+        use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_LANE};
+
+        let gateway = TestGateway::new(&[HYBRID_GENERATE_MODEL]).await;
+        gateway
+            .add_verified_worker("local-1", LOCAL_LANE, &["acme/chat"])
+            .await;
+        gateway.dispatcher.refuse_generation();
+
+        for stream in [false, true] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let writer = Arc::clone(&captured);
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || CapturedLog(Arc::clone(&writer)))
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            // Keep two dispatchers alive so subscriber-less sibling tests cannot
+            // cache shared callsites as disabled through tracing-core's fast path.
+            let _callsite_guard =
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "model": "acme/chat",
+                        "max_tokens": 16,
+                        "stream": stream,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = proxy_chat(State(Arc::clone(&gateway.state)), request).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            let reasons: Vec<Value> = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|record| record["fields"]["message"] == "failed to publish generate work")
+                .map(|record| record["fields"]["error"].clone())
+                .collect();
+            assert_eq!(reasons, ["private upstream failure"], "stream={stream}");
+        }
+    }
+
+    struct CapturedLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
