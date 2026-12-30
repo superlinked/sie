@@ -11,6 +11,7 @@ use crate::handlers::alias_check::refused_environment_aliases;
 use crate::handlers::proxy::hide_alias_lora_source;
 use crate::handlers::test_support::{TestGateway, LOCAL_LANE, REMOTE_LANE};
 use crate::server::{create_router, ModelAccessPolicy};
+use crate::state::model_registry::{AdapterSurfaces, AuthoritativeHashes};
 
 fn model(id: &str, tasks: &str, adapter: &str, loadtime: &str) -> String {
     format!(
@@ -1096,6 +1097,12 @@ async fn an_environment_alias_is_reported_exactly_when_its_requests_are_refused(
     let crossed = "sie_id: acme/crossed\nhf_id: acme/crossed\ntasks:\n  encode:\n    dense:\n      dim: 2\nprofiles:\n  default:\n    adapter_path: sie_server.adapters.bert_flash:BertFlashAdapter\n    max_batch_tokens: 8192\n    adapter_options:\n      loadtime:\n        lora_paths: {v8: acme/a, acme/a: acme/b}\n";
     let mut models = models();
     models.push(crossed.to_string());
+    models.push(
+        crossed
+            .replace("acme/crossed", "acme/crossed-chat")
+            .replace("encode:\n    dense:\n      dim: 2", "generate: {}")
+            .replace("bert_flash:BertFlashAdapter", "sglang:SGLangAdapter"),
+    );
     let mut gateway =
         TestGateway::new(&models.iter().map(String::as_str).collect::<Vec<_>>()).await;
     // (alias, target, the reason it is reported for)
@@ -1128,6 +1135,11 @@ async fn an_environment_alias_is_reported_exactly_when_its_requests_are_refused(
             "acme/crossed?lora=v8",
             Some("is also the served name of another LoRA"),
         ),
+        (
+            "encoder-ambiguous",
+            "acme/crossed?lora=acme/a",
+            Some("'acme/a' is the served name of one LoRA and the source of another"),
+        ),
     ];
     let chat_aliases = [
         ("chat-plain", "acme/chat", None),
@@ -1136,6 +1148,12 @@ async fn an_environment_alias_is_reported_exactly_when_its_requests_are_refused(
             "chat-source",
             "acme/chat?lora=acme/lora-v8",
             Some("selects a LoRA by its served name in lora_paths; 'acme/lora-v8' is not one"),
+        ),
+        ("chat-crossed", "acme/crossed-chat?lora=v8", None),
+        (
+            "chat-ambiguous",
+            "acme/crossed-chat?lora=acme/a",
+            Some("'acme/a' is the served name of one LoRA and the source of another"),
         ),
     ];
     for (alias, target, _) in encoder_aliases.iter().chain(&chat_aliases) {
@@ -1155,7 +1173,12 @@ async fn an_environment_alias_is_reported_exactly_when_its_requests_are_refused(
         .add_verified_worker(
             "local-1",
             LOCAL_LANE,
-            &["acme/encoder", "acme/crossed", "acme/chat"],
+            &[
+                "acme/encoder",
+                "acme/crossed",
+                "acme/chat",
+                "acme/crossed-chat",
+            ],
         )
         .await;
 
@@ -1183,6 +1206,47 @@ async fn an_environment_alias_is_reported_exactly_when_its_requests_are_refused(
         }
     }
     assert!(!names.contains(&"code"), "{names:?}");
+}
+
+/// An alias that `sie-config` sends takes the place of the operator's.
+#[tokio::test]
+async fn an_environment_alias_that_sie_config_replaced_is_not_reported() {
+    let models = models();
+    let mut gateway =
+        TestGateway::new(&models.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let aliases = ["replaced", "kept"];
+    for alias in aliases {
+        gateway.add_model_alias(alias, "acme/typo");
+    }
+    let state = Arc::get_mut(&mut gateway.state).unwrap();
+    Arc::get_mut(&mut state.config)
+        .unwrap()
+        .published_model_aliases = aliases.map(str::to_string).into();
+    let registry = &gateway.state.model_registry;
+    let bundles = registry
+        .list_bundles()
+        .iter()
+        .filter_map(|bundle| registry.get_bundle_info(bundle))
+        .collect();
+    let configs = models
+        .iter()
+        .map(|model| serde_saphyr::from_str(model).unwrap())
+        .collect();
+    registry
+        .replace_authoritative_surface_if_current(
+            &registry.capture_generation(),
+            bundles,
+            configs,
+            AuthoritativeHashes::default(),
+            [("replaced".to_string(), "acme/encoder".to_string())].into(),
+            AdapterSurfaces::new(),
+        )
+        .unwrap();
+
+    let reported = refused_environment_aliases(&gateway.state);
+
+    let names: Vec<&str> = reported.iter().map(|alias| alias.alias.as_str()).collect();
+    assert_eq!(names, ["kept"]);
 }
 
 /// Before any model config has arrived every alias looks unknown.

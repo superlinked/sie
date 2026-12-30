@@ -6,7 +6,7 @@
 use tracing::warn;
 
 use crate::handlers::proxy::{
-    alias_lora_is_declared, resolve_model_spec_with_aliases, select_alias_lora,
+    alias_lora_is_declared, resolve_model_spec_with_aliases, select_alias_lora, AliasLoraRefusal,
 };
 use crate::queue::publisher::{GenerateParams, WorkParams};
 use crate::server::AppState;
@@ -75,10 +75,10 @@ fn refusal_reason(state: &AppState, alias: &str) -> Option<String> {
         generate: generates.then(GenerateParams::default),
         ..WorkParams::default()
     };
-    if select_alias_lora(state, &resolved, model, &mut params).is_ok() {
-        return None;
-    }
-    Some(if generates {
+    let refusal = select_alias_lora(state, &resolved, model, &mut params).err()?;
+    Some(if refusal == AliasLoraRefusal::Ambiguous {
+        format!("in lora_paths of model '{model}', '{lora}' is the served name of one LoRA and the source of another")
+    } else if generates {
         format!(
             "model '{model}' generates text, which selects a LoRA by its served name in lora_paths; '{lora}' is not one"
         )
