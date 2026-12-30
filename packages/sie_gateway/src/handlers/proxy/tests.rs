@@ -2521,7 +2521,7 @@ async fn chat_reasoning_effort_is_refused_before_publication_or_reaches_the_work
     assert_eq!(error["error"]["code"], "unsupported_field");
     assert_eq!(
         error["error"]["message"],
-        "Model 'org/g' does not support reasoning_effort"
+        "Model 'org/g' does not support reasoning_effort; send the request without it"
     );
 
     let profile = ProfileConfig {

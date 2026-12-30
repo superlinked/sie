@@ -1001,7 +1001,7 @@ impl ModelEntry {
             )),
             None if value == "none" && self.info_extras.declares_no_reasoning => None,
             None => Some(format!(
-                "Model '{model_name}' does not support reasoning_effort"
+                "Model '{model_name}' does not support reasoning_effort; send the request without it"
             )),
         }
     }

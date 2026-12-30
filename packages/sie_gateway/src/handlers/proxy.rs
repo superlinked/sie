@@ -10294,7 +10294,7 @@ async fn proxy_chat_inner(
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
                 format!(
-                    "Model '{}' does not support reasoning_effort",
+                    "Model '{}' does not support reasoning_effort; send the request without it",
                     shown_model(&model_name)
                 ),
                 oai_type::INVALID_REQUEST,
