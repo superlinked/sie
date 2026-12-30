@@ -102,6 +102,5 @@ def test_a_full_size_page_and_its_output_fit_the_sequence_window(monkeypatch: py
 
 
 def test_default_routes_to_sglang_vision_extract_bundle_only() -> None:
-    for bundle in sorted(_BUNDLES.glob("*.yaml")):
-        expected = bundle.name == "sglang-vision-extract.yaml"
-        assert (_MODEL in match_bundle_models(bundle, _MODELS)) == expected, bundle.name
+    matching = {bundle.name for bundle in _BUNDLES.glob("*.yaml") if _MODEL in match_bundle_models(bundle, _MODELS)}
+    assert matching == {"sglang-vision-extract.yaml"}
