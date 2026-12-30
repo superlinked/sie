@@ -60,9 +60,8 @@ class _MessagesWithoutCancels:
                 return message
             request_id = (content.params or {}).get("requestId")
             # The client can send any JSON value here: one that cannot be a key, or ``true``, which equals 1.
-            call = self._calls.get(request_id) if type(request_id) in (str, int) else None
-            if call is not None:
-                call.cancel()
+            if isinstance(request_id, str | int) and not isinstance(request_id, bool) and request_id in self._calls:
+                self._calls[request_id].cancel()
 
 
 async def _run(server: Server[Any, Any]) -> None:
