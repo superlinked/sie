@@ -227,6 +227,26 @@ def test_what_llguidance_cannot_read_reaches_xgrammar_unchanged(
     assert schema not in caplog.text
 
 
+def test_a_tokenizer_that_llguidance_cannot_read_leaves_the_schemas_to_xgrammar(
+    hook: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class SlowTokenizerBackend:
+        def __init__(self, tokenizer: Any, n_vocab: int | None = None, eos_token_ids: Any = None) -> None:
+            raise ValueError("Only fast tokenizers are supported")
+
+    llguidance: Any = _llguidance_backend(stop_tokens=True)
+    llguidance.GuidanceBackend = SlowTokenizerBackend
+    monkeypatch.setenv("SIE_SGLANG_JSON_NUMBER_MAX_DIGITS", str(_LIMIT))
+    monkeypatch.setitem(sys.modules, hook._LLGUIDANCE_MODULE, llguidance)
+    module: Any = _xgrammar_backend()
+    hook._patch_xgrammar_module(module)
+    backend = module.XGrammarGrammarBackend(_Tokenizer(), _VOCAB, model_eos_token_ids=[_STOP])
+    assert "Only fast tokenizers are supported" in caplog.text
+    caplog.clear()
+    assert backend.dispatch_json("{}") == ("xgrammar", "{}")
+    assert not caplog.records
+
+
 @pytest.mark.parametrize(
     ("tokens", "bounded"),
     [
