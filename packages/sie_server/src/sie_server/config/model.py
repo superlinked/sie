@@ -251,8 +251,8 @@ class GenerateCapabilities(BaseModel):
     grammar: list[Literal["json_schema", "regex", "ebnf"]] = []
     streaming: bool = True
     # ``False`` for a model that takes a prompt but no conversation, because its
-    # tokenizer has no chat template or one that refuses a plain message. The
-    # gateway then refuses a chat request before the model is loaded for it.
+    # tokenizer has no chat template. The gateway then refuses a chat request
+    # before the model is loaded for it.
     chat: bool = True
     tools: bool = False
     # Advertises that the model is validated for code generation (HumanEval /
