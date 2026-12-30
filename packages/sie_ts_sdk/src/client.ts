@@ -46,6 +46,7 @@ import {
   RequestError,
   SIEConnectionError,
   SIEStreamError,
+  isSdkError,
 } from "./errors.js";
 import { detectImageFormat, toImageBytes } from "./images.js";
 import type { ImageInput, ImageWireFormat } from "./images.js";
@@ -187,6 +188,27 @@ import { SDK_VERSION } from "./version.js";
 
 const JOB_RESULT_NOT_FOUND_ERROR_CODE = "RESULT_NOT_FOUND";
 const JOB_RESULT_REF_MAX_REFRESHES = 3;
+const TRANSIENT_JOB_POLL_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
+
+function isTransientJobPollError(error: unknown): boolean {
+  if (!isSdkError(error)) return false;
+  if (error instanceof SIEConnectionError) return error.kind !== "other";
+  if (error instanceof ProvisioningError) return true;
+  const statusCode = (error as { statusCode?: unknown }).statusCode;
+  return typeof statusCode === "number" && TRANSIENT_JOB_POLL_STATUSES.has(statusCode);
+}
+
+function jobPollRetryDelay(
+  error: unknown,
+  pollMs: number,
+  remainingMs: number,
+): number | undefined {
+  const retryAfter = (error as { retryAfter?: unknown }).retryAfter;
+  const hint = typeof retryAfter === "number" && Number.isFinite(retryAfter) ? retryAfter : 0;
+  const delay = Math.max(hint, pollMs);
+  if (delay >= remainingMs || !isTransientJobPollError(error)) return undefined;
+  return delay;
+}
 
 /**
  * `jobs.results()` decodes chunk refs into per-item results. A non-terminal job
@@ -3690,7 +3712,16 @@ export class SIEClient {
     const pollMs = options?.pollMs ?? DEFAULT_JOB_WAIT_POLL;
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const job = await this.jobGet(jobId);
+      let job: JobStatus;
+      try {
+        job = await this.jobGet(jobId);
+      } catch (error) {
+        const delay = jobPollRetryDelay(error, pollMs, deadline - Date.now());
+        if (delay === undefined) throw error;
+        await sleep(delay);
+        if (Date.now() >= deadline) throw error;
+        continue;
+      }
       const state = job.state;
       if (state && TERMINAL_JOB_STATES.has(state)) {
         if (options?.raiseOnFailure && state !== "succeeded") {

@@ -385,6 +385,38 @@ describe("client.jobs", () => {
     expect(mockFetch.mock.calls.length).toBe(2);
   });
 
+  it.each([429, 502, 503, 504])("wait retries a transient %i poll failure", async (status) => {
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "BUSY", message: "busy" } }, status))
+      .mockResolvedValueOnce(jsonResponse({ id: "job-1", state: "succeeded" }));
+    const client = new SIEClient("http://gw:8080");
+    const job = await client.jobs.wait("job-1", { pollMs: 0 });
+    expect(job.state).toBe("succeeded");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("wait retries a lost poll connection", async () => {
+    const cause = Object.assign(new Error("reset"), { code: "ECONNRESET" });
+    mockFetch
+      .mockRejectedValueOnce(new TypeError("fetch failed", { cause }))
+      .mockResolvedValueOnce(jsonResponse({ id: "job-1", state: "succeeded" }));
+    const client = new SIEClient("http://gw:8080");
+    const job = await client.jobs.wait("job-1", { pollMs: 0 });
+    expect(job.state).toBe("succeeded");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([400, 500])("wait does not retry a terminal %i poll failure", async (status) => {
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({ error: { code: "BROKEN", message: "broken" } }, status),
+    );
+    const client = new SIEClient("http://gw:8080");
+    await expect(client.jobs.wait("job-1", { pollMs: 0 })).rejects.toMatchObject({
+      statusCode: status,
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("wait throws a job_wait_timeout RequestError when the deadline passes", async () => {
     mockFetch.mockResolvedValue(jsonResponse({ id: "job-1", state: "running" }));
     const client = new SIEClient("http://gw:8080");
