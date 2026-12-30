@@ -142,6 +142,11 @@ read the file and pass its bytes.
 `encode()` also takes a `video` for models that accept one: the bytes of an
 MP4/MOV, WebM/Matroska or AVI file as a `Uint8Array`, or `{ data, format }`.
 
+The bytes are sent as they are. A server from 0.16.0 turns a phone photo
+upright by its EXIF orientation tag, so bounding boxes refer to the photo as a
+browser shows it. Vectors that an earlier server stored for such a photo
+describe it as the camera sensor saw it: encode those photos again.
+
 ## Decisions
 
 `client.decisions` calls `POST /v1/decisions`. A free-question model reads each

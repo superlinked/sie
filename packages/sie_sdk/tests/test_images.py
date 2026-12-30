@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 from sie_sdk.images import convert_item_images, to_jpeg_bytes
 
 
@@ -163,6 +163,97 @@ class TestToJpegBytes:
         # Low quality should generally be smaller (not guaranteed for solid colors)
         assert isinstance(low_q, bytes)
         assert isinstance(high_q, bytes)
+
+
+# How a camera stores an upright picture under each EXIF orientation tag.
+_STORED = {
+    1: None,
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_90,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_270,
+}
+
+
+def _photo(orientation: int, image_format: str = "JPEG") -> bytes:
+    """64 x 32 when upright: red at the top left, green at the top right, blue below."""
+    picture = Image.new("RGB", (64, 32), (0, 0, 255))
+    picture.paste((255, 0, 0), (0, 0, 32, 16))
+    picture.paste((0, 255, 0), (32, 0, 64, 16))
+    method = _STORED[orientation]
+    stored = picture if method is None else picture.transpose(method)
+    buffer = io.BytesIO()
+    if image_format == "TIFF":
+        stored.save(buffer, "TIFF", tiffinfo={0x0112: orientation})
+    else:
+        exif = Image.Exif()
+        exif[0x0112] = orientation
+        stored.save(buffer, image_format, exif=exif)
+    return buffer.getvalue()
+
+
+def _assert_upright(jpeg: bytes) -> None:
+    image = Image.open(io.BytesIO(jpeg))
+    assert image.format == "JPEG"
+    assert image.size == (64, 32)
+    assert image.getexif().get(0x0112, 1) == 1
+    for x, y, channel in ((8, 4, 0), (56, 4, 1), (8, 28, 2), (56, 28, 2)):
+        pixel = image.getpixel((x, y))
+        assert isinstance(pixel, tuple)
+        assert pixel.index(max(pixel)) == channel, (x, y, pixel)
+
+
+class TestPhotosAreUpright:
+    """A phone stores a photo as its sensor sees it, and says in EXIF how to turn it.
+
+    The JPEG that the SDK writes has no EXIF, so the server could not turn it.
+    """
+
+    @pytest.mark.parametrize("image_format", ["JPEG", "PNG", "WEBP", "TIFF"])
+    @pytest.mark.parametrize("orientation", _STORED)
+    def test_path(self, orientation: int, image_format: str, tmp_path: Path) -> None:
+        path = tmp_path / "photo"
+        path.write_bytes(_photo(orientation, image_format))
+        _assert_upright(to_jpeg_bytes(path))
+        _assert_upright(to_jpeg_bytes(str(path)))
+
+    @pytest.mark.parametrize("image_format", ["JPEG", "TIFF"])
+    @pytest.mark.parametrize("orientation", _STORED)
+    def test_pil_image(self, orientation: int, image_format: str) -> None:
+        photo = Image.open(io.BytesIO(_photo(orientation, image_format)))
+        _assert_upright(to_jpeg_bytes(photo))
+        # The caller's image stays as it was, so a second call gives the same picture.
+        _assert_upright(to_jpeg_bytes(photo))
+        _assert_upright(to_jpeg_bytes(photo.convert("RGB")))
+        _assert_upright(to_jpeg_bytes(ImageOps.exif_transpose(photo)))
+
+    def test_encoded_bytes_keep_the_tag_for_the_server(self) -> None:
+        photo = _photo(6)
+        assert convert_item_images({"images": [photo]})["images"] == [{"data": photo, "format": "jpeg"}]
+
+    def test_a_picture_without_the_tag_keeps_its_bytes(self) -> None:
+        picture = Image.effect_noise((64, 32), 60).convert("RGB")
+        expected = io.BytesIO()
+        picture.save(expected, "JPEG", quality=95)
+        assert to_jpeg_bytes(picture) == expected.getvalue()
+
+    @pytest.mark.parametrize(
+        "exif", [b"Exif\x00\x00damaged block", b"Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12", b"Exif\x00\x00"]
+    )
+    def test_a_damaged_tag_is_ignored(self, exif: bytes) -> None:
+        stored = io.BytesIO()
+        Image.open(io.BytesIO(_photo(1))).save(stored, "JPEG", exif=exif)
+        _assert_upright(to_jpeg_bytes(Image.open(stored)))
+
+    def test_an_exif_block_that_pillow_cannot_read_is_ignored(self) -> None:
+        stored = io.BytesIO()
+        Image.open(io.BytesIO(_photo(1))).save(stored, "PNG", exif=b"not an EXIF block")
+        with pytest.raises(SyntaxError):
+            Image.open(stored).getexif()
+        _assert_upright(to_jpeg_bytes(Image.open(stored)))
 
 
 class TestConvertItemImages:

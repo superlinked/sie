@@ -221,6 +221,8 @@ def _image_page(image: Image.Image) -> Image.Image:
     image = _downscale_to_budget(image.convert("RGBA"))
     page = Image.new("RGB", image.size, "white")
     page.paste(image, mask=image)
+    # The SDK turns the page upright by its EXIF orientation tag. A comment would go into the JPEG.
+    page.info = {key: value for key, value in image.info.items() if key != "comment"}
     return page
 
 

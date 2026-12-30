@@ -271,13 +271,81 @@ def media_bytes(media: object, *, kind: str = "media") -> bytes:
     )
 
 
-_DATA_URI_IMAGE_FORMATS: Final = frozenset({"png", "jpeg", "jpg", "webp", "gif"})
+_DATA_URI_IMAGE_FORMATS: Final = frozenset({"png", "jpeg", "jpg", "webp", "gif", "avif"})
+
+_EXIF_ORIENTATION: Final = 0x0112
+_PNG_SIGNATURE: Final = b"\x89PNG\r\n\x1a\n"
+# One of these is in every PNG that has an orientation tag. Pillow decodes the whole PNG to look for the tag.
+_PNG_ORIENTATION_MARKS: Final = (b"eXIf", b"Raw profile type exif", b"XML:com.adobe.xmp")
+# As the Python SDK encodes a picture.
+_UPRIGHT_QUALITY: Final = 95
+
+
+def _upright(image: "PILImage.Image") -> "PILImage.Image":
+    """``image`` turned the way its EXIF orientation tag says, or ``image`` itself without such a tag.
+
+    A phone stores a photo as its sensor sees it, and says in this tag how to
+    turn it for display. Pillow applies the tag itself for TIFF only, when it
+    loads the pixels, so ``image`` must be loaded. ``ImageOps.exif_transpose``
+    is not used: it also rewrites the rest of the EXIF block, and fails if
+    another tag in it is damaged.
+    """
+    from PIL import Image as PILImage  # noqa: PLC0415 — deferred: PIL is an optional dependency
+
+    try:
+        orientation = image.getexif().get(_EXIF_ORIENTATION, 1)
+    except Exception:  # noqa: BLE001 — Pillow raises many types for a damaged EXIF block, and the picture is still good
+        return image
+    turn = {
+        2: PILImage.Transpose.FLIP_LEFT_RIGHT,
+        3: PILImage.Transpose.ROTATE_180,
+        4: PILImage.Transpose.FLIP_TOP_BOTTOM,
+        5: PILImage.Transpose.TRANSPOSE,
+        6: PILImage.Transpose.ROTATE_270,
+        7: PILImage.Transpose.TRANSVERSE,
+        8: PILImage.Transpose.ROTATE_90,
+    }.get(orientation)
+    if turn is None:
+        return image
+    upright = image.transpose(turn)
+    # Pillow copies the tag to the new picture, where it would turn it again.
+    for block in ("exif", "Raw profile type exif", "xmp", "XML:com.adobe.xmp"):
+        upright.info.pop(block, None)
+    return upright
+
+
+def upright_image_bytes(data: bytes) -> bytes:
+    """``data``, or the same picture encoded upright if an EXIF orientation tag turns it.
+
+    For an engine that decodes the bytes itself and may ignore the tag. The
+    format and the colour profile stay the same. Bytes that are not a JPEG, PNG,
+    WebP or AVIF picture are returned as they are.
+    """
+    if data.startswith(_PNG_SIGNATURE) and not any(mark in data for mark in _PNG_ORIENTATION_MARKS):
+        return data
+    from PIL import Image as PILImage  # noqa: PLC0415 — deferred: PIL is an optional dependency
+
+    try:
+        image = PILImage.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP", "AVIF"))
+        upright = _upright(image)
+        if upright is image:
+            return data
+        buffer = io.BytesIO()
+        options = {} if image.format == "PNG" else {"quality": _UPRIGHT_QUALITY}
+        if image.format == "AVIF":
+            # The default speed takes about eight times the CPU time.
+            options["speed"] = 10
+        upright.save(buffer, image.format, icc_profile=image.info.get("icc_profile"), **options)
+    except Exception:  # noqa: BLE001 — Pillow raises many types for a damaged picture
+        return data
+    return buffer.getvalue()
 
 
 def image_data_uri(image: object) -> str:
-    """Return an image input as a base64 ``data:image/<format>`` URI.
+    """Return an image input as a base64 ``data:image/<format>`` URI, upright.
 
-    The bytes are validated by :func:`media_bytes`. The client-controlled
+    The bytes are validated by :func:`media_bytes`, and a photo with an EXIF
+    orientation tag is turned upright (:func:`upright_image_bytes`). The client-controlled
     format hint is clamped to a known set and an unknown or absent hint falls
     back to ``jpeg``, so the MIME type is always well-formed; image decoders
     read the real format from the bytes.
@@ -285,7 +353,7 @@ def image_data_uri(image: object) -> str:
     Raises:
         InvalidMediaError: If ``image`` does not carry ``data`` bytes.
     """
-    raw = media_bytes(image, kind="image")
+    raw = upright_image_bytes(media_bytes(image, kind="image"))
     hint = cast("dict[str, Any]", image).get("format")
     fmt = hint.strip().lower() if isinstance(hint, str) else ""
     if fmt not in _DATA_URI_IMAGE_FORMATS or fmt == "jpg":
@@ -300,7 +368,7 @@ def decode_image(
     item_index: int | None = None,
     image_index: int | None = None,
 ) -> "PILImage.Image":
-    """Decode a media input's bytes into an RGB PIL image.
+    """Decode a media input's bytes into an upright RGB PIL image.
 
     Centralizes the ``Image.open(io.BytesIO(media_bytes(...)))`` + RGB-convert
     idiom every image consumer repeated, and closes the error-mapping gap it
@@ -321,7 +389,8 @@ def decode_image(
         image_index: Index within the item's ``images`` list, when known.
 
     Returns:
-        The decoded image, converted to RGB when needed.
+        The decoded image, turned upright if it has an EXIF orientation tag,
+        and converted to RGB when needed.
 
     Raises:
         InvalidMediaError: If ``media`` violates the bytes contract (see
@@ -336,6 +405,7 @@ def decode_image(
         # valid header would otherwise fail later, inside a processor, as an
         # untyped OSError (-> 500).
         img.load()
+        img = _upright(img)
     except (OSError, ValueError, SyntaxError) as exc:
         item = "*" if item_index is None else str(item_index)
         image = "*" if image_index is None else str(image_index)

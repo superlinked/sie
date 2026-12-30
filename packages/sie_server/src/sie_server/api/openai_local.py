@@ -132,7 +132,15 @@ from sie_server.processors.strict_grammar import (
 )
 from sie_server.processors.tool_call_grammar import is_strict_tool, tools_require_grammar
 from sie_server.types.grammar import GrammarSpec
-from sie_server.types.inputs import InvalidInputError, InvalidMediaError, Item, decode_image, item_size_error
+from sie_server.types.inputs import (
+    InvalidInputError,
+    InvalidMediaError,
+    Item,
+    decode_image,
+    image_data_uri,
+    item_size_error,
+    upright_image_bytes,
+)
 from sie_server.types.openapi import OpenAIGenerationErrorResponse
 from sie_server.types.responses import ErrorCode
 
@@ -1619,6 +1627,33 @@ async def _check_remote_chat_images(messages: list[Any]) -> None:
                 raise _bad_request(f"'{param}' is not a decodable image", param=param) from None
 
 
+def _upright_image_url(url: str) -> str:
+    """``url``, or a data URI of the same picture turned upright if an EXIF orientation tag turns it."""
+    data, image_format = _decode_data_uri_image(url)
+    upright = upright_image_bytes(data)
+    return url if upright is data else image_data_uri({"data": upright, "format": image_format})
+
+
+def _upright_chat_messages(messages: list[Any]) -> list[Any]:
+    """``messages`` with every photo upright, for an engine or upstream that decodes them itself."""
+    turned: list[Any] = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if part["type"] in {"image_url", "input_image"}:
+                    image = part["image_url"]
+                    if isinstance(image, dict):
+                        part = {**part, "image_url": {**image, "url": _upright_image_url(image["url"])}}
+                    else:
+                        part = {**part, "image_url": _upright_image_url(image)}
+                parts.append(part)
+            message = {**message, "content": parts}
+        turned.append(message)
+    return turned
+
+
 def _remote_chat_messages(messages: list[Any]) -> list[Any]:
     """``messages`` with each validated image part in the OpenAI ``image_url`` shape."""
     normalized: list[Any] = []
@@ -1927,6 +1962,10 @@ async def _chat_completions(
             _validate_remote_chat_media(messages, images=_remote_chat_accepts_images(config))
             if _remote_chat_accepts_images(config):
                 await _check_remote_chat_images(messages)
+        if _has_image_parts(messages):
+            messages = await asyncio.to_thread(_upright_chat_messages, messages)
+            body = dict(body)
+            body["messages"] = messages
 
         # Normalize and reject client errors before the bridge owns a local
         # refusal; otherwise a caller error could be rewritten as that refusal.

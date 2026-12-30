@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from PIL import Image
 from sie_server.adapters._generation_base import (
     GenerationChunk,
     GenerationError,
@@ -916,6 +918,20 @@ def test_encode_image_data_defaults_format_and_handles_empty() -> None:
     # No images → None so the request body is byte-identical to text-only.
     assert _encode_image_data(None) is None
     assert _encode_image_data([]) is None
+
+
+def test_encode_image_data_sends_a_photo_upright() -> None:
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    stored = io.BytesIO()
+    Image.new("RGB", (32, 64), "white").save(stored, "JPEG", exif=exif)
+
+    out = _encode_image_data([{"data": stored.getvalue(), "format": "jpeg"}])
+
+    assert out is not None
+    photo = Image.open(io.BytesIO(base64.b64decode(out[0].split(",", 1)[1])))
+    assert photo.size == (64, 32)
+    assert photo.getexif().get(0x0112, 1) == 1
 
 
 def test_encode_image_data_rejects_non_bytes() -> None:

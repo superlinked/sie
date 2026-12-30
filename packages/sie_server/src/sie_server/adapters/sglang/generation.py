@@ -1630,7 +1630,9 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # ``prompt`` is expected to already carry the model's image placeholder
         # tokens (the chat template renders them worker-side). ``None`` when
         # there are no images, keeping the text-only request body unchanged.
-        image_data = _encode_image_data(images)
+        # A photo that must be turned upright is decoded and encoded again, so
+        # this runs off the event loop.
+        image_data = await asyncio.to_thread(_encode_image_data, images) if images else None
         # SGLang's native /generate treats a request as non-reasoning unless it
         # says otherwise: a grammar then constrains the open thinking block and
         # --enable-strict-thinking never engages. Its chat endpoint derives this

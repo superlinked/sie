@@ -12,7 +12,7 @@ from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
-from sie_server.types.inputs import InvalidMediaError, is_image_input, media_bytes
+from sie_server.types.inputs import InvalidMediaError, is_image_input, media_bytes, upright_image_bytes
 from sie_server.types.responses import ErrorCode
 
 if TYPE_CHECKING:
@@ -432,7 +432,10 @@ class DoclingAdapter(BaseAdapter):
             format_hint = first_image.get("format") or "png"
         try:
             converter = self._get_converter(ocr_enabled=ocr_enabled)
-            return self._convert_bytes(converter, payload, format_hint=format_hint, timeout_s=timeout_s)
+            # Docling reads a photo as it is stored and ignores its EXIF orientation tag.
+            return self._convert_bytes(
+                converter, upright_image_bytes(payload), format_hint=format_hint, timeout_s=timeout_s
+            )
         except Exception as exc:  # noqa: BLE001 - per-item failure must not poison the batch
             logger.warning("Docling conversion raised error_type=%s", type(exc).__name__)
             return {}, 0, ExtractItemError(code=ErrorCode.INFERENCE_ERROR.value, message=_ERR_CONVERSION_FAILED)

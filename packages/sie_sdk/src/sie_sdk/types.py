@@ -581,7 +581,7 @@ class Entity(TypedDict, total=False):
         score: Confidence score.
         start: Start character offset in the original text (None for image-based).
         end: End character offset in the original text (None for image-based).
-        bbox: Bounding box [x, y, width, height] in pixels for image regions.
+        bbox: Bounding box [x, y, width, height] in pixels of the upright image, for image regions.
     """
 
     text: str
@@ -626,7 +626,7 @@ class DetectedObject(TypedDict):
     Attributes:
         label: Object class label.
         score: Confidence score.
-        bbox: Bounding box [x, y, width, height] in pixels.
+        bbox: Bounding box [x, y, width, height] in pixels of the upright image.
     """
 
     label: str

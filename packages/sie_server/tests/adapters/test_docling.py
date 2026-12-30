@@ -15,6 +15,7 @@ import yaml
 from docling.datamodel.base_models import Cluster, ConversionStatus, InputFormat, LayoutPrediction, Page
 from docling_core.types.doc import BoundingBox, DocItemLabel, DoclingDocument, TableCell, TableData
 from huggingface_hub.utils import filter_repo_objects
+from PIL import Image
 from sie_sdk.cache import HF_IGNORE_PATTERNS, HF_LEGACY_WEIGHT_PATTERNS
 from sie_server.adapters.docling.adapter import _RAPIDOCR_PP_OCRV4_DETECTOR, _TINY_PDF_BYTES, DoclingAdapter
 from sie_server.adapters.docling.pipeline import NoAutotunePdfPipeline, document_timeout_s
@@ -609,6 +610,23 @@ class TestDoclingExtract:
         # Stream name should reflect the image format hint
         assert out.data[0]["document"] == {"name": "document.png"}
         factory.assert_called_once_with(ocr_enabled=False)
+
+    @pytest.mark.parametrize("field", ["images", "document"])
+    def test_a_photo_reaches_docling_upright(self, field: str) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        stored = io.BytesIO()
+        Image.new("RGB", (32, 64), "white").save(stored, "JPEG", exif=exif)
+        media: dict[str, Any] = {"data": stored.getvalue(), "format": "jpeg"}
+        adapter, _ = _make_adapter()
+        converter = _stub_converter("default")
+        adapter._make_converter = MagicMock(return_value=converter)  # type: ignore[method-assign]
+
+        adapter.extract([Item(images=[media]) if field == "images" else Item(document=media)])  # type: ignore[arg-type]
+
+        photo = Image.open(converter.convert.call_args.args[0].stream)
+        assert photo.size == (64, 32)
+        assert photo.getexif().get(0x0112, 1) == 1
 
     def test_image_without_format_defaults_to_png_name(self) -> None:
         adapter, _ = _make_adapter()

@@ -1388,6 +1388,49 @@ def test_remote_backed_chat_forwards_images_as_data_uri_parts(remote_chat: tuple
     ]
 
 
+def _sideways_photo() -> bytes:
+    """A 64 x 32 picture, red at the left and blue at the right, as a phone held upright stores it."""
+    picture = Image.new("RGB", (64, 32), (0, 0, 255))
+    picture.paste((255, 0, 0), (0, 0, 32, 32))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = io.BytesIO()
+    picture.transpose(Image.Transpose.ROTATE_90).save(buffer, "JPEG", exif=exif)
+    return buffer.getvalue()
+
+
+def _assert_upright(data: bytes) -> None:
+    image = Image.open(io.BytesIO(data))
+    assert image.size == (64, 32)
+    assert image.getexif().get(0x0112, 1) == 1
+    left, right = image.convert("RGB").getpixel((8, 16)), image.convert("RGB").getpixel((56, 16))
+    assert isinstance(left, tuple)
+    assert isinstance(right, tuple)
+    assert left[0] > 200 > right[0]
+    assert right[2] > 200 > left[2]
+
+
+def test_remote_backed_chat_forwards_a_photo_upright(remote_chat: tuple) -> None:
+    client, _, config, requests = remote_chat
+    config.inputs.image = True
+    answer_with(remote_chat, json_response(200, completion()))
+    photo = f"data:image/jpeg;base64,{base64.b64encode(_sideways_photo()).decode()}"
+    content = [
+        {"type": "image_url", "image_url": {"url": photo, "detail": "high"}},
+        {"type": "input_image", "image_url": photo},
+    ]
+
+    response = client.post("/v1/chat/completions", json={**BODY, "messages": [{"role": "user", "content": content}]})
+
+    assert response.status_code == 200, response.text
+    sent = json.loads(requests[0].content)["messages"][0]["content"]
+    assert [part["type"] for part in sent] == ["image_url", "image_url"]
+    for part in sent:
+        header, _, payload = part["image_url"]["url"].partition(",")
+        assert header == "data:image/jpeg;base64"
+        _assert_upright(base64.b64decode(payload))
+
+
 def test_remote_backed_chat_refuses_an_image_that_does_not_decode(remote_chat: tuple) -> None:
     client, _, config, requests = remote_chat
     config.inputs.image = True
