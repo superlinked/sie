@@ -67,6 +67,7 @@ fn entry_snapshot(entry: &ModelEntry) -> Value {
             "profile_max_output_tokens": extras.profile_max_output_tokens,
             "grammar_capabilities": extras.grammar_capabilities,
             "streaming_supported": extras.streaming_supported,
+            "chat_supported": extras.chat_supported,
             "grammar_profile": extras.grammar_profile,
             "profile_parents": extras.profile_parents,
             "tools_supported": extras.tools_supported,

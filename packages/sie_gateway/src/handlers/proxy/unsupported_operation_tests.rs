@@ -1,4 +1,5 @@
 use super::*;
+use crate::handlers::messages::proxy_messages;
 use crate::handlers::responses::proxy_responses;
 use crate::handlers::test_support::{TestGateway, HYBRID_GENERATE_MODEL, LOCAL_ENCODE_MODEL};
 use axum::http::Method;
@@ -51,6 +52,20 @@ profiles:
     max_batch_tokens: 8192
 ";
 
+/// A generation model that takes a prompt and no chat messages.
+const PROMPT_MODEL: &str = "\
+sie_id: acme/translate
+hf_id: acme/translate
+tasks:
+  generate:
+    capabilities:
+      chat: false
+profiles:
+  default:
+    adapter_path: sie_server.adapters.sglang:SGLangAdapter
+    max_batch_tokens: 8192
+";
+
 struct HidesOrganization(&'static str);
 
 impl ModelAccessPolicy for HidesOrganization {
@@ -67,6 +82,7 @@ async fn gateway() -> TestGateway {
         MULTIVECTOR_MODEL,
         UNDECLARED_MODEL,
         HIDDEN_GENERATE_MODEL,
+        PROMPT_MODEL,
     ])
     .await;
     gateway.install_policy(Arc::new(HidesOrganization("org-42/")));
@@ -168,6 +184,50 @@ async fn generation_routes_refuse_a_model_without_generate() {
         assert_eq!(body["error"]["message"], message);
     }
     assert!(gateway.dispatcher.dispatched().is_empty());
+}
+
+/// A model that declares `chat: false` refuses every chat route before
+/// dispatch, with or without a stream, and still takes a prompt.
+#[tokio::test]
+async fn chat_routes_refuse_a_model_that_only_takes_a_prompt() {
+    let gateway = gateway().await;
+    let state = || State(Arc::clone(&gateway.state));
+    let message = "Model 'acme/translate' does not support chat; send it a prompt through \
+                   /v1/generate or /v1/completions";
+    for stream in [false, true] {
+        let chat = json!({
+            "model": "acme/translate",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4,
+            "stream": stream,
+        });
+        let responses = json!({"model": "acme/translate", "input": "hello", "stream": stream});
+        for response in [
+            proxy_chat(state(), request("/v1/chat/completions", chat.clone())).await,
+            proxy_responses(state(), request("/v1/responses", responses)).await,
+        ] {
+            let (status, body) = body_of(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["type"], oai_type::INVALID_REQUEST);
+            assert_eq!(body["error"]["code"], oai_code::INVALID_REQUEST);
+            assert_eq!(body["error"]["param"], "model");
+            assert_eq!(body["error"]["message"], message);
+        }
+        let (status, body) =
+            body_of(proxy_messages(state(), request("/v1/messages", chat)).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains("does not support chat"), "{body}");
+    }
+    assert!(gateway.dispatcher.dispatched().is_empty());
+
+    let completions = json!({"model": "acme/translate", "prompt": "hello", "max_tokens": 4});
+    for (status, body) in [
+        native(&gateway, "generate", "acme/translate").await,
+        body_of(proxy_completions(state(), request("/v1/completions", completions)).await).await,
+    ] {
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!body.to_string().contains("does not support"), "{body}");
+    }
 }
 
 #[tokio::test]

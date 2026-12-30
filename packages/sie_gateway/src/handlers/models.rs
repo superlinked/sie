@@ -396,6 +396,7 @@ fn worker_only_model_info(name: &str, loaded: bool) -> Value {
             declares_no_reasoning: false,
             grammar_capabilities: None,
             streaming_supported: None,
+            chat_supported: None,
             grammar_profile: None,
             profile_parents: HashMap::new(),
             tools_supported: None,

@@ -289,6 +289,7 @@ class TestModelCapabilitiesField:
                 "org/gen-model",
                 capabilities=GenerateCapabilities(
                     streaming=False,
+                    chat=False,
                     grammar=["json_schema", "regex"],
                     tools=True,
                     code=True,
@@ -323,6 +324,7 @@ class TestModelCapabilitiesField:
         caps = response.json()["capabilities"]
         assert caps is not None
         assert caps["streaming"] is False
+        assert caps["chat"] is False
         assert caps["grammar"] == ["json_schema", "regex"]
         assert caps["tools"] is True
         assert caps["code"] is True

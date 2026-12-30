@@ -128,6 +128,17 @@ def test_guardian_task_pins_harm_risk() -> None:
     }
 
 
+def test_a_model_without_a_chat_template_declares_it() -> None:
+    """The gateway loads a model for a chat request unless its config says ``chat: false``."""
+    declared = set()
+    for path in MODELS_DIR.glob("*.yaml"):
+        data = yaml.safe_load(path.read_text()) or {}
+        generate = (data.get("tasks") or {}).get("generate") or {}
+        if (generate.get("capabilities") or {}).get("chat") is False:
+            declared.add(data["sie_id"])
+    assert declared == {"google/madlad400-3b-mt"}
+
+
 QWEN3GUARD_PROFILES = sorted(MODELS_DIR.glob("Qwen__Qwen3Guard-Gen-*.yaml"))
 
 

@@ -279,6 +279,8 @@ export interface ModelDims {
 export interface ModelCapabilities {
   /** Whether the model supports incremental public generation output */
   streaming?: boolean | null;
+  /** Whether the model answers chat requests; false when it only takes a prompt */
+  chat?: boolean | null;
   /** Supported grammar kinds: ["json_schema", "regex", "ebnf"] */
   grammar?: string[];
   /** Whether the model supports tool / function calling */

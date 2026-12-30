@@ -3340,6 +3340,7 @@ impl ModelRegistry {
             // tighten the advertised set without a full reload.
             existing.grammar_capabilities = refreshed.grammar_capabilities;
             existing.streaming_supported = refreshed.streaming_supported;
+            existing.chat_supported = refreshed.chat_supported;
             existing.tools_supported = refreshed.tools_supported;
             // ``grammar_profile`` is likewise derived from
             // ``tasks.generate`` — refresh it too so a delta that changes
@@ -6500,7 +6501,8 @@ encode:
                     max_sequence_length: None,
                     tasks: Some(
                         serde_saphyr::from_str(&format!(
-                            "generate:\n  capabilities:\n    streaming: {streaming}\n"
+                            "generate:\n  capabilities:\n    streaming: {streaming}\n    \
+                             chat: {streaming}\n"
                         ))
                         .unwrap(),
                     ),
@@ -6517,9 +6519,11 @@ encode:
                     Some(expected),
                     "delta for {name}"
                 );
+                assert_eq!(entry.info_extras.chat_supported, Some(expected), "{name}");
+                let listed = &entry.to_model_info_value(false)["capabilities"];
                 assert_eq!(
-                    entry.to_model_info_value(false)["capabilities"]["streaming"],
-                    serde_json::json!(expected),
+                    [&listed["streaming"], &listed["chat"]],
+                    [expected, expected],
                     "discovery projection for {name}",
                 );
             }
