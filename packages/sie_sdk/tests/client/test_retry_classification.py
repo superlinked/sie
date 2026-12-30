@@ -47,6 +47,7 @@ from sie_sdk.client import async_ as async_module
 from sie_sdk.client import sync as sync_module
 from sie_sdk.client._shared import (
     DEFAULT_CONNECT_TIMEOUT_S,
+    DEFAULT_LEASE_RENEWAL_INTERVAL_S,
     DEFAULT_PROVISION_TIMEOUT_S,
     DEFAULT_READ_TIMEOUT_S,
     LORA_LOADING_MAX_RETRIES,
@@ -297,6 +298,221 @@ async def test_async_client_follows_shared_retry_table(stub: _StubServer, case: 
 def _lora_loading(retry_after: str = "1", headers: dict[str, str] | None = None) -> _Reply:
     body = {"detail": {"code": "LORA_LOADING", "message": "The selected LoRA is loading; retry the request"}}
     return _Reply(503, json.dumps(body).encode(), {**_JSON_HEADERS, "Retry-After": retry_after, **(headers or {})})
+
+
+class _RecordedWaits:
+    """Stands in for ``time`` and ``asyncio`` in the clients, and records each wait instead of waiting."""
+
+    def __init__(self, module: Any, waits: list[float]) -> None:
+        self._module = module
+        self._waits = waits
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._module, name)
+
+    def sleep(self, seconds: float) -> Any:
+        self._waits.append(seconds)
+        return None if self._module is time else asyncio.sleep(0)
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    recorded: list[float] = []
+    monkeypatch.setattr(sync_module, "time", _RecordedWaits(time, recorded))
+    monkeypatch.setattr(async_module, "asyncio", _RecordedWaits(asyncio, recorded))
+    return recorded
+
+
+_NO_WAIT_HINTS = ("0", "0.001", "Wed, 21 Oct 2015 07:28:00 GMT")
+_HINTED_CASES = [case for case in _RESPONSE_CASES if "Retry-After" in case["headers"] and case["idempotent"] == "retry"]
+
+
+def _hinted(hint: str) -> list[tuple[str, _Reply, str]]:
+    replies = [
+        (operation, _fixture_reply({**case, "headers": {**case["headers"], "Retry-After": hint}}), case["name"])
+        for case in _HINTED_CASES
+        for operation in _INFERENCE_OPERATIONS
+        if case[_operation_class(operation)] == "retry"
+    ]
+    return [*replies, *((operation, _lora_loading(hint), "lora_loading") for operation in _LORA_OPERATIONS)]
+
+
+@pytest.mark.parametrize("hint", _NO_WAIT_HINTS)
+def test_sync_client_waits_a_short_time_when_the_server_asks_for_none(
+    stub: _StubServer, waits: list[float], hint: str
+) -> None:
+    client = SIEClient(stub.url)
+    try:
+        for operation, refusal, name in _hinted(hint):
+            waits.clear()
+            stub.replies = [refusal, _success(operation)]
+            _call_sync(client, operation)
+            assert len(waits) == 1, (name, operation)
+            assert 0.075 <= waits[0] <= 0.1, (name, operation, waits)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("hint", _NO_WAIT_HINTS)
+async def test_async_client_waits_a_short_time_when_the_server_asks_for_none(
+    stub: _StubServer, waits: list[float], hint: str
+) -> None:
+    async with SIEAsyncClient(stub.url) as client:
+        for operation, refusal, name in _hinted(hint):
+            waits.clear()
+            stub.replies = [refusal, _success(operation)]
+            await _call_async(client, operation)
+            assert len(waits) == 1, (name, operation)
+            assert 0.075 <= waits[0] <= 0.1, (name, operation, waits)
+
+
+@pytest.mark.parametrize("hint", _NO_WAIT_HINTS)
+async def test_submit_waits_a_short_time_when_the_server_asks_for_none(
+    stub: _StubServer, waits: list[float], hint: str
+) -> None:
+    case = next(case for case in _HINTED_CASES if case["submit"] == "retry")
+    refusal = _fixture_reply({**case, "headers": {**case["headers"], "Retry-After": hint}})
+    accepted = _Reply(202, json.dumps({"id": "job-1", "status": "queued"}).encode(), dict(_JSON_HEADERS))
+    stub.replies = [refusal, accepted]
+    client = SIEClient(stub.url)
+    try:
+        client.jobs.submit(source=["a"], model="m")
+    finally:
+        client.close()
+    stub.replies = [refusal, accepted]
+    async with SIEAsyncClient(stub.url) as async_client:
+        await async_client.jobs.submit(source=["a"], model="m")
+    assert len(waits) == 2
+    assert all(0.075 <= wait <= 0.1 for wait in waits), waits
+
+
+def test_a_hint_of_a_tenth_of_a_second_or_more_is_kept(stub: _StubServer, waits: list[float]) -> None:
+    client = SIEClient(stub.url)
+    try:
+        for operation, refusal, name in _hinted("0.25"):
+            waits.clear()
+            stub.replies = [refusal, _success(operation)]
+            _call_sync(client, operation)
+            assert waits == [0.25], (name, operation)
+    finally:
+        client.close()
+
+
+def test_the_error_keeps_the_hint_the_server_sent(stub: _StubServer) -> None:
+    case = next(case for case in _RESPONSE_CASES if case["name"] == "rate_limit")
+    stub.replies = [_fixture_reply({**case, "headers": {"Retry-After": "0"}})]
+    client = SIEClient(stub.url)
+    try:
+        with pytest.raises(RateLimitError) as raised:
+            client.encode("m", {"id": "a", "text": "hi"}, provision_timeout_s=0.05)
+    finally:
+        client.close()
+    assert raised.value.retry_after == 0
+
+
+_NOT_RETRIED_ERRORS: dict[str, type[SIEError]] = {
+    "provisioning": ProvisioningError,
+    "model_loading": ModelLoadingError,
+    "resource_exhausted": ResourceExhaustedError,
+    "queue_full": ServerError,
+    "rate_limit": RateLimitError,
+    "gateway_timeout": ServerError,
+}
+
+
+@pytest.mark.parametrize("value", ["false", " False "])
+@pytest.mark.parametrize("operation", _INFERENCE_OPERATIONS)
+@pytest.mark.parametrize(("name", "error"), _NOT_RETRIED_ERRORS.items())
+async def test_a_response_that_must_not_be_retried_raises_its_typed_error_at_once(
+    stub: _StubServer, waits: list[float], name: str, error: type[SIEError], operation: str, value: str
+) -> None:
+    [case] = [case for case in _RESPONSE_CASES if case["name"] == name]
+    reply = _fixture_reply({**case, "headers": {**case["headers"], "X-Should-Retry": value}})
+    stub.replies = [reply, _success(operation), reply, _success(operation)]
+    with SIEClient(stub.url) as client, pytest.raises(error):
+        _call_sync(client, operation)
+    assert len(stub.paths) == 1
+    stub.replies = [reply, _success(operation)]
+    async with SIEAsyncClient(stub.url) as async_client:
+        with pytest.raises(error):
+            await _call_async(async_client, operation)
+    assert len(stub.paths) == 2
+    assert waits == []
+
+
+@pytest.mark.parametrize("operation", _LORA_OPERATIONS)
+def test_a_loading_lora_that_must_not_be_retried_raises_lora_loading_error_at_once(
+    stub: _StubServer, waits: list[float], operation: str
+) -> None:
+    stub.replies = [_lora_loading(headers={"X-Should-Retry": "false"}), _success(operation)]
+    with SIEClient(stub.url) as client, pytest.raises(LoraLoadingError, match="the server says not to retry") as caught:
+        _call_sync(client, operation)
+    assert caught.value.model == "m"
+    assert len(stub.paths) == 1
+    assert waits == []
+
+
+@pytest.mark.parametrize("operation", ["generate", "chat_completions", "responses", "stream_generate"])
+def test_a_generation_timeout_that_must_not_be_retried_keeps_its_warning(stub: _StubServer, operation: str) -> None:
+    stub.replies = [_Reply(504, b"{}", {**_JSON_HEADERS, "X-Should-Retry": "false"})]
+    with SIEClient(stub.url) as client, pytest.raises(ServerError, match="could double-bill"):
+        _call_sync(client, operation)
+    assert len(stub.paths) == 1
+
+
+class _StopInSecondRound:
+    """A stop event of the lease renewal that waits for nothing and ends the second round before it starts."""
+
+    def __init__(self) -> None:
+        self.rounds = 0
+
+    def is_set(self) -> bool:
+        return self.rounds == 2
+
+    def set(self) -> None:
+        self.rounds = 2
+
+    def wait(self, timeout: float) -> bool:
+        self.rounds += timeout == DEFAULT_LEASE_RENEWAL_INTERVAL_S
+        return self.is_set()
+
+
+@pytest.mark.parametrize(("value", "posts"), [("false", 1), ("true", 5)])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_a_refused_lease_renewal_that_must_not_be_retried_is_sent_once(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, legacy: bool, value: str, posts: int
+) -> None:
+    stub.replies = [_Reply(503, b"{}", {**_JSON_HEADERS, "X-Should-Retry": value})]
+    stop: Any = _StopInSecondRound()
+    with SIEClient(stub.url) as client:
+        if legacy:
+            client._pool_spec = {"name": "p", "gpus": {"l4": 1}}
+            client._lease_renewal_stop = stop
+            client._lease_renewal_loop()
+            client._pool_spec = None
+        else:
+            client._pool_lease_renewal_loop("p", stop)
+    assert stub.paths == ["/v1/pools/p/renew"] * posts
+
+    stub.paths.clear()
+    stop = _StopInSecondRound()
+
+    class _Clock(_NoSleepAsyncio):
+        @staticmethod
+        async def sleep(delay: float, result: Any = None) -> Any:
+            if stop.wait(delay):
+                raise asyncio.CancelledError
+            return result
+
+    monkeypatch.setattr(async_module, "asyncio", _Clock())
+    async with SIEAsyncClient(stub.url) as async_client:
+        if legacy:
+            async_client._pool_spec = {"name": "p", "gpus": {"l4": 1}}
+            await async_client._lease_renewal_loop()
+            async_client._pool_spec = None
+        else:
+            await async_client._pool_lease_renewal_loop("p")
+    assert stub.paths == ["/v1/pools/p/renew"] * posts
 
 
 @pytest.mark.usefixtures("no_sleep")
@@ -1378,6 +1594,33 @@ async def test_async_generate_stop_messages(stub: _StubServer, budget_clock: _Bu
     async with SIEAsyncClient(stub.url) as client:
         with pytest.raises(raises, match=match):
             await _call_async(client, "generate", provision_timeout_s=_LADDER_BUDGET_S)
+
+
+# The last wait leaves next to nothing of the budget, and the refusals arrive
+# later than an attempt capped at that rest would allow.
+_REFUSED_TO_THE_END: dict[str, tuple[_Reply, type[SIEError]]] = {
+    "rate_limit": (replace(_coded(429, "RATE_LIMIT", "5"), delay_s=0.1), RateLimitError),
+    "rate_limit_without_retry_after": (replace(_coded(429, "RATE_LIMIT"), delay_s=0.1), RateLimitError),
+    "queue_full": (replace(_coded(503, "QUEUE_FULL", "5"), delay_s=0.1), ServerError),
+    "queue_full_without_retry_after": (replace(_coded(503, "QUEUE_FULL"), delay_s=0.1), ServerError),
+}
+
+
+@pytest.mark.parametrize("operation", ["encode", "score", "extract", "generate"])
+@pytest.mark.parametrize("name", list(_REFUSED_TO_THE_END))
+@pytest.mark.usefixtures("budget_clock")
+async def test_the_budget_ends_with_the_last_refusal(
+    stub: _StubServer, monkeypatch: pytest.MonkeyPatch, name: str, operation: str
+) -> None:
+    monkeypatch.setattr(shared_module, "apply_jitter", lambda delay, **_kwargs: delay * 0.9999)
+    refusal, raises = _REFUSED_TO_THE_END[name]
+    stub.replies = [refusal]
+    with SIEClient(stub.url) as client, pytest.raises(raises) as sync_error:
+        await asyncio.to_thread(_call_sync, client, operation, provision_timeout_s=5.0625)
+    async with SIEAsyncClient(stub.url) as async_client:
+        with pytest.raises(raises) as async_error:
+            await _call_async(async_client, operation, provision_timeout_s=5.0625)
+    assert type(sync_error.value) is type(async_error.value) is raises
 
 
 # MODEL_LOADING and RESOURCE_EXHAUSTED through every ladder: without capacity

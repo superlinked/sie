@@ -66,7 +66,7 @@ number in a chart or a row of a table is found without any text extraction.
 
 ## Run it
 
-Download the recorded run, then score it. Neither step needs a key:
+Download the recorded run, then score it. Both steps need [uv](https://docs.astral.sh/uv/), and neither needs a key:
 
 ```sh
 uv sync
@@ -94,7 +94,7 @@ In a separate shell, from that checkout’s repository root, start the GPU serve
 mise exec -- uv run --package sie-server --extra local sie-server serve --device cuda -m TomoroAI/tomoro-colqwen3-embed-4b:compact
 ```
 
-The compact profile is available from source; hosted access is coming soon.
+The compact profile is available from source and in the released images; hosted access is coming soon.
 
 Then run it and score your run beside the recording:
 

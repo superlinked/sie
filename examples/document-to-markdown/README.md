@@ -38,7 +38,8 @@ that page's sources are in its
 different file from the `SOURCES.md` in this directory. Every request,
 response, model revision and timing is in the public Hugging Face dataset
 [`superlinked/sie-task-evidence`](https://huggingface.co/datasets/superlinked/sie-task-evidence),
-so these numbers can be checked rather than taken on trust:
+so these numbers can be checked rather than taken on trust. The `uv` commands
+on this page need [uv](https://docs.astral.sh/uv/):
 
 ```bash
 python3 fetch.py            # standard library only, no key, no token
@@ -140,7 +141,7 @@ uv sync
 uv run fetch-documents                 # the four source PDFs, into pdfs/
 uv run convert-documents --run-id local
 uv run eval-documents runs/local       # writes runs/local/evaluation.json
-uv run verify-run runs/local           # the same 61 checks, over your own run
+uv run verify-run runs/local           # the same checks, over your own run
 ```
 
 `convert-documents`, `eval-documents` and `verify-run` share one run-bundle
@@ -163,11 +164,10 @@ fetch checked, so overwriting it would leave the bytes disagreeing with the
 manifest; keeping both lets you diff them. `eval-documents` prints how many
 documents score the same as the recorded file.
 
-The default `.env` points at a local SIE server:
+The default `.env` points at a local SIE server. Start it in a second terminal:
 
 ```bash
-pip install "sie-server[local]"
-sie-server serve
+uvx --python 3.12 --from 'sie-server[local]' sie-server serve
 ```
 
 To use another SIE deployment, change only the endpoint and optional key:
@@ -262,7 +262,7 @@ Download the archive at its immutable dataset revision and check its digest:
 
 ```bash
 curl -fL 'https://huggingface.co/datasets/superlinked/sie-task-evidence/resolve/8f287c3789438c81b4f094e8a96861d5805b101d/document-to-markdown/2026-10-09/lightonocr3-fixed24-completion-diagnostic-v1/markdown24-portable-kit.tar.gz' -o markdown24-portable-kit.tar.gz
-printf '%s  %s\n' '329b6b8a8c58fd8bf0c1d917cc8d736093041f900a348383a59424111972c9ab' 'markdown24-portable-kit.tar.gz' | sha256sum --check
+printf '%s  %s\n' '329b6b8a8c58fd8bf0c1d917cc8d736093041f900a348383a59424111972c9ab' 'markdown24-portable-kit.tar.gz' | shasum -a 256 --check
 mkdir markdown24-kit
 tar -xzf markdown24-portable-kit.tar.gz -C markdown24-kit
 ```

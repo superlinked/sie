@@ -1,0 +1,35 @@
+sie_id: PelaAI/KnowLine-31B-Gen2
+license: apache-2.0
+pool: decision
+hf_id: PelaAI/KnowLine-31B-Gen2
+hf_revision: fd99a9ed2255d8a67dd47a44cc429e638f611593
+inputs:
+  text: true
+  image: false
+  audio: false
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: {}
+max_sequence_length: 8192
+profiles:
+  default:
+    max_batch_tokens: 8192
+    bounded_batch_progress: true
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.sglang.decision:SGLangDecisionAdapter
+    adapter_options:
+      loadtime:
+        max_forward_tokens: 8192
+        max_concurrent_dispatch: 64
+        structured_noul: true
+        temperatures:
+          score: 0.7874
+        mem_fraction_static: 0.9
+        extra_launch_args:
+        - --enable-fp32-lm-head
+        - --disable-radix-cache
+      runtime: {}
+description: KnowLine-31B-Gen2 typed text decisions over Gemma 4. Preserves the release read-twice prompt, BF16 backbone,
+  FP32 option-token readout and score calibration through SGLang.

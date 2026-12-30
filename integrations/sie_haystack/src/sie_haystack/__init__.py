@@ -44,7 +44,7 @@ Hybrid search example:
     # Sparse embeddings for hybrid search with Qdrant
     sparse_text_embedder = SIESparseTextEmbedder(model="BAAI/bge-m3")
     result = sparse_text_embedder.run(text="What is machine learning?")
-    sparse_embedding = result["sparse_embedding"]  # {"indices": [...], "values": [...]}
+    sparse_embedding = result["sparse_embedding"]  # SparseEmbedding(indices=[...], values=[...])
 """
 
 from sie_haystack.embedders import (

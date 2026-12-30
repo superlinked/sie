@@ -73,7 +73,7 @@ as described in [CONTRIBUTING.md](../../CONTRIBUTING.md). From the repository ro
 ```sh
 mise exec -- uv run --package sie-sdk python examples/rerank/run.py \
   --data examples/rerank/data --record --limit 1 \
-  --base-url http://localhost:8000 --out rerank-trial.json
+  --base-url http://localhost:8080 --out rerank-trial.json
 ```
 
 This explicitly runs inference: one question under two rules by default. For a hosted

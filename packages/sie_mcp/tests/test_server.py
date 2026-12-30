@@ -1,6 +1,10 @@
+import base64
+import json
+from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
+import httpx
 import pytest
 
 # sie_mcp.server pulls in FastMCP (`mcp`), which is intentionally outside the public
@@ -208,6 +212,79 @@ def test_anonymous_edge_without_allowed_hosts_refuses_a_lan_client(monkeypatch: 
 def test_anonymous_edge_with_allowed_hosts_uses_that_list(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _anonymous_edge_status(monkeypatch, {"Host": "mcp.example.com"}, "mcp.example.com") == 200
     assert _anonymous_edge_status(monkeypatch, {}, "mcp.example.com") == 421
+
+
+class _FakeSIE:
+    """Reports the size of a document or image, and finds no entities in a text."""
+
+    def __init__(self, base_url: str, **kwargs: object) -> None:
+        pass
+
+    async def extract(self, model: str, items: Any, **kwargs: object) -> Any:
+        if isinstance(items, list):
+            return [{"entities": []} for _ in items]
+        if "images" in items:
+            return {"entities": [{"text": f"{len(items['images'][0])} bytes"}]}
+        return {"data": {"markdown": f"{len(items['document']['data'])} bytes"}}
+
+    async def close(self) -> None:
+        pass
+
+
+def _post_tool_call(monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any]) -> httpx.Response:
+    monkeypatch.setattr(server_module, "SIEAsyncClient", _FakeSIE)
+    monkeypatch.delenv("SIE_MCP_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("SIE_MCP_CONNECTOR_SECRETS", "placeholder")
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer placeholder"}
+    with TestClient(build_app()) as client:
+        return client.post("/mcp", json=call, headers=headers)
+
+
+def _tool_result(response: httpx.Response) -> dict[str, Any]:
+    assert response.status_code == 200
+    data = next(line for line in response.text.splitlines() if line.startswith("data: "))
+    return json.loads(data.removeprefix("data: "))["result"]
+
+
+@pytest.mark.parametrize(
+    ("large", "small", "tool", "argument", "key"),
+    [
+        ("SIE_MCP_MAX_DOCUMENT_BYTES", "SIE_MCP_MAX_IMAGE_BYTES", "docs_to_markdown", "document_base64", "markdown"),
+        ("SIE_MCP_MAX_IMAGE_BYTES", "SIE_MCP_MAX_DOCUMENT_BYTES", "describe_image", "image_base64", "caption"),
+    ],
+)
+def test_the_request_limit_fits_a_file_of_the_configured_size(
+    monkeypatch: pytest.MonkeyPatch, large: str, small: str, tool: str, argument: str, key: str
+) -> None:
+    size = 6 * 1024 * 1024
+    monkeypatch.setenv(large, str(size))
+    monkeypatch.setenv(small, "1024")
+    monkeypatch.setenv("SIE_MCP_IMAGE_TOP_K", "0")
+
+    for encoded in (base64.b64encode(b"x" * size), base64.encodebytes(b"x" * size)):
+        result = _tool_result(_post_tool_call(monkeypatch, tool, {argument: encoded.decode()}))
+        assert result["structuredContent"][key] == f"{size} bytes"
+
+    assert _post_tool_call(monkeypatch, tool, {argument: "A" * size * 2}).status_code == 413
+
+
+def test_line_breaks_in_content_base64_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "zoe@example.com pays 5 EUR. " * 5
+    encoded = base64.encodebytes(text.encode()).decode()
+
+    result = _tool_result(_post_tool_call(monkeypatch, "redact_pii", {"content_base64": encoded}))
+
+    assert result["structuredContent"]["redacted_text"] == text
+
+
+def test_a_small_document_limit_does_not_lower_the_request_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_MCP_MAX_DOCUMENT_BYTES", "1024")
+    monkeypatch.setenv("SIE_MCP_MAX_IMAGE_BYTES", "1024")
+
+    response = _post_tool_call(monkeypatch, "answer_questions", {"documents": ["word " * 700_000], "questions": []})
+
+    assert _tool_result(response)["isError"] is True
 
 
 @pytest.mark.parametrize(

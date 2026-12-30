@@ -351,7 +351,9 @@ impl NatsManager {
     /// `state::config_poller` still sees drift (local < remote) and triggers
     /// a full re-export. This prevents a malformed or schema-incompatible
     /// delta from silently claiming we're caught up while the registry
-    /// actually missed the change.
+    /// actually missed the change. A refused delta also asks for that poll at
+    /// once: until it is through, this gateway expects the old bundle hash and
+    /// sends no work to a worker that already reports the new one.
     ///
     /// Notifications from untrusted producers are dropped before any
     /// registry mutation or epoch advance; see `is_trusted_producer`.
@@ -392,6 +394,7 @@ impl NatsManager {
                     epoch = notification.epoch,
                     "failed to parse model_config from config notification; epoch NOT advanced (poller will recover)"
                 );
+                self.config_epoch.request_poll();
                 return;
             }
         };
@@ -424,6 +427,7 @@ impl NatsManager {
                     epoch = notification.epoch,
                     "failed to apply model_config from config notification; epoch NOT advanced (poller will recover)"
                 );
+                self.config_epoch.request_poll();
             }
         }
     }
@@ -432,8 +436,19 @@ impl NatsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    use crate::state::bundle_config_hashes_hash::BundleConfigHashesHash;
+    use crate::state::bundles_hash::BundlesHash;
+    use crate::state::config_poller;
 
     fn config_message(
         reply: Option<&str>,
@@ -1213,5 +1228,248 @@ profiles:
             0,
             "epoch must stay at 0 so the poller still detects drift"
         );
+    }
+
+    /// The epoch of a `sie-config`, and the length that each model has.
+    type ConfigState = Arc<Mutex<(u64, BTreeMap<&'static str, usize>)>>;
+
+    /// A `sie-config` whose models a test changes, with a slow export.
+    struct ConfigService {
+        server: MockServer,
+        state: ConfigState,
+        exports: Arc<AtomicUsize>,
+        /// The route that answers its next request with `503`.
+        fails_once: Arc<Mutex<Option<&'static str>>>,
+    }
+
+    impl ConfigService {
+        const EXPORT_TIME: Duration = Duration::from_millis(600);
+
+        fn yaml(model: &str, length: usize) -> String {
+            format!(
+                "sie_id: {model}\nprofiles:\n  default:\n    \
+                 adapter_path: sie_server.adapters.sentence_transformer:Adapter\n    \
+                 adapter_options:\n      loadtime:\n        max_seq_length: {length}\n"
+            )
+        }
+
+        async fn start() -> Self {
+            let server = MockServer::start().await;
+            let state = ConfigState::default();
+            let exports = Arc::new(AtomicUsize::new(0));
+            let fails_once = Arc::new(Mutex::new(None));
+            let failing = Arc::clone(&fails_once);
+            Mock::given(move |request: &Request| {
+                failing
+                    .lock()
+                    .unwrap()
+                    .take_if(|route: &mut &str| *route == request.url.path())
+                    .is_some()
+            })
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+            let bundle =
+                "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.sentence_transformer\n";
+            let get = |route: &str| Mock::given(method("GET")).and(path(route.to_string()));
+            get("/v1/configs/bundles")
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"bundles": [{"bundle_id": "default"}]})),
+                )
+                .mount(&server)
+                .await;
+            get("/v1/configs/bundles/default")
+                .respond_with(ResponseTemplate::new(200).set_body_string(bundle))
+                .mount(&server)
+                .await;
+            let current = Arc::clone(&state);
+            get("/v1/configs/epoch")
+                .respond_with(move |_: &Request| {
+                    let epoch = current.lock().unwrap().0;
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"epoch": epoch, "bundles_hash": "b"}))
+                })
+                .mount(&server)
+                .await;
+            let current = Arc::clone(&state);
+            let count = Arc::clone(&exports);
+            get("/v1/configs/export")
+                .respond_with(move |_: &Request| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let (epoch, models) = current.lock().unwrap().clone();
+                    let models: Vec<_> = models
+                        .iter()
+                        .map(|(model, length)| {
+                            serde_json::json!({
+                                "model_id": model,
+                                "raw_yaml": Self::yaml(model, *length),
+                            })
+                        })
+                        .collect();
+                    ResponseTemplate::new(200)
+                        .set_delay(Self::EXPORT_TIME)
+                        .set_body_json(serde_json::json!({
+                            "epoch": epoch,
+                            "bundle_config_hashes": {"default": format!("hash-{epoch}")},
+                            "models": models,
+                        }))
+                })
+                .mount(&server)
+                .await;
+            Self {
+                server,
+                state,
+                exports,
+                fails_once,
+            }
+        }
+
+        /// Write a model and return the notification of that write.
+        fn write(&self, model: &'static str, length: usize) -> ConfigNotification {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            state.1.insert(model, length);
+            ConfigNotification {
+                producer_id: "sie-config".to_string(),
+                bundle_id: "default".to_string(),
+                epoch: state.0,
+                bundle_config_hash: format!("hash-{}", state.0),
+                model_id: model.to_string(),
+                profiles_added: vec!["default".to_string()],
+                model_config: Self::yaml(model, length),
+                affected_bundles: vec!["default".to_string()],
+                pool: None,
+                bundle_pool_config_hashes: HashMap::new(),
+                surfaces: None,
+            }
+        }
+
+        async fn export_requested(&self, count: usize) {
+            tokio::time::timeout(EARLY, async {
+                while self.exports.load(Ordering::SeqCst) < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the export is requested early");
+        }
+    }
+
+    /// A gateway that has taken over `org/changed` in its first version, with
+    /// its poller running at the regular interval.
+    async fn gateway_behind(
+        config: &ConfigService,
+    ) -> (NatsManager, Arc<ModelRegistry>, ConfigEpoch, TempDir) {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("default.yaml"),
+            "name: default\npriority: 10\nadapters:\n  - sie_server.adapters.sentence_transformer\n",
+        )
+        .unwrap();
+        let registry = Arc::new(ModelRegistry::new(dir.path(), dir.path(), true));
+        let epoch = ConfigEpoch::new();
+        let bundles_hash = BundlesHash::new();
+        bundles_hash.store("b".to_string());
+        config_poller::spawn(
+            Some(&config.server.uri()),
+            None,
+            None,
+            Arc::clone(&registry),
+            epoch.clone(),
+            bundles_hash,
+            BundleConfigHashesHash::new(),
+            config_poller::DEFAULT_POLL_INTERVAL,
+        )
+        .unwrap();
+        let manager = NatsManager::new(
+            "gw1".to_string(),
+            String::new(),
+            Arc::clone(&registry),
+            epoch.clone(),
+        );
+        manager
+            .apply_notification(&config.write("org/changed", 512))
+            .await;
+        assert_eq!(registry.compute_bundle_config_hash("default"), "hash-1");
+        (manager, registry, epoch, dir)
+    }
+
+    /// Below the regular interval of 30 s, and above an early poll, its gap and
+    /// a second one.
+    const EARLY: Duration = Duration::from_secs(10);
+
+    async fn wait_for_hash(registry: &ModelRegistry, hash: &str) {
+        tokio::time::timeout(EARLY, async {
+            while registry.compute_bundle_config_hash("default") != hash {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the gateway does not expect {hash}"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_is_fetched_before_the_next_regular_poll() {
+        let config = ConfigService::start().await;
+        let (manager, registry, epoch, _dir) = gateway_behind(&config).await;
+
+        let refused = config.write("org/changed", 1024);
+        manager.apply_notification(&refused).await;
+        assert_eq!(epoch.get(), 1, "the changed profile is refused");
+        // The next change is refused while the slow export of this one is on
+        // its way, so that export does not have it.
+        config.export_requested(1).await;
+        manager
+            .apply_notification(&config.write("org/changed", 2048))
+            .await;
+        wait_for_hash(&registry, "hash-2").await;
+        wait_for_hash(&registry, "hash-3").await;
+        assert_eq!(epoch.get(), 3);
+        assert_eq!(config.exports.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_for_a_refused_change_is_repeated_early() {
+        for route in ["/v1/configs/epoch", "/v1/configs/export"] {
+            let config = ConfigService::start().await;
+            let (manager, registry, _epoch, _dir) = gateway_behind(&config).await;
+            *config.fails_once.lock().unwrap() = Some(route);
+            manager
+                .apply_notification(&config.write("org/changed", 1024))
+                .await;
+            wait_for_hash(&registry, "hash-2").await;
+            assert_eq!(*config.fails_once.lock().unwrap(), None, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_export_that_an_accepted_change_overtakes_is_fetched_again_at_once() {
+        let config = ConfigService::start().await;
+        let (manager, registry, epoch, _dir) = gateway_behind(&config).await;
+
+        manager
+            .apply_notification(&config.write("org/changed", 1024))
+            .await;
+        config.export_requested(1).await;
+        manager
+            .apply_notification(&config.write("org/added", 512))
+            .await;
+        assert_eq!(epoch.get(), 3, "the new model is accepted");
+        let changed = ConfigService::yaml("org/changed", 1024);
+        tokio::time::timeout(EARLY, async {
+            // Equal content is accepted, a different profile is refused.
+            while registry
+                .add_model_config(serde_saphyr::from_str(&changed).unwrap())
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the gateway still has the old profile");
+        assert!(registry.get_model_info("org/added").is_some());
+        assert_eq!(config.exports.load(Ordering::SeqCst), 2);
     }
 }

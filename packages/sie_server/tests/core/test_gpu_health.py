@@ -64,6 +64,18 @@ class TestGpuIsHealthy:
         monkeypatch.setattr(gpu_health, "_run_gpu_probe", oom)
         assert gpu_is_healthy() is True
 
+    def test_an_oom_that_torch_cannot_report_is_treated_as_healthy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(gpu_health.torch.cuda, "is_available", lambda: True)
+
+        def oom(device: str) -> None:
+            raise RuntimeError(
+                "NVML_SUCCESS == DriverAPI::get()->nvmlDeviceGetHandleByPciBusId_v2_( pci_id, &nvml_device) "
+                'INTERNAL ASSERT FAILED at "/pytorch/c10/cuda/CUDACachingAllocator.cpp":1108'
+            )
+
+        monkeypatch.setattr(gpu_health, "_run_gpu_probe", oom)
+        assert gpu_is_healthy() is True
+
     def test_non_runtime_error_is_unhealthy(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A non-RuntimeError CUDA fault is caught (not escaped) and reported unhealthy."""
         monkeypatch.setattr(gpu_health.torch.cuda, "is_available", lambda: True)

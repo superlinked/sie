@@ -54,19 +54,22 @@ data/multivectors.npz     # page multivectors from ingest.py
 
 ## Run it
 
-You need Python 3.12 and a **GPU-backed SIE deployment**. The `Qwen/Qwen3.5-4B`
-answer model runs on SIE's generation bundle, which is CUDA-only, so the
-`latest-cpu-default` image can't serve it — use a local CUDA image or point
-`SIE_CLUSTER_URL` / `SIE_API_KEY` at a managed GPU cluster.
+You need Python 3.12 and a **GPU-backed SIE deployment**. The retriever is in
+SIE's `default` bundle and the `Qwen/Qwen3.5-4B` answer model in the CUDA-only
+`sglang` bundle. One `sie-server` container serves one bundle: with the
+container below, search returns the pages, but `answer` stays empty. For the
+answers, point `SIE_CLUSTER_URL` / `SIE_API_KEY` at a managed GPU cluster, or
+set one up with the [Helm chart](../../deploy/helm/sie-cluster/README.md).
 
 ```bash
 # 1. SIE on a local NVIDIA GPU, or point SIE_CLUSTER_URL / SIE_API_KEY at a
 #    managed GPU cluster.
 export SIE_API_KEY=$(openssl rand -hex 24)   # the token the server requires
+echo "$SIE_API_KEY"   # the second terminal needs the same value
 SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN ghcr.io/superlinked/sie-server:latest-cuda12-default
 
 # 2. Fetch public PDFs and render selected pages to PNG.
-#    In another terminal, export the same SIE_API_KEY first.
+#    In a second terminal, export the same SIE_API_KEY first.
 cd examples/vision-doc-rag
 pip install -r python/requirements.txt
 python data/fetch_pdfs.py

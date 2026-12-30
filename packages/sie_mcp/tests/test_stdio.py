@@ -43,6 +43,16 @@ from sie_mcp.cli import main
 main()
 """
 
+_MAIN_THAT_FAILS = """
+from sie_mcp import cli
+
+def fail(config):
+    raise RuntimeError("broken")
+
+cli.run_stdio = fail
+cli.main()
+"""
+
 
 class _FakeSIE:
     """SIE server that converts every document to the same markdown, once ``answer`` is set."""
@@ -223,10 +233,14 @@ def test_interrupt_ends_the_process_while_stdin_is_open(fake_sie: _FakeSIE) -> N
 
 
 def _run(
-    env: dict[str, str], *options: str, cwd: Path | None = None, stdin: str = ""
+    env: dict[str, str],
+    *options: str,
+    cwd: Path | None = None,
+    stdin: str = "",
+    program: tuple[str, str] = ("-m", "sie_mcp.cli"),
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 - this interpreter and constant arguments
-        [sys.executable, "-m", "sie_mcp.cli", "stdio", *options],
+        [sys.executable, *program, "stdio", *options],
         env=env,
         cwd=cwd,
         input=stdin,
@@ -283,10 +297,19 @@ def test_env_file_of_the_project_is_not_read(tmp_path: Path) -> None:
 
 
 def test_tracebacks_stay_short() -> None:
-    result = _run(_env(SIE_API_KEY=_KEY), "--log-level", "nonsense")
+    result = _run(_env(SIE_API_KEY=_KEY), program=("-c", _MAIN_THAT_FAILS))
 
     assert "Traceback" in result.stderr
     assert "locals" not in result.stderr
+    assert _KEY not in result.stderr
+
+
+def test_logs_can_be_json_and_stay_off_stdout() -> None:
+    result = _run(_env(SIE_API_KEY=_KEY), "--log-level", "debug", "--json-logs")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert {"timestamp", "level", "logger", "message"} <= json.loads(result.stderr.splitlines()[0]).keys()
 
 
 class _Session:

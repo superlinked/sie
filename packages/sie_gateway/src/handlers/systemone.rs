@@ -662,7 +662,7 @@ pub(crate) fn refusal_answer(result: &Value) -> Option<&Value> {
 pub(crate) fn alias_lora_param(refusal: AliasLoraRefusal) -> &'static str {
     match refusal {
         AliasLoraRefusal::Caller(field) => field,
-        AliasLoraRefusal::Profile => "model",
+        AliasLoraRefusal::Profile | AliasLoraRefusal::Ambiguous => "model",
     }
 }
 

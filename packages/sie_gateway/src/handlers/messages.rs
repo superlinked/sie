@@ -146,10 +146,11 @@ pub async fn proxy_messages(State(state): State<Arc<AppState>>, request: Request
     if translation.stream {
         let (mut parts, body) = answer.into_parts();
         parts.headers.remove(header::CONTENT_LENGTH);
+        let conversion = parts.extensions.remove().unwrap_or_default();
         let machine = stream::StreamMachine::new(message_id, translation.model);
         let mut response = Response::from_parts(
             parts,
-            stream::stream_body(body, machine, stream::PING_INTERVAL),
+            stream::stream_body(body, machine, conversion, stream::PING_INTERVAL),
         );
         stamp_request_id(&mut response, &request_id);
         return response;

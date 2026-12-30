@@ -100,23 +100,24 @@ and never the prompt; the labels come from the sets themselves.
 
 ## Run it
 
-Reproduce the published figures. Both steps are standard library only, so there
-is nothing to install and no key to set:
+Reproduce the published figures. Both steps need only Python 3.10 or newer: they
+are standard library only, so there is no package to install and no key to set:
 
 ```sh
 python3 fetch.py
 python3 score.py
 ```
 
-`score.py` runs the paired bootstrap with 200 resamples by default so it
-finishes in about a second. The registered intervals used 10,000, and passing
+`score.py` prints the recorded bootstrap intervals by default and finishes in
+about a second. The registered intervals used 10,000 resamples, and passing
 that count reproduces them exactly (about 15 seconds):
 
 ```sh
 python3 score.py --bootstrap 10000
 ```
 
-Screen prompts yourself through SIE. GLiGuard runs on SIE's hosted API:
+Screen prompts yourself through SIE, with [uv](https://docs.astral.sh/uv/) installed.
+GLiGuard runs on SIE's hosted API:
 
 ```sh
 uv sync

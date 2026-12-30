@@ -54,7 +54,7 @@ September 2026.
 
 ## Run it
 
-Download the recorded run, then score it. Neither step needs a key:
+Download the recorded run, then score it. Both steps need [uv](https://docs.astral.sh/uv/), and neither needs a key:
 
 ```sh
 uv sync
@@ -79,7 +79,7 @@ SIE Cloud or at your own server:
 
 ```sh
 uv run python fetch.py --photos
-sie-server serve -m google/siglip-so400m-patch14-384      # or use SIE Cloud with SIE_API_KEY
+uvx --python 3.12 --from 'sie-server[local]' sie-server serve -m google/siglip-so400m-patch14-384   # in a second terminal; or use SIE Cloud with SIE_API_KEY
 uv run python run.py --base-url http://localhost:8080
 uv run python score.py --vectors run-output/vectors
 ```

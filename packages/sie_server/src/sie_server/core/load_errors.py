@@ -26,6 +26,12 @@ from sie_sdk.exceptions import GatedModelError
 from sie_server.adapters.lora import LoraRefusedError, LoraStateUncertainError, LoraUnavailableError
 from sie_server.core.oom import is_oom_error
 
+try:
+    # huggingface-hub 2 downloads through httpx2, which images with an older one do not carry.
+    from httpx2 import TransportError as HubTransportError
+except ModuleNotFoundError:
+    HubTransportError = httpx.TransportError  # ty: ignore[invalid-assignment]
+
 
 class LoadErrorClass(StrEnum):
     """Classification of model-load failures.
@@ -107,6 +113,7 @@ _NETWORK_EXCEPTIONS: tuple[type[BaseException], ...] = (
     TimeoutError,
     socket.gaierror,
     httpx.TransportError,
+    HubTransportError,
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
     requests.exceptions.ChunkedEncodingError,

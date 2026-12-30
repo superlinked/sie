@@ -253,10 +253,12 @@ versions during a rollout raises `ServerError` with code
 
 ### Two-stage decisions
 
-`cascade_decisions` scores every input with a cheap fixed-question model and
-asks a second model, which reads `instructions`, only about the inputs the first
-is unsure of. Both stages are `/v1/decisions` calls; nothing is configured on
-the server.
+`cascade_decisions` scores every input with a cheap first model and asks a second
+model only about the inputs the first is unsure of. The first is trained for its
+questions, for example a text classifier, and never sees `instructions`. The
+second reads them, for example `Cloudflare/clef-flash`. For a model trained as a
+LoRA adapter, pass `first_lora_adapter` or `second_lora_adapter`. Both stages are
+`/v1/decisions` calls; nothing is configured on the server.
 
 ```python
 from sie_sdk.cascade import cascade_decisions
@@ -282,6 +284,68 @@ question without `instructions` is never sent on. `stage` is `"none"`, with an
 uncertain input, up to `max_concurrency` at once. Any other failure is raised
 and no partial result is returned. `cascade_decisions_async` takes an
 `SIEAsyncClient`.
+
+#### Decide by both scores
+
+The second answer replaces the first unless the question has `combine`. Then
+each model's log-odds are divided by their spread and added, and the input is
+`flagged` when the sum is over a limit. `fit_second_look` sets the spreads and
+limits from both models' probabilities for the same earlier inputs, without
+labels. A band of `(0, 1)` sends every input to both models and so collects them.
+Collect one question at a time, because a model can score a question differently
+beside others, and a question with `combine` is asked alone:
+
+```python
+from sie_sdk import SIEClient
+from sie_sdk.cascade import cascade_decisions, fit_second_look
+
+models = {"first_model": "acme/policy-classifier", "second_model": "acme/rule-reader"}
+rule = "Does the message threaten someone with violence?"
+
+earlier = cascade_decisions(
+    client, earlier_inputs, questions={"threat": {"band": (0, 1), "instructions": rule}}, **models
+)
+# Leave out an input that one of the models could not score.
+scored = [
+    (threat["first_probability"], threat["answer"]["probability"])
+    for threat in (result["threat"] for result in earlier["results"])
+    if "first_probability" in threat and "probability" in threat.get("answer", {})
+]
+first, second = zip(*scored)
+look = fit_second_look(first, second, read_share=0.08, flag_share=0.01)
+
+outcome = cascade_decisions(
+    client,
+    inputs,
+    questions={"threat": {"instructions": rule, **look}},
+    on_second_error="first",
+    second_client=SIEClient(url, timeout_s=5),
+    second_options={"provision_timeout_s": 5},
+    **models,
+)
+for result in outcome["results"]:
+    print(result["threat"].get("flagged"), result["threat"].get("second_error"))
+```
+
+The second model reads the inputs with the highest first scores, about
+`read_share` of all, and those that are too long for the first model or that it
+declines. An input below that is never flagged. About `flag_share` of all inputs
+are flagged: leave the inputs that break the policy out of `earlier_inputs`, and
+it is the false-alarm rate. `look` is plain data that you can keep as JSON. Fit
+it again when a model's weights or the kind of inputs change.
+
+With `on_second_error="first"` the first model's result stands when the second
+model fails, is down or finds the input too long. `second_error` then holds the
+reason, and with `combine` the first model's own limit decides `flagged`. A call
+that the client refuses before sending it still raises. Give the second stage
+short time limits: by default a call waits up to 900 seconds for a model that is
+not there. `provision_timeout_s` limits the waits and retries. The `timeout_s`
+of `second_client` limits how long an attempt waits for the headers and then for
+the body, so a call normally ends within about `provision_timeout_s` plus twice
+`timeout_s`. That client can also point to another server.
+
+[Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
+runs both stages with published models, from an empty machine.
 
 ## Generation prompts and guard verdicts
 
@@ -328,6 +392,14 @@ sampling recipe still applies to every other request. Some profiles ship a
 chat recipe (Qwen3.8 uses temperature 0.7 and presence penalty 1.5) that makes
 extracted values change between identical calls; set `temperature` explicitly
 to sample a constrained request.
+
+A grammar backend can accept a JSON Schema keyword without enforcing it while
+the model writes. XGrammar and Outlines do not reliably enforce `uniqueItems`,
+`not`, `contains`, `dependentRequired`, or a `oneOf` whose branches overlap;
+Outlines also ignores `minimum` and `maximum`. Set `strict: true` on the
+`json_schema` to check the finished output against the whole schema: a
+violation then fails with `MODEL_OUTPUT_PARSE_ERROR` instead of returning an
+answer that breaks the schema.
 
 The worker renders the selected model's template and applies served template
 settings with operator configuration taking precedence over request kwargs.
@@ -388,6 +460,13 @@ and integrations that construct a client without credentials use a gateway
 with token auth. An explicit argument always wins; `api_key=""` sends no
 credential and does not select SIE Serverless.
 
+Both clients read the proxy variables `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
+and `NO_PROXY`. Set them before you create a client and leave them as they are:
+`SIEAsyncClient` reads them once, `SIEClient` for each new connection. Add the
+plain host name of a gateway that the proxy cannot reach to `NO_PROXY`. For a
+SOCKS proxy, `SIEClient` needs `httpx[socks]`. `SIEAsyncClient` cannot use one:
+it logs a warning and connects directly. `watch()` always connects directly.
+
 ## Encode timing evidence
 
 Both Python clients preserve optional response-body timing in `result["timing"]`.
@@ -420,6 +499,15 @@ and subtracting them from client latency does not isolate network latency.
 Direct Python servers can emit the worker-named headers for their own stage
 timings without publish/wait headers. Those values are preserved too; header
 presence alone does not identify the serving path.
+
+## Video
+
+For a model that accepts video, `encode()` takes a file path or the encoded bytes
+of an MP4/MOV, WebM/Matroska or AVI file:
+
+```python
+result = client.encode("Qwen/Qwen3-VL-Embedding-2B", Item(video="clip.mp4"))
+```
 
 ## Truncated encode inputs
 
@@ -563,9 +651,10 @@ connection (`max_connections`) only within the connect timeout, and is not
 sent if none frees. Its answer then has one read timeout, counted from the
 later of the end of the budget and the end of those waits. In the sync
 client its body also has one read timeout after its headers arrive. An
-earlier attempt's answer has until the later of the end of the budget and
-one read timeout, counted from when the request is sent in the async client
-and from when the headers arrive in the sync client. In the async client an
+earlier attempt's answer has until the end of the budget or, if the call
+sets a longer `read_timeout_s`, for that time after the request is sent. In
+the sync client its body has until the later of the end of the budget and
+one read timeout after its headers arrive. In the async client an
 earlier attempt also waits for a concurrency slot without a limit. These
 limits cover the whole response, so a server that sends it a little at a
 time cannot keep it open indefinitely. The sync client checks them as each
@@ -586,9 +675,10 @@ inference call retries them within `provision_timeout_s`, honouring
 `429 RATE_LIMIT`, `503 QUEUE_FULL`, `503 BILLING_CAPACITY_UNAVAILABLE`,
 the gateway's queue backpressure, a `503 QUEUE_UNAVAILABLE` that
 carries `Retry-After`, and a `503 KEY_STATE_UNAVAILABLE` that carries
-`Retry-After`. Either code without `Retry-After` is terminal. On SIE
-Cloud, `429 RATE_LIMIT` means the API key or its account has reached its
-limit on requests in flight or per second,
+`Retry-After`. Either code without `Retry-After` is terminal. After a
+`Retry-After` below 0.1 s, such as `0` or a date in the past, the SDK
+waits about 0.1 s. On SIE Cloud, `429 RATE_LIMIT` means the API key or its
+account has reached its limit on requests in flight or per second,
 `503 BILLING_CAPACITY_UNAVAILABLE` means the gateway could not reserve
 billing capacity for the request in time, and
 `503 KEY_STATE_UNAVAILABLE` means the gateway has not yet decided whether
@@ -597,6 +687,11 @@ ago. None of them means the credit balance ran out, and none is billed.
 [`packages/wire-fixtures/retry_classification.json`](../wire-fixtures/retry_classification.json)
 lists how each response is classified; the Python and TypeScript SDKs
 both test against it.
+
+An error that carries `X-Should-Retry: false` is never retried, whatever its
+status, code or `Retry-After`. The SDK raises its typed error at once, as with
+an exhausted retry budget. Reads are not affected: waiting for a job, its results
+or capacity still asks again.
 
 `jobs.submit` and `batches.create` start new work each time the server
 accepts them, so they retry only a `503 QUEUE_UNAVAILABLE` or
@@ -637,10 +732,11 @@ generations.
 
 ### Partial batches
 
-When a batch response carries fewer items than were sent, `encode` and
-`extract` raise `IncompleteBatchError`. Its `results` attribute holds the
-items that did come back (match them by `id`), and `missing_ids` names
-the dropped items when every submitted item carried an `id`.
+When a batch response carries fewer items than were sent, `encode`, `score`
+and `extract` raise `IncompleteBatchError`. Its `results` attribute holds the
+items that did come back (match them by `id`, scores by `item_id`), and
+`missing_ids` names the dropped items when every submitted item carried an
+`id`.
 
 Two generation-specific errors are terminal and never retried:
 

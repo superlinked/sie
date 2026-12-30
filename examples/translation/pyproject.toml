@@ -1,7 +1,7 @@
 [project]
 name = "superlinked-sie-translation-example"
 version = "0.1.0"
-description = "Translate one product string into Japanese with Hy-MT2 1.8B on SIE"
+description = "Translate one product string into Japanese with Hy-MT3 1.8B on SIE"
 requires-python = ">=3.12,<3.13"
 dependencies = ["sie-sdk==0.10.1"]
 

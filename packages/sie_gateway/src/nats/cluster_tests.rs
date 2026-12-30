@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::nats::manager::NatsManager;
@@ -66,13 +66,35 @@ struct Cluster {
 /// none is taken before its server starts. Binding one to test it could leak the
 /// listener into a server that another test starts at the same time.
 fn free_ports(count: usize) -> Vec<u16> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let first = std::process::id() as usize;
-    std::iter::repeat_with(|| 20_000 + (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000)
-        .map(|port| port as u16)
+    const BLOCK: u16 = 200;
+    // Each test process takes its ports from blocks of its own, and each port
+    // once. It listens on the first port of a block, so that no other process
+    // takes the same ones.
+    static PORTS: LazyLock<Mutex<Box<dyn Iterator<Item = u16> + Send>>> = LazyLock::new(|| {
+        let mut claims = Vec::new();
+        let blocks = (20_000..30_000).step_by(usize::from(BLOCK));
+        Mutex::new(Box::new(blocks.flat_map(move |first| {
+            let claim = std::net::TcpListener::bind(("127.0.0.1", first)).ok();
+            let size = if claim.is_some() { BLOCK } else { 1 };
+            claims.extend(claim);
+            first + 1..first + size
+        })))
+    });
+    let ports: Vec<u16> = PORTS
+        .lock()
+        .unwrap()
+        .by_ref()
         .filter(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_err())
         .take(count)
-        .collect()
+        .collect();
+    assert_eq!(ports.len(), count, "too few free ports");
+    ports
+}
+
+#[test]
+fn a_port_is_given_out_once() {
+    let ports = free_ports(500);
+    assert_eq!(ports.iter().collect::<HashSet<_>>().len(), ports.len());
 }
 
 fn nats_server_binary() -> Option<PathBuf> {
@@ -99,12 +121,53 @@ async fn connect(port: u16) -> async_nats::Client {
     panic!("the nats-server on port {port} did not start");
 }
 
+/// Wait until the servers behind the `monitors` ports form a cluster. Servers
+/// that accept clients may still lack a leader or some of the connections
+/// between them. They drop a request that needs either, so nobody answers it.
+async fn wait_until_formed(monitors: &[u16]) {
+    let started = Instant::now();
+    // The servers are local, so HTTP_PROXY must not apply.
+    let http = reqwest::Client::builder().no_proxy().build();
+    let http = http.expect("HTTP client");
+    loop {
+        let states = monitors.iter().map(|port| cluster_state(&http, *port));
+        let states = futures_util::future::join_all(states).await;
+        let is_formed = states.iter().all(|state| {
+            state.as_ref().is_some_and(|(pool, routes, leader)| {
+                // To each other server a pool, and one for the system account.
+                *routes == (pool + 1) * (monitors.len() as u64 - 1) && !leader.is_empty()
+            })
+        });
+        if is_formed {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the nats-servers did not form a cluster (pool size, routes, leader): {states:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn cluster_state(http: &reqwest::Client, monitor: u16) -> Option<(u64, u64, String)> {
+    let url = format!("http://127.0.0.1:{monitor}/varz");
+    let request = http.get(url).timeout(Duration::from_secs(1));
+    let state: serde_json::Value = request.send().await.ok()?.json().await.ok()?;
+    let leader = state["jetstream"]["meta"]["leader"].as_str();
+    Some((
+        state["cluster"]["pool_size"].as_u64()?,
+        state["routes"].as_u64()?,
+        leader.unwrap_or_default().to_string(),
+    ))
+}
+
 impl Cluster {
     async fn start() -> Option<Self> {
         let binary = nats_server_binary()?;
         let dir = tempfile::tempdir().expect("tempdir");
-        let ports = free_ports(6);
-        let (clients, routes) = ports.split_at(3);
+        let ports = free_ports(9);
+        let (clients, ports) = ports.split_at(3);
+        let (routes, monitors) = ports.split_at(3);
         let route_urls = routes
             .iter()
             .map(|port| format!("nats://127.0.0.1:{port}"))
@@ -121,6 +184,8 @@ impl Cluster {
                         &format!("n{index}"),
                         "-p",
                         &clients[index].to_string(),
+                        "-m",
+                        &monitors[index].to_string(),
                     ])
                     .args(["--cluster_name", "test", "--no_advertise"])
                     .args(["--cluster", &format!("nats://127.0.0.1:{}", routes[index])])
@@ -138,9 +203,7 @@ impl Cluster {
             ports: clients.to_vec(),
             _dir: dir,
         };
-        for server in 0..cluster.servers.len() {
-            cluster.connect(server).await;
-        }
+        wait_until_formed(monitors).await;
         Some(cluster)
     }
 

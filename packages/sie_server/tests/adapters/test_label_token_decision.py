@@ -480,7 +480,7 @@ def test_an_oversized_input_keeps_its_position_and_its_neighbors(checkpoint, mon
     assert output.data[1]["violence"] == {
         "type": "input_error",
         "code": "INPUT_TOO_LONG",
-        "message": "Decision rows exceed the token budget; no input was truncated",
+        "message": "The text and its prompt need 24 tokens; the model reads at most 8. No input was truncated",
     }
     assert output.data[0]["spam"]["type"] == output.data[2]["spam"]["type"] == "noul"
 

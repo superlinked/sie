@@ -15,6 +15,7 @@ from sie_config.model_registry import (
     ModelNotFoundError,
     ModelRegistry,
     parse_model_spec,
+    selectable_loras,
 )
 
 
@@ -996,6 +997,23 @@ class TestProfileLoraPins:
             "b": {"adapter_options": {"runtime": {"lora_id": "acme/l"}}},
         }
         model_registry._validate_profile_lora_pins(profiles)
+
+
+class TestSelectableLoras:
+    @pytest.mark.parametrize("runtime_lora_id", [[], {"id": "acme/runtime"}, 3])
+    def test_non_string_runtime_ids_stay_harmless(self, runtime_lora_id: object) -> None:
+        config = {
+            "profiles": {
+                "default": {
+                    "adapter_options": {
+                        "loadtime": {"lora_paths": {"v8": "acme/lora-v8"}},
+                        "runtime": {"lora_id": runtime_lora_id},
+                    }
+                }
+            }
+        }
+
+        assert selectable_loras(config, "default") == {"v8", "acme/lora-v8"}
 
 
 class TestProfilePlacement:

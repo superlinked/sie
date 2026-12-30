@@ -95,13 +95,13 @@ Second call, 2026-09-22. Three arms, one pre-registered rule:
 `score.py` exits non-zero if that is not what it computes, rather than printing
 whatever it found.
 
-Look at a request without sending it:
+Look at a request without sending it, with Python 3.11 or newer:
 
 ```sh
 python3 run.py --show faa-8130-3-export-flap
 ```
 
-Send the calls yourself, which needs a key and spends credits:
+Send the calls yourself, which needs [uv](https://docs.astral.sh/uv/) and a key, and spends credits:
 
 ```sh
 uv sync

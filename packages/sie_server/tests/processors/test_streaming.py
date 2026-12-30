@@ -19,8 +19,9 @@ import json
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from dataclasses import replace
+from itertools import pairwise
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -34,6 +35,7 @@ from sie_server.adapters._generation_base import (
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
     GenerationUnsupportedFieldError,
+    ToolCallDelta,
 )
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.base import ModelCapabilities, ModelDims
@@ -54,7 +56,7 @@ class _FakeGenAdapter(GenerationAdapter):
 
     spec = AdapterSpec(inputs=("text",), outputs=("tokens",), unload_fields=())
 
-    def __init__(self, script: list[GenerationChunk], *, hold_event: asyncio.Event | None = None) -> None:
+    def __init__(self, script: Iterable[GenerationChunk], *, hold_event: asyncio.Event | None = None) -> None:
         self._device = None
         self._script = script
         self._hold = hold_event
@@ -301,6 +303,198 @@ async def test_streaming_publishes_per_chunk_with_terminal(monkeypatch: pytest.M
     assert wait_kwargs["model"] == "test/model"
     assert wait_kwargs["grammar"] == "none"
     assert wait_kwargs["duration_s"] >= 0
+
+
+def _counted(text: str, completion_tokens: int, **fields: Any) -> GenerationChunk:
+    return GenerationChunk(
+        text_delta=text, prompt_tokens=5, completion_tokens=completion_tokens, cached_tokens=4, **fields
+    )
+
+
+def _usage(completion_tokens: int) -> dict[str, Any]:
+    return {
+        "prompt_tokens": 5,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 5 + completion_tokens,
+        "prompt_tokens_details": {"cached_tokens": 4},
+    }
+
+
+def _without_ids_and_times(chunk: dict[str, Any]) -> dict[str, Any]:
+    kept = {key: value for key, value in chunk.items() if key not in {"attempt_id", "ttft_ms", "tool_calls"}}
+    return kept | {"functions": [call["function"] for call in chunk.get("tool_calls", [])]}
+
+
+async def _publish(
+    monkeypatch: pytest.MonkeyPatch,
+    script: list[GenerationChunk],
+    *,
+    flush_every_chunk: bool = True,
+    flush_interval_s: float = 60.0,
+    **generate: Any,
+) -> list[dict[str, Any]]:
+    monkeypatch.setattr(streaming_mod, "_FLUSH_MAX_TOKENS", 1 if flush_every_chunk else 10_000)
+    monkeypatch.setattr(streaming_mod, "_FLUSH_INTERVAL_S", flush_interval_s)
+    nc = AsyncMock()
+    proc = StreamingProcessor(nc=nc, registry=_make_registry(_FakeGenAdapter(script)), worker_id="w1")
+    await proc.process(
+        _make_msg(_make_work_item(generate={"prompt": "Hello", "max_new_tokens": 64, **generate})), "test/model"
+    )
+    return _decode_chunks(nc)
+
+
+@pytest.mark.asyncio
+async def test_each_chunk_carries_the_usage_so_far(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("One", 1),
+        _counted(" two", 3),
+        _counted(" three", 6),
+        _counted("", 7, done=True, finish_reason="stop"),
+    ]
+
+    *deltas, terminal = await _publish(monkeypatch, script)
+
+    assert [(chunk["text_delta"], chunk["usage_so_far"]) for chunk in deltas] == [
+        ("One", _usage(1)),
+        (" two", _usage(3)),
+        (" three", _usage(6)),
+    ]
+    assert terminal["usage"] == _usage(7)
+    assert "usage_so_far" not in terminal
+
+
+@pytest.mark.asyncio
+async def test_a_coalesced_chunk_counts_what_it_carries(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("One", 1),
+        _counted(" two", 3),
+        _counted(" three", 6),
+        _counted("", 7),
+        _counted("", 8, tool_call_delta=ToolCallDelta(index=0, arguments_delta="{}")),
+        _counted("", 9, done=True),
+    ]
+
+    deltas = (await _publish(monkeypatch, script, flush_every_chunk=False))[:-1]
+
+    assert [(chunk["text_delta"], chunk["usage_so_far"]["completion_tokens"]) for chunk in deltas] == [
+        ("One", 1),
+        (" two three", 6),
+        ("", 8),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_without_output_carries_no_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("One", 1),
+        _counted("", 40, tool_call_delta=ToolCallDelta(index=0, id="call_1", function_name="f")),
+        _counted("", 40, tool_call_delta=ToolCallDelta(index=0, arguments_delta="{}")),
+        _counted("", 41),
+        _counted("", 42, done=True),
+    ]
+
+    deltas = (await _publish(monkeypatch, script, flush_interval_s=0.0))[:-1]
+
+    counts = [chunk.get("usage_so_far", {}).get("completion_tokens") for chunk in deltas]
+    assert counts == [1, None, 40, None]
+
+
+@pytest.mark.asyncio
+async def test_usage_so_far_adds_up_the_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("a", 1),
+        _counted("x", 2, choice_index=1),
+        _counted("", 3, reasoning_delta="b"),
+        _counted("", 3, choice_index=1),
+        _counted("c", 4, finish_reason="stop"),
+        _counted("y", 5, choice_index=1, finish_reason="stop"),
+        _counted("", 9, done=True),
+    ]
+
+    *deltas, terminal = await _publish(monkeypatch, script, n=2, stream=True)
+
+    counts = [chunk.get("usage_so_far", {}).get("completion_tokens") for chunk in deltas]
+    assert counts == [1, 3, 5, None, 6, 9]
+    assert terminal["usage"]["completion_tokens"] == 9
+
+
+@pytest.mark.asyncio
+async def test_usage_so_far_leaves_out_a_tool_call_that_is_still_held_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("First answer, with a tool call. ", 5),
+        _counted("<tool_call>", 6),
+        _counted('{"name":"get_weather","arguments":{"city":"', 9),
+        *(_counted("x" * 20, 10 + 20 * step) for step in range(100)),
+        _counted("Second answer, without a call.", 7, choice_index=1),
+        _counted('"}}</tool_call>', 2_000),
+        _counted("", 2_007, done=True, finish_reason="tool_calls"),
+    ]
+
+    *deltas, _terminal = await _publish(monkeypatch, script, tools=_WEATHER_TOOLS, n=2, stream=True)
+
+    counts = [
+        (chunk.get("choice_index", 0), chunk["usage_so_far"]["completion_tokens"])
+        for chunk in deltas
+        if "usage_so_far" in chunk
+    ]
+    assert counts == [(0, 5), (0, 6), (1, 13), (0, 2_007)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1, 2])
+async def test_running_counts_change_nothing_else_beside_a_strict_tool(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    """Chunks held back until the terminal come without a count, and as many as without running counts."""
+    call = '{"name":"get_weather","arguments":{"city":"Tokyo","days":3}}</tool_call>'
+    last = n - 1
+    script = [
+        _counted("Before the call. ", 3),
+        _counted("<tool_call>", 4),
+        _counted(call, 20),
+        *(_counted("", 21 + step, choice_index=last) for step in range(5)),
+        _counted("After the call.", 30, choice_index=last),
+        _counted("", 50, done=True, finish_reason="tool_calls"),
+    ]
+    uncounted = [
+        chunk if chunk.done else replace(chunk, prompt_tokens=None, completion_tokens=None, cached_tokens=None)
+        for chunk in script
+    ]
+    generate: dict[str, Any] = {"tools": list(_STRICT_WEATHER_TOOLS), "n": n, "stream": True}
+
+    chunks = await _publish(monkeypatch, script, **generate)
+
+    counts = [chunk.pop("usage_so_far")["completion_tokens"] for chunk in chunks if "usage_so_far" in chunk]
+    assert counts == [3, 4]
+    assert [_without_ids_and_times(chunk) for chunk in chunks] == [
+        _without_ids_and_times(chunk) for chunk in await _publish(monkeypatch, uncounted, **generate)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_published_with_text_leaves_the_count_to_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [
+        _counted("", 2, reasoning_delta="thought"),
+        _counted("", 9, reasoning_delta=" more"),
+        _counted("Answer", 11),
+        _counted("", 12, done=True, finish_reason="stop"),
+    ]
+
+    deltas = (await _publish(monkeypatch, script, flush_every_chunk=False))[:-1]
+
+    assert [
+        (chunk.get("reasoning_delta"), chunk["text_delta"], chunk.get("usage_so_far", {}).get("completion_tokens"))
+        for chunk in deltas
+    ] == [("thought", "", 2), (" more", "", None), (None, "Answer", 11)]
+
+
+@pytest.mark.asyncio
+async def test_usage_so_far_is_absent_without_a_running_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = [GenerationChunk(text_delta="One"), GenerationChunk(text_delta=" two"), _counted("", 2, done=True)]
+
+    *deltas, terminal = await _publish(monkeypatch, script)
+
+    assert [chunk["text_delta"] for chunk in deltas] == ["One", " two"]
+    assert not any("usage_so_far" in chunk for chunk in deltas)
+    assert terminal["usage"] == _usage(2)
 
 
 @pytest.mark.asyncio
@@ -2883,7 +3077,7 @@ _STRICT_WEATHER_TOOLS = (
 
 
 def _strict_tool_processor(
-    script: list[GenerationChunk], *, backend: str | None, parser: str = "qwen3_coder"
+    script: Iterable[GenerationChunk], *, backend: str | None, parser: str = "qwen3_coder"
 ) -> tuple[StreamingProcessor, AsyncMock, dict[str, Any]]:
     nc = AsyncMock()
     adapter = _FakeGenAdapter(script)
@@ -3021,6 +3215,36 @@ async def test_streaming_valid_strict_arguments_are_released() -> None:
 
     assert _tool_call_deltas(chunks)[1]["function"]["arguments"] == '{"value":1.5}'
     assert [chunk for chunk in chunks if chunk.get("done") is True][-1].get("error") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("n", [1, 2])
+async def test_streaming_output_after_a_strict_call_reaches_its_end(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    """The gateway ends a stream without a chunk for ten seconds, also while the worker holds chunks back."""
+    now = 0.0
+    monkeypatch.setattr(streaming_mod, "time", MagicMock(wraps=time, monotonic=lambda: now))
+
+    def script() -> Iterator[GenerationChunk]:
+        nonlocal now
+        yield GenerationChunk(text_delta=_measure_call(("value", "1.5")), is_first=True)
+        for _ in range(30):
+            now += 1.0
+            yield GenerationChunk(text_delta="more ")
+        yield GenerationChunk(text_delta="", done=True, finish_reason="stop")
+
+    proc, nc, _captured = _strict_tool_processor(script(), backend="xgrammar")
+    published: list[float] = []
+    nc.publish.side_effect = lambda *_args: published.append(now)
+    generate = {"prompt": "measure", "max_new_tokens": 64, "tools": list(_STRICT_MEASURE_TOOLS), "stream": True, "n": n}
+
+    await proc.process(_make_msg(_make_work_item(generate=generate)), "test/model")
+
+    assert max(after - before for before, after in pairwise([0.0, *published])) < 10
+    chunks = _decode_chunks(nc)
+    assert _tool_call_deltas(chunks)[1]["function"]["arguments"] == '{"value":1.5}'
+    assert "".join(chunk.get("text_delta") or "" for chunk in chunks) == "more " * 30
+    assert chunks[-1]["done"] is True
+    assert chunks[-1].get("error") is None
 
 
 _QWEN_WEATHER_CALL = (

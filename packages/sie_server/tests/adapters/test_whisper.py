@@ -12,7 +12,7 @@ from sie_server.adapters._cuda_graphs import RECORDING_LOCK
 from sie_server.adapters.whisper.adapter import WhisperAdapter
 from sie_server.core.prepared import AudioPayload, PreparedItem
 from sie_server.core.preprocessor.audio import AudioPreprocessor
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import AudioInput, Item
 
 
 def _payload(*, duration_ms: int = 1_000) -> AudioPayload:
@@ -63,7 +63,7 @@ def test_extract_requires_loaded_prepared_audio() -> None:
         adapter.extract([Item()])
     with pytest.raises(TypeError, match="non-audio prepared item"):
         adapter.extract(
-            [Item()],
+            [Item(audio=AudioInput(data=b"wav"))],
             prepared_items=[SimpleNamespace(payload=object())],
         )
 
@@ -417,6 +417,78 @@ def test_load_flags_audio_past_one_feature_window_to_run_alone(monkeypatch: pyte
         config=MagicMock(),
     )
     assert [item.runs_alone for item in batch.items] == [False, True]
+
+
+def _tiny_whisper() -> transformers.WhisperForConditionalGeneration:
+    config = transformers.WhisperConfig(
+        vocab_size=200,
+        num_mel_bins=16,
+        encoder_layers=3,
+        decoder_layers=2,
+        encoder_attention_heads=4,
+        decoder_attention_heads=4,
+        d_model=32,
+        encoder_ffn_dim=32,
+        decoder_ffn_dim=32,
+        max_source_positions=50,
+        max_target_positions=64,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=199,
+        decoder_start_token_id=1,
+        suppress_tokens=None,
+        begin_suppress_tokens=None,
+        attn_implementation="sdpa",
+    )
+    torch.manual_seed(0)
+    model = transformers.WhisperForConditionalGeneration(config).eval()
+    model.generation_config.alignment_heads = [[0, 1], [1, 2]]
+    model.generation_config.no_timestamps_token_id = 100
+    model.generation_config.is_multilingual = False
+    model.generation_config.max_new_tokens = 12
+    return model
+
+
+def test_word_timestamps_do_not_keep_the_encoders_attention_weights() -> None:
+    model = _tiny_whisper()
+    kept: list[int] = []
+    postprocess = model._postprocess_outputs
+
+    def record(seek_outputs: Any, *args: Any, **kwargs: Any) -> Any:
+        kept.append(len(seek_outputs.get("encoder_attentions") or ()))
+        return postprocess(seek_outputs, *args, **kwargs)
+
+    model._postprocess_outputs = record
+    features = torch.randn(2, 16, 100)
+
+    def transcribe() -> dict[str, torch.Tensor]:
+        model.config._attn_implementation = "sdpa"
+        return model.generate(
+            features,
+            attention_mask=torch.ones(2, 100, dtype=torch.long),
+            return_token_timestamps=True,
+            return_timestamps=False,
+        )
+
+    expected = transcribe()
+    assert kept == [3]
+
+    adapter = WhisperAdapter("openai/whisper-large-v3-turbo")
+    for name in ("AutoProcessor", "AutoModelForSpeechSeq2Seq", "pipeline"):
+        getattr(transformers, name)
+    with (
+        patch("transformers.AutoProcessor"),
+        patch("transformers.AutoModelForSpeechSeq2Seq") as auto_model,
+        patch("transformers.pipeline"),
+    ):
+        auto_model.from_pretrained.return_value = model
+        adapter.load("cpu")
+    kept.clear()
+    actual = transcribe()
+
+    assert kept == [0]
+    assert actual.keys() == expected.keys()
+    assert all(torch.equal(actual[key], expected[key]) for key in expected)
 
 
 def test_direct_preprocessor_reports_missing_audio_extension(monkeypatch: pytest.MonkeyPatch) -> None:

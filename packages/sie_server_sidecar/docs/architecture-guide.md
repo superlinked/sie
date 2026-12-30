@@ -214,6 +214,15 @@ loops on 50 consumers, each of three local NATS servers used about 22% of a CPU
 core, against 2.5% with an expiry of 5 s. `SIE_NATS_PULL_EXPIRES_S` sets a longer
 one in whole seconds (1 to 29), with a heartbeat every 500 ms.
 
+A pull loop takes its first work when the worker becomes ready: the worker
+answers a heartbeat as ready, and the startup config export is finished or given
+up. Until then work stays in the queue for the other workers of the pool, or for
+this one. A sidecar that pulls earlier has to hand the work back. The work then
+returns only after the NAK delay (`SIE_NAK_DELAY_S`, 5 s by default), and each
+return uses up one of its `SIE_MAX_DELIVER` deliveries.
+`SIE_PULL_WAIT_FOR_READY=false` makes the loops pull from the start. A worker
+that becomes unready later keeps its pull loops.
+
 The sidecar also creates and polls the worker-specific direct-dispatch stream.
 Generation uses that stream for HRW placement; capped logical batch pools use it
 when the gateway must target one assigned worker on a shared backing queue.
@@ -251,8 +260,8 @@ that runs model code.
 
 The client uses the inbox prefix `_INBOX_WORKER` for its JetStream API replies
 and pull deliveries. The chart's `sie-worker` user may subscribe to that
-prefix, to `sie.config.models.*`, and to the three cancel subject trees, and
-may publish results into the gateway's `_INBOX` subjects, heartbeats on
+prefix, to `sie.config.models.*`, to the three cancel subject trees, and to
+`results_wanted.>`, and may publish results into the gateway's `_INBOX` subjects, heartbeats on
 `sie.health.>`, acknowledgements on `$JS.ACK.>`, and the JetStream API calls
 above: stream info, create, and update (the sidecar creates its
 direct-dispatch stream and reconciles the pool stream), and consumer list,
@@ -264,8 +273,9 @@ do are in the chart README ("NATS authentication"). The worker pod mounts no
 Kubernetes API token.
 
 Because stream management lets the server deliver stored messages on a
-worker's behalf past its publish permissions, the sidecar drops cancel
-signals that carry a reply subject or a `Nats-` header, and drops (ACKs) work
+worker's behalf past its publish permissions, the sidecar drops cancel signals
+and requests for results that carry a reply subject or a `Nats-` header, and
+drops (ACKs) work
 that carries a `Nats-` header other than the gateway's `Nats-Msg-Id`. A
 subject transform on the pool stream still adds work without such a header.
 
@@ -283,12 +293,100 @@ Many sidecars reconnect together when a NATS server restarts, so the copies are
 bounded. Otherwise they could overload a gateway's connection, and the server
 would close it. Each sidecar:
 
-- repeats only results of at most 64 KiB, and at most 4 MiB in a round, the newest
-  ones;
+- repeats results of at most 64 KiB in these rounds, and at most 4 MiB in a round,
+  the newest ones. Larger results are sent again only once, and only if they were
+  first sent before the reconnect;
 - sends copies at no more than 1 MiB per second, counting each one as at least
   1 KiB, and adds a random delay to each round;
 - stops repeating a result 45 s after it was first sent, also when the connection
   is replaced again.
+
+When only a gateway loses its connection, the sidecar cannot see it, and the
+results sent to that gateway in the meantime are lost. So after its reconnect the
+gateway publishes `results_wanted.{router_id}`, a msgpack map with the encode,
+score, and extract items that it still waits for:
+
+```json
+{"total": 2, "requests": [{"request_id": "...", "items": [0, 3]}]}
+```
+
+`total` is the number of all missing items. A long list is split into several
+messages with the same total. A sidecar drops a message over 256 KiB, or one that
+it cannot decode, and logs the gateway's id and which of the two it was.
+
+It asks at once and 1, 3, 7, and 15 s later, each time only for what is still
+missing. Every sidecar that has one of these results sends it again to the
+subject it was first sent to. For this a sidecar:
+
+- keeps the results of the last 30 s, at most 64 MiB, the newest ones. Results in
+  several chunks are kept too, up to 8 MiB each. The large results that are sent
+  again after a reconnect come from here as well, after those that the same
+  gateway asks for. A result that gets too old, or has to make room, before it was
+  sent again is dropped, and the sidecar logs how many were, once a second at most;
+- answers several gateways side by side, each at its own pace and all together
+  within the 1 MiB per second. So a slow answer to one gateway does not hold up the
+  others. They take turns by copies, not by bytes: a gateway with several large
+  results still does;
+- shares the 1 MiB per second of the repeats above between both. While one kind
+  is being sent, a copy of the other kind gets half. A large copy that started
+  alone keeps its full rate, so the two can reach 1.5 MiB per second together,
+  for the 8 s at most that such a copy takes, or longer with several gateways;
+- aims at its share of 32 MiB per second for each gateway, by how many of the
+  missing items it has. The server closes the connection of a gateway that cannot
+  read the answers of all sidecars besides its other results, and the gateway
+  would ask for even more. The gateway also names items that nobody has finished,
+  so a sidecar goes faster if its answer would take longer than 20 s, or a single
+  result longer than 8 s;
+- sends each result at a random moment of the time that it may take at this rate,
+  because every sidecar gets the question at the same moment. The chunks of a
+  result are sent together, because the gateway reserves memory for a result from
+  its first chunk to its last;
+- does not send a result twice when the gateway asks again while the copy still
+  waits or has its time. A gateway that asks after that, because the copy has not
+  arrived yet, gets another one;
+- sends both results of an item that ran twice, the older one first. The gateway
+  can refuse one of them: after it moved an item from a single worker to the pool,
+  it takes only the pool's result;
+- keeps what is still to be sent when its own connection is lost, and goes on
+  after the reconnect. A copy sent right before the loss may be lost too, so it
+  can be asked for again at once. What the NATS client still had in its queue
+  goes out at once after the reconnect, as it does for every result.
+
+The rates and times above are targets, not limits:
+
+- All sidecars together send more than 32 MiB per second when many of them have
+  few but large results, because the 20 s and the 8 s come first. 100 sidecars with
+  one result of 8 MiB each would send 100 MiB per second for 8 s. An item that ran
+  on two sidecars counts for both, so such items can arrive at twice the rate. The
+  large results that a sidecar sends after its own reconnect, without a question,
+  have no share at all, only the 1 MiB per second of the sidecar.
+- An answer takes longer than 20 s when a sidecar has more than 20 MiB to send, to
+  one gateway or to several, because it never goes faster than 1 MiB per second.
+  What gets older than 30 s meanwhile is dropped. While the repeats above take
+  half, all this takes twice as long, and a result of 8 MiB takes 16 s.
+- With several gateways an answer can take longer than 20 s for less than 20 MiB.
+  While one gateway gets several results of 8 MiB, each of the others gets only one
+  copy, also a small one, in the 8 s that such a result takes. Their results can
+  then get older than 30 s too.
+- The next copy to each gateway gets its time at once, at the rate of that moment.
+  If three gateways each have a result of 8 MiB, and repeats start just after that,
+  both kinds reach 1.5 MiB per second together for up to 24 s. If the copies got
+  their time during repeats, they keep half the rate also when the repeats end. The
+  third copy then has its time 32 s later, and is dropped.
+- After its own connection was lost, a sidecar can go over the 1 MiB per second for
+  up to about 8 s, because it uses the time of the copies that it could not send
+  for the next ones. The pace for each gateway stays the same.
+- The more items a gateway waits for, also unfinished ones, the smaller is each
+  sidecar's share, and the longer its missed results take, up to the 8 s and 20 s.
+- A gateway that has less to spare than the sidecars send can lose its connection
+  again. It then asks again at once, for results of the last 30 s at most.
+
+A gateway or a sidecar without this feature ignores the other's, so they can be
+upgraded in any order. The NATS users need the permission for `results_wanted.>`,
+which the chart grants. Without it the NATS server refuses the subject, both
+sides log that, and everything else works. When the server gets the permission
+only after the sidecar's start, the sidecar hears questions at most 5 minutes
+later, because it subscribes again when none has come for that long.
 
 Lost ACKs are not repeated. Without a confirmation that the gateway has the
 result, JetStream must still be able to redeliver the item, so it runs again
@@ -298,11 +396,10 @@ after `ack_wait` (30 s). Not covered:
   requests expired. JetStream redelivers it after `ack_wait`.
 - Generation chunks. The gateway's architecture guide describes what a lost one
   causes.
-- Results above these bounds. If the ACK was lost too, JetStream redelivers the
-  item. A result sent after the sidecar's reconnect to a gateway that is still
-  disconnected is lost, and its request ends in `504`. Upgrade the gateways before
-  the sidecars, because older gateways take longer to reconnect.
-- Results published while only the gateway is disconnected.
+- Results above all of these bounds. If the ACK was lost too, JetStream redelivers
+  the item. Otherwise the request ends in `504`.
+- Older gateways, which do not ask. They miss the results published while only
+  they are disconnected, and results over 64 KiB sent before they are back.
 
 On the generation path the sidecar publishes a backend `publish` event only
 when its reply subject equals the work item's `reply_subject`. The backend
@@ -310,6 +407,8 @@ runs model code, so it must not choose where the sidecar's NATS user
 publishes.
 
 Source: [`nats_consumer.rs`](../src/nats_consumer.rs),
+[`sent_log.rs`](../src/sent_log.rs),
+[`kept_results.rs`](../src/kept_results.rs),
 [`subject.rs`](../src/subject.rs), and the gateway
 [queue publisher](../../sie_gateway/src/queue/publisher.rs).
 
@@ -860,7 +959,11 @@ emits worker identity, bundle, machine profile, readiness, the current
 bundle config hash, and, when non-empty, the `unsupported_models` committed
 with that hash. It also mirrors the latest `loaded_models` list reported by
 the backend IPC heartbeat so gateway pool/model gauges reflect live residency in
-NATS health mode.
+NATS health mode. It publishes at its interval, and at once when the set of
+loading models changes or the worker becomes ready, also after a stalled ping.
+The Helm chart points the sidecar's readiness probe at `/readyz`, so the gateway
+normally knows a new worker before Kubernetes stops the next one in a rolling
+update. The gateway does not confirm the message, so this order is not guaranteed.
 
 Source: [`runtime_state.rs`](../src/runtime_state.rs),
 [`readiness.rs`](../src/readiness.rs), and
@@ -888,7 +991,11 @@ apply failure: the backend keeps the model's current config, hashes the received
 config, and lists the model in `unsupported_models`, as it does for a rejected
 export entry. The sidecar stores the hash and the list together in
 `ConfigApplyState` only when the hash exactly matches a non-empty control-plane
-hash. Before anything is committed, the sidecar adopts the backend's IPC `Ping`
+hash. It then publishes a NATS heartbeat at once, because the gateway sends no
+work under a new hash before a worker has reported it. After an apply that took
+longer than the readiness freshness window, this heartbeat still says not ready,
+and the next successful IPC `Ping` sends the one that says ready.
+Before anything is committed, the sidecar adopts the backend's IPC `Ping`
 hash, which never replaces a committed pair. `Ping` carries no list, so its hash
 must imply full support: the Python worker scopes it by its image's bundle file,
 and the Candle worker returns a hash it echoed only after applying every entry.
@@ -900,6 +1007,19 @@ When `SIE_CONFIG_SERVICE_URL` is configured, the export reconciler fetches
 `/v1/configs/epoch` and `/v1/configs/export` from `sie-config`. Bundle-relevant
 exports are sent to the backend through `ReplaceModelConfigs`, with the
 export's `bundle_adapters` list for this bundle.
+
+A starting worker is not ready before its first export has an outcome. If
+`sie-config` does not answer, the reconciler asks again every second for about
+30 s. After that the worker becomes ready with the models of its image. The same
+happens at once when the export holds a config the sidecar cannot pass on, for
+example one over the size limit. The gateway sends such a worker no work while its
+config hash differs from the one of `sie-config`.
+
+The reconciler then polls the epoch at `SIE_WORKER_CONFIG_POLL_INTERVAL_MS`. It
+fetches the export again when the epoch differs from its own or the config
+fingerprint has changed. At epoch `0` it also does so when no export has succeeded
+within `SIE_WORKER_CONFIG_FULL_EXPORT_INTERVAL_MS`. If that interval is `0`, a
+failed first export at epoch `0` is not repeated until the configs change.
 
 The reconciler authenticates with `SIE_CONFIG_SERVICE_TOKEN`
 (`--config-service-token`), `sie-config`'s read-scoped `SIE_CONFIG_READ_TOKEN`,

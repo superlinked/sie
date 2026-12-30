@@ -6,6 +6,7 @@ from unittest.mock import NonCallableMagicMock
 
 import numpy as np
 import pytest
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from sie_langchain import SIEExtractor
 from sie_sdk import RequestError
 
@@ -46,6 +47,16 @@ class TestSIEExtractor:
 
         assert isinstance(result, dict)
         assert "entities" in result
+
+    def test_an_agent_can_offer_and_call_the_tool(self, mock_sie_client: object, test_ner_text: str) -> None:
+        extractor = SIEExtractor(client=mock_sie_client, model="test-ner", labels=["PERSON", "ORGANIZATION"])
+
+        function = convert_to_openai_tool(extractor)["function"]
+        call = {"name": function["name"], "args": {"text": test_ner_text}, "id": "1", "type": "tool_call"}
+
+        assert list(function["parameters"]["properties"]) == ["text"]
+        assert '"entities"' in extractor.invoke(call).content
+        assert mock_sie_client.extract.call_args.args[1]["text"] == test_ner_text
 
     def test_custom_labels(self, mock_sie_client: object) -> None:
         """Test using custom entity labels."""

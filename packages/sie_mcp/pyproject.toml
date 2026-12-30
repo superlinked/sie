@@ -1,12 +1,13 @@
 [project]
 name = "sie-mcp"
-version = "0.13.0"
+version = "0.15.0"
 description = "SIE MCP edge - hosted MCP server exposing SIE document jobs"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
-    "mcp>=1.9,<2",
+    # 1.29.0 adds the request size setting of FastMCP.
+    "mcp>=1.29.0,<2",
     # A dependency of ``mcp``, declared because the stdio transport imports it.
     "anyio>=4.5",
     # 0.10.1 adds the SIE Serverless default and the URL helpers sie_mcp imports.
@@ -16,7 +17,8 @@ dependencies = [
     "typer>=0.14,<1",
     # Post-validation of cluster output against the requested schema. Already a
     # transitive dependency via ``mcp``; declared directly since we import it.
-    "jsonschema>=4",
+    # 4.18 is the first with the ``registry`` argument and the ``referencing`` dependency.
+    "jsonschema>=4.18",
     # VL-OCR routing: rasterize scanned or complex PDF pages for the VL-OCR model.
     "pypdfium2>=5.6.0",
     "pillow>=12.2.0",
@@ -31,6 +33,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sie_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"plugin" = "sie_mcp/plugin"
 
 [dependency-groups]
 dev = [

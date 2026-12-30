@@ -21,6 +21,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from typing import Any, NoReturn, Protocol, cast
 from urllib.parse import SplitResult, parse_qsl, quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.request import getproxies_environment, proxy_bypass
 
 import httpx
 import numpy as np
@@ -30,6 +31,7 @@ from msgpack.exceptions import UnpackException
 from sie_sdk._msgpack import unpackb as unpack_msgpack
 from sie_sdk.client._lora import LORA_UNSET, UnsetLora, merge_lora_extra_body
 from sie_sdk.images import convert_item_images
+from sie_sdk.video import convert_item_video
 
 _logger = logging.getLogger(__name__)
 
@@ -418,6 +420,34 @@ def url_is_not_valid(url: str) -> bool:
     return False
 
 
+def environment_proxy(url: str) -> tuple[str, tuple[str, str] | None] | None:
+    """The proxy the environment names for ``url``, without its userinfo, and that userinfo.
+
+    For the async client; httpx reads the same variables for the sync client.
+    aiohttp's ``trust_env`` is not used: it also reads ``.netrc``, and sends a
+    login found there to the server. The userinfo is apart because aiohttp
+    quotes the proxy URL in an error.
+    """
+    if url_is_not_valid(url):
+        return None
+    proxies = getproxies_environment()
+    parts = urlsplit(url)
+    proxy = proxies.get(parts.scheme) or proxies.get("all")
+    host = parts.hostname or ""
+    if not proxy or any(proxy_bypass(name) for name in (host, f"{host}:{parts.port}")):
+        return None
+    if "://" not in proxy:
+        proxy = f"http://{proxy}"
+    if url_is_not_valid(proxy):
+        msg = f"The proxy that the environment names for {parts.scheme} requests is not a valid URL"
+        raise ValueError(msg)
+    scheme = urlsplit(proxy).scheme
+    if scheme not in {"http", "https"}:
+        _logger.warning("SIEAsyncClient cannot use a %s proxy and connects directly", safe_label(scheme))
+        return None
+    return split_base_url_credentials(proxy)
+
+
 def request_under_base_url(base_url: str, request_url: str) -> bool:
     """Whether ``request_url`` is on the origin of ``base_url`` and under its path.
 
@@ -785,6 +815,7 @@ from sie_sdk.types import (
     ExtractResult,
     GatewayTimingInfo,
     GenerateGrammar,
+    ModelInfo,
     Relation,
     RequestMetadata,
     RequestUsage,
@@ -810,6 +841,7 @@ from .errors import (
     ResourceExhaustedError,
     ServerError,
     SIEConnectionError,
+    SIEError,
     SpendLimitError,
 )
 
@@ -822,6 +854,8 @@ HTTP_CLIENT_ERROR = 400
 HTTP_SERVER_ERROR = 500
 HTTP_SERVICE_UNAVAILABLE = 503
 HTTP_GATEWAY_TIMEOUT = 504
+SHOULD_RETRY_HEADER = "X-Should-Retry"
+_TRANSIENT_POLL_STATUSES = frozenset({429, 502, HTTP_SERVICE_UNAVAILABLE, HTTP_GATEWAY_TIMEOUT})
 
 # A result ref can land on a gateway replica whose payload-store view has not
 # converged yet. The gateway uses this exact 404 code to tell the SDK to fetch
@@ -829,6 +863,8 @@ HTTP_GATEWAY_TIMEOUT = 504
 # storage outage is a distinct 503 and must never be hidden by this path.
 JOB_RESULT_NOT_FOUND_ERROR_CODE = "RESULT_NOT_FOUND"
 JOB_RESULT_REF_MAX_REFRESHES = 3
+# How often one ref is fetched again after a passing failure.
+JOB_RESULT_REF_MAX_RETRIES = 3
 
 # jobs.results() decodes chunk refs into per-item results. A non-terminal job
 # has no stable result set: its ref list is still growing, so decoding one would
@@ -895,6 +931,10 @@ def validate_generate_request_body(request_body: MutableMapping[str, Any]) -> No
 # Default provisioning settings
 DEFAULT_PROVISION_TIMEOUT_S = 900.0  # 15 minutes
 DEFAULT_RETRY_DELAY_S = 5.0  # Retry every 5 seconds if no Retry-After header
+# The shortest wait for a Retry-After hint. A server that keeps answering
+# "Retry-After: 0", or a date in the past, would otherwise get thousands of
+# requests a second from one client for the whole retry budget.
+RETRY_AFTER_MIN_DELAY_S = 0.1
 
 # Per-attempt transport timeouts. The read timeout must outlast the gateway's
 # default 120 s request deadline so its typed 504 reaches the caller before
@@ -1163,6 +1203,13 @@ RETRY_JITTER_FRACTION = 0.25
 _retry_rng = random.Random()  # noqa: S311 — non-cryptographic jitter only
 
 
+def convert_encode_item_for_wire(item: Any) -> Any:
+    """Convert an encode item's images and video to wire format. An item without either is returned as it is."""
+    if "images" not in item and "video" not in item:
+        return item
+    return convert_item_video(convert_item_images({**item}))
+
+
 def convert_score_images_for_wire(query: Any, items: Sequence[Any]) -> tuple[Any, list[Any]]:
     """Convert image-bearing score query/items to the SDK image wire shape."""
     query_for_wire = convert_item_images({**query}) if "images" in query else query
@@ -1426,6 +1473,16 @@ def compute_retry_delay(
     return actual_delay
 
 
+def must_not_be_retried(response: _HttpResponse) -> bool:
+    """Whether the server says that this response must not be retried.
+
+    ``X-Should-Retry: false`` wins over the status, the error code and
+    ``Retry-After``. Any other value changes nothing.
+    """
+    value = response.headers.get(SHOULD_RETRY_HEADER)
+    return isinstance(value, str) and value.strip().lower() == "false"
+
+
 def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> float | None:
     """Extract Retry-After header value from response.
 
@@ -1472,9 +1529,17 @@ def get_retry_after(response: _HttpResponse, *, now: datetime | None = None) -> 
     return value
 
 
-def retry_after_or_default(retry_after: float | None, default: float) -> float:
-    """Return a parsed ``Retry-After`` hint, preserving explicit zero."""
-    return retry_after if retry_after is not None else default
+def retry_after_or_default(retry_after: float | None, default: float, *, rng: random.Random | None = None) -> float:
+    """The wait before a retry: the ``Retry-After`` hint, or ``default`` without one.
+
+    A hint is honoured as it is, except that one below
+    :data:`RETRY_AFTER_MIN_DELAY_S` waits that long, with jitter.
+    """
+    if retry_after is None:
+        return default
+    if retry_after < RETRY_AFTER_MIN_DELAY_S:
+        return apply_jitter(RETRY_AFTER_MIN_DELAY_S, rng=rng)
+    return retry_after
 
 
 def capacity_retry_delay(delay: float, remaining: float) -> float | None:
@@ -1496,6 +1561,40 @@ def model_loading_not_waited(response: _HttpResponse, *, model: str) -> ModelLoa
     )
 
 
+def _certificate_refused(error: SIEConnectionError) -> bool:
+    cause = error.__cause__
+    if isinstance(cause, httpx.ConnectError):
+        # It stands for the first OSError below it. A context below that one, or below
+        # another error, can come from an earlier call that the caller is handling.
+        while cause is not None and not isinstance(cause, OSError):
+            cause = cause.__cause__ or cause.__context__
+    return isinstance(cause, ssl.SSLCertVerificationError)
+
+
+def is_transient_poll_error(error: SIEError) -> bool:
+    """Whether a repeated read can still succeed after ``error``.
+
+    A lost connection and a 429, 502, 503 or 504 reply say nothing about what
+    was read. Every other error is final, and so is a certificate that is not
+    trusted. ``ProvisioningError`` stands for a 503 and holds no status.
+    """
+    if isinstance(error, SIEConnectionError):
+        return not _certificate_refused(error)
+    return isinstance(error, ProvisioningError) or getattr(error, "status_code", None) in _TRANSIENT_POLL_STATUSES
+
+
+def poll_retry_delay(error: SIEError, *, poll_s: float, remaining: float) -> float | None:
+    """The wait before the next poll after a failed one, or ``None`` to raise ``error``.
+
+    A ``Retry-After`` longer than ``poll_s`` is honoured. A wait that would use
+    up the time that is left is not started, because no poll could follow it.
+    """
+    delay = max(getattr(error, "retry_after", None) or 0.0, poll_s)
+    if delay >= remaining or not is_transient_poll_error(error):
+        return None
+    return delay
+
+
 def compute_oom_backoff(
     retry_after: float | None,
     attempt: int,
@@ -1510,17 +1609,15 @@ def compute_oom_backoff(
     attempt, then applies bounded exponential backoff:
     ``base * 2**attempt`` capped at ``max_delay``. The cap exists because
     a misbehaving server that holds OOM forever shouldn't push the SDK
-    into multi-minute sleeps; the floor at ``0.0`` defends against a
-    negative or malformed header value being passed straight to
-    ``time.sleep`` (which raises ``ValueError`` on negative input).
+    into multi-minute sleeps.
 
     Bounded downward jitter (see :func:`apply_jitter`) de-correlates a
     fleet of clients all evicted by the same OOM event. Jitter is applied
     *after* the cap, so the returned value is still ``<= max_delay`` and
     ``>= 0`` — preserving the documented bound. A first-attempt
-    ``Retry-After`` hint is honoured verbatim (no jitter): when the
-    server explicitly tells us "wait N seconds" we respect it, only
-    de-correlating the SDK-derived exponential schedule.
+    ``Retry-After`` hint is honoured as :func:`retry_after_or_default`
+    describes: when the server explicitly tells us "wait N seconds" we
+    respect it, only de-correlating the SDK-derived exponential schedule.
 
     Args:
         retry_after: Value parsed from the ``Retry-After`` header, or None.
@@ -1533,14 +1630,10 @@ def compute_oom_backoff(
         Seconds to sleep before the next attempt. Always non-negative and
         never greater than ``max_delay``.
     """
-    # Defensive floor: a negative ``Retry-After`` (malformed / malicious
-    # upstream) would otherwise crash ``time.sleep``.
-    safe_retry_after = max(retry_after, 0.0) if retry_after is not None else None
-    if safe_retry_after is not None and attempt == 0:
+    if retry_after is not None and attempt == 0:
         # Trust the first server hint (capped to ``max_delay`` so a buggy
-        # header can't strand the caller). Honoured verbatim — no jitter,
-        # because the server gave an explicit instruction.
-        return min(safe_retry_after, max_delay)
+        # header can't strand the caller).
+        return min(retry_after_or_default(retry_after, base_delay, rng=rng), max_delay)
     # On subsequent attempts, the exponential base is the larger of
     # ``base_delay`` and the server-supplied hint:
     #
@@ -1554,7 +1647,7 @@ def compute_oom_backoff(
     #
     # ``max(...)`` covers both: a zero hint falls back to ``base_delay``,
     # and a hint above ``base_delay`` keeps the schedule non-decreasing.
-    base = max(base_delay, safe_retry_after) if safe_retry_after is not None else base_delay
+    base = max(base_delay, retry_after) if retry_after is not None else base_delay
     capped = max(0.0, min(base * (2**attempt), max_delay))
     # Jitter is applied after the cap and is downward-only, so the result
     # remains ``0 <= result <= max_delay``.
@@ -1863,14 +1956,27 @@ def parse_terminal_json_object(response: _HttpResponse, *, owner: str) -> dict[s
     return data
 
 
+def raise_if_not_success(response: _HttpResponse, *, owner: str) -> None:
+    """Raise :class:`RequestError` for a reply without a 2xx status, such as a redirect."""
+    if not 200 <= response.status_code < 300:
+        msg = f"Unexpected {owner} HTTP response ({_terminal_response_diagnostic(response)})"
+        raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
+
+
+def dump_json(body: Any) -> str:
+    """A request body as JSON, with the options of httpx's ``json=``. NaN and infinity are refused."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
     """A successful reply's JSON body, of any shape.
 
-    A body that is not JSON, or is nested too deeply to decode, raises
-    :class:`RequestError` as :func:`parse_terminal_json_object` does. The
-    decoder's error, which can hold the body, is neither chained nor kept as
-    the context.
+    A reply without a 2xx status, or whose body is not JSON or is nested too
+    deeply to decode, raises :class:`RequestError` as
+    :func:`parse_terminal_json_object` does. The decoder's error, which can
+    hold the body, is neither chained nor kept as the context.
     """
+    raise_if_not_success(response, owner=owner)
     malformed = False
     try:
         data = response.json()
@@ -1881,6 +1987,15 @@ def parse_json_reply(response: _HttpResponse, *, owner: str) -> Any:
         msg = f"Malformed {owner} JSON response ({_terminal_response_diagnostic(response)})"
         raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
     return data
+
+
+def parse_model_list(response: _HttpResponse) -> list[ModelInfo]:
+    """The models of a ``GET /v1/models`` reply. A reply without a list of them raises :class:`RequestError`."""
+    models = parse_terminal_json_object(response, owner="models").get("models")
+    if not isinstance(models, list):
+        msg = f"Malformed models response: models is not a list ({_terminal_response_diagnostic(response)})"
+        raise RequestError(msg, status_code=response.status_code, request=parse_request_metadata(response.headers))
+    return models
 
 
 def watch_message_data(message: str | bytes, base_url: str, websocket_url: str) -> Any:
@@ -2272,32 +2387,53 @@ def raise_for_accepted_response(response: _HttpResponse, accepted: AcceptedReque
     retry ladder's own error would carry. Success and redirects return
     unchanged.
     """
+    raise_final_error(
+        response,
+        model=accepted.model,
+        gpu=accepted.gpu,
+        oom_retries=accepted.oom_retries,
+        why=" when the accepted request answered; it is not sent again",
+    )
+
+
+def raise_final_error(
+    response: _HttpResponse,
+    *,
+    model: str,
+    gpu: str | None,
+    oom_retries: int,
+    why: str = "; the server says not to retry",
+) -> None:
+    """Raise the typed error for an error answer that is not retried.
+
+    ``why`` ends the message of a capacity error. Success and redirects return
+    unchanged.
+    """
     if response.status_code < HTTP_CLIENT_ERROR:
         return
-    model = accepted.model
     raise_if_model_load_failed(response, model=model)
     code = get_error_code(response)
     request = parse_request_metadata(response.headers)
     label = safe_label(model)
     if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == PROVISIONING_ERROR_CODE:
-        gpu_label = safe_label(str(accepted.gpu))
-        msg = f"No capacity for GPU '{gpu_label}' when the accepted request answered; it is not sent again"
+        gpu_label = safe_label(str(gpu))
+        msg = f"No capacity for GPU '{gpu_label}'{why}"
         raise ProvisioningError(
             msg,
-            gpu=accepted.gpu,
+            gpu=gpu,
             retry_after=get_retry_after(response),
             param=get_error_param(response),
             request=request,
         )
     if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == MODEL_LOADING_ERROR_CODE:
-        msg = f"Model '{label}' was still loading when the accepted request answered; it is not sent again"
+        msg = f"Model '{label}' was still loading{why}"
         raise ModelLoadingError(msg, model=model, request=request, retry_after=get_retry_after(response))
     if response.status_code == HTTP_SERVICE_UNAVAILABLE and code == RESOURCE_EXHAUSTED_ERROR_CODE:
-        msg = f"Server out of memory for '{label}' when the accepted request answered; it is not sent again"
+        msg = f"Server out of memory for '{label}'{why}"
         raise ResourceExhaustedError(
             msg,
             model=model,
-            retries=accepted.oom_retries,
+            retries=oom_retries,
             param=get_error_param(response),
             request=request,
             retry_after=get_retry_after(response),
@@ -2366,9 +2502,7 @@ def provisioning_retry_delay(
             msg, gpu=gpu, retry_after=retry_after, param=param, request=parse_request_metadata(response.headers)
         )
     remaining = timeout - elapsed
-    if retry_after is not None:
-        return min(retry_after, remaining)
-    return apply_jitter(min(DEFAULT_RETRY_DELAY_S, remaining))
+    return min(retry_after_or_default(retry_after, apply_jitter(min(DEFAULT_RETRY_DELAY_S, remaining))), remaining)
 
 
 def is_backpressure_503(response: _HttpResponse) -> bool:
@@ -2418,8 +2552,8 @@ def admission_retry_delay(
     decisions for both SDKs.
 
     Retry timing mirrors :func:`provisioning_retry_delay`: the server-supplied
-    ``Retry-After`` is honored verbatim, and only the SDK's own fallback default
-    is jittered. Give-up mirrors ``next_oom_retry_delay``: when the budget is
+    ``Retry-After`` is honored as :func:`retry_after_or_default` describes, and
+    the SDK's own fallback default is jittered. Give-up mirrors ``next_oom_retry_delay``: when the budget is
     spent OR the next wait would consume the rest of it (leaving no room for the
     retried request to run), the typed root cause is surfaced NOW instead of
     sleeping the budget away and letting the outer loop's ``remaining <= 0``
@@ -2434,7 +2568,7 @@ def admission_retry_delay(
         retry_after = get_retry_after(response)
         elapsed = time.monotonic() - start_time
         remaining = timeout - elapsed
-        delay = retry_after if retry_after is not None else apply_jitter(min(RATE_LIMIT_DEFAULT_DELAY_S, remaining))
+        delay = retry_after_or_default(retry_after, apply_jitter(min(RATE_LIMIT_DEFAULT_DELAY_S, remaining)))
         if remaining <= 0 or delay >= remaining:
             msg = f"Rate limited (429); retry budget ({timeout:.1f}s) exhausted after {elapsed:.1f}s"
             raise RateLimitError(
@@ -2448,9 +2582,7 @@ def admission_retry_delay(
         retry_after = get_retry_after(response)
         elapsed = time.monotonic() - start_time
         remaining = timeout - elapsed
-        delay = (
-            retry_after if retry_after is not None else apply_jitter(min(BACKPRESSURE_503_DEFAULT_DELAY_S, remaining))
-        )
+        delay = retry_after_or_default(retry_after, apply_jitter(min(BACKPRESSURE_503_DEFAULT_DELAY_S, remaining)))
         if remaining <= 0 or delay >= remaining:
             # Budget spent (or the next wait would consume it): surface the
             # server's terminal 503 (ServerError, code preserved) now.
@@ -2465,7 +2597,8 @@ def submit_retry_delay(response: _HttpResponse, *, start_time: float, timeout: f
 
     A submit is not idempotent. Only a 503 with a code in
     :data:`SUBMIT_RETRY_503_ERROR_CODES` and a usable ``Retry-After`` is
-    retried, because the gateway sends that before it accepts anything. The wait
+    retried, because the gateway sends that before it accepts anything, and only
+    if the server does not forbid it (:func:`must_not_be_retried`). The wait
     and the give-up are those of :func:`admission_retry_delay`: once the next
     wait does not fit in ``timeout``, the response is raised as it is.
     """
@@ -2473,6 +2606,7 @@ def submit_retry_delay(response: _HttpResponse, *, start_time: float, timeout: f
         response.status_code != HTTP_SERVICE_UNAVAILABLE
         or get_error_code(response) not in SUBMIT_RETRY_503_ERROR_CODES
         or get_retry_after(response) is None
+        or must_not_be_retried(response)
     ):
         return None
     return admission_retry_delay(response, start_time=start_time, timeout=timeout)
@@ -2503,7 +2637,7 @@ def next_stream_retry_delay(
     rejections handled by :func:`admission_retry_delay`); a 504 and any
     other error are terminal —
     streaming generation is non-idempotent, so a post-publish retry could
-    double-bill.
+    double-bill. A response that the server says not to retry is terminal too.
     """
     elapsed = time.monotonic() - start_time
     status = response.status_code
@@ -2512,6 +2646,9 @@ def next_stream_retry_delay(
     # read the buffered body and raise their own typed errors).
     raise_if_model_load_failed(response, model=model)
     raise_if_input_too_long(response, model=model)
+    # A 504 is final as it is, with a message of its own below.
+    if status != HTTP_GATEWAY_TIMEOUT and must_not_be_retried(response):
+        raise_final_error(response, model=model, gpu=gpu, oom_retries=oom_retries)
 
     if status == HTTP_SERVICE_UNAVAILABLE:
         code = get_error_code(response)
@@ -2744,6 +2881,8 @@ def sse_headers(resolved_gpu: str | None, pool_name: str | None) -> dict[str, st
 def _sse_error_object(chunk: dict[str, Any]) -> dict[str, Any] | None:
     """The error object of an SSE error chunk, or ``None`` for any other chunk."""
     err = chunk.get("error")
+    if isinstance(err, str) and err:
+        err = {"message": err}
     if chunk.get("type") == "response.failed":
         response = chunk.get("response")
         err = response.get("error") if isinstance(response, dict) else None
@@ -2826,12 +2965,36 @@ def _coerce_token_count(value: Any) -> int:
     return 0
 
 
-def parse_encode_results(items: list[dict[str, Any]]) -> list[EncodeResult]:
+def _output_arrays(
+    item: Mapping[str, Any], kind: str, keys: tuple[str, ...], request: RequestMetadata | None, status_code: int | None
+) -> list[np.ndarray] | None:
+    """The arrays of one encode output, or ``None`` when the item does not carry it."""
+    output = item.get(kind)
+    if output is None:
+        return None
+    arrays = [output.get(key) for key in keys] if isinstance(output, Mapping) else []
+    if len(arrays) != len(keys) or not all(isinstance(array, np.ndarray) for array in arrays):
+        msg = f"Malformed encode response: {kind} does not hold the arrays {', '.join(keys)}"
+        raise RequestError(msg, status_code=status_code, request=request)
+    return arrays
+
+
+def parse_encode_results(
+    items: Any, *, request: RequestMetadata | None = None, status_code: int | None = None
+) -> list[EncodeResult]:
     """Parse encode response items into EncodeResult TypedDicts.
 
     Extracts numpy arrays from the wire format. Arrays are expected to be
     numpy arrays from msgpack-numpy deserialization.
+
+    Raises:
+        RequestError: ``items`` is not a list of objects, or an output lacks
+            its arrays. The error carries the given ``request`` metadata and
+            ``status_code``.
     """
+    if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
+        msg = "Malformed encode response: items is not a list of objects"
+        raise RequestError(msg, status_code=status_code, request=request)
     results: list[EncodeResult] = []
 
     for item in items:
@@ -2842,25 +3005,19 @@ def parse_encode_results(items: list[dict[str, Any]]) -> list[EncodeResult]:
             result["id"] = item["id"]
 
         # Extract dense embedding (may be None if not requested)
-        if "dense" in item and item["dense"] is not None:
-            values = item["dense"]["values"]
-            assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
-            result["dense"] = values
+        dense = _output_arrays(item, "dense", ("values",), request, status_code)
+        if dense is not None:
+            result["dense"] = dense[0]
 
         # Extract sparse embedding (may be None if not requested)
-        if "sparse" in item and item["sparse"] is not None:
-            sparse = item["sparse"]
-            indices = sparse["indices"]
-            values = sparse["values"]
-            assert isinstance(indices, np.ndarray), "Expected numpy array from msgpack-numpy"
-            assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
-            result["sparse"] = SparseResult(indices=indices, values=values)
+        sparse = _output_arrays(item, "sparse", ("indices", "values"), request, status_code)
+        if sparse is not None:
+            result["sparse"] = SparseResult(indices=sparse[0], values=sparse[1])
 
         # Extract multivector embedding (may be None if not requested)
-        if "multivector" in item and item["multivector"] is not None:
-            values = item["multivector"]["values"]
-            assert isinstance(values, np.ndarray), "Expected numpy array from msgpack-numpy"
-            result["multivector"] = values
+        multivector = _output_arrays(item, "multivector", ("values",), request, status_code)
+        if multivector is not None:
+            result["multivector"] = multivector[0]
 
         # Only an explicit ``True`` is reported; absence means the server did
         # not report truncation for this item.
@@ -2895,7 +3052,7 @@ def _missing_result_ids(
         return None
     returned_ids: set[str] = set()
     for result in results:
-        result_id = result.get("id")
+        result_id = result.get("id", result.get("item_id"))
         if not isinstance(result_id, str):
             return None
         returned_ids.add(result_id)
@@ -2917,7 +3074,8 @@ def validate_batch_result_count(
 ) -> None:
     """Guard the positional batch contract: exactly one result per input item.
 
-    Encode and extract are positional — callers rely on a 1:1 input↔output
+    A score answer holds one score per item. Encode and extract are
+    positional — callers rely on a 1:1 input↔output
     correspondence: both return ``results[0]`` for a single-item request, and
     batch callers reassemble results by index. The contract can break with an
     HTTP 200 whose ``items`` list is *shorter* than the request: the gateway
@@ -2939,8 +3097,8 @@ def validate_batch_result_count(
         results: Parsed results from the server response.
         submitted: The input items submitted in this HTTP request.
         model: Model name, for the error message.
-        operation: ``"encode"`` or ``"extract"`` — selects the error code
-            and wording.
+        operation: ``"encode"``, ``"score"`` or ``"extract"`` — selects the
+            error code and wording.
         request: Request metadata parsed from the terminal response headers.
 
     Raises:
@@ -2950,6 +3108,8 @@ def validate_batch_result_count(
         return
     if operation == "encode":
         label, noun, code = "Encode", "embedding(s)", "ENCODE_RESULT_COUNT_MISMATCH"
+    elif operation == "score":
+        label, noun, code = "Score", "score(s)", "SCORE_RESULT_COUNT_MISMATCH"
     else:
         label, noun, code = "Extract", "extraction result(s)", "EXTRACT_RESULT_COUNT_MISMATCH"
     missing_ids = _missing_result_ids(results, submitted)
@@ -2973,8 +3133,24 @@ def validate_batch_result_count(
     )
 
 
-def parse_score_result(data: dict[str, Any]) -> ScoreResult:
-    """Parse score response into ScoreResult TypedDict."""
+def parse_score_result(
+    data: dict[str, Any], *, request: RequestMetadata | None = None, status_code: int | None = None
+) -> ScoreResult:
+    """Parse score response into ScoreResult TypedDict.
+
+    Raises:
+        RequestError: The model or the scores are missing, or a score lacks a
+            required key. The error carries the given ``request`` metadata
+            and ``status_code``.
+    """
+    scores = data.get("scores")
+    if (
+        "model" not in data
+        or not isinstance(scores, list)
+        or not all(isinstance(s, Mapping) and {"item_id", "score", "rank"} <= s.keys() for s in scores)
+    ):
+        msg = "Malformed score response: model or scores is missing, or a score lacks item_id, score or rank"
+        raise RequestError(msg, status_code=status_code, request=request)
     result: ScoreResult = {
         "model": data["model"],
         "scores": [
@@ -2983,7 +3159,7 @@ def parse_score_result(data: dict[str, Any]) -> ScoreResult:
                 score=s["score"],
                 rank=s["rank"],
             )
-            for s in data["scores"]
+            for s in scores
         ],
     }
     if data.get("query_id") is not None:
@@ -3061,7 +3237,7 @@ def parse_extract_results(
         # Copy optional fields
         if item.get("id") is not None:
             result["id"] = item["id"]
-        if item.get("data"):
+        if item.get("data") is not None:
             result["data"] = item["data"]
         error = item.get("error")
         if error is not None:

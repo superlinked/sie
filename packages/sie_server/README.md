@@ -73,21 +73,23 @@ pip install sie-server
   pip install sie-server "transformers<5"
   ```
 
-- **Transformers 5 bundle** (LightOnOCR, GLM-OCR, GLiGuard, GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1
-  multi-vector models, Perplexity decisions, EmbeddingGemma 2, and hyper3-embed-deu) — requires `transformers` 5.x, and is served with `-b transformers5`.
-  `google/embeddinggemma-2` needs `EmbeddingGemma2Model`, which first shipped in `transformers` 5.19.0. The GLiNER2.5-Decide
-  and entity models also need `gliner2` 2.x. `sie-server` itself asks for `gliner2<2`, which the default bundle's GLiNER2
-  models need, so pip reports that conflict when the second command below installs 2.x; the transformers5
-  bundle's GLiNER2 models are pinned to 2.0.0:
+- **Transformers 5 bundle**, served with `-b transformers5` — needs `transformers` 5.27.1 or newer. pip cannot install that
+  version next to `sie-server`, because `gliner` allows only versions below 5.17. Use a `transformers5` image for this
+  bundle, such as `ghcr.io/superlinked/sie-server:latest-cuda12-transformers5`.
+
+  An older 5.x version is enough for these models of the bundle, so they also run from a native install: LightOnOCR,
+  GLM-OCR, GLiGuard, the GLiNER2.5 entity and Decide models, Privacy Filter, and the TopK-Embed-V1 multi-vector models.
+  The GLiNER2.5 models also need `gliner2` 2.0.0. Name it in the command: `sie-server` also accepts 1.3.2, and pip keeps
+  an accepted version that is already installed. Keep the lower limit of `sie-server` too: without it, pip can pick an
+  old release.
 
   ```bash
-  pip install sie-server "transformers>=5.19,<6"
-  pip install "gliner2==2.0.0"  # for the GLiNER2.5 and GLiNER2 PII models
+  pip install "sie-server>=0.15.0" "transformers>=5,<6" "gliner2==2.0.0"
   sie-server serve -b transformers5
   ```
 
-  Privacy Filter also requires the official pinned runtime. The bundle installs
-  this dependency; for a native installation, use:
+  Privacy Filter also requires the official pinned runtime. The image has it; for
+  a native installation, use:
 
   ```bash
   pip install "opf @ git+https://github.com/openai/privacy-filter@f7f00ca7fb869683eb732c010299d901457f19c3" "tiktoken==0.12.0"
@@ -122,7 +124,7 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "perplexity-ai/pplx-decider-v1.1-27b",
-    ["The customer was charged twice and wants a refund."],
+    [{"text": "The customer was charged twice and wants a refund."}],
     output_schema={
         "intent": {
             "type": "choice",
@@ -158,6 +160,11 @@ the reference ones (KL divergence 0.217 and 0.209).
 An item may hold at most 16,384 tokens with all its questions. A longer one
 returns `INPUT_TOO_LONG`; the published code cuts the state instead.
 
+`clean_text: true` under `adapter_options.loadtime` puts an item's state into
+plain letters before it is tokenized, as described for the label-token adapter
+below. In a JSON state it cleans each text value on its own and leaves the keys.
+It is off by default. Questions and options stay as they are.
+
 On CUDA the backbone runs packed rows in bf16. `linear: fp8_triton` under
 `adapter_options.loadtime` runs it in FP8, which is faster but moves single
 probabilities, so set thresholds on scores that FP8 produced. Measured on an RTX
@@ -186,7 +193,7 @@ from sie_sdk import SIEClient
 client = SIEClient("http://localhost:8080")
 result = client.extract(
     "Cloudflare/clef-flash",
-    ["The customer was charged twice and wants a refund today."],
+    [{"text": "The customer was charged twice and wants a refund today."}],
     output_schema={
         "intent": {
             "type": "choice",
@@ -272,7 +279,11 @@ questions above that. When the checkpoint carries a scoring config with a
 one answers without `version`, and so does a batch whose inputs were all refused
 before reaching the model); for `inputs` the response has one entry per input in `results`; an input the model cannot
 read gets its own `error` without failing the others; a worker failure fails the
-request with its server status. These models read text, not
+request with its server status.
+SGLang can score a text slightly differently in a batch than alone: on an L40S,
+scores moved by up to 0.093 with the batch. The
+[in-process adapter](#qwen35-label-token-decisions-in-process) does not depend on
+the batch size. These models read text, not
 message lists. Other decision models
 refuse `segment` and `inputs` and keep requiring `instructions`.
 
@@ -820,7 +831,7 @@ not fit whole with `options={"overflow_policy": "error"}`, returns a per-item
 
 `sie_server.adapters.decision.qwen_label_token:QwenLabelTokenAdapter` serves
 label-token checkpoints, the contract of the SGLang label-token adapter, in the
-server process on CUDA (transformers5 bundle). A label-token checkpoint is a
+server process (transformers5 bundle). A label-token checkpoint is a
 Qwen3.5 causal LM fine-tuned so that the logits of label tokens after a fixed
 prompt score its policies, usually with a `none` label. Every question about an
 item is answered from one forward of its row. A batch whose rows hold more than
@@ -912,10 +923,27 @@ first eager forward of a model with graphs is logged as a warning, and every one
 is counted in `sie.worker.cuda_graph.eager_forwards`.
 
 `linear: fp8_triton` needs a GPU of CUDA compute capability 8.9 (Ada) or newer;
-the model does not load on an older one.
+the model does not load on an older one. Use `bf16` there, whose weights take
+twice the memory. The two score slightly differently, so set thresholds on
+scores of the one you serve.
+
+On Apple Silicon and on a CPU the same profile loads too: the model then runs in
+bf16 without graphs, whatever `linear`, `graph_tokens` and `reuse_prefix` say.
+That is slow, so use it to try a model out, not to serve traffic.
 
 `reuse_prefix` (on by default) computes the prompt's leading tokens once at
 load and starts every row from their state.
+
+`clean_text: true` puts each text into plain letters before it is tokenized:
+styled letters (full width, mathematical, circled, small capitals), invisible
+characters, marks that are rare in spelling, Cyrillic and Greek letters inside
+Latin words, and words spelled with spaces or signs such as `.` and `-` between
+the letters. It has no word list, so it also changes a few usual spellings:
+`IFNγ` becomes `IFNy`, `Gitx̲san` loses its line, and four single letters in a
+row become one word. A text with several rare marks loses every accent on its
+Latin letters. It is off by default, because a model reads what it was trained
+on: compare the answers on your own texts before you turn it on. A rule in the
+prompt (see below) stays as it is.
 
 LoRA adapters of rank `lora_rank` load into one of `max_loaded_loras` fixed
 slots (at most 256) while the model serves. The `max_loras_per_model` engine
@@ -925,11 +953,13 @@ does not load. Every slot is allocated on the
 device when the model loads. Recorded graphs read a slot in
 place, so loading or evicting an adapter records nothing again. A batch mixes
 every resident adapter and the base model, each row with its own, selected
-per request with `options.lora`. A row's result does not depend on which
-adapters the other rows of its forward use. An adapter may carry `head.pt` and
-`label_tokens.json`, both or neither, to replace the model's label rows for
-that adapter; they are fetched with its weights, at the same revision. An
-adapter trained on some of the model's labels lists them in
+per request with `options.lora`. In FP8, a row's result does not depend on which
+adapters the other rows of its forward use; in `bf16`, a probability can move by
+about 0.01 with the other rows. In `bf16`, every slot also costs time on every
+row, used or not, so set `max_loaded_loras` to what you need. An adapter may
+carry `head.pt` and `label_tokens.json`, both or neither, to replace the model's
+label rows for that adapter; they are fetched with its weights, at the same
+revision. An adapter trained on some of the model's labels lists them in
 `label_tokens.json` as `active_label_token_ids`, `none_label`'s included (for
 example `{"label_token_ids": [101, 102, 103], "active_label_token_ids": [101,
 103]}`): its rows leave the other labels out of their softmax, and those score
@@ -938,9 +968,9 @@ Hub fallback (`SIE_HF_FALLBACK`, on by default), a cached adapter that lacks
 these files or its `decision_config.json` asks the Hub for them once, and does
 not load while the Hub cannot be reached; without it, the cache is used as it
 stands. Slots
-require `linear: fp8_triton` and plain PEFT LoRA weights of
-rank `lora_rank`, without DoRA, rsLoRA, rank or alpha patterns, saved
-modules, bias, or activated-LoRA invocation tokens.
+require plain PEFT LoRA weights of rank `lora_rank`, without DoRA, rsLoRA,
+rank or alpha patterns, saved modules, bias, or activated-LoRA invocation
+tokens.
 
 An adapter loads on the first request that selects it, which is answered with
 HTTP 503 `LORA_LOADING`, also after a worker restart. `preload_loras` names the
@@ -953,6 +983,48 @@ free when `lora_paths` declares other adapters.
 An adapter whose `adapter_config.json` records another commit of this model's
 repository as its base (`base_model_name_or_path` and `revision`) is refused
 when it loads.
+
+#### Content policies without labels of your own
+
+`superlinked/policy-vector-v3` gives a message a probability for each of 24 fixed
+content policies, such as `threat`, `hate` or `self_harm`, in one forward. It
+is a rank 8 LoRA adapter on `Qwen/Qwen3.5-9B` and runs on the adapter above in
+the `transformers5` bundle. The adapter loads with the model, so requests select
+nothing.
+
+```python
+from sie_sdk import SIEClient
+
+client = SIEClient("http://localhost:8080")
+result = client.extract(
+    "superlinked/policy-vector-v3",
+    {"text": "I will find you and hurt you."},
+    output_schema={"threat": {"type": "noul"}, "self_harm": {"type": "noul"}},
+)
+```
+
+On `/v1/decisions`, a `predicate` question's `name` selects a policy, and a
+request without `questions` returns all 24. The policies are fixed:
+`instructions` do not change them.
+
+On Civil Comments, the model finds clearly fewer toxic comments and insults than
+the best open model we tested. Labels of your own show you how many it misses.
+
+Seven policies have no quality measurement, and their scores are not calibrated:
+`violence_graphic`, `weapons`, `fraud`, `malware`, `misinformation`,
+`professional_advice` and `extremism`. Test them on your own messages before you
+rely on them. `answer` on `extract` is true above 0.5, which is seldom the right
+limit for your traffic: choose a threshold per policy on your own messages.
+
+A prompt holds at most 1,024 tokens, five of them for the fixed words around the
+message. A longer message returns `INPUT_TOO_LONG` and is never cut; the other
+messages of the request are answered. The model runs in FP8, so a CUDA GPU needs
+compute capability 8.9 (Ada) or newer and 16 GB of memory. On an older GPU with
+24 GB, such as an A10, set `linear: bf16`. The first load on a machine also
+compiles its FP8 kernels; `SIE_KERNEL_CACHE_ROOT` keeps the result, as for Clef
+Flash. The [model card](https://huggingface.co/superlinked/policy-vector-v3) has
+the policy definitions, the quality numbers, and the sources and licences of the
+training data.
 
 #### Rules in the prompt
 
@@ -982,8 +1054,8 @@ every item, rule and LoRA in a batch share forwards. A prompt longer than
 so `max_prompt_tokens` is not accepted. `choice` and `score` questions,
 classification `labels` and segments are refused. The template needs some text
 between its two slots. A `version` in `decision_config.json` is returned by
-`/v1/systemone` and `extract`; answers to open questions on `/v1/decisions` have
-no version. Everything else, including LoRA slots and graphs, is as above.
+`/v1/decisions`, `/v1/systemone` and `extract`. Everything else, including LoRA
+slots and graphs, is as above.
 
 `QwenLabelTokenAdapter` has fixed questions: it answers its own labels and does
 not read `instructions`.
@@ -1128,8 +1200,10 @@ two windows share is counted in both.
 ### Kokoro-82M text-to-speech
 
 `hexgrad/Kokoro-82M` turns text into speech through `extract`, in the default
-bundle. Each text item is one utterance; each result's `data` holds a mono
-16-bit PCM WAV at 24 kHz, base64-encoded, with its length and voice:
+bundle. The default images have the packages it needs; a pip installation needs
+`pip install "sie-server[kokoro]"`. Each text item is one utterance; each
+result's `data` holds a mono 16-bit PCM WAV at 24 kHz, base64-encoded, with its
+length and voice:
 
 ```python
 import base64
@@ -1658,6 +1732,19 @@ its port is published on `127.0.0.1` only: a web page open on the same machine c
 then use it. Before 0.14.0 the server logged a warning for another `Host` and did
 not check `Origin`.
 
+### Device and models
+
+`sie-server serve` reads these when the matching option is not on the command line.
+Earlier versions ignored them: check their values before you upgrade, or remove them.
+An empty value, or one with only spaces, counts as unset.
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DEVICE` | `auto` | Same as `--device`. The start fails when `SIE_DEVICES` is set and leaves this device out, for example `cpu` or `cuda:1` with `cuda:0`. |
+| `SIE_MODELS_DIR` | the packaged models | Same as `--models-dir`. The default start command of the images passes `--models-dir`, which wins over the variable. The variable counts with the Helm chart and with a start command of your own, unless that passes the option. |
+| `SIE_MODEL_FILTER` | unset | Same as `--models`. The start fails for an unknown name, and for a preloaded or pinned model that is not in the list. Ignored, with a notice, when `--bundle` is given. |
+| `SIE_INSTRUMENTATION` | `false` | `true` is the same as `--instrumentation`. The start fails for a value that is neither true nor false. |
+
 ### Memory & OOM resilience
 
 SGLang generation, embedding and vision-extraction adapters size memory per
@@ -1713,7 +1800,7 @@ invoke the existing OOM recovery path.
 
 | Env var | Default | Effect |
 |--|--|--|
-| `SIE_MEMORY_PRESSURE_THRESHOLD_PERCENT` | `95` | VRAM utilisation that triggers reactive LRU eviction by the pressure monitor. |
+| `SIE_MEMORY_PRESSURE_THRESHOLD_PERCENT` | `95` | VRAM utilisation that triggers reactive LRU eviction by the pressure monitor. It waits for the running batch of the model that it evicts. |
 | `SIE_OOM_RECOVERY__ENABLED` | `true` | Master switch for reactive OOM recovery in the worker dispatch path (`cache_clear → evict_lru → split_batch`). |
 | `SIE_OOM_RECOVERY__STRATEGY` | `cache_clear,evict_lru,split_batch` | Ordered recovery actions. Earlier actions tried first. |
 | `SIE_OOM_RECOVERY__MAX_SPLIT_DEPTH` | `4` | Cap on recursive batch halving (≤16 sub-batches). |
@@ -1727,6 +1814,26 @@ When OOM recovery is exhausted on a request, the server returns
 `HTTP 503 RESOURCE_EXHAUSTED` with `Retry-After`. The Python SDK
 auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 
+### Model weights on disk
+
+| Env var | Default | Effect |
+|--|--|--|
+| `SIE_DISK_CACHE_ENABLED` | `false`; the images set `true` | Before a model load, delete the least recently used models from the Hugging Face cache until its disk is below the threshold. In 0.14.0 and earlier the default was `true` everywhere. |
+| `SIE_DISK_PRESSURE_THRESHOLD_PERCENT` | `85` | Disk use, 50 to 99 percent, above which that eviction starts. It counts everything on the disk, not only models. |
+
+The Hugging Face cache (`$HF_HOME/hub`, by default `~/.cache/huggingface/hub`)
+is shared by every program that downloads from the Hub, and the server cannot
+tell which program downloaded a model. Eviction can therefore delete any model
+in it, except the one being loaded and pinned models. Turn it on only for a cache
+that nothing else uses. With it off, the server deletes no model weights, and a
+download that does not fit on the disk fails.
+
+The images keep their cache in the container or in a volume of its own, so they
+evict. If you mount the Hugging Face cache of the host into a container, add
+`-e SIE_DISK_CACHE_ENABLED=false`. If you build your own image or run the server
+on a machine where it owns the cache, set `SIE_DISK_CACHE_ENABLED=true` to keep
+the eviction.
+
 ### Batching & request handling
 
 | Env var | Default | Effect |
@@ -1734,6 +1841,7 @@ auto-retries; see `packages/sie_sdk/README.md` for client-side controls.
 | `SIE_MAX_BATCH_REQUESTS` | `64` | Maximum number of items per batched inference call. |
 | `SIE_MAX_BATCH_WAIT_MS` | `15.0` | Initial value for the adaptive first-request batch timeout. At runtime the PI batching controller steers it between `SIE_ADAPTIVE_BATCHING__MIN_WAIT_MS` and `SIE_ADAPTIVE_BATCHING__MAX_WAIT_MS`, so it is a starting point rather than a fixed wait. |
 | `SIE_MAX_CONCURRENT_REQUESTS` | `512` | Per-worker queue size; admission control returns `QUEUE_FULL` above this. |
+| `SIE_SWITCHINTERVAL_MS` | `0.5` | Python thread switch interval in milliseconds. A short interval lets the inference thread start the next batch while the previous one is still being answered. `0` keeps the interpreter's own default (5 ms); try it when an adapter does much CPU work on worker threads. |
 | `SIE_MAX_LORAS_PER_MODEL` | `10` | Maximum concurrent LoRA adapters per base model. A request loads or selects only the adapters its selected profile declares. `options.lora` or `options.lora_id` naming any other is rejected with HTTP 400: `INVALID_INPUT` from this server, and `INVALID_REQUEST` from the gateway (code `unknown_lora_adapter` where it answers in the OpenAI error envelope). |
 | `SIE_MAX_ITEM_TEXT_BYTES` | `2097152` (2 MiB) | Most bytes of UTF-8 one encode, score, or extract item may carry in its `text` and `metadata` together. A larger item is rejected with `INVALID_INPUT` (HTTP 400) before it is tokenized. Generation prompts are not items and are not affected. |
 

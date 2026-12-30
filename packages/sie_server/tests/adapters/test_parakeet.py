@@ -31,7 +31,7 @@ from sie_server.bundle_requirements import resolve_bundle_requirements
 from sie_server.core.loader import load_model_configs, reject_unknown_loadtime_options, resolve_adapter_class
 from sie_server.core.prepared import AudioPayload, PreparedItem
 from sie_server.core.preprocessor.audio import AudioPreprocessor, float_waveform, length_chunks
-from sie_server.types.inputs import Item
+from sie_server.types.inputs import AudioInput, Item
 
 SERVER_ROOT = Path(__file__).resolve().parents[2]
 MODELS = SERVER_ROOT / "models"
@@ -297,7 +297,7 @@ def test_extract_requires_loaded_prepared_audio() -> None:
     with pytest.raises(ValueError, match="Rust-prepared audio"):
         adapter.extract([Item()])
     with pytest.raises(TypeError, match="non-audio prepared item"):
-        adapter.extract([Item()], prepared_items=[SimpleNamespace(payload=object())])
+        adapter.extract([Item(audio=AudioInput(data=b"wav"))], prepared_items=[SimpleNamespace(payload=object())])
     resampled = dataclasses.replace(_payload(), sample_rate=8_000)
     with pytest.raises(ValueError, match="requires 16000 Hz audio"):
         adapter.extract([Item()], prepared_items=_prepared(resampled))
@@ -1004,7 +1004,7 @@ def test_load_refuses_transformers_that_mask_padding_with_negative_infinity(
     assert adapter._model is None
 
 
-@pytest.mark.parametrize("version", ["5.18.0", "5.19.0"])
+@pytest.mark.parametrize("version", ["5.18.0", "5.27.1"])
 def test_load_accepts_transformers_with_finite_padding_mask(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     _, auto_model, model = _fake_transformers(monkeypatch, version=version)
     adapter = ParakeetTDTAdapter(MODEL_ID)

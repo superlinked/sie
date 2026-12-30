@@ -36,8 +36,8 @@ async def _words(text: str) -> int:
     return len(text.split())
 
 
-def _count(*, prompt_tokens: int = 2, completion_limit: int = 100) -> HybridCount:
-    return HybridCount(prompt_tokens=prompt_tokens, completion_limit=completion_limit, count_tokens=_words)
+def _count(*, prompt_tokens: int = 2, completion_limit: int = 100, **fields: Any) -> HybridCount:
+    return HybridCount(prompt_tokens=prompt_tokens, completion_limit=completion_limit, count_tokens=_words, **fields)
 
 
 class _Chunks:
@@ -105,6 +105,73 @@ async def test_terminal_reports_the_upstream_cached_tokens_within_the_counted_pr
     assert (terminal.prompt_tokens, terminal.cached_tokens) == (local_prompt, reported)
     assert terminal.upstream_usage is not None
     assert terminal.upstream_usage.cached_tokens == upstream_cached
+
+
+async def test_chunks_before_the_terminal_report_the_count_so_far_per_choice() -> None:
+    out, _ = await _drain(
+        [
+            GenerationChunk(text_delta="", reasoning_delta="think "),
+            GenerationChunk(text_delta="one two ", prompt_tokens=37, completion_tokens=6, cached_tokens=30),
+            GenerationChunk(text_delta="other", choice_index=1),
+            GenerationChunk(text_delta="three four five ", completion_tokens=8),
+            _terminal(),
+        ],
+        _count(completion_limit=6, count_so_far=_words),
+    )
+    # The limit holds for both choices together: 5 and 1.
+    assert [(chunk.prompt_tokens, chunk.completion_tokens) for chunk in out[:-1]] == [(2, 1), (2, 3), (2, 1), (2, 5)]
+    assert all(chunk.cached_tokens is None for chunk in out[:-1])
+    assert out[-1].completion_tokens == 6
+
+
+async def test_a_running_count_never_falls() -> None:
+    async def count_tokens(text: str) -> int:
+        return {"a": 1, "ab c": 4, "ab cd": 2}[text]
+
+    out, _ = await _drain(
+        [*(GenerationChunk(text_delta=text) for text in ("a", "b c", "d")), _terminal()],
+        _count(count_so_far=count_tokens),
+    )
+    assert [chunk.completion_tokens for chunk in out[:-1]] == [1, 4, 4]
+
+
+async def test_running_counts_cost_no_more_than_a_multiple_of_the_text() -> None:
+    counted: list[int] = []
+
+    async def count_tokens(text: str) -> int:
+        counted.append(len(text))
+        return len(text.split())
+
+    parts = 5000
+    count = _count(completion_limit=2 * parts, count_so_far=count_tokens)
+    out, _ = await _drain([*(GenerationChunk(text_delta="word ") for _ in range(parts)), _terminal()], count)
+
+    assert sum(counted) < 13 * len("word ") * parts
+    reported = 0
+    for generated, chunk in enumerate(out[:-1], start=1):
+        assert chunk.completion_tokens in (None, generated)
+        reported = chunk.completion_tokens or reported
+        assert reported >= generated / 1.1 - 1
+
+
+async def test_a_failed_running_count_leaves_the_terminal_count_intact() -> None:
+    async def count_tokens(text: str) -> int:
+        raise ValueError("cannot encode")
+
+    out, _ = await _drain(
+        [GenerationChunk(text_delta="one"), GenerationChunk(text_delta=" two"), _terminal()],
+        _count(count_so_far=count_tokens),
+    )
+    assert [chunk.completion_tokens for chunk in out] == [None, None, 2]
+
+
+async def test_an_image_prompt_has_no_count_before_the_terminal() -> None:
+    count = _count(upstream_image_tokens=True, count_so_far=_words)
+    out, _ = await _drain(
+        [GenerationChunk(text_delta="one", prompt_tokens=37, completion_tokens=1), _terminal(image_tokens=7)], count
+    )
+    assert (out[0].prompt_tokens, out[0].completion_tokens) == (None, None)
+    assert out[1].prompt_tokens == 9
 
 
 async def test_reasoning_on_a_visible_chunk_is_counted_and_stripped() -> None:
@@ -322,6 +389,9 @@ async def test_queued_upstream_chat_reports_the_worker_count(hybrid: tuple, stre
     chunks = await run(hybrid, stream=streaming)
     assert "".join(chunk.get("text_delta", "") for chunk in chunks) == "answer here"
     assert "think" not in json.dumps(chunks)
+    if streaming:
+        answer = next(chunk for chunk in chunks if chunk.get("text_delta"))
+        assert answer["usage_so_far"] == {"prompt_tokens": 2, "completion_tokens": 5, "total_tokens": 7}
     assert chunks[-1]["finish_reason"] == "stop"
     assert chunks[-1]["usage"] == {
         "prompt_tokens": 2,

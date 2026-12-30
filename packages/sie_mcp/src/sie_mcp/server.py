@@ -6,6 +6,7 @@ requests.
 
 import base64
 import binascii
+import codecs
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.streamable_http_manager import DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.server.transport_security import TransportSecuritySettings
 from sie_sdk import SIEAsyncClient
 from sie_sdk.client._shared import url_origin_for_logging
@@ -27,12 +29,23 @@ logger = logging.getLogger(__name__)
 
 def _decode_base64_text(content_base64: str, max_bytes: int) -> str:
     try:
-        raw = base64.b64decode(content_base64, validate=True)
+        raw = base64.b64decode("".join(content_base64.split()), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ValueError("content_base64 must be valid base64") from exc
     if len(raw) > max_bytes:
         raise ValueError(f"decoded content exceeds {max_bytes} bytes")
-    return raw.decode("utf-8", errors="replace")
+    # Both codecs drop the byte order mark.
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        text = "\0"
+    if "\0" in text:
+        raise ValueError(
+            "content_base64 must be UTF-8 text, or UTF-16 text with a byte order mark; "
+            "convert the text to UTF-8, or send a file that is not plain text as document_base64"
+        )
+    return text
 
 
 def _validate_plain_text_size(content: str, max_bytes: int) -> str:
@@ -44,6 +57,14 @@ def _validate_plain_text_size(content: str, max_bytes: int) -> str:
 def _page_spans(input_metadata: dict[str, Any]) -> Any:
     """Return the converted document's ``page_spans``, or ``None`` for plain text."""
     return input_metadata.get("document_metadata", {}).get("page_spans")
+
+
+def _with_input_metadata(metadata: dict[str, Any], input_metadata: dict[str, Any]) -> dict[str, Any]:
+    """Add the input's metadata, without ``page_spans``: those are offsets into markdown that the answer leaves out."""
+    merged = {**input_metadata, **metadata}
+    if "document_metadata" in merged:
+        merged["document_metadata"] = {k: v for k, v in merged["document_metadata"].items() if k != "page_spans"}
+    return merged
 
 
 async def _resolve_text_input(
@@ -136,10 +157,20 @@ def _transport_security(config: MCPConfig) -> TransportSecuritySettings:
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
+def _max_request_body_size(config: MCPConfig) -> int:
+    """The request limit that lets a document or image of the configured size through.
+
+    Base64 takes 4/3 of the size of the file. The rest up to 3/2 is for line breaks in
+    it and for the JSON around it.
+    """
+    return max(DEFAULT_MAX_REQUEST_BODY_SIZE, max(config.max_document_bytes, config.max_image_bytes) * 3 // 2)
+
+
 def build_server(config: MCPConfig) -> FastMCP:
     server = FastMCP(
         "sie-mcp",
         stateless_http=True,
+        max_request_body_size=_max_request_body_size(config),
         lifespan=_lifespan,
         transport_security=_transport_security(config),
     )
@@ -157,6 +188,11 @@ def build_server(config: MCPConfig) -> FastMCP:
         Send the document's raw bytes base64-encoded; you get markdown back. Read the
         source as bytes — do NOT view or attach the document in the conversation — then
         operate on the returned markdown so the page-image tokens are never billed.
+        When pages could not be read, ``missing_pages`` in the metadata lists their
+        numbers: tell the user, because the markdown is without them. For a document
+        with pages, slides or sheets, ``page_spans`` in the metadata gives the ``page`` of
+        each part of the markdown from offset ``start`` to ``end``. ``page`` is null where
+        it is not known, and ``page_spans`` is absent when no page is known.
 
         Args:
             document_base64: The document's raw bytes, base64-encoded.
@@ -257,7 +293,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             filename: Optional source filename; used when ``document_base64`` is set.
             engine: Document conversion engine for ``document_base64`` inputs.
             model: Optional generation model override.
-            max_output_tokens: Optional summary token ceiling.
+            max_output_tokens: Optional summary token ceiling. ``metadata.truncated`` says that it was reached.
         """
         lifespan_ctx = ctx.request_context.lifespan_context
         client = lifespan_ctx["client"]
@@ -278,7 +314,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             gpu=config.generate_gpu,
             max_output_tokens=max_output_tokens or offload.SUMMARY_REDUCE_MAX_TOKENS,
         )
-        result["metadata"] = {**input_metadata, **result["metadata"]}
+        result["metadata"] = _with_input_metadata(result["metadata"], input_metadata)
         return result
 
     @server.tool()
@@ -296,7 +332,8 @@ def build_server(config: MCPConfig) -> FastMCP:
 
         Provide labels such as ``["person", "organization", "date", "amount"]`` and
         exactly one of ``content``, ``content_base64``, or ``document_base64``. Document
-        inputs are converted to markdown first.
+        inputs are converted to markdown first. The ``page`` of an entity is the page,
+        slide or sheet it starts on, and is left out when it is not known.
         """
         lifespan_ctx = ctx.request_context.lifespan_context
         client = lifespan_ctx["client"]
@@ -318,7 +355,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             gpu=config.extract_gpu,
             page_spans=_page_spans(input_metadata),
         )
-        result["metadata"] = {**input_metadata, **result["metadata"]}
+        result["metadata"] = _with_input_metadata(result["metadata"], input_metadata)
         return result
 
     @server.tool()
@@ -357,7 +394,7 @@ def build_server(config: MCPConfig) -> FastMCP:
             model=model or config.pii_model,
             gpu=config.extract_gpu,
         )
-        result["metadata"] = {**input_metadata, **result["metadata"]}
+        result["metadata"] = _with_input_metadata(result["metadata"], input_metadata)
         return result
 
     @server.tool()
@@ -460,8 +497,8 @@ def build_server(config: MCPConfig) -> FastMCP:
         - ``{"type": "json_schema", "json_schema": {"name": ..., "schema": <schema>, "strict": true}}``
         - ``{"type": "json_object"}``
         - ``{"type": "regex", "regex": "<pattern>"}``
-        - ``{"type": "grammar", "grammar": "<ebnf>", "syntax": "ebnf"}`` — xgrammar-backed
-          models only; rejected up front for the Outlines-backed default model.
+        - ``{"type": "grammar", "grammar": "<ebnf>", "syntax": "ebnf"}`` — only for
+          models that advertise EBNF; rejected up front for the default model.
 
         A ``json_schema`` is validated against the Outlines subset before the
         call and the returned JSON is validated against it afterwards. Returns

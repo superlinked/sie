@@ -44,7 +44,9 @@ The MCP server exposes these tools:
   to markdown.
 - `summarize_document`: summarize a document or text input through the cluster.
 - `extract_entities`: extract zero-shot entity labels such as person,
-  organization, date, or amount.
+  organization, date, or amount. An entity of a document has a `page`: the page, slide
+  or sheet it starts on. It is left out when it is not known. DOCX, HTML and CSV files
+  have no pages.
 - `redact_pii`: return redacted text and redaction counts.
 - `answer_questions`: answer questions grounded in supplied document text.
 - `describe_image`: caption and classify an image.
@@ -85,7 +87,7 @@ when `SIE_API_KEY` is set, as in the SDK. With neither set, `sie-mcp serve` uses
 
 A coding agent can start `sie-mcp` itself and speak MCP over stdin and stdout. This
 needs [uv](https://docs.astral.sh/uv/), an SIE API key and a `sie-mcp` release after
-0.13.0, and no port, connector secret or host list. In Claude Code:
+0.15.0, and no port, connector secret or host list. In Claude Code:
 
 ```bash
 claude mcp add --scope user superlinked-docs -e SIE_API_KEY="$SIE_API_KEY" -- uvx --python 3.12 sie-mcp@latest stdio
