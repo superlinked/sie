@@ -21,7 +21,9 @@ class NoAutotunePdfPipeline(StandardPdfPipeline):
     """
 
     def __init__(self, pipeline_options: ThreadedPdfPipelineOptions) -> None:
-        super().__init__(pipeline_options)
+        # A copy, because Docling finds a loaded pipeline by the values of the
+        # converter's options, and the adapter changes the time limit of this one.
+        super().__init__(pipeline_options.model_copy())
         for stage, predictor in ((self.layout_model, "layout_predictor"), (self.table_model, "tf_predictor")):
             model = getattr(getattr(stage, predictor, None), "_model", None)
             if isinstance(model, nn.Module):

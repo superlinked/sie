@@ -46,7 +46,7 @@ def _pdf(page_count: int) -> bytes:
 
 
 def _docling_with_layout(
-    monkeypatch: pytest.MonkeyPatch, before_page: Callable[[int], None], *, document_timeout_s: float = 60.0
+    monkeypatch: pytest.MonkeyPatch, before_page: Callable[[int], None], **limits: float
 ) -> DoclingAdapter:
     """Build an adapter on Docling's real PDF pipeline without model files.
 
@@ -72,7 +72,7 @@ def _docling_with_layout(
     monkeypatch.setattr(
         f"{pipeline}.get_table_structure_factory", lambda **_: MagicMock(create_instance=lambda **_: _no_tables)
     )
-    adapter = DoclingAdapter(document_timeout_s=document_timeout_s)
+    adapter = DoclingAdapter(**{"document_timeout_s": 60.0, **limits})
     adapter._loaded = True
     adapter._device = "cpu"
     return adapter
@@ -130,6 +130,48 @@ class TestDocumentReadInPart:
         assert out.errors[0].message == (
             f"Only 0 of {page_count} pages were read in the 0.2 seconds that a document may take.{advice}"
         )
+
+    def test_a_request_gets_the_time_it_asks_for_up_to_the_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = _docling_with_layout(
+            monkeypatch, lambda _page: time.sleep(1), document_timeout_s=0.2, max_document_timeout_s=30
+        )
+        items = [Item(document={"data": _pdf(1), "format": "pdf"})]
+
+        def _error(options: dict[str, Any] | None) -> str | None:
+            out = adapter.extract(items, options=options)
+            assert out.pages == [0 if out.errors else 1]
+            return out.errors[0].message if out.errors and out.errors[0] else None
+
+        assert _error({"document_timeout_s": 30}) is None
+        assert "in the 0.2 seconds" in (_error(None) or "")
+        assert "in the 0.1 seconds" in (_error({"document_timeout_s": 0.1}) or "")
+        with monkeypatch.context() as patched:
+            patched.setattr(adapter._converters[False], "convert", MagicMock(side_effect=RuntimeError("broken")))
+            assert _error({"document_timeout_s": 30}) == "Document conversion failed"
+        assert _error(None) is not None, "the limit goes back after a conversion that raises"
+        adapter._max_document_timeout_s = 0.3
+        assert "in the 0.3 seconds" in (_error({"document_timeout_s": 600}) or "")
+        for unusable in (0, -1, True, "90", float("nan"), 10**400):
+            assert _error({"document_timeout_s": unusable}) == "document_timeout_s must be a positive finite number"
+        (converter,) = adapter._converters.values()
+        assert len(converter.initialized_pipelines) == 1, "the models are loaded once"
+
+    def test_html_with_a_limit_converts_without_the_pdf_models(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        adapter = DoclingAdapter(max_document_timeout_s=150)
+        adapter._loaded = True
+        adapter._device = "cpu"
+        monkeypatch.setattr(
+            "docling.pipeline.standard_pdf_pipeline.get_layout_factory",
+            MagicMock(side_effect=RuntimeError("no models")),
+        )
+
+        out = adapter.extract(
+            [Item(document={"data": b"<p>Hello</p>", "format": "html"})], options={"document_timeout_s": 150}
+        )
+
+        assert out.errors is None
+        assert out.data is not None
+        assert "Hello" in out.data[0]["text"]
 
     def test_pages_that_fail_are_named_next_to_the_others(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def _fail_from_page_5(page: int) -> None:
@@ -747,11 +789,16 @@ class TestDoclingSpec:
             {"document_timeout_s": float("nan")},
             {"document_timeout_s": float("inf")},
             {"document_timeout_s": True},
+            {"max_document_timeout_s": 0},
         ],
     )
     def test_conversion_limits_fail_closed(self, kwargs: dict[str, Any]) -> None:
         with pytest.raises(ValueError, match="must be a positive"):
             DoclingAdapter(**kwargs)
+
+    def test_the_cap_is_not_below_the_limit(self) -> None:
+        with pytest.raises(ValueError, match="at least document_timeout_s"):
+            DoclingAdapter(document_timeout_s=90, max_document_timeout_s=60)
 
     def test_capabilities(self) -> None:
         adapter = DoclingAdapter()
