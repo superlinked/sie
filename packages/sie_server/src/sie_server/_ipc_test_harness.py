@@ -19,7 +19,7 @@ stubbed RPCs:
   returns ``publish_and_ack`` for every item with a canned ``result_msgpack``
   payload that the test can decode and assert on.
 * ``ProcessGenerate`` — when ``--fake-generate-model`` is set, streams
-  ``in_progress`` → ``publish`` → ``ack`` events through the IPC generation
+  ``in_progress`` → ``publish`` → ``in_progress`` → ``ack`` events through the IPC generation
   protocol without loading a real generation adapter.
 * ``SetPinnedModels`` — records the requested pinned set and returns the applied
   count so the sidecar pinned reconciler can exercise the IPC method.
@@ -258,6 +258,8 @@ class _FakeGenerateProcessor:
             else:
                 terminal = payload(seq=0, done=True, text_delta="generated", finish_reason="stop")
             await msg._sink.publish(work_item["reply_subject"], terminal)
+            # The heartbeat of a real generation can still fire here.
+            await msg.in_progress()
         finally:
             self._cancel_events.pop(request_id, None)
         await msg.ack()

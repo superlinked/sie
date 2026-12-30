@@ -159,8 +159,12 @@ impl LocalGenerateState {
         Ok(())
     }
 
+    /// The engine stops its heartbeat after the terminal chunk and before the ACK.
     fn observe_progress(&self) -> Result<(), String> {
-        if matches!(self.phase, LocalGeneratePhase::Streaming) {
+        if matches!(
+            self.phase,
+            LocalGeneratePhase::Streaming | LocalGeneratePhase::AwaitingChunkAck
+        ) {
             Ok(())
         } else {
             Err(format!(
@@ -10011,7 +10015,7 @@ mod tests {
     }
 
     #[test]
-    fn local_generation_terminal_requires_one_ack_and_rejects_late_progress() {
+    fn local_generation_terminal_requires_one_ack_and_rejects_progress_after_it() {
         let mut state = LocalGenerateState::default();
         validate_local_generate_chunk(
             &local_chunk("req-1", "attempt-1", 0, true),
@@ -10019,7 +10023,8 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        assert!(state.observe_progress().is_err());
+        state.observe_progress().unwrap();
+        assert!(matches!(state.phase, LocalGeneratePhase::AwaitingChunkAck));
         assert!(state.observe_transport_nak().is_err());
         state.observe_ack().unwrap();
         assert!(matches!(state.phase, LocalGeneratePhase::Complete));
