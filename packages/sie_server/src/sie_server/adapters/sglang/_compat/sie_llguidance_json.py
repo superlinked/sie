@@ -6,7 +6,9 @@ XGrammar cannot write a quotation mark or a line break in a JSON string with
 called ``title``, ``description`` or another annotation name.
 
 A schema that llguidance cannot compile still goes to XGrammar, and so does
-every other kind of grammar: patterns, EBNF and structural tags.
+every other kind of grammar: patterns, EBNF and structural tags. llguidance
+reads only fast tokenizers, so XGrammar enforces every schema of a model that
+comes with a slow one.
 
 Two rules of XGrammar's JSON grammars are kept. An object that lists its
 properties takes no others unless its schema allows them, and
@@ -184,7 +186,12 @@ def _patch_xgrammar_module(module: Any) -> None:
     ) -> None:
         original_init(self, tokenizer, vocab_size, model_eos_token_ids, *args, **kwargs)
         stop_tokens = {"eos_token_ids": model_eos_token_ids} if takes_stop_tokens else {}
-        backend = llguidance.GuidanceBackend(tokenizer, n_vocab=vocab_size, **stop_tokens)
+        self._sie_tokenizer = None
+        try:
+            backend = llguidance.GuidanceBackend(tokenizer, n_vocab=vocab_size, **stop_tokens)
+        except ValueError as error:
+            logger.warning("llguidance cannot read this tokenizer, XGrammar enforces the JSON schemas: %s", error)
+            return
         self._sie_tokenizer = backend.llguidance_tokenizer
         limit = os.environ.get(_MAX_DIGITS_ENV)
         decode = self._sie_tokenizer.decode_bytes
@@ -192,6 +199,8 @@ def _patch_xgrammar_module(module: Any) -> None:
 
     @wraps(original_dispatch)
     def dispatch_json(self: Any, key_string: str) -> Any:
+        if self._sie_tokenizer is None:
+            return original_dispatch(self, key_string)
         try:
             schema = json.dumps(close_objects(json.loads(key_string)))
             grammar = llguidance.LLMatcher.grammar_from_json_schema(
