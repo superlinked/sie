@@ -25,6 +25,7 @@ pub mod systemone;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) mod alias_check;
 pub(crate) mod lora;
 pub(crate) mod model_suggestions;
 pub(crate) mod reentry;
