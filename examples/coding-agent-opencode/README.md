@@ -262,11 +262,14 @@ On this path OpenRouter parses the model's tool calls and reasoning. The server
 checks that each streamed tool call arrives with an id, a function name and
 arguments, that the calls keep to the request's `tool_choice` and
 `parallel_tool_calls`, that every answer finishes with exact usage inside the
-declared window and the request's output cap, and reports that usage. When
-`tool_choice` is `"auto"` or absent, a call to a function that is not in the
-request's `tools` reaches the client, which must compare the name with its own
-tools before it runs anything. OpenRouter
-returns reasoning in a `reasoning` field; the server passes it on as
+declared window and the request's output cap, and reports that usage. When the
+request declares tools and `tool_choice` is `"auto"` or absent, a call to a
+function that is not among them reaches the client, which must compare the name
+with its own tools before it runs anything. The server still refuses a call when
+the request declares no tools, and a name that only repeats a declared one, such
+as `read_fileread_file` (see
+[Controls and failure behavior](../../packages/sie_server/REMOTE_BACKENDS.md#controls-and-failure-behavior)).
+OpenRouter returns reasoning in a `reasoning` field; the server passes it on as
 `reasoning_content` when the request sets `include_reasoning`, as the recipe's
 `options` do, and drops it otherwise. OpenCode sends each earlier turn's
 reasoning back as `reasoning_content`, which the server forwards and OpenRouter
