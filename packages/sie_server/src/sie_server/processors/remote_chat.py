@@ -87,7 +87,10 @@ def _check_tools(calls: dict[int, str], body: dict[str, Any], *, finished: bool)
 
 
 def _repeats_a_name(value: str, names: set[str]) -> bool:
-    """Whether ``value`` is one of ``names`` several times, as when a stream sends the whole name on every delta."""
+    """Whether ``value`` is one of ``names`` several times, as when a stream sends the whole name on every delta.
+
+    Checked on an unfinished name too, so that such a stream fails before the call's arguments reach the caller.
+    """
     return any(value.count(name) * len(name) == len(value) for name in names)
 
 
