@@ -48,10 +48,12 @@ def resolve_runtime_options_with_profile(
         merged, resolved_profile = merge_runtime_options_with_profile(config, request_options)
     except ValueError as e:
         # The same check the queue worker applies (core.runtime_options).
+        code = ErrorCode.INVALID_INPUT.value
         if isinstance(e, InvalidOverflowPolicyError):
             invalid = "invalid_overflow_policy"
         elif isinstance(e, UndeclaredLoraError):
             invalid = "undeclared_lora"
+            code = "INVALID_REQUEST"
         elif isinstance(e, InvalidLoraOptionError):
             invalid = "invalid_lora"
         else:
@@ -60,7 +62,7 @@ def resolve_runtime_options_with_profile(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
-                "code": ErrorCode.INVALID_INPUT.value,
+                "code": code,
                 "message": str(e),
             },
         ) from e
