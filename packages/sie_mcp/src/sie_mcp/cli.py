@@ -3,6 +3,8 @@
 import copy
 import json
 import logging
+import logging.config
+import signal
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
@@ -12,10 +14,15 @@ from typing import Annotated, Any
 import typer
 import uvicorn
 
+from sie_mcp.config import MCPConfig
 from sie_mcp.plugin_pack import build_plugin_pack
 from sie_mcp.skill_zip import build_skill_zip, skill_name
+from sie_mcp.stdio import run_stdio
 
-app = typer.Typer(name="sie-mcp", help="SIE MCP edge service.", no_args_is_help=True)
+# Tracebacks go to the agent's log, so they stay short and leave out local variables.
+app = typer.Typer(
+    name="sie-mcp", help="SIE MCP edge service.", no_args_is_help=True, pretty_exceptions_show_locals=False
+)
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 # The wheel holds the plugin files inside the package. Elsewhere they are next to ``src``.
@@ -102,6 +109,38 @@ def serve(
         log_level=log_level,
         log_config=_log_config(log_level, json_logs=json_logs),
     )
+
+
+@app.command()
+def stdio(
+    log_level: Annotated[
+        str,
+        typer.Option(
+            "--log-level",
+            "-l",
+            envvar="SIE_LOG_LEVEL",
+            help="Log level (debug, info, warning, error, critical).",
+            parser=_parse_log_level,
+            metavar="LEVEL",
+        ),
+    ] = "info",
+    json_logs: Annotated[
+        bool,
+        typer.Option("--json-logs", envvar="SIE_LOG_JSON", help="Write each log record as a line of JSON."),
+    ] = False,
+) -> None:
+    """Serve one coding agent over stdin and stdout, as the child process it starts."""
+    # stdout belongs to the protocol. Everything else in this process writes to stderr.
+    logging.config.dictConfig(_log_config(log_level, json_logs=json_logs))
+    try:
+        config = MCPConfig.for_stdio()
+    except ValueError as exc:
+        typer.echo(f"sie-mcp: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    # The MCP SDK reads stdin in a thread that Python waits for at exit, so its own
+    # handling of Ctrl-C would leave the process running until stdin closes.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    run_stdio(config)
 
 
 @app.command("skill-zip")

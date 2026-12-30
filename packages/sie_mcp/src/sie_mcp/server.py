@@ -10,6 +10,7 @@ import codecs
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from typing import Any
@@ -120,8 +121,7 @@ def _client_headers(base_url: str) -> dict[str, str] | None:
 
 
 @asynccontextmanager
-async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
-    config = MCPConfig.from_env()
+async def _lifespan(config: MCPConfig, _server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     client = SIEAsyncClient(
         config.sie_base_url,
         api_key=config.sie_api_key,
@@ -171,7 +171,7 @@ def build_server(config: MCPConfig) -> FastMCP:
         "sie-mcp",
         stateless_http=True,
         max_request_body_size=_max_request_body_size(config),
-        lifespan=_lifespan,
+        lifespan=partial(_lifespan, config),
         transport_security=_transport_security(config),
     )
 

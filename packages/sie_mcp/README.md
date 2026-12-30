@@ -27,7 +27,8 @@ and extract tools trade some information for even smaller context.
 
 The package is two things:
 
-- **The server** you deploy: `sie-mcp serve`.
+- **The server** you deploy: `sie-mcp serve`. For one coding agent on your own machine,
+  `sie-mcp stdio` [runs the same tools as a child process](#use-it-from-a-coding-agent-on-your-machine).
 - **The install-pack generator** users run to connect: `sie-mcp plugin-pack`. It packages the
   document skills (parse, summarize, entity extraction, PII redaction) as MCP-backed Claude
   Code and claude.ai install assets, so users process large documents without reading the
@@ -78,8 +79,43 @@ There are two different credentials:
 The edge also needs `SIE_BASE_URL`, the gateway URL for the SIE cluster. For an
 in-cluster Helm deployment this can be left unset and the chart points at the
 gateway service. Outside the chart, an absent `SIE_BASE_URL` means SIE Serverless
-when `SIE_API_KEY` is set, as in the SDK, and `http://localhost:8080` when it is
-not. A blank `SIE_BASE_URL` with `SIE_API_KEY` set is a startup error.
+when `SIE_API_KEY` is set, as in the SDK. With neither set, `sie-mcp serve` uses
+`http://localhost:8080` and `sie-mcp stdio` ends with an error. A blank
+`SIE_BASE_URL` with `SIE_API_KEY` set is a startup error.
+
+## Use It From A Coding Agent On Your Machine
+
+A coding agent can start `sie-mcp` itself and speak MCP over stdin and stdout. This
+needs [uv](https://docs.astral.sh/uv/), an SIE API key and a `sie-mcp` release after
+0.15.0, and no port, connector secret or host list. In Claude Code:
+
+```bash
+claude mcp add --scope user superlinked-docs -e SIE_API_KEY="$SIE_API_KEY" -- uvx --python 3.12 sie-mcp@latest stdio
+```
+
+In an agent that reads a JSON file with `mcpServers`, such as Cursor:
+
+```json
+{
+  "mcpServers": {
+    "superlinked-docs": {
+      "command": "uvx",
+      "args": ["--python", "3.12", "sie-mcp@latest", "stdio"],
+      "env": { "SIE_API_KEY": "replace-with-api-key" }
+    }
+  }
+}
+```
+
+The agent keeps the key in its own configuration file. To use your own cluster, set
+`SIE_BASE_URL` to its gateway URL as well. The key is then optional.
+
+The process opens no port and ends when the agent closes it, so the connector secret,
+anonymous access, allowed hosts and OAuth settings below have no effect on it. The
+model, GPU lane and size settings apply as usual. As over HTTP, a tool takes a
+document's bytes in the call and never opens a file by its path. The agent writes those
+bytes as base64 itself, so this suits small files. Logs go to stderr. The process works
+from its own folder, so a path in a variable such as `SSL_CERT_DIR` must be absolute.
 
 ## Quick Install For An Existing Hosted Edge
 

@@ -138,7 +138,7 @@ async def test_sie_calls_name_the_client_in_the_user_agent(monkeypatch: pytest.M
     monkeypatch.setenv("SIE_BASE_URL", "https://api.example.com")
     monkeypatch.setattr(server_module, "SIEAsyncClient", _RecordingClient)
 
-    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+    async with _lifespan(MCPConfig.from_env(), object()) as state:  # type: ignore[arg-type]
         client = state["client"]
 
     user_agent = client.kwargs["base_url_headers"]["User-Agent"]
@@ -304,7 +304,7 @@ async def test_lifespan_client_targets(
         else:
             monkeypatch.setenv(name, value)
 
-    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+    async with _lifespan(MCPConfig.from_env(), object()) as state:  # type: ignore[arg-type]
         assert state["client"].base_url == expected
 
 
@@ -323,7 +323,7 @@ async def test_api_key_goes_only_to_sie_serverless(monkeypatch: pytest.MonkeyPat
     monkeypatch.delenv("SIE_BASE_URL", raising=False)
     monkeypatch.setattr(aiohttp.TCPConnector, "connect", _record)
 
-    async with _lifespan(object()) as state:  # type: ignore[arg-type]
+    async with _lifespan(MCPConfig.from_env(), object()) as state:  # type: ignore[arg-type]
         with pytest.raises(_RequestRecordedError):
             await state["client"].encode("BAAI/bge-m3", {"text": "x"})
 
