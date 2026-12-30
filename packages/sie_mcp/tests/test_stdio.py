@@ -251,15 +251,16 @@ def _run(
     )
 
 
-def test_a_request_sent_just_before_the_end_of_stdin_is_answered() -> None:
+def test_requests_sent_just_before_the_end_of_stdin_are_answered() -> None:
+    ids = list(range(2, 22))
     messages: list[dict[str, Any]] = [
         {"id": 1, "method": "initialize", "params": _INITIALIZE},
         {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/list"},
+        *({"id": request_id, "method": "tools/list"} for request_id in ids),
     ]
     result = _run(_env(SIE_API_KEY=_KEY), stdin="".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in messages))
 
-    assert [json.loads(line)["id"] for line in result.stdout.splitlines()] == [1, 2]
+    assert sorted(json.loads(line)["id"] for line in result.stdout.splitlines()) == [1, *ids]
     assert result.returncode == 0, result.stderr
 
 
@@ -333,7 +334,13 @@ class _Session:
     def __init__(self, server: Server[Any, Any], tasks: TaskGroup) -> None:
         self._to_server, incoming = anyio.create_memory_object_stream[SessionMessage | Exception]()
         outgoing, self.answers = anyio.create_memory_object_stream[SessionMessage]()
-        tasks.start_soon(serve, server, incoming, outgoing)
+        self._ended = anyio.Event()
+
+        async def run() -> None:
+            await serve(server, incoming, outgoing)
+            self._ended.set()
+
+        tasks.start_soon(run)
 
     async def send(self, **message: Any) -> None:
         await self._to_server.send(SessionMessage(JSONRPCMessage.model_validate({"jsonrpc": "2.0", **message})))
@@ -341,11 +348,25 @@ class _Session:
     async def receive(self) -> Any:
         return (await self.answers.receive()).message.root
 
-    async def start_call(self, request_id: int = 2) -> None:
+    async def initialize(self) -> None:
         await self.send(id="initialize", method="initialize", params=_INITIALIZE)
         assert (await self.receive()).id == "initialize"
         await self.send(method="notifications/initialized")
+
+    async def start_call(self, request_id: int = 2) -> None:
+        await self.initialize()
         await self.send(id=request_id, method="tools/call", params=_CALL)
+
+    async def wait_for_blocked_answer(self) -> None:
+        while not self.answers.statistics().tasks_waiting_send:  # noqa: ASYNC110 - the stream has no event for it
+            await anyio.sleep(0.01)
+
+    async def leave(self) -> None:
+        await self._to_server.aclose()
+
+    async def wait_for_end(self) -> None:
+        """Wait until ``serve`` returns. It does not while an answer still waits to be received."""
+        await self._ended.wait()
 
     async def cancel_call(self) -> None:
         await self.send(method="notifications/cancelled", params={"requestId": 2})
@@ -400,13 +421,67 @@ async def test_cancel_during_the_answer_leaves_the_server_running(
     monkeypatch.setenv("SIE_BASE_URL", fake_sie.url)
     async with _session() as session:
         await session.start_call()
-        while not session.answers.statistics().tasks_waiting_send:  # noqa: ASYNC110 - the stream has no event for it
-            await anyio.sleep(0.01)
+        await session.wait_for_blocked_answer()
 
         await session.cancel_call()
 
         assert "Paid in full." in str((await session.receive()).result)
         await session.assert_still_serves()
+
+
+@pytest.mark.parametrize("last_method", ["tools/list", "no/such/method"])
+async def test_requests_sent_just_before_the_client_leaves_are_answered(
+    monkeypatch: pytest.MonkeyPatch, last_method: str
+) -> None:
+    monkeypatch.setenv("SIE_API_KEY", _KEY)
+    async with _session() as session:
+        await session.initialize()
+        await session.send(id=2, method="tools/list")
+        await session.send(id=3, method=last_method)
+
+        await session.leave()
+
+        assert {(await session.receive()).id for _ in range(2)} == {2, 3}
+        await session.wait_for_end()
+
+
+async def test_two_requests_with_one_id_do_not_stop_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", _KEY)
+    async with _session() as session:
+        await session.initialize()
+        await session.send(id=2, method="tools/list")
+        await session.send(id=2, method="tools/list")
+
+        assert [(await session.receive()).id for _ in range(2)] == [2, 2]
+        await session.leave()
+        await session.wait_for_end()
+
+
+async def test_the_server_ends_when_nobody_receives_its_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIE_API_KEY", _KEY)
+    async with _session() as session:
+        await session.initialize()
+        await session.send(id=2, method="tools/list")
+
+        session.answers.close()
+        await session.leave()
+
+        await session.wait_for_end()
+
+
+async def test_the_answer_of_a_finished_call_is_sent_when_the_client_leaves(
+    fake_sie: _FakeSIE, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", fake_sie.url)
+    async with _session() as session:
+        await session.start_call()
+        await session.wait_for_blocked_answer()
+
+        await session.leave()
+        await anyio.wait_all_tasks_blocked()
+
+        assert "Paid in full." in str((await session.receive()).result)
+        await session.wait_for_end()
 
 
 @pytest.mark.parametrize("params", [None, {}, {"requestId": None}, {"requestId": [2]}, {"requestId": {"id": 2}}])
