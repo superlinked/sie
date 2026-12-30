@@ -693,6 +693,10 @@ class TestAsyncContextManager:
             mock_session.return_value.close.assert_called_once()
 
 
+class _OwnClient(SIEAsyncClient):
+    """The warning names the class, so it cannot be mistaken for one about a client of another test."""
+
+
 class TestAsyncResourceCleanup:
     """Tests for async client resource cleanup warnings."""
 
@@ -700,23 +704,22 @@ class TestAsyncResourceCleanup:
         import gc
         import warnings
 
-        client = SIEAsyncClient("http://localhost:8080")
+        client = _OwnClient("http://localhost:8080")
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             del client
             gc.collect()
 
-        resource_warnings = [x for x in w if issubclass(x.category, ResourceWarning)]
-        assert len(resource_warnings) == 1
-        assert "Unclosed" in str(resource_warnings[0].message)
+        own_warnings = [x for x in w if "Unclosed _OwnClient" in str(x.message)]
+        assert [x.category for x in own_warnings] == [ResourceWarning]
 
     @pytest.mark.asyncio
     async def test_closed_async_client_no_warning(self) -> None:
         import gc
         import warnings
 
-        client = SIEAsyncClient("http://localhost:8080")
+        client = _OwnClient("http://localhost:8080")
         await client.close()
 
         with warnings.catch_warnings(record=True) as w:
@@ -724,8 +727,7 @@ class TestAsyncResourceCleanup:
             del client
             gc.collect()
 
-        resource_warnings = [x for x in w if issubclass(x.category, ResourceWarning)]
-        assert len(resource_warnings) == 0
+        assert not [x for x in w if "Unclosed _OwnClient" in str(x.message)]
 
 
 class TestAsyncErrorHandling:
