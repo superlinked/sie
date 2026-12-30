@@ -90,6 +90,7 @@ _PINNED = {
     "bge_m3_flag:BGEM3FlagAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "bge_m3_flash:BGEM3FlashAdapter": ((F16, BF16, F32), (F16, BF16, F32), (F16, BF16, F32)),
     "clip:CLIPAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
+    "cohere_asr.adapter:CohereAsrAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
     "colbert:ColBERTAdapter": ((F32, F32, F32), (F32, F32, F32), (F16, BF16, F32)),
     "colbert_modernbert_flash.adapter:ColBERTModernBERTFlashAdapter": (
         (F16, BF16, F32),

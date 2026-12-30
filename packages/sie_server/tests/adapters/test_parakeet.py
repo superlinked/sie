@@ -1004,7 +1004,7 @@ def test_load_refuses_transformers_that_mask_padding_with_negative_infinity(
     assert adapter._model is None
 
 
-@pytest.mark.parametrize("version", ["5.18.0", "5.19.0"])
+@pytest.mark.parametrize("version", ["5.18.0", "5.27.1"])
 def test_load_accepts_transformers_with_finite_padding_mask(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
     _, auto_model, model = _fake_transformers(monkeypatch, version=version)
     adapter = ParakeetTDTAdapter(MODEL_ID)

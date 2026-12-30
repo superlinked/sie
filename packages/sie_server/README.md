@@ -73,7 +73,7 @@ pip install sie-server
   pip install sie-server "transformers<5"
   ```
 
-- **Transformers 5 bundle**, served with `-b transformers5` — needs `transformers` 5.19 or newer. pip cannot install that
+- **Transformers 5 bundle**, served with `-b transformers5` — needs `transformers` 5.27.1 or newer. pip cannot install that
   version next to `sie-server`, because `gliner` allows only versions below 5.17. Use a `transformers5` image for this
   bundle, such as `ghcr.io/superlinked/sie-server:latest-cuda12-transformers5`.
 
