@@ -296,6 +296,12 @@ def test_env_file_of_the_project_is_not_read(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_a_setting_of_the_http_edge_has_no_effect() -> None:
+    result = _run(_env(SIE_API_KEY=_KEY, SIE_MCP_PUBLIC_URL="https://mcp.example.com/mcp"))
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_tracebacks_stay_short() -> None:
     result = _run(_env(SIE_API_KEY=_KEY), program=("-c", _MAIN_THAT_FAILS))
 
@@ -377,6 +383,20 @@ async def test_cancel_during_the_answer_leaves_the_server_running(
             await anyio.sleep(0.01)
 
         await session.cancel_call()
+
+        assert "Paid in full." in str((await session.receive()).result)
+        await session.assert_still_serves()
+
+
+@pytest.mark.parametrize("params", [None, {}, {"requestId": None}, {"requestId": [2]}, {"requestId": {"id": 2}}])
+async def test_a_cancel_that_names_no_request_is_dropped(
+    fake_sie: _FakeSIE, monkeypatch: pytest.MonkeyPatch, params: dict[str, Any] | None
+) -> None:
+    monkeypatch.setenv("SIE_BASE_URL", fake_sie.url)
+    async with _session() as session:
+        await session.start_call()
+
+        await session.send(method="notifications/cancelled", params=params)
 
         assert "Paid in full." in str((await session.receive()).result)
         await session.assert_still_serves()

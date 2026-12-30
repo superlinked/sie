@@ -253,7 +253,7 @@ class MCPConfig:
     oauth_redirect_uris: tuple[str, ...]
 
     @classmethod
-    def from_env(cls) -> "MCPConfig":
+    def from_env(cls, *, for_http: bool = True) -> "MCPConfig":
         secrets = _parse_connector_secrets(os.getenv("SIE_MCP_CONNECTOR_SECRETS", ""))
         # Clamp the retrieval knobs so a misconfigured deployment can't produce
         # silently-wrong slicing (negative limits) or an opaque per-request
@@ -320,7 +320,7 @@ class MCPConfig:
             qa_max_questions=max(1, _env_int("SIE_MCP_QA_MAX_QUESTIONS", default=_DEFAULT_QA_MAX_QUESTIONS)),
             qa_max_chunks=max(1, _env_int("SIE_MCP_QA_MAX_CHUNKS", default=_DEFAULT_QA_MAX_CHUNKS)),
             oauth_enabled=_env_flag("SIE_MCP_OAUTH_ENABLED", default=True),
-            public_base_url=_resolve_public_url(),
+            public_base_url=_resolve_public_url() if for_http else None,
             oauth_redirect_uris=_parse_redirect_uris(os.getenv("SIE_MCP_OAUTH_REDIRECT_URIS", "")),
         )
 
@@ -332,7 +332,7 @@ class MCPConfig:
         If none runs, the SDK retries each tool call for up to 15 minutes before the agent
         sees an error, so here the missing key is an error at startup.
         """
-        config = cls.from_env()
+        config = cls.from_env(for_http=False)
         try:
             SIEAsyncClient(config.sie_base_url, api_key=config.sie_api_key)
         except ValueError as exc:

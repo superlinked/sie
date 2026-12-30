@@ -54,7 +54,9 @@ class _MessagesWithoutCancels:
             notification = message.message.root if isinstance(message, SessionMessage) else None
             if not isinstance(notification, JSONRPCNotification) or notification.method != "notifications/cancelled":
                 return message
-            call = self._calls.get((notification.params or {}).get("requestId", ""))
+            request_id = (notification.params or {}).get("requestId")
+            # The client can send any JSON value here, also one that cannot be a key.
+            call = self._calls.get(request_id) if isinstance(request_id, str | int) else None
             if call is not None:
                 call.cancel()
 
