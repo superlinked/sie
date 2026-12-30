@@ -47,10 +47,14 @@ tasks:
 # the adapter has no option for it. Structured and layout JSON get no cleanup
 # on the card either.
 #
-# Memory and concurrency: measured on NVIDIA L4 (23,034 MiB) across 1,403
-# olmOCR-bench pages at 2048 px longest edge with mem_fraction_static 0.70,
-# max_concurrent_requests 128, and attention_backend flashinfer (peak 18,011 MiB
-# VRAM, 0.850 pages/s, 0 errors; pixel bounds 448x448..2880x2880 verified).
+# Memory and concurrency: measured on NVIDIA L4 (23,034 MiB) with
+# mem_fraction_static 0.70 and attention_backend flashinfer. With 128 requests
+# sent at once, max_concurrent_requests 32 served 192 pages of 8.3 MP and 128
+# pages of 16.5 MP with 0 errors (peak 18,141 MiB VRAM). At 64 (21 of 128
+# failed) and 128 (83 of 128 failed), the 16.5 MP uploads outran the adapter's
+# 10 s /generate write timeout; at 128, 19 of 192 pages of 8.3 MP failed too.
+# The olmOCR-bench run (1,403 pages at 2048 px longest edge) used 128 and had
+# 0 errors. Separate probes verified the 448x448..2880x2880 pixel bounds.
 max_sequence_length: 32768
 profiles:
   default:
@@ -64,7 +68,7 @@ profiles:
         trust_remote_code: false
         mem_fraction_static: 0.70
         served_model_name: ATH-MaaS/OvisOCR3
-        max_concurrent_requests: 128
+        max_concurrent_requests: 32
         attention_backend: flashinfer
         meter_pages: true
         max_new_tokens: 16384
