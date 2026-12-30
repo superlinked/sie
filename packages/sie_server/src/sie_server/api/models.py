@@ -94,6 +94,7 @@ class ModelCapabilities(BaseModel):
     """
 
     streaming: bool = True
+    chat: bool = True
     grammar: list[str] = []
     tools: bool = False
     code: bool = False
@@ -263,6 +264,7 @@ def _resolve_capabilities(config: Any) -> ModelCapabilities | None:
     caps = generate.capabilities
     return ModelCapabilities(
         streaming=caps.streaming,
+        chat=caps.chat,
         grammar=list(caps.grammar),
         tools=caps.tools,
         code=caps.code,

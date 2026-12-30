@@ -2871,6 +2871,12 @@ pub struct ModelCapabilitiesWire {
     /// Defaults to true for generation models when omitted from older configs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub streaming: Option<bool>,
+    /// Whether the model answers chat requests. ``false`` for a generation
+    /// model that only takes a prompt: send it to ``/v1/generate`` or
+    /// ``/v1/completions``. Defaults to true for generation models when omitted
+    /// from older configs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<bool>,
     /// Union of LoRA served-names across profiles. Back-compat summary
     /// for consumers that don't care about profile scope; validation
     /// MUST go through ``profile_lora_adapters``.

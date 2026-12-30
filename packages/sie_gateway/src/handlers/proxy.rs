@@ -4435,6 +4435,37 @@ fn queue_parse_error_response(endpoint: &str, error: QueueParseError) -> Respons
     }
 }
 
+/// The `400` answer for a chat request to a generation model whose config
+/// declares that it does not chat. Without it the model is loaded first, and
+/// the worker then refuses the request because it cannot render the messages.
+///
+/// Call only after the model has passed the visibility gate.
+fn unsupported_chat_response(
+    state: &AppState,
+    model: &str,
+    display_model: &str,
+) -> Option<Response> {
+    let entry = state.model_registry.get_model_info(model)?;
+    if entry.info_extras.chat_supported != Some(false) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json_openai_error(
+                format!(
+                    "Model '{display_model}' does not support chat; send it a prompt through \
+                     /v1/generate or /v1/completions"
+                ),
+                oai_type::INVALID_REQUEST,
+                Some("model"),
+                oai_code::INVALID_REQUEST,
+            )),
+        )
+            .into_response(),
+    )
+}
+
 fn unsupported_streaming_response(
     registry: &crate::state::model_registry::ModelRegistry,
     model: &str,
@@ -10051,6 +10082,7 @@ async fn proxy_chat_inner(
     ServingDisclosure::record(&state, &parts.extensions, &dispatch_model);
     if let Some(response) =
         unsupported_operation_response(&state, "chat", "generate", &dispatch_model, &model_name)
+            .or_else(|| unsupported_chat_response(&state, &dispatch_model, &model_name))
     {
         return response;
     }
@@ -10262,7 +10294,7 @@ async fn proxy_chat_inner(
             StatusCode::BAD_REQUEST,
             Json(json_openai_error(
                 format!(
-                    "Model '{}' does not support reasoning_effort",
+                    "Model '{}' does not support reasoning_effort; send the request without it",
                     shown_model(&model_name)
                 ),
                 oai_type::INVALID_REQUEST,
