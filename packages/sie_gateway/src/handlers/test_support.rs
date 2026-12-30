@@ -190,6 +190,8 @@ pub(crate) struct RecordingDispatcher {
     stream_mid_error: AtomicBool,
     stream_terminal_failure: Mutex<Option<&'static str>>,
     stream_reasoning: Mutex<Option<&'static str>>,
+    stream_nameless_call: AtomicBool,
+    stream_ends: Mutex<Vec<&'static str>>,
     remote_refusal: Mutex<Option<(&'static str, Option<u32>)>>,
     remote_failure_reason: Mutex<Option<&'static str>>,
     remote_silence: Mutex<Option<bool>>,
@@ -449,6 +451,23 @@ impl RecordingDispatcher {
 
     pub(crate) fn fail_stream_terminal(&self, reason: &'static str) {
         *self.stream_terminal_failure.lock().unwrap() = Some(reason);
+    }
+
+    /// Stream a tool call without its id and name, which no route can convert,
+    /// and nothing after it.
+    pub(crate) fn stream_nameless_call(&self) {
+        self.stream_nameless_call.store(true, Ordering::SeqCst);
+    }
+
+    /// The calls that ended a stream, in order, once there are `count`.
+    pub(crate) async fn stream_ends(&self, count: usize) -> Vec<&'static str> {
+        for _ in 0..500 {
+            if self.stream_ends.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.stream_ends.lock().unwrap().clone()
     }
 
     /// Stream `reasoning` as a `reasoning_delta` chunk before the answer, as
@@ -884,6 +903,26 @@ impl WorkDispatcher for RecordingDispatcher {
         if self.remote_lane_starting.load(Ordering::SeqCst) && target.bundle() == REMOTE_LANE.2 {
             return Err("no consumers ready: the lane is starting".into());
         }
+        if self.stream_nameless_call.load(Ordering::SeqCst) {
+            let (tx, rx) = oneshot::channel();
+            let mut collector =
+                StreamCollector::new(tx, display_model.to_string(), "default".to_string());
+            let tap = collector.install_chunk_tap();
+            let call = serde_json::from_value(json!({
+                "kind":"chunk", "request_id":"request-1", "attempt_id":"attempt-1", "seq":0,
+                "text_delta":"", "done":false, "is_first":true,
+                "tool_calls":[{"index":0, "type":"function", "function":{"arguments":"{"}}],
+            }))
+            .unwrap();
+            assert_eq!(collector.apply(call), ChunkApplied::Delta);
+            self.keep_unanswered(collector);
+            return Ok((
+                "request-1".to_string(),
+                rx,
+                tap,
+                DispatchDurability::accepted(),
+            ));
+        }
         let error = match self.remote_answer(&target) {
             RemoteAnswer::Refused(refusal) => Some(self.remote_generation_error(refusal)),
             RemoteAnswer::Withheld => {
@@ -920,7 +959,9 @@ impl WorkDispatcher for RecordingDispatcher {
         ))
     }
 
-    async fn publish_cancel(&self, _request_id: &str) {}
+    async fn publish_cancel(&self, _request_id: &str) {
+        self.stream_ends.lock().unwrap().push("cancel");
+    }
 
     fn begin_work_abandonment(&self, _request_id: &str) -> bool {
         true
@@ -944,7 +985,13 @@ impl WorkDispatcher for RecordingDispatcher {
         Ok(false)
     }
 
-    fn drop_pending_stream(&self, _request_id: &str) {}
+    fn drop_pending_stream(&self, _request_id: &str) {
+        self.stream_ends.lock().unwrap().push("drop");
+    }
+
+    fn drop_pending_stream_client_disconnect(&self, _request_id: &str) {
+        self.stream_ends.lock().unwrap().push("client left");
+    }
 
     fn pending_generation_snapshot(&self) -> PendingGenerationSnapshot {
         PendingGenerationSnapshot::default()
@@ -990,10 +1037,19 @@ impl TestGateway {
     /// A gateway that also has the remote lane in the static queue pool
     /// `pool`, so a test owns that pool's queue stream.
     pub(crate) async fn with_remote_queue_pool(models: &[&str], pool: &str) -> Self {
-        Self::build(models, false, Some(pool)).await
+        Self::build(models, false, Some((pool, REMOTE_LANE.1, REMOTE_LANE.2))).await
     }
 
-    async fn build(models: &[&str], threshold: bool, remote_pool: Option<&str>) -> Self {
+    /// A gateway that also has the local lane in the static queue pool `pool`.
+    pub(crate) async fn with_local_queue_pool(models: &[&str], pool: &str) -> Self {
+        Self::build(models, false, Some((pool, LOCAL_LANE.1, LOCAL_LANE.2))).await
+    }
+
+    async fn build(
+        models: &[&str],
+        threshold: bool,
+        static_lane: Option<(&str, &str, &str)>,
+    ) -> Self {
         let bundles_dir = tempfile::TempDir::new().unwrap();
         let models_dir = tempfile::TempDir::new().unwrap();
         std::fs::write(bundles_dir.path().join("default.yaml"), DEFAULT_BUNDLE).unwrap();
@@ -1003,9 +1059,7 @@ impl TestGateway {
         }
         let profiles = vec![LOCAL_LANE.1.to_string(), REMOTE_LANE.1.to_string()];
         let mut lane_tuples: Vec<(&str, &str, &str)> = vec![LOCAL_LANE, REMOTE_LANE];
-        if let Some(pool) = remote_pool {
-            lane_tuples.push((pool, REMOTE_LANE.1, REMOTE_LANE.2));
-        }
+        lane_tuples.extend(static_lane);
         let lanes =
             PhysicalLaneCatalog::try_new(lane_tuples.into_iter().map(|(pool, profile, bundle)| {
                 PhysicalLane::try_new(pool, profile, bundle).unwrap()
@@ -1013,12 +1067,12 @@ impl TestGateway {
             .unwrap();
         let pool_manager = Arc::new(PoolManager::new(profiles.clone()));
         pool_manager.create_default_pool().await;
-        if let Some(pool) = remote_pool {
-            let gpus = serde_json::Map::from_iter([(REMOTE_LANE.1.to_string(), json!(1))]);
+        if let Some((pool, profile, bundle)) = static_lane {
+            let gpus = serde_json::Map::from_iter([(profile.to_string(), json!(1))]);
             let spec = serde_json::from_value(json!({
                 "name": pool,
                 "queue_pool": pool,
-                "bundle": REMOTE_LANE.2,
+                "bundle": bundle,
                 "gpus": gpus,
             }))
             .unwrap();

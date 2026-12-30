@@ -8,46 +8,18 @@ set -euo pipefail
 export SIE_DEPLOYMENT_ENV="${SIE_DEPLOYMENT_ENV:-development}"
 mise exec -- uv lock --check --project .
 
-# Inspect a copy of every argument so dependency resolution is independent of
-# option order and the original argv reaches the server unchanged.
-SERVER_ARGS=("$@")
-BUNDLE=""
-MODELS=""
-for ((i = 0; i < ${#SERVER_ARGS[@]}; i++)); do
-    arg="${SERVER_ARGS[$i]}"
-    case "$arg" in
-        -b|--bundle)
-            if ((i + 1 >= ${#SERVER_ARGS[@]})) || [[ "${SERVER_ARGS[$((i + 1))]}" == -* ]]; then
-                echo "ERROR: $arg requires a bundle name." >&2
-                exit 2
-            fi
-            BUNDLE="${SERVER_ARGS[$((i + 1))]}"
-            i=$((i + 1))
-            ;;
-        --bundle=*)
-            BUNDLE="${arg#*=}"
-            if [[ -z "$BUNDLE" ]]; then
-                echo "ERROR: --bundle requires a bundle name." >&2
-                exit 2
-            fi
-            ;;
-        -m|--models)
-            if ((i + 1 >= ${#SERVER_ARGS[@]})) || [[ "${SERVER_ARGS[$((i + 1))]}" == -* ]]; then
-                echo "ERROR: $arg requires one or more model names." >&2
-                exit 2
-            fi
-            MODELS="${SERVER_ARGS[$((i + 1))]}"
-            i=$((i + 1))
-            ;;
-        --models=*)
-            MODELS="${arg#*=}"
-            if [[ -z "$MODELS" ]]; then
-                echo "ERROR: --models requires one or more model names." >&2
-                exit 2
-            fi
-            ;;
-    esac
-done
+TEMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TEMP_DIR"' EXIT
+REQS_FILE="$TEMP_DIR/requirements.txt"
+BUNDLE_FILE="$TEMP_DIR/bundle.txt"
+
+# The server's own command line picks the bundle, so its options and variables count here as they do there.
+mise exec -- uv run --frozen --project . --package sie-server \
+    python -m tools.mise_tasks.serve_bundle "$BUNDLE_FILE" "$@"
+if [[ ! -f "$BUNDLE_FILE" ]]; then
+    exit 0 # --help
+fi
+BUNDLE=$(<"$BUNDLE_FILE")
 
 # Bundle dependency overlays must use the same CUDA wheel channel as the
 # checked-in worker image. Gemma declares ``platform: cuda13`` and needs
@@ -55,7 +27,7 @@ done
 # indexes; without these flags an otherwise-correct CUDA 13 workstation fails
 # dependency resolution before the server can start.
 UV_BUNDLE_ARGS=()
-if [[ -n "$BUNDLE" && -f "packages/sie_server/bundles/$BUNDLE.yaml" ]]; then
+if [[ -f "packages/sie_server/bundles/$BUNDLE.yaml" ]]; then
     BUNDLE_PLATFORM="$({
         mise exec -- python -c '
 import re
@@ -83,32 +55,23 @@ fi
 # generation (SGLangGenerationAdapter.create_for_device swaps to an MLX subprocess
 # on non-CUDA). So on Mac, `mise run serve` gives embed/rerank and
 # `mise run serve -- -b sglang` gives generation — same bundles as Linux.
-if [[ "$(uname)" == "Darwin" && -z "$BUNDLE" && -z "$MODELS" ]]; then
-    echo "Apple Silicon (mps): serving the 'default' bundle (embed/rerank). For generation use -b sglang."
+if [[ "$(uname)" == "Darwin" && "$BUNDLE" == "default" ]]; then
+    echo "Apple Silicon (mps): using the 'default' bundle (embed/rerank). For generation use -b sglang."
 fi
 
-# Resolve dependencies using sie-server resolve-deps
-REQS_FILE=$(mktemp)
-trap 'rm -f "$REQS_FILE"' EXIT
-
-if [[ -n "$BUNDLE" ]]; then
-    mise exec -- uv run --frozen --project . --package sie-server \
-        sie-server resolve-deps -b "$BUNDLE" > "$REQS_FILE"
-elif [[ -n "$MODELS" ]]; then
-    mise exec -- uv run --frozen --project . --package sie-server \
-        sie-server resolve-deps -m "$MODELS" > "$REQS_FILE"
-else
-    mise exec -- uv run --frozen --project . --package sie-server \
-        sie-server resolve-deps -b default > "$REQS_FILE"
-fi
+mise exec -- uv run --frozen --project . --package sie-server \
+    sie-server resolve-deps -b "$BUNDLE" > "$REQS_FILE"
 
 # FlashInfer publishes its prebuilt JIT modules only on its own per-CUDA wheel page.
 if grep -Eq '^flashinfer-jit-cache[^A-Za-z0-9_.-]' "$REQS_FILE"; then
-    FLASHINFER_CUDA=cu129
     if [[ "${BUNDLE_PLATFORM:-}" == "cuda13" ]]; then
-        FLASHINFER_CUDA=cu130
+        # Since 0.7.4 it installs one wheel per GPU generation, each on its own page.
+        for FLASHINFER_PAGE in "" -sm80 -sm89 -sm90a -sm100a -sm103a -sm110a -sm120f -sm121a; do
+            UV_BUNDLE_ARGS+=(--find-links "https://flashinfer.ai/whl/cu130/flashinfer-jit-cache$FLASHINFER_PAGE/")
+        done
+    else
+        UV_BUNDLE_ARGS+=(--find-links "https://flashinfer.ai/whl/cu129/flashinfer-jit-cache/")
     fi
-    UV_BUNDLE_ARGS+=(--find-links "https://flashinfer.ai/whl/$FLASHINFER_CUDA/flashinfer-jit-cache/")
 fi
 
 # Run with extra deps if any were resolved
@@ -116,7 +79,7 @@ if [[ -s "$REQS_FILE" ]]; then
     echo "Syncing adapter dependencies..."
     mise exec -- uv run --frozen --project . --package sie-server \
         ${UV_BUNDLE_ARGS[@]+"${UV_BUNDLE_ARGS[@]}"} \
-        --with-requirements "$REQS_FILE" python -m sie_server.cli serve ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
+        --with-requirements "$REQS_FILE" python -m sie_server.cli serve "$@"
 else
-    mise exec -- uv run --frozen --project . --package sie-server python -m sie_server.cli serve ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
+    mise exec -- uv run --frozen --project . --package sie-server python -m sie_server.cli serve "$@"
 fi

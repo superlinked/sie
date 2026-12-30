@@ -125,7 +125,7 @@ class QueueFullError(Exception):
 
 
 class WorkerDrainedError(RuntimeError):
-    """Raised on a request that was still queued when its worker stopped.
+    """Raised on a request that had not run when its worker stopped.
 
     ``ModelWorker.stop()`` cancels the batch-processing loop, so anything
     still sitting in a ``BatchFormer`` will never run. Without an explicit
@@ -133,7 +133,10 @@ class WorkerDrainedError(RuntimeError):
     is gone, but the promise is never broken (the eviction-drain contract's
     second stage).
 
-    The condition is transient and the work was never started, so this is a
+    A batch can stop between two of its forwards, so other requests of the same
+    batch may have run.
+
+    The condition is transient and the request has no result, so this is a
     *retryable* error: the HTTP surface maps it onto the existing 503
     ``MODEL_LOADING`` shape (with ``Retry-After``) and the queue surface
     maps it onto a ``nak_retry`` redelivery — the same answers both paths

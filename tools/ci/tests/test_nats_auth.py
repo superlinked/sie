@@ -11,9 +11,7 @@ import asyncio
 import json
 import os
 import shutil
-import socket
 import subprocess
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,6 +19,8 @@ import nats
 import pytest
 from nats.aio.client import Client
 from sie_config.nats_publisher import NatsPublisher
+
+from tools.ci.rust_tests import wait_for_ports
 
 ROOT = Path(__file__).resolve().parents[3]
 SERVER_CONFIG = ROOT / "tools/ci/fixtures/sie-cluster-nats.conf"
@@ -32,19 +32,12 @@ PASSWORDS = {
 WORKER_INBOX_PREFIX = "_INBOX_WORKER"
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 @pytest.fixture(scope="module")
 def nats_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     binary = shutil.which("nats-server")
     if binary is None:
         pytest.skip("nats-server is not on PATH")
     work = tmp_path_factory.mktemp("nats")
-    port = _free_port()
     env = {
         **os.environ,
         "SERVER_NAME": "sie-auth-matrix",
@@ -58,9 +51,11 @@ def nats_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
             "-a",
             "127.0.0.1",
             "-p",
-            str(port),
+            "-1",
             "-m",
-            str(_free_port()),
+            "-1",
+            "--ports_file_dir",
+            str(work),
             "-sd",
             str(work / "jetstream"),
             "-P",
@@ -71,16 +66,7 @@ def nats_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         stderr=subprocess.DEVNULL,
     )
     try:
-        deadline = time.monotonic() + 10
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-                break
-            except OSError:
-                if time.monotonic() > deadline or server.poll() is not None:
-                    raise RuntimeError("nats-server did not start") from None
-                time.sleep(0.05)
-        yield f"nats://127.0.0.1:{port}"
+        yield wait_for_ports(work, server)["nats"][0]
     finally:
         server.terminate()
         server.wait(timeout=10)
@@ -227,6 +213,7 @@ def test_gateway_permissions(nats_url: str) -> None:
         gateway = await _connect(nats_url, "gateway")
         worker = await _connect(nats_url, "worker")
         at_worker = await worker.client.subscribe("work_cancel.>")
+        questions = await worker.client.subscribe("results_wanted.>")
         await worker.client.flush()
 
         stream = {
@@ -245,10 +232,12 @@ def test_gateway_permissions(nats_url: str) -> None:
         dlq = {"name": "DEAD_LETTERS", "subjects": ["sie.dlq.>"], "storage": "memory", "num_replicas": 1}
         assert "error" not in await _api(gateway, "$JS.API.STREAM.CREATE.DEAD_LETTERS", dlq)
         await gateway.client.publish("work_cancel.router.request", b"")
+        await gateway.client.publish("results_wanted.router", b"items")
         await gateway.client.subscribe("sie.health.>")
         await gateway.client.subscribe("$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.>")
         await gateway.client.flush()
         assert await _received(at_worker) == [b""]
+        assert await _received(questions) == [b"items"]
         assert gateway.violations() == []
 
         await gateway.client.publish("sie.config.models._all", b"{}")
@@ -308,14 +297,25 @@ def test_worker_permissions(nats_url: str) -> None:
         await work.ack()
         await worker.client.publish("_INBOX.router.request", b"result")
         await worker.client.publish("sie.health.matrix-0", b"heartbeat")
-        for subject in ("cancel.>", "work_cancel.>", "batch_cancel.>", "sie.config.models.default"):
+        for subject in (
+            "cancel.>",
+            "work_cancel.>",
+            "batch_cancel.>",
+            "results_wanted.>",
+            "sie.config.models.default",
+        ):
             await worker.client.subscribe(subject)
         await worker.client.flush()
         assert await _received(results) == [b"result"]
         assert await _received(heartbeats) == [b"heartbeat"]
         assert worker.violations() == [], worker.errors
 
-        for subject in ("sie.config.models._all", "sie.work.wmatrix.cpu.default.model.matrix-0", "cancel.r.q"):
+        for subject in (
+            "sie.config.models._all",
+            "sie.work.wmatrix.cpu.default.model.matrix-0",
+            "cancel.r.q",
+            "results_wanted.r",
+        ):
             await worker.client.publish(subject, b"forged")
         await worker.client.subscribe("_INBOX.>")
         await worker.client.subscribe("sie.health.>")
@@ -325,6 +325,7 @@ def test_worker_permissions(nats_url: str) -> None:
         assert await _refused(worker, "$JS.API.STREAM.MSG.GET.WORK_WORKER_matrix-0")
         assert await _refused(worker, "$JS.API.DIRECT.GET.WORK_WORKER_matrix-0")
         assert len(worker.violations()) >= 5, worker.errors
+        assert any('"results_wanted.r"' in violation for violation in worker.violations()), worker.errors
         info = await _api(gateway, "$JS.API.STREAM.INFO.WORK_WORKER_matrix-0")
         assert info["state"]["messages"] == 0
         for session in (gateway, worker):

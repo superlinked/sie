@@ -156,7 +156,7 @@ class NLIClassificationFlashAdapter(FlashBaseAdapter):
     def _extract_text(self, item: Item) -> str:
         """Extract text from an item."""
         if not item.text:
-            raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="NLIClassificationFlashAdapter"))
+            raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="NLIClassificationFlashAdapter"))
         return item.text
 
     def extract_item_costs(

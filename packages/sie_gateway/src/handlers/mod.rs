@@ -5,6 +5,8 @@ pub mod config_api;
 pub mod decisions;
 pub mod grammar;
 pub mod health;
+#[cfg(test)]
+mod image_refusal_tests;
 pub mod json_body;
 pub mod messages;
 pub mod models;

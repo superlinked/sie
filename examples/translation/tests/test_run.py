@@ -69,7 +69,7 @@ class RequestTests(unittest.TestCase):
 
     def test_the_output_cap_grows_with_the_input_like_the_page(self) -> None:
         self.assertEqual(run.output_cap(SOURCE["text"]), 256)
-        # The page's Hy-MT2 check: up to 27 characters get 64, up to 66 get 128,
+        # The page's Hy-MT3 check: up to 27 characters get 64, up to 66 get 128,
         # up to 144 get 256, up to 297 get 512, and longer text gets 1024.
         limits = [27, 66, 144, 297]
         for length in range(1, 1201):
@@ -93,7 +93,7 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("authorization", calls[0].headers)
         self.assertEqual(output["text"], RECORDED_RESPONSE["text"])
         self.assertEqual(output["finish_reason"], "stop")
-        self.assertEqual(output["usage"], {"prompt_tokens": 50, "completion_tokens": 51})
+        self.assertEqual(output["usage"], {"prompt_tokens": 50, "completion_tokens": 50})
 
     def test_the_key_is_sent_as_a_bearer_token(self) -> None:
         calls: list[httpx.Request] = []
@@ -142,7 +142,7 @@ class MainTests(unittest.TestCase):
         printed = json.loads(out)
         self.assertEqual(printed["text"], RECORDED_RESPONSE["text"])
         self.assertIs(printed["matches_recorded"], True)
-        self.assertEqual(printed["recorded_on"], "2026-10-25")
+        self.assertEqual(printed["recorded_on"], "2026-12-28")
         for field in EXTRA_FIELDS:
             self.assertNotIn(field, out)
 

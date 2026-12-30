@@ -651,12 +651,7 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # haven't surfaced as a typed kwarg yet.
         self._disable_cuda_graph = disable_cuda_graph
         self._attention_backend = attention_backend
-        # SGLang structured-output backend. Defaults to Outlines. A prior
-        # revision forced Qwen3.5 to XGrammar because the worker-side
-        # Outlines preflight crashed on the transformers>=5 tokenizer
-        # ("'TokenizersBackend' object has no attribute 'vocabulary'");
-        # ``compile_outlines`` now wraps the tokenizer in Outlines'
-        # ``TransformerTokenizer`` adapter, so Outlines works again. Model
+        # SGLang structured-output backend. Defaults to Outlines. Model
         # configs advertising grammar support should set this explicitly,
         # e.g. "outlines" or "xgrammar". Pass ``None`` to omit the flag
         # entirely and let SGLang pick its own default.
@@ -803,6 +798,15 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             device,
         )
         return MLXGenerationAdapter(**_translate_to_mlx_kwargs(kwargs))
+
+    @classmethod
+    def reject_unservable_device(cls, device: str, loadtime: Mapping[str, Any], *, model_name: str) -> None:
+        """Refuse a device without CUDA for a model that has no MLX copy."""
+        if device.startswith("cuda") or loadtime.get("mlx_repo"):
+            return
+        from sie_server.adapters.mlx.generation import missing_mlx_repo_error
+
+        raise missing_mlx_repo_error(model_name)
 
     @property
     def server_url(self) -> str | None:
@@ -1070,6 +1074,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         extra_env["SIE_SGLANG_CHAT_TOOLS_AS_SENT"] = "1"
         if self._grammar_backend == "outlines":
             extra_env["SIE_SGLANG_OUTLINES_MASK_REUSE"] = "1"
+        if self._grammar_backend == "xgrammar":
+            extra_env["SIE_SGLANG_LLGUIDANCE_JSON"] = "1"
         if self._json_number_max_digits is not None:
             extra_env[_JSON_NUMBER_MAX_DIGITS_ENV] = str(self._json_number_max_digits)
         admin_key = self._lora.issue_admin_key(required=self._LORA_ROUTES_NEED_ADMIN_KEY)
@@ -1919,6 +1925,9 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
                             finish_reason=cast("FinishReason | None", fr_type if candidate_done else None),
                             choice_index=idx,
                             logprobs=chunk_logprobs,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=_token_count(meta, "completion_tokens"),
+                            cached_tokens=cached_tokens,
                         )
                 if len(completed_candidates) != return_count:
                     raise GenerationError("SGLang /generate ended before all candidates completed")
@@ -2242,6 +2251,11 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
             )
 
 
+def _token_count(meta: Any, name: str) -> int | None:
+    count = meta.get(name) if isinstance(meta, dict) else None
+    return int(count) if isinstance(count, int) else None
+
+
 def _cached_prompt_tokens(meta: Any, prompt_tokens: int | None) -> int | None:
     """Read SGLang's per-request prefix-cache hit count from ``meta_info``.
 
@@ -2494,31 +2508,20 @@ def _chunk_from_sglang_event(
             if built:
                 chunk_logprobs = tuple(built)
 
-    if is_terminal:
-        finish_reason = cast("Literal['stop', 'length']", raw_finish)
-        prompt_tokens = meta.get("prompt_tokens") if isinstance(meta, dict) else None
-        completion_tokens = meta.get("completion_tokens") if isinstance(meta, dict) else None
-        terminal_prompt_tokens = int(prompt_tokens) if isinstance(prompt_tokens, int) else None
-        return GenerationChunk(
-            text_delta=delta,
-            done=True,
-            is_first=is_first,
-            finish_reason=finish_reason,
-            prompt_tokens=terminal_prompt_tokens,
-            completion_tokens=int(completion_tokens) if isinstance(completion_tokens, int) else None,
-            cached_tokens=_cached_prompt_tokens(meta, terminal_prompt_tokens),
-            logprobs=chunk_logprobs,
-        )
-
-    if not delta and not chunk_logprobs:
+    if not is_terminal and not delta and not chunk_logprobs:
         # No new text or logprobs and not terminal — skip
         # (keeps NATS message rate down).
         return None
 
+    prompt_tokens = _token_count(meta, "prompt_tokens")
     return GenerationChunk(
         text_delta=delta,
-        done=False,
+        done=is_terminal,
         is_first=is_first,
+        finish_reason=cast("Literal['stop', 'length']", raw_finish) if is_terminal else None,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=_token_count(meta, "completion_tokens"),
+        cached_tokens=_cached_prompt_tokens(meta, prompt_tokens),
         logprobs=chunk_logprobs,
     )
 

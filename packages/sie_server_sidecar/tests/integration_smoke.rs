@@ -22,8 +22,9 @@
 //! Python harness). If either is missing the test is skipped so clean
 //! dev machines / CI without these tools still `cargo test` green.
 
+mod support;
+
 use std::collections::HashSet;
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -236,11 +237,6 @@ fn skip_unless_tools_available() -> bool {
 // NATS harness
 // ---------------------------------------------------------------------------
 
-fn find_free_tcp_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
-}
-
 struct NatsHarness {
     child: Child,
     url: String,
@@ -249,43 +245,48 @@ struct NatsHarness {
 
 impl NatsHarness {
     async fn start() -> Self {
-        let port = find_free_tcp_port();
         let store_dir = tempfile::tempdir().expect("jetstream dir");
-        let child = Command::new("nats-server")
-            .arg("-p")
-            .arg(port.to_string())
-            .arg("-js")
-            .arg("-sd")
+        let mut child = Command::new("nats-server")
+            .args(["-a", "127.0.0.1", "-p", "-1", "-m", "0", "-js", "-sd"])
             .arg(store_dir.path())
-            .arg("-m")
-            .arg("0")
+            .arg("--ports_file_dir")
+            .arg(store_dir.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .expect("spawn nats-server");
 
+        let port = timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(port) = nats_port(store_dir.path()) {
+                    return port;
+                }
+                let stopped = child.try_wait().expect("nats-server status");
+                assert!(stopped.is_none(), "nats-server stopped: {stopped:?}");
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("nats-server ready");
+
         // Keep the temp dir alive for the server's lifetime.
         std::mem::forget(store_dir);
 
         let url = format!("nats://127.0.0.1:{port}");
-        wait_for_tcp(port, Duration::from_secs(10))
-            .await
-            .expect("nats-server ready");
-
         Self { child, url, port }
     }
 }
 
-async fn wait_for_tcp(port: u16, budget: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    Err(format!("timeout waiting for 127.0.0.1:{port}"))
+/// The client port from the `*.ports` file nats-server writes once it listens.
+fn nats_port(dir: &std::path::Path) -> Option<u16> {
+    let file = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().extension().is_some_and(|ext| ext == "ports"))?;
+    let ports: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file.path()).ok()?).ok()?;
+    ports["nats"][0].as_str()?.rsplit(':').next()?.parse().ok()
 }
 
 impl Drop for NatsHarness {
@@ -578,33 +579,24 @@ struct WorkerHarness {
 }
 
 impl WorkerHarness {
-    fn spawn(
+    /// Returns once the sidecar listens for probes.
+    async fn spawn(
         nats_url: &str,
         ipc_socket: &std::path::Path,
         pool: &str,
         bundle: &str,
-        probe_port: u16,
         payload_store_url: Option<&str>,
     ) -> Self {
-        Self::spawn_with_env(
-            nats_url,
-            ipc_socket,
-            pool,
-            bundle,
-            probe_port,
-            payload_store_url,
-            &[],
-        )
+        Self::spawn_with_env(nats_url, ipc_socket, pool, bundle, payload_store_url, &[]).await
     }
 
     /// Same as [`Self::spawn`] but allows injecting additional env vars
     /// (used e.g. to set `SIE_IPC_POOL_SIZE` for pool integration tests).
-    fn spawn_with_env(
+    async fn spawn_with_env(
         nats_url: &str,
         ipc_socket: &std::path::Path,
         pool: &str,
         bundle: &str,
-        probe_port: u16,
         payload_store_url: Option<&str>,
         extra_env: &[(&str, &str)],
     ) -> Self {
@@ -615,11 +607,9 @@ impl WorkerHarness {
             .env("SIE_MACHINE_PROFILE", pool)
             .env("SIE_BUNDLE", bundle)
             .env("SIE_IPC_SOCKET_PATH", ipc_socket)
-            .env("SIE_WORKER_PROBE_PORT", probe_port.to_string())
             .env("SIE_WORKER_ID", "smoke-worker")
             .env("SIE_WORKER_PING_INTERVAL_MS", "500")
             .env("RUST_LOG", "info,sie_server_sidecar=debug,async_nats=warn")
-            .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         if let Some(url) = payload_store_url {
@@ -628,7 +618,7 @@ impl WorkerHarness {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let child = cmd.spawn().expect("spawn sie-server-sidecar");
+        let (child, _) = support::spawn_sidecar(cmd).await;
         Self { child }
     }
 }
@@ -684,14 +674,7 @@ async fn smoke_encode_request_round_trips_through_rust_worker() {
     // 3. Start the worker-sidecar.
     let pool = "smoke";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-
-    // Wait until the worker probe endpoint responds; this proves the binary
-    // started the NATS, IPC, and probe stack.
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
 
     // Let the worker create the consumer before publishing. Without this the
     // publish could arrive before the stream exists.
@@ -904,11 +887,7 @@ async fn smoke_encode_direct_dispatch_round_trips_through_worker_stream() {
 
     let pool = "smoke-direct";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -977,11 +956,7 @@ async fn work_cancel_is_namespaced_acks_before_ipc_and_excludes_generation() {
 
     let pool = "smoke-cancel";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -1169,11 +1144,7 @@ async fn smoke_generate_direct_dispatch_round_trips_through_rust_worker() {
 
     let pool = "smoke-gen";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -1263,8 +1234,8 @@ async fn smoke_generate_direct_dispatch_round_trips_through_rust_worker() {
 }
 
 /// Worker direct-dispatch is not gated by WorkerCapabilities. The harness hides
-/// generation capability from the first probe, but the worker-specific stream
-/// must still be available for direct generation work immediately.
+/// generation capability from every probe of this test, but the worker-specific
+/// stream must still be available for direct generation work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn smoke_generation_direct_dispatch_is_active_before_capability_reconcile() {
     if skip_unless_tools_available() {
@@ -1280,7 +1251,7 @@ async fn smoke_generation_direct_dispatch_is_active_before_capability_reconcile(
     let python = PythonHarness::start_with_fake_generate_after_capability_polls(
         sock.path.clone(),
         model_id,
-        1,
+        1000,
     )
     .await;
     eprintln!("python harness: socket={}", python.socket_path.display());
@@ -1300,12 +1271,8 @@ async fn smoke_generation_direct_dispatch_is_active_before_capability_reconcile(
     })
     .await
     .expect("create temporary authority subject conflict");
-    let probe_port = find_free_tcp_port();
     let _worker =
-        WorkerHarness::spawn_with_env(&nats.url, &sock.path, pool, bundle, probe_port, None, &[]);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+        WorkerHarness::spawn_with_env(&nats.url, &sock.path, pool, bundle, None, &[]).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -1473,18 +1440,14 @@ async fn smoke_payload_ref_request_round_trips_through_rust_worker() {
     // 4. worker-sidecar wired to the payload store.
     let pool = "smoke";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
     let _worker = WorkerHarness::spawn(
         &nats.url,
         &sock.path,
         pool,
         bundle,
-        probe_port,
         Some(&payload_store_url),
-    );
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    )
+    .await;
     sleep(Duration::from_millis(500)).await;
 
     // 5. Publish a WorkItem with item=None and payload_ref set.
@@ -1637,18 +1600,14 @@ async fn smoke_extract_payload_ref_preserves_document_bytes_through_ipc() {
 
     let pool = "smoke-doc";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
     let _worker = WorkerHarness::spawn(
         &nats.url,
         &sock.path,
         pool,
         bundle,
-        probe_port,
         Some(&payload_store_url),
-    );
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    )
+    .await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2001,19 +1960,15 @@ async fn expired_or_cancelled_encode_work_is_acked_before_ipc() {
     .await;
     let pool = "smoke-deadline";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
     let _worker = WorkerHarness::spawn_with_env(
         &nats.url,
         &sock.path,
         pool,
         bundle,
-        probe_port,
         None,
         &[("SIE_WORK_DEADLINE_ENFORCE", "true")],
-    );
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    )
+    .await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2181,11 +2136,7 @@ async fn expired_encode_work_executes_while_deadline_enforcement_is_off() {
     let python = PythonHarness::start(sock.path.clone()).await;
     let pool = "smoke-deadline-shadow";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2240,13 +2191,11 @@ async fn pool_admission_pauses_until_gateway_assigns_worker() {
     let _python = PythonHarness::start(sock.path.clone()).await;
 
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
     let _worker = WorkerHarness::spawn_with_env(
         &nats.url,
         &sock.path,
         pool,
         bundle,
-        probe_port,
         None,
         &[
             ("SIE_GATEWAY_URL", gateway.url.as_str()),
@@ -2255,10 +2204,8 @@ async fn pool_admission_pauses_until_gateway_assigns_worker() {
             ("SIE_POOL_ADMISSION_STALE_AFTER_S", "0"),
             ("SIE_NAK_DELAY_S", "0.1"),
         ],
-    );
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    )
+    .await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2332,13 +2279,11 @@ async fn logical_pool_admission_naks_until_assigned_worker_serves_item() {
     let _python = PythonHarness::start(sock.path.clone()).await;
 
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
     let _worker = WorkerHarness::spawn_with_env(
         &nats.url,
         &sock.path,
         physical_pool,
         bundle,
-        probe_port,
         None,
         &[
             ("SIE_GATEWAY_URL", gateway.url.as_str()),
@@ -2347,10 +2292,8 @@ async fn logical_pool_admission_naks_until_assigned_worker_serves_item() {
             ("SIE_POOL_ADMISSION_STALE_AFTER_S", "0"),
             ("SIE_NAK_DELAY_S", "0.1"),
         ],
-    );
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    )
+    .await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2426,11 +2369,7 @@ async fn stress_concurrent_requests_do_not_stall_on_ack_wait() {
 
     let pool = "stress";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2633,11 +2572,7 @@ async fn work_is_answered_soon_after_the_sidecars_nats_server_vanishes() {
     let sock = ShortSocket::new("ipc.sock");
     let _python = PythonHarness::start(sock.path.clone()).await;
     let (pool, bundle, model_id) = ("vanish", "default", "BAAI/bge-m3");
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&link.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&link.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2702,11 +2637,7 @@ async fn results_reach_a_gateway_that_reconnects_after_the_sidecar() {
     let sock = ShortSocket::new("ipc.sock");
     let _python = PythonHarness::start_with_delay_ms(sock.path.clone(), MODEL_DELAY_MS).await;
     let (pool, bundle, model_id) = ("late", "default", "BAAI/bge-m3");
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&link.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&link.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -2790,12 +2721,7 @@ async fn assert_no_answer_is_lost(
     let sock = ShortSocket::new("ipc.sock");
     let _python = PythonHarness::start_with_delay_ms(sock.path.clone(), MODEL_DELAY_MS).await;
     let (bundle, model_id) = ("default", "BAAI/bge-m3");
-    let probe_port = find_free_tcp_port();
-    let _worker =
-        WorkerHarness::spawn(&worker_link.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&worker_link.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let gateway = gateway.connect(&gateway_link.url).await.expect("gateway");
@@ -2858,6 +2784,79 @@ async fn no_answer_is_lost_when_a_gateway_reconnects_after_the_sidecar() {
     );
 }
 
+/// A gateway that alone lost its server missed results whose work is already
+/// acknowledged, so JetStream does not redeliver it. The gateway asks for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_gets_the_results_it_missed_when_it_asks() {
+    if skip_unless_tools_available() {
+        return;
+    }
+    let _guard = smoke_test_guard().await;
+
+    let nats = NatsHarness::start().await;
+    let sock = ShortSocket::new("ipc.sock");
+    let _python = PythonHarness::start(sock.path.clone()).await;
+    let (pool, bundle, model_id) = ("missed", "default", "BAAI/bge-m3");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
+    sleep(Duration::from_millis(500)).await;
+
+    let client = async_nats::connect(&nats.url)
+        .await
+        .expect("client connect");
+    let js = async_nats::jetstream::new(client.clone());
+    let subject = pool_work_subject(pool, pool, bundle, model_id);
+    for reply in ["_INBOX.gw.r0", "_INBOX.gw.r1", "_INBOX.other.r1"] {
+        let request_id = reply.rsplit('.').next().expect("request id");
+        publish_work_item(&js, &subject, request_id, model_id, "", pool, reply).await;
+    }
+    let mut stream = js
+        .get_stream(format!("WORK_POOL_{pool}"))
+        .await
+        .expect("stream");
+    timeout(Duration::from_secs(10), async {
+        while stream.info().await.expect("stream info").state.messages > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all work is acknowledged");
+
+    let mut answers = client.subscribe("_INBOX.*.*").await.expect("subscribe");
+    let question = rmp_serde::to_vec_named(&serde_json::json!({
+        "requests": [
+            {"request_id": "r1", "items": [0]},
+            {"request_id": "unknown", "items": [0, 1]},
+        ]
+    }))
+    .expect("encode");
+    // The NATS server delivers stored messages with a reply subject. Only the
+    // gateway may ask.
+    client
+        .publish_with_reply(
+            "results_wanted.gw",
+            "_INBOX.forged.x",
+            question.clone().into(),
+        )
+        .await
+        .expect("publish");
+    let mut answer = async |seconds| timeout(Duration::from_secs(seconds), answers.next()).await;
+    assert!(answer(1).await.is_err(), "nobody asked");
+
+    client
+        .publish("results_wanted.gw", question.into())
+        .await
+        .expect("publish");
+    let again = answer(10)
+        .await
+        .expect("the result is sent again")
+        .expect("answer");
+    assert_eq!(again.subject.as_str(), "_INBOX.gw.r1");
+    let result: WorkResult = rmp_serde::from_slice(&again.payload).expect("WorkResult");
+    assert!(result.success);
+    assert_eq!((result.request_id.as_str(), result.item_index), ("r1", 0));
+    assert!(answer(1).await.is_err(), "only what the gateway named");
+}
+
 /// Sustained-load variant: many publishes spread over a few seconds (so
 /// the adaptive quantum controller actually warms up). Guards against a
 /// regression where the quantum grows without bound and steady-state
@@ -2879,11 +2878,7 @@ async fn stress_sustained_load_finishes_within_budget() {
 
     let pool = "stress-sustained";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -3015,23 +3010,19 @@ async fn pool_enables_concurrent_in_flight_ipc() {
 
     let pool = "pool-integ";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
     let pool_size_str = POOL_SIZE.to_string();
     let _worker = WorkerHarness::spawn_with_env(
         &nats.url,
         &sock.path,
         pool,
         bundle,
-        probe_port,
         None,
         &[
             ("SIE_IPC_POOL_SIZE", pool_size_str.as_str()),
             ("SIE_MAX_CONCURRENT_BATCHES", pool_size_str.as_str()),
         ],
-    );
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    )
+    .await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -3179,13 +3170,7 @@ async fn smoke_prepared_tokens_round_trip_through_rust_worker() {
     let model_id = "tiny-prepared-tokens";
     let pool = "smoke-pt";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -3471,11 +3456,7 @@ async fn smoke_scheduler_routes_score_request_end_to_end() {
 
     let pool = "sched-score";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -3530,11 +3511,7 @@ async fn smoke_scheduler_routes_extract_request_end_to_end() {
 
     let pool = "sched-extract";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -3592,11 +3569,7 @@ async fn smoke_scheduler_coalesces_concurrent_encodes() {
 
     let pool = "sched-burst";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)
@@ -3972,11 +3945,7 @@ async fn work_breaking_the_numerical_admission_contract_is_answered_and_acked() 
     let python = PythonHarness::start(sock.path.clone()).await;
     let pool = "smoke-admission";
     let bundle = "default";
-    let probe_port = find_free_tcp_port();
-    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, probe_port, None);
-    wait_for_tcp(probe_port, Duration::from_secs(30))
-        .await
-        .expect("worker probe port");
+    let _worker = WorkerHarness::spawn(&nats.url, &sock.path, pool, bundle, None).await;
     sleep(Duration::from_millis(500)).await;
 
     let client = async_nats::connect(&nats.url)

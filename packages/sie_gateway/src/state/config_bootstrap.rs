@@ -235,11 +235,17 @@ pub enum BootstrapError {
     /// re-reads both.
     #[error("torn read: bundles hash moved from {before} to {after} during bootstrap")]
     TornRead { before: String, after: String },
+    /// The registry took over another change while the export was on its way,
+    /// so the export may lack that change and was not installed.
+    #[error("registry changed while the export was fetched")]
+    Superseded,
 }
 
 pub(crate) fn telemetry_outcome(error: &BootstrapError) -> ConfigOutcome {
     match error {
-        BootstrapError::PartialApply { .. } => ConfigOutcome::PartialApply,
+        BootstrapError::PartialApply { .. } | BootstrapError::Superseded => {
+            ConfigOutcome::PartialApply
+        }
         BootstrapError::Http(_)
         | BootstrapError::BadStatus { .. }
         | BootstrapError::TornRead { .. } => ConfigOutcome::FetchError,
@@ -635,6 +641,12 @@ impl BootstrapClient {
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to install authoritative config export");
+                    if registry
+                        .with_current_generation(&generation, || ())
+                        .is_none()
+                    {
+                        return Err(BootstrapError::Superseded);
+                    }
                     failed += 1;
                 }
             }

@@ -21,7 +21,9 @@ cd examples/cognee/typescript
 cp .env.example .env
 ```
 
-Set `SIE_API_KEY` in `.env`, then fetch the pinned public inputs:
+Set `SIE_API_KEY` in `.env`, then fetch the pinned public inputs. The commands
+in this folder need `pnpm` on your `PATH`; without it, put `mise exec --` in
+front of them:
 
 ```bash
 pnpm fetch-data

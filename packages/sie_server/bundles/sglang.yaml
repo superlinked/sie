@@ -37,10 +37,10 @@ deps:
   # Grammar backend deps — pinned to exactly what SGLang 0.5.10 imports
   # internally to prevent silent pip resolution drift.
   #
-  # XGrammar is SGLang 0.5.10's other supported grammar backend; it pins
+  # XGrammar is the grammar backend of the profiles that set it; SGLang pins
   # ``xgrammar==0.1.32`` exactly. That release also brought the
   # structured-output VRAM-leak fix (PR #20697) and grammar-error
-  # propagation (PR #20467). Kept available as the fallback backend.
+  # propagation (PR #20467).
   xgrammar:
     version: '==0.1.32'
     marker: sys_platform == 'linux'
@@ -52,25 +52,18 @@ deps:
   # was a bug in the previous bundle revision (it does not give us any
   # grammar functionality on its own).
   #
-  # Outlines IS the active grammar backend for Qwen3.5 (partner
-  # requirement). Earlier revisions said "do not switch Qwen3.5 to
-  # outlines" because the worker-side ``compile_outlines`` preflight
-  # crashed with ``'TokenizersBackend' object has no attribute
-  # 'vocabulary'``: it passed the raw transformers==5.3.0 tokenizer
-  # (now a ``TokenizersBackend``) to Outlines' processor factories, which
-  # require an Outlines ``Tokenizer`` adapter exposing ``.vocabulary``.
-  # ``compile_outlines`` now wraps the tokenizer in Outlines'
-  # ``TransformerTokenizer`` first (the same wrap SGLang's
-  # ``OutlinesGrammarBackend`` does internally), so the mismatch is gone
-  # for json_schema/regex; ebnf is forwarded straight to SGLang. See
+  # Outlines is the adapter's default grammar backend. ``compile_outlines``
+  # wraps the tokenizer in Outlines' ``TransformerTokenizer`` (the same wrap
+  # SGLang's ``OutlinesGrammarBackend`` does internally), because Outlines'
+  # processor factories need a tokenizer that exposes ``.vocabulary``. See
   # ``processors/grammar_compile.py`` ("Tokenizer adapter").
   outlines:
     version: '==0.1.11'
     marker: sys_platform == 'linux'
   #
-  # llguidance is the third grammar backend (regex / json_schema / ebnf).
-  # Pinned to SGLang 0.5.10's compatible range. Kept available as the
-  # fallback if a future model regresses on xgrammar.
+  # llguidance enforces JSON schemas on the XGrammar backend
+  # (``adapters/sglang/_compat/sie_llguidance_json.py``). Pinned to SGLang
+  # 0.5.10's compatible range.
   llguidance:
     version: '>=0.7.11,<0.8.0'
     marker: sys_platform == 'linux'

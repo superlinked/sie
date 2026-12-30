@@ -58,6 +58,18 @@ def _epoch(client: TestClient) -> dict:
     return client.get("/v1/configs/epoch").json()
 
 
+def test_resolve_expands_an_alias_as_the_gateway_does(root: Path) -> None:
+    client = _client(root)
+    assert client.put("/v1/configs/aliases/live", json={"target": "default:/acme/classifier-v2"}).status_code == 200
+
+    response = client.post("/v1/configs/resolve", json={"model": "Live"})
+
+    assert response.status_code == 200
+    assert response.json() == client.post("/v1/configs/resolve", json={"model": "acme/classifier-v2"}).json()
+    assert client.post("/v1/configs/resolve", json={"model": "other:/live"}).status_code == 409
+    assert client.post("/v1/configs/resolve", json={"model": "acme/none"}).status_code == 404
+
+
 def test_appending_a_profile_cannot_displace_an_independent_alias_route(root: Path) -> None:
     client = _client(root)
     for model in ("acme/base", "acme/base:v1"):
@@ -462,8 +474,9 @@ def test_switch_and_roll_back_between_loras_of_one_model(lora_client: TestClient
         ("acme/policy:same?lora=v8", 200),
         ("acme/policy:fast?lora=v9", 200),
         ("acme/policy:listed?lora=acme/listed", 200),
-        ("acme/policy:shadowed?lora=acme/a", 200),
+        ("acme/policy:shadowed?lora=acme/b", 200),
         ("acme/policy:shadowed?lora=acme/c", 200),
+        ("acme/policy:shadowed?lora=acme/a", 422),
         ("acme/policy:shadowed?lora=v8", 422),
         ("acme/policy?lora=v9", 422),
         ("acme/policy:fast?lora=v8", 422),
@@ -528,6 +541,30 @@ def test_a_model_keeps_the_lora_an_alias_selects(lora_client: TestClient) -> Non
         assert dropped[lora].json()["detail"]["aliases"] == alias
     assert deleted.status_code == 409
     assert deleted.json()["detail"]["aliases"] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("tasks", "lora", "added"),
+    [
+        ({}, "acme/policy-v8", {"acme/policy-v8": "acme/other"}),
+        ({"generate": {"context_length": 1024, "max_output_tokens": 16}}, "v8", {"v9": "v8"}),
+    ],
+)
+def test_a_replacement_cannot_give_an_aliased_lora_name_a_second_meaning(
+    lora_client: TestClient, tasks: dict[str, object], lora: str, added: dict[str, str]
+) -> None:
+    path = "/v1/configs/models/acme/policy"
+    config = yaml.safe_load(_lora_model(tasks=tasks))
+    assert lora_client.put(path, content=yaml.safe_dump(config)).status_code == 200
+    target = f"acme/policy?lora={lora}"
+    assert lora_client.put("/v1/configs/aliases/public", json={"target": target}).status_code == 200
+
+    config["profiles"]["default"]["adapter_options"]["loadtime"]["lora_paths"].update(added)
+    response = lora_client.put(path, content=yaml.safe_dump(config))
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error"] == "model_aliased"
+    assert response.json()["detail"]["aliases"] == ["public"]
 
 
 @pytest.mark.parametrize("target", ["acme/policy:fast?lora=v9", "acme/policy:fast"])

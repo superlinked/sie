@@ -1,12 +1,12 @@
-"""Translate one product string into Japanese with tencent/Hy-MT2-1.8B on SIE.
+"""Translate one product string into Japanese with tencent/Hy-MT3-1.8B on SIE.
 
     uv run --frozen python run.py --show   # print the request, send nothing
     uv run --frozen python run.py          # send it (needs SIE_API_KEY or SIE_BASE_URL)
 
 One native generate call, the call https://superlinked.com/translation shows:
 
-    POST /v1/generate/tencent__Hy-MT2-1.8B
-    {"prompt": "<Hy-MT2 turn markers, instruction naming Japanese, source text>",
+    POST /v1/generate/tencent__Hy-MT3-1.8B
+    {"prompt": "<Hy-MT3 turn markers, instruction naming Japanese, source text>",
      "max_new_tokens": 256, "temperature": 0}
 
 max_new_tokens grows with the input the way the page sizes it: 256 for the
@@ -32,7 +32,7 @@ from sie_sdk import SIEClient
 HERE = Path(__file__).resolve().parent
 RECORDED = json.loads((HERE / "recorded.json").read_text(encoding="utf-8"))
 
-MODEL = "tencent/Hy-MT2-1.8B"
+MODEL = "tencent/Hy-MT3-1.8B"
 # Native generate takes the SIE-safe id; the SDK normalizes it.
 PATH = f"/v1/generate/{MODEL.replace('/', '__')}"
 SERVERLESS = "https://api.superlinked.com"
@@ -44,7 +44,7 @@ OUTPUT_EXPANSION = 5
 MAX_OUTPUT_TOKENS = 1024
 # The model profile defaults to temperature 0.7, so the call asks for 0.
 TEMPERATURE = 0
-# The raw prompt for /v1/generate: Hy-MT2's chat turn markers around the
+# The raw prompt for /v1/generate: Hy-MT3's chat turn markers around the
 # English instruction from its model card. The recorded call puts one space
 # between the instruction and the text, where the card puts a blank line.
 PROMPT = (
@@ -55,7 +55,7 @@ PROMPT = (
 
 
 def build_prompt(text: str, language: str) -> str:
-    """Hy-MT2's prompt for one source text, edge whitespace removed."""
+    """Hy-MT3's prompt for one source text, edge whitespace removed."""
     return PROMPT.format(language=language, text=text.strip())
 
 
@@ -77,7 +77,7 @@ def translate(client: SIEClient, text: str, language: str) -> dict[str, Any]:
         build_prompt(text, language),
         max_new_tokens=output_cap(text),
         temperature=TEMPERATURE,
-        # Wait up to 300 s for capacity. Hy-MT2's profile allows a request up to
+        # Wait up to 300 s for capacity. Hy-MT3's profile allows a request up to
         # 600 s, and a per-call read timeout is not capped by the capacity wait.
         provision_timeout_s=300,
         read_timeout_s=600,

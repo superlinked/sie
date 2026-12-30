@@ -2,7 +2,7 @@
 
 Combine Cognee's persistent document and conversation memory with SIE models
 for generation, embeddings, OCR, source reranking and typed decisions. This
-integration configures Cognee 1.6.7's supported LiteLLM and compatible embedding
+integration configures Cognee's supported LiteLLM and compatible embedding
 transports and provides native SIE helpers for OCR, reranking and decisions.
 
 Choose an endpoint for each role: SIE Local runs models on your machine,

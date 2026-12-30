@@ -106,18 +106,16 @@ class TestGetRetryAfterHttpDate:
 
 
 class TestProvisioningRetryDelay:
-    def test_retry_after_zero_means_immediate_retry(self) -> None:
+    def test_retry_after_zero_waits_a_short_time(self) -> None:
         response = _resp_with_retry_after("0")
-        assert (
-            provisioning_retry_delay(
-                response,
-                gpu="l4",
-                wait_for_capacity=True,
-                start_time=time.monotonic(),
-                timeout=10.0,
-            )
-            == 0.0
+        delay = provisioning_retry_delay(
+            response,
+            gpu="l4",
+            wait_for_capacity=True,
+            start_time=time.monotonic(),
+            timeout=10.0,
         )
+        assert 0.075 <= delay <= 0.1
 
 
 class TestSyncGenerateMalformedRetryAfter:

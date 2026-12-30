@@ -77,8 +77,7 @@ If you would rather not run a server, [SIE Serverless](https://superlinked.com/s
 **1. Start the server**
 
 ```bash
-# macOS (Apple Silicon) or Linux, native (requires Python 3.12 or 3.13)
-# For the default Linux GPU bundle, use Python 3.12. On 3.13, use sie-server resolve-deps -b default --cpu.
+# macOS (Apple Silicon) or Linux, native (requires Python 3.12)
 pip install "sie-server[local]" && sie-server serve
 
 # Docker: the server requires a token. Create one, then run one of the commands below in the same terminal.
@@ -99,7 +98,7 @@ SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cuda12-sglang-vision-extract
 
-# Linux, CPU (latest-cpu-default is amd64 only as of v0.13.0)
+# Linux or macOS, CPU (amd64 and arm64)
 SIE_AUTH_TOKEN=$SIE_API_KEY docker run -p 8080:8080 -e SIE_AUTH_TOKEN \
   -v sie-hf-cache:/app/.cache/huggingface \
   ghcr.io/superlinked/sie-server:latest-cpu-default
@@ -261,12 +260,15 @@ SIE_AUTH_TOKEN=$SIE_API_KEY docker run --gpus all -p 8080:8080 -e SIE_AUTH_TOKEN
 ```python
 result = client.generate(
     "Qwen/Qwen3-0.6B",
-    "Reply with a single word: the capital of France.",
+    "The capital of France is",
     max_new_tokens=16,
     temperature=0.0,
+    stop=["."],
 )
-print(result["text"])  # Paris
+print(result["text"].strip())  # Paris
 ```
+
+`generate` continues the text you send, without a chat template. For instructions and conversations, use `chat_completions`.
 
 For generation on Apple Silicon (MLX), the TypeScript walkthrough, and every configuration in between, see the [quickstart guide](https://superlinked.com/docs/quickstart/), [TypeScript SDK docs](https://superlinked.com/docs/reference/typescript-sdk/), and [SDK reference](https://superlinked.com/docs/reference/sdk/).
 

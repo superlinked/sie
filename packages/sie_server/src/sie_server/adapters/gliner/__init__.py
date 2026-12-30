@@ -59,6 +59,7 @@ from sie_server.adapters._word_window import (
 )
 from sie_server.core.extract_cost import MAX_EXTRACT_LABELS
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
+from sie_server.core.oom import is_oom_error
 from sie_server.types.inputs import InvalidInputError, Item
 from sie_server.types.responses import Entity, ErrorCode, Relation
 
@@ -219,7 +220,7 @@ class GLiNERAdapter(BaseAdapter):
                     **load_kwargs,
                 )
         except RuntimeError as exc:
-            if not _is_out_of_memory(exc):
+            if not is_oom_error(exc):
                 raise
         if self._model is None:
             if device.startswith("cuda"):
@@ -727,11 +728,6 @@ def _best_relations(relations: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if key not in best or relation["score"] > best[key]["score"]:
             best[key] = relation
     return list(best.values())
-
-
-def _is_out_of_memory(exc: RuntimeError) -> bool:
-    # MPS allocator exhaustion is a plain RuntimeError, not torch.OutOfMemoryError.
-    return isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower()
 
 
 def _cap_relation_candidates(model: Any, limit: int) -> None:

@@ -104,6 +104,105 @@ async def test_summarize_document_reduces_many_chunks_hierarchically() -> None:
     assert all(prompt.count("## Section") <= offload.SUMMARY_REDUCE_BATCH_SIZE for prompt in reduce_prompts)
 
 
+def test_chunk_text_cuts_a_long_section_at_a_line_or_a_space() -> None:
+    table = "\n".join(f"| {row} | customer {row} | {100_000 + row * 37} EUR |" for row in range(200))
+    chunks = offload.chunk_text(table, 1_000)
+    assert "".join(chunks) == table
+    assert max(map(len, chunks)) <= 1_000
+    assert all(chunk.startswith("| ") and chunk.rstrip("\n").endswith(" EUR |") for chunk in chunks)
+
+    sentence = "word " * 500
+    chunks = offload.chunk_text(sentence, 1_002)
+    assert "".join(chunks) == sentence
+    assert max(map(len, chunks)) <= 1_002
+    assert all(set(chunk.split()) == {"word"} for chunk in chunks)
+
+    assert offload.chunk_text("x" * 25, 10) == ["x" * 10, "x" * 10, "x" * 5]
+
+
+@pytest.mark.parametrize(
+    ("start", "line"),
+    [("1. Results\n", "x" * 250), ("1. Results\n", "word " * 50), ("a ", "x" * 250), (" ", "x" * 250)],
+    ids=["heading", "heading-and-words", "word", "space"],
+)
+def test_chunk_text_keeps_a_short_start_with_the_text_after_it(start: str, line: str) -> None:
+    chunks = offload.chunk_text(start + line, 100)
+
+    assert "".join(chunks) == start + line
+    assert chunks[0].startswith(start)
+    assert 50 < len(chunks[0]) <= 100
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["A\n\n\n" + "x" * 250, "\n" + "x" * 250, "x" * 100 + "\n" + " " * 150 + "\n\nB"],
+    ids=["three-line-breaks", "line-break-first", "only-spaces"],
+)
+def test_chunk_text_returns_no_chunk_without_text(text: str) -> None:
+    chunks = offload.chunk_text(text, 100)
+
+    assert all(chunk.strip() for chunk in chunks)
+    assert "".join("".join(chunks).split()) == "".join(text.split())
+
+
+async def _summarize_with(finish_reasons: dict[str, str], content: str) -> dict[str, Any]:
+    """Summarize ``content`` with the given ``finish_reason`` for each prompt that holds one of the keys."""
+
+    class _FinishClient(_FakeOffloadClient):
+        async def chat_completions(self, model: str, messages: list[dict[str, str]], **kwargs: Any) -> dict[str, Any]:
+            response = await super().chat_completions(model, messages, **kwargs)
+            prompt = messages[0]["content"]
+            response["choices"][0]["finish_reason"] = next(
+                (reason for text, reason in finish_reasons.items() if text in prompt), "stop"
+            )
+            return response
+
+    return await offload.summarize_document(_FinishClient(), content=content, model="gen")
+
+
+@pytest.mark.parametrize("reason", ["error", "cancelled"])
+async def test_summarize_document_refuses_an_unfinished_summary(reason: str) -> None:
+    with pytest.raises(offload.OffloadError, match=f"'{reason}'"):
+        await _summarize_with({"DOCUMENT:": reason}, "Alice met Bob.")
+
+    sections = "\n\n".join(["alpha " * 1_500, "bravo " * 1_500])
+    with pytest.raises(offload.OffloadError, match=f"'{reason}'"):
+        await _summarize_with({"SECTION SUMMARIES:": reason}, sections)
+
+
+async def test_summarize_document_marks_a_summary_that_was_cut() -> None:
+    sections = "\n\n".join(["alpha " * 1_500, "bravo " * 1_500])
+    for reason, truncated in (("length", True), ("stop", False)):
+        one = await _summarize_with({"DOCUMENT:": reason}, "Alice met Bob.")
+        many = await _summarize_with({"SECTION SUMMARIES:": reason}, sections)
+        for result in (one, many):
+            assert result["summary"]
+            assert result["metadata"]["truncated"] is truncated
+            assert result["metadata"]["truncated_sections"] == 0
+
+
+async def test_summarize_document_counts_merged_notes_that_were_cut() -> None:
+    sections = "\n\n".join(["alpha " * 1_900] * (offload.SUMMARY_REDUCE_BATCH_SIZE + 2))
+    result = await _summarize_with({"SECTION SUMMARIES:": "length"}, sections)
+    assert result["metadata"]["reduce_calls"] == 3
+    assert result["metadata"]["truncated"] is True
+    assert result["metadata"]["truncated_sections"] == 2
+
+
+async def test_summarize_document_counts_the_sections_whose_notes_were_cut() -> None:
+    sections = "\n\n".join(["alpha " * 1_500, "bravo " * 1_500, "charlie " * 1_200])
+
+    result = await _summarize_with({"alpha": "length", "charlie": "length"}, sections)
+    assert result["metadata"]["chunks"] == 3
+    assert result["metadata"]["truncated_sections"] == 2
+
+    result = await _summarize_with({}, sections)
+    assert result["metadata"]["truncated_sections"] == 0
+
+    with pytest.raises(offload.OffloadError, match="'error'"):
+        await _summarize_with({"bravo": "error"}, sections)
+
+
 async def test_summarize_document_sends_each_prompt_as_a_capped_chat_completion() -> None:
     client = _FakeOffloadClient()
 
@@ -151,6 +250,22 @@ async def test_extract_entities_returns_entities_and_markdown_table() -> None:
     assert client.extract_calls[0]["options"] is None  # the model's own threshold
 
 
+def test_entities_table_keeps_each_entity_on_one_row() -> None:
+    entities = [
+        {"text": "12 Main Street\nSpringfield", "label": "address", "score": 0.9},
+        {"text": "R|D Labs", "label": "organization", "score": 0.8},
+        {"text": r"C:\R\|D", "label": "path", "score": 0.7},
+    ]
+
+    rows = offload.entities_table(entities, ["address", "organization", "path"]).splitlines()[4:]
+
+    assert rows == [
+        "| 12 Main Street Springfield | address | 0.90 |",
+        r"| R\|D Labs | organization | 0.80 |",
+        r"| C:\R\\\|D | path | 0.70 |",
+    ]
+
+
 async def test_redact_pii_returns_redacted_text_without_original_map() -> None:
     client = _FakeOffloadClient()
 
@@ -178,6 +293,19 @@ def test_redact_text_drops_overlapping_lower_score_spans() -> None:
     assert redacted == "[PERSON_1]"
     assert placeholder_map == {"[PERSON_1]": "Alice Example"}
     assert count == 1
+
+
+def test_redact_text_maps_the_placeholder_of_overlapping_detections_to_the_whole_range() -> None:
+    text = "Ship to 354 Washington Street, Franklin today."
+    entities = [
+        {"label": "address", "start": 8, "end": 29, "score": 0.9},
+        {"label": "location", "start": 23, "end": 39, "score": 0.4},
+    ]
+
+    redacted, placeholder_map, _ = offload.redact_text(text, entities)
+
+    assert redacted == "Ship to [ADDRESS_1] today."
+    assert placeholder_map == {"[ADDRESS_1]": "354 Washington Street, Franklin"}
 
 
 def test_redact_text_masks_every_occurrence_of_a_detected_value() -> None:

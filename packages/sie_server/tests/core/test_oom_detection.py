@@ -24,6 +24,12 @@ from sie_server.core.oom import (
     is_oom_error,
 )
 
+# What torch 2.9 raises when it runs out of memory and NVML does not know the card.
+_UNREPORTED_CUDA_OOM = (
+    "NVML_SUCCESS == DriverAPI::get()->nvmlDeviceGetHandleByPciBusId_v2_( pci_id, &nvml_device) "
+    'INTERNAL ASSERT FAILED at "/pytorch/c10/cuda/CUDACachingAllocator.cpp":1108, please report a bug to PyTorch. '
+)
+
 # -------------------------------------------------------------------------
 # Positive cases — these MUST be classified as OOM
 # -------------------------------------------------------------------------
@@ -40,6 +46,7 @@ from sie_server.core.oom import (
         "cannot allocate memory",
         "Failed to allocate 1024 bytes on device",
         "torch.cuda.OutOfMemoryError: CUDA out of memory.",
+        _UNREPORTED_CUDA_OOM,
     ],
     ids=[
         "cuda-oom-with-amount",
@@ -50,6 +57,7 @@ from sie_server.core.oom import (
         "cannot-allocate-lowercase",
         "failed-to-allocate",
         "torch-typed-oom-message",
+        "cuda-oom-that-torch-cannot-report",
     ],
 )
 def test_real_oom_messages_classify_positively(message: str) -> None:
@@ -105,6 +113,8 @@ def test_typed_resource_exhausted_classifies_positively() -> None:
         "Failed to load zoom-detector",
         "Loom-net inference failed",
         "Boomerang model returned unexpected dtype",
+        # Another assertion of the allocator, beside an unrelated line of a log.
+        'import pynvml\ncaptures_underway.empty() INTERNAL ASSERT FAILED at "CUDACachingAllocator.cpp":3012',
     ],
     ids=[
         "oom-classifier-name",
@@ -117,6 +127,7 @@ def test_typed_resource_exhausted_classifies_positively() -> None:
         "zoom-detector",
         "loom-net",
         "boomerang",
+        "another-allocator-assertion",
     ],
 )
 def test_non_oom_messages_classify_negatively(message: str) -> None:

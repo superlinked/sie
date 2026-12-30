@@ -145,6 +145,15 @@ class TestSIESparseEncoder:
         assert len(result[0]["indices"]) == len(result[0]["values"])
         assert len(result[0]["indices"]) > 0
 
+    def test_one_text_gives_one_vector(self, mock_sie_client: object) -> None:
+        """PineconeHybridSearchRetriever passes the query as a string and reads a dict."""
+        encoder = SIESparseEncoder(model="test-model")
+        encoder._client = mock_sie_client
+
+        assert encoder.encode_queries("Hello world") == encoder.encode_queries(["Hello world"])[0]
+        assert encoder.encode_documents("Hello world") == encoder.encode_documents(["Hello world"])[0]
+        assert [call.args[1] for call in mock_sie_client.encode.call_args_list] == [[{"text": "Hello world"}]] * 4
+
     def test_encode_queries_batch(self, mock_sie_client: object, test_texts: list[str]) -> None:
         """Test encoding multiple queries."""
         encoder = SIESparseEncoder(model="test-model")

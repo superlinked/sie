@@ -194,17 +194,34 @@ RUN test "$(uv --version)" = "uv 0.9.28" \
 # SGLANG_BUILD_RUST_EXTS=none applies only to an SGLang source build (the
 # sglang-qwen4 bundle's Git pin): this stage has no Rust toolchain, and SGLang
 # falls back to Python for its optional Rust extensions. Wheel installs ignore it.
+#
+# Two cutlass wheels of the tensorrt-llm bundle contain the same files with
+# different content. A mix of both can stop `import flashinfer`, and with the files
+# of the base wheel it goes on without some kernels. So the cu13 wheel is written
+# once more at the end. UV_CONCURRENT_INSTALLS=1 writes one wheel after the other,
+# which keeps wheels that nobody knows to overlap from becoming a mix.
+# `bundle_files` fails the build when shared files are a mix, or not from the cu13
+# wheel.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    SGLANG_BUILD_RUST_EXTS=none \
+    SGLANG_BUILD_RUST_EXTS=none UV_CONCURRENT_INSTALLS=1 \
     UV_NO_CACHE=0 UV_COMPILE_BYTECODE=0 UV_HTTP_TIMEOUT=600 uv pip sync \
         --no-config --python /app/.venv/bin/python \
         --target /app/bundle-libs \
         "/tmp/bundle-locks/cuda13-${BUNDLE}-${TARGETARCH}/pylock.toml" \
+    && if [ "${BUNDLE}" = tensorrt-llm ]; then \
+        UV_NO_CACHE=0 UV_COMPILE_BYTECODE=0 UV_HTTP_TIMEOUT=600 uv pip sync \
+            --no-config --python /app/.venv/bin/python \
+            --target /app/bundle-libs \
+            --reinstall-package nvidia-cutlass-dsl-libs-cu13 \
+            "/tmp/bundle-locks/cuda13-${BUNDLE}-${TARGETARCH}/pylock.toml"; \
+    fi \
     && .venv/bin/python -m sie_server.bundle_lock verify \
         --lock-dir /tmp/bundle-locks --bundles-dir /app/bundles \
         --root-lock /tmp/uv.lock --compiler /tmp/bundle-lock-compiler.py --platform cuda13 \
         --bundle "${BUNDLE}" --architecture "${TARGETARCH}" \
-        --installed /app/bundle-libs --receipt /app/bundle-libs-inventory.json
+        --installed /app/bundle-libs --receipt /app/bundle-libs-inventory.json \
+    && .venv/bin/python -m sie_server.bundle_files /app/bundle-libs \
+        --winner nvidia-cutlass-dsl-libs-cu13
 
 # bundle-libs cleanup (symmetric to the .venv cleanup in base). Preserve
 # dist-info RECORD files so tvm_ffi can find xgrammar's native binding.
@@ -305,6 +322,7 @@ ENV PATH="/app/bundle-libs/bin:/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/huggingface \
+    SIE_DISK_CACHE_ENABLED=true \
     SIE_DATA_DIR=/app/.cache/sie \
     SIE_SERVER_HOST=0.0.0.0 \
     SIE_SGLANG_KERNEL_CACHE_ROOT=/app/.cache/sie-kernels \

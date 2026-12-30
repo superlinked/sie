@@ -61,7 +61,7 @@ From the repo root:
 cd examples/wine-recommender/wine_flavor
 ```
 
-Create a `.env` file with the required settings:
+Create a `.env` file in the parent folder, `examples/wine-recommender`, with the required settings:
 
 ```env
 CLUSTER_URL=https://your-sie-cluster-url
@@ -76,6 +76,8 @@ CUSTOM_RERANK_NO_REVIEW_PENALTY=0.5
 DEMO_NUM_PAGES=5
 ```
 
+If `wine_flavor` still has a `.env` from an earlier setup, move its values to the new file and delete it. The scripts read it first, and its values win.
+
 `RERANK_METHOD` options:
 
 - `standard`: uses the SIE reranker on candidate review text
@@ -85,13 +87,13 @@ DEMO_NUM_PAGES=5
 
 `CUSTOM_RERANK_A` mixes review embeddings with generated tasting-note embeddings for each wine.
 
-`API_KEY` can stay blank when you are using a local unauthenticated SIE server.
+`API_KEY` can stay blank when you are using a local unauthenticated SIE server. Only `test/eval_queries.py` stops without a value: set any.
 
 ## Run
 
 This folder is mainly the retrieval prototype code used by the app, so the most direct way to use it is by running the full demo. Detailed instructions to do so are in `sie/examples/wine-recommender/README.md`
 
-If you want to inspect or compare the retrieval logic directly, run the evaluation scripts from the `/sie/examples/wine-recommender` directory:
+If you want to inspect or compare the retrieval logic directly, run `pip install -r requirements.txt` and the evaluation scripts from the `/sie/examples/wine-recommender` directory:
 
 ```bash
 python test/eval_queries.py

@@ -237,6 +237,34 @@ async def test_extract_raises_typed_error_on_malformed_response(resp: Any) -> No
         await structured.extract_structured(_Malformed(), content="x", output_schema={"type": "object"}, model=_MODEL)
 
 
+_RECORD_FORMAT = {"type": "json_schema", "json_schema": {"name": "record", "schema": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [("length", r"token limit.*max_output_tokens"), ("error", "'error'"), ("cancelled", "'cancelled'")],
+)
+@pytest.mark.parametrize(
+    "response_format", [None, _RECORD_FORMAT, {"type": "json_object"}, {"type": "regex", "regex": "EUR [0-9]+"}]
+)
+async def test_an_unfinished_answer_is_an_error_that_names_the_reason(
+    response_format: dict[str, Any] | None, reason: str, message: str
+) -> None:
+    class _Unfinished:
+        async def chat_completions(self, model: str, messages: Any, **kwargs: Any) -> Any:
+            return {"choices": [{"message": {"content": "{}"}, "finish_reason": reason}]}
+
+    with pytest.raises(StructuredOutputError, match=message):
+        if response_format is None:
+            await structured.extract_structured(
+                _Unfinished(), content="x", output_schema={"type": "object"}, model=_MODEL
+            )
+        else:
+            await structured.generate_structured(
+                _Unfinished(), prompt="x", response_format=response_format, model=_MODEL
+            )
+
+
 # ── generate_structured ─────────────────────────────────────────────────
 
 
@@ -263,7 +291,7 @@ async def test_generate_validates_json_schema_subset() -> None:
     assert client.calls == []
 
 
-async def test_generate_rejects_ebnf_on_outlines_model() -> None:
+async def test_generate_rejects_ebnf_on_the_default_model() -> None:
     client = _FakeChatClient("x")
     rf = {"type": "grammar", "grammar": 'root ::= "yes" | "no"', "syntax": "ebnf"}
     with pytest.raises(StructuredOutputError, match="EBNF"):
@@ -271,8 +299,7 @@ async def test_generate_rejects_ebnf_on_outlines_model() -> None:
     assert client.calls == []
 
 
-async def test_generate_rejects_ebnf_on_instruct_4b_outlines_model() -> None:
-    # The other 4B generation profile on the test cluster is Outlines-backed too.
+async def test_generate_rejects_ebnf_on_instruct_4b() -> None:
     client = _FakeChatClient("x")
     rf = {"type": "grammar", "grammar": 'root ::= "yes" | "no"', "syntax": "ebnf"}
     with pytest.raises(StructuredOutputError, match="EBNF"):
@@ -282,11 +309,10 @@ async def test_generate_rejects_ebnf_on_instruct_4b_outlines_model() -> None:
     assert client.calls == []
 
 
-async def test_generate_allows_grammar_on_non_outlines_model() -> None:
+async def test_generate_allows_grammar_on_other_models() -> None:
     client = _FakeChatClient("yes")
     rf = {"type": "grammar", "grammar": 'root ::= "yes"', "syntax": "ebnf"}
-    # An xgrammar-backed model is not in the Outlines set → passes through.
-    content = await structured.generate_structured(client, prompt="p", response_format=rf, model="some/xgrammar-model")
+    content = await structured.generate_structured(client, prompt="p", response_format=rf, model="some/other-model")
     assert content == "yes"
     assert client.calls[0]["response_format"] is rf
 
@@ -327,11 +353,11 @@ async def test_generate_rejects_oversized_regex() -> None:
     assert client.calls == []  # never reached the cluster
 
 
-async def test_generate_rejects_oversized_ebnf_on_non_outlines_model() -> None:
+async def test_generate_rejects_oversized_ebnf_on_other_models() -> None:
     client = _FakeChatClient("x")
     rf = {"type": "grammar", "grammar": "a" * (structured._MAX_EBNF_LEN + 1), "syntax": "ebnf"}
     with pytest.raises(StructuredOutputError, match="EBNF"):
-        await structured.generate_structured(client, prompt="p", response_format=rf, model="some/xgrammar-model")
+        await structured.generate_structured(client, prompt="p", response_format=rf, model="some/other-model")
     assert client.calls == []
 
 
@@ -427,3 +453,30 @@ async def test_generate_rejects_truncated_json_schema_output() -> None:
     rf = {"type": "json_schema", "json_schema": {"name": "qa", "schema": schema, "strict": True}}
     with pytest.raises(StructuredOutputError, match="non-JSON"):
         await structured.generate_structured(client, prompt="p", response_format=rf, model=_MODEL)
+
+
+def test_a_reference_to_another_document_is_refused() -> None:
+    with pytest.raises(StructuredOutputError, match="does not resolve inside the schema"):
+        structured._validate_against_schema([1], {"$ref": "https://example.com/name.json"})
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "string", "pattern": "a{99999999999999999999}"},
+        {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}},
+    ],
+)
+def test_a_schema_that_the_check_cannot_run_gets_a_clear_error(schema: dict[str, Any]) -> None:
+    with pytest.raises(StructuredOutputError, match="cannot be used to check"):
+        structured._validate_against_schema("a", schema)
+
+
+async def test_a_reference_inside_the_schema_still_resolves() -> None:
+    schema = {"type": "array", "unevaluatedItems": {"$ref": "#/$defs/name"}, "$defs": {"name": {"type": "string"}}}
+    data = await structured.extract_structured(
+        _FakeChatClient('["Lisbon"]'), content="x", output_schema=schema, model=_MODEL
+    )
+    assert data == ["Lisbon"]
+    with pytest.raises(StructuredOutputError, match="does not conform"):
+        await structured.extract_structured(_FakeChatClient("[1]"), content="x", output_schema=schema, model=_MODEL)

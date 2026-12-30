@@ -29,7 +29,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import requests
+from huggingface_hub import snapshot_download, try_to_load_from_cache
+from huggingface_hub.errors import LocalEntryNotFoundError
 from requests.adapters import HTTPAdapter
+from sie_sdk.cache import bind_default_ref, get_cache_config
 
 from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
@@ -38,8 +41,10 @@ from sie_server.adapters.sglang import _server
 from sie_server.adapters.sglang._lora import SGLangLoraManager, SGLangLoraMixin, leased_encode
 from sie_server.adapters.sglang._memory import SGLangMemoryBudget
 from sie_server.adapters.sglang._window import SGLangInputTooLongError, window_refusal_message
+from sie_server.config.model import is_immutable_revision
 from sie_server.core.inference_output import EncodeOutput
 from sie_server.core.tokenizer import load_tokenizer
+from sie_server.types.inputs import InvalidInputError
 
 if TYPE_CHECKING:
     from sie_server.types.inputs import Item
@@ -714,6 +719,62 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         self._stamp_input_token_counts(output, non_empty_texts, non_empty_indices, len(items))
         return output
 
+    def _load_served_tokenizer(self) -> Any:
+        """Load the served model's tokenizer.
+
+        A Hub model at a full commit SHA loads from its downloaded files. By its
+        Hub id, transformers asks the Hub for each optional file the repository
+        does not have, and the load fails when the Hub does not answer, although
+        every file is on disk. Any other model loads by the name it was
+        given. So does a model whose snapshot is incomplete or does not load,
+        because the Hub may have the missing file.
+
+        Raises:
+            ValueError: If the tokenizer has no vocabulary. transformers 5 builds
+                one from a snapshot whose download stopped before the vocabulary,
+                and it counts no tokens in any text.
+        """
+        snapshot = self._tokenizer_snapshot()
+        if snapshot is not None:
+            try:
+                return self._load_tokenizer_with_vocabulary(snapshot)
+            except Exception:  # noqa: BLE001 — the Hub may have the file that the snapshot lacks
+                logger.warning(
+                    "could not load the downloaded tokenizer of %s; loading it by its Hub id",
+                    self._model_name_or_path,
+                    exc_info=True,
+                )
+        return self._load_tokenizer_with_vocabulary(self._model_name_or_path)
+
+    def _tokenizer_snapshot(self) -> Path | None:
+        """Return the downloaded snapshot of a Hub model at a full commit SHA when it holds the tokenizer files.
+
+        A branch or tag may have moved since the download.
+        """
+        if not is_immutable_revision(self._revision) or Path(self._model_name_or_path).is_dir():
+            return None
+        try:
+            snapshot = Path(
+                snapshot_download(
+                    self._model_name_or_path,
+                    revision=self._revision,
+                    cache_dir=get_cache_config().local_cache,
+                    local_files_only=True,
+                )
+            )
+        except LocalEntryNotFoundError:
+            return None
+        needed = ("config.json", "tokenizer_config.json", "tokenizer.json")
+        is_complete = all((snapshot / name).is_file() for name in needed)
+        return snapshot if is_complete else None
+
+    def _load_tokenizer_with_vocabulary(self, source: str | Path) -> Any:
+        tokenizer = load_tokenizer(source, trust_remote_code=self._trust_remote_code, revision=self._revision)
+        if not tokenizer("a", add_special_tokens=False)["input_ids"]:
+            msg = f"the tokenizer of {self._model_name_or_path} has no vocabulary"
+            raise ValueError(msg)
+        return tokenizer
+
     def _get_metering_tokenizer(self) -> Any | None:
         """Lazily load a weights-free HF tokenizer for exact §7.3 metering.
 
@@ -729,9 +790,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             return self._metering_tokenizer_obj
         self._metering_tokenizer_loaded = True
         try:
-            self._metering_tokenizer_obj = load_tokenizer(
-                self._model_name_or_path, trust_remote_code=self._trust_remote_code
-            )
+            self._metering_tokenizer_obj = self._load_served_tokenizer()
         except Exception:  # noqa: BLE001 — metering must never take the model down
             logger.warning(
                 "metering: could not load tokenizer for %s; units.input_tokens will be absent",
@@ -740,6 +799,20 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             )
             self._metering_tokenizer_obj = None
         return self._metering_tokenizer_obj
+
+    def _count_engine_tokens(self, tokenizer: Any, texts: list[str]) -> list[int] | None:
+        """Count the tokens that the engine sees in each text.
+
+        SGLang repairs its own tokenizer so that it adds no EOS (Llama, Gemma and
+        Cohere classes only; see ``_load_eos_tokenizer``). This tokenizer has no
+        such repair, so once this adapter has appended the EOS, one from the
+        template is not counted.
+        """
+        counts = self._token_counts_or_none(tokenizer, texts, expected_len=len(texts))
+        if counts is None or not self._eos_token:
+            return counts
+        template_adds_eos = tokenizer("a")["input_ids"][-1:] == [tokenizer.eos_token_id]
+        return [count - 1 for count in counts] if template_adds_eos else counts
 
     def _stamp_input_token_counts(
         self,
@@ -771,7 +844,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             tokenizer = self._get_metering_tokenizer()
             if tokenizer is None:
                 return
-            counts = self._token_counts_or_none(tokenizer, non_empty_texts, expected_len=len(non_empty_texts))
+            counts = self._count_engine_tokens(tokenizer, non_empty_texts)
         if counts is None:
             return
         per_item = [0] * total
@@ -832,10 +905,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         """
         with self._tokenizer_guard():
             tokenizer = self._get_metering_tokenizer()
-            counts = [
-                None if tokenizer is None else self._token_counts_or_none(tokenizer, shard, expected_len=len(shard))
-                for shard in shards
-            ]
+            counts = [None if tokenizer is None else self._count_engine_tokens(tokenizer, shard) for shard in shards]
         sizes = [
             f"{len(shard)} texts, {sum(lengths)} tokens, longest {max(lengths)}"
             if lengths
@@ -928,6 +998,24 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
             msg = f"Unsupported output types: {unsupported}. SGLang adapter only supports 'dense'."
             raise ValueError(msg)
 
+    def _load_eos_tokenizer(self) -> Any:
+        """Load the tokenizer that names the EOS, and leave ``refs/main`` in the cache for the engine.
+
+        The engine reads its tokenizer settings through ``refs/main`` to repair
+        its own tokenizer. Without the repair, a template that ends with the EOS
+        adds it again after the one this adapter appends. The snapshot on disk is
+        enough only when the engine reads the settings of that same snapshot.
+        Otherwise the load by Hub id writes the ref, if the Hub answers and the
+        cache is writable. That load must not name a revision.
+        """
+        snapshot = self._tokenizer_snapshot()
+        if snapshot is not None:
+            bind_default_ref(self._model_name_or_path, snapshot.name)
+            settings = try_to_load_from_cache(self._model_name_or_path, "tokenizer_config.json")
+            if isinstance(settings, str) and Path(settings).parent.samefile(snapshot):
+                return self._load_served_tokenizer()
+        return load_tokenizer(self._model_name_or_path, trust_remote_code=self._trust_remote_code)
+
     def _resolve_eos_token(self) -> str:
         """Read the model's EOS token string from its own tokenizer.
 
@@ -939,7 +1027,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         rather than failing the whole model load.
         """
         try:
-            tokenizer = load_tokenizer(self._model_name_or_path, trust_remote_code=self._trust_remote_code)
+            tokenizer = self._load_eos_tokenizer()
         except Exception:  # noqa: BLE001 - tokenizer load must never take the model down
             logger.warning(
                 "append_eos: could not load tokenizer for %s to resolve EOS; last-token pooling may be degraded",
@@ -982,7 +1070,7 @@ class SGLangEmbeddingAdapter(SGLangLoraMixin, BaseAdapter):
         texts = []
         for item in items:
             if item.text is None:
-                raise ValueError(ERR_REQUIRES_TEXT.format(adapter_name="SGLangEmbeddingAdapter"))
+                raise InvalidInputError(ERR_REQUIRES_TEXT.format(adapter_name="SGLangEmbeddingAdapter"))
 
             text = item.text
 

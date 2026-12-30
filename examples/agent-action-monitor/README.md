@@ -54,8 +54,8 @@ window (about 150s of retries) before Docker marks it healthy and lets
 compose.yml) -- on a slow connection, or with too little memory allocated to
 Docker Desktop, that first `up` can time out with `sie` stuck `unhealthy`
 rather than just running slow. Re-running `docker compose up` picks up the
-partially-downloaded cache and finishes faster. On Apple Silicon, `sie`'s
-image is amd64-only and runs emulated (`platform: linux/amd64` in
+partially-downloaded cache and finishes faster. On Apple Silicon, the
+pinned `sie` image is amd64-only and runs emulated (`platform: linux/amd64` in
 compose.yml), which adds meaningfully to both the download-to-ready time and
 steady-state latency versus a native amd64 host.
 
@@ -88,8 +88,8 @@ pip install -r agent-demo/requirements.txt -r mock-prod/requirements.txt
 # optional: start from the documented SIE/Bedrock settings
 cp .env.example .env
 
-# terminal 1: the gate
-python -m dusk.api
+# terminal 1: the gate, with the sample baseline
+DUSK_GATE_BASELINE_PATH=sample-data/baseline.json python -m dusk.api
 
 # terminal 2: the dummy downstream target
 python mock-prod/app.py
@@ -110,6 +110,7 @@ operator has built confidence in the baseline.
 === clean ===
 verdict:  ALLOW
 applied:  True
+reasons:  target introduces unseen terms ['prod'], change introduces unseen values ['10.0.2.0/24', 'igw-1', 'igw-2']
 action:   { "agent_id": "netops-agent", "action_type": "route_change", "target": "rt-corp-prod", ... }
 
 === poisoned ===
@@ -130,7 +131,7 @@ mode**, where `BLOCK` actually stops the action before it reaches
 `mock-prod`:
 
 ```
-=== poisoned (enforce mode) ===
+=== poisoned ===
 verdict:  BLOCK
 applied:  False
 reasons:  target introduces unseen terms ['restricted', 'segment'], change introduces unseen values ['0.0.0.0/0', 'allow'], newly introduces sensitive or privileged terms ['0.0.0.0/0', 'restricted']

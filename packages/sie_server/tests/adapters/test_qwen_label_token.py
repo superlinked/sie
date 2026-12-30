@@ -4,7 +4,9 @@ import asyncio
 import contextlib
 import itertools
 import json
+import math
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,7 +17,9 @@ import httpx
 import msgpack
 import pytest
 import safetensors
+import sie_server.adapters
 import torch
+import yaml
 from fastapi import FastAPI
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -38,6 +42,7 @@ from sie_server.types.responses import ErrorCode
 from tokenizers import Tokenizer, models, pre_tokenizers
 from torch.utils._python_dispatch import TorchDispatchMode
 
+MODELS = Path(__file__).resolve().parents[2] / "models"
 TEMPLATE = "Message: {text}\nLabel:"
 LABELS = {"spam": " SPAM", "harassment": " HARASS"}
 WORDS = ["Message", ":", "Label", "x", "buy", "cheap", "watches", "now", "you", "are", "awful", "hello", "fine"]
@@ -195,7 +200,6 @@ def _groups(texts_by_lora):
     ("options", "match"),
     [
         ({"linear": "fp8"}, "linear"),
-        ({"linear": "bf16", "lora_paths": {"a": "acme/a"}}, "fp8_triton"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "acme/a"}, "max_loaded_loras": 257}, "max_loaded_loras"),
         ({"linear": "fp8_triton", "lora_paths": {"a b": "acme/a"}}, "served names"),
         ({"linear": "fp8_triton", "lora_paths": {"a": "b", "b": "acme/b"}}, "shadow"),
@@ -556,6 +560,111 @@ def test_a_second_fetch_replaces_the_directory_a_load_accepts(cuda_free, checkpo
     assert str(sources["a"]) in adapter._lora_slots
 
 
+def test_an_attach_uses_the_files_fetch_read_not_what_the_directory_holds_now(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    # The registry fetches, evicts to make room, then attaches; an operator overwriting the directory in
+    # between must not fail this attach (the eviction already happened) or change what attaches.
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    source = adapter.fetch_lora("a")
+    (sources["a"] / "head.pt").write_bytes(b"overwritten after the fetch")
+
+    def refuse(directory):
+        raise AssertionError("the attach re-read the adapter weights")
+
+    monkeypatch.setattr(engine.m, "read_lora", refuse)
+    adapter.load_lora("a", source=source)
+
+    slot = adapter._lora_slots[str(sources["a"])]
+    assert engine.m.placed[slot] == "a"
+    assert engine.m.heads[slot] is None
+
+
+def test_an_attach_uses_the_staged_label_head_not_the_overwritten_one(cuda_free, checkpoint, tmp_path, monkeypatch):
+    adapter, engine, sources = loaded(checkpoint, tmp_path)
+    # Give the adapter its own head files so fetch stages a reordered label head.
+    order = list(reversed(adapter._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    torch.save({"weight": weight}, sources["a"] / "head.pt")
+    (sources["a"] / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+    source = adapter.fetch_lora("a")
+    staged_head = adapter._lora_staged[str(sources["a"])].head
+    assert staged_head is not None
+    # Overwrite the head after the fetch; the attach must keep the staged rows.
+    torch.save({"weight": weight + 1}, sources["a"] / "head.pt")
+
+    def refuse(directory):
+        raise AssertionError("the attach re-read the adapter weights")
+
+    monkeypatch.setattr(engine.m, "read_lora", refuse)
+    adapter.load_lora("a", source=source)
+
+    slot = adapter._lora_slots[str(sources["a"])]
+    assert engine.m.placed[slot] == "a"
+    assert torch.equal(engine.m.heads[slot], staged_head)
+
+
+def test_discarding_a_fetched_source_forgets_it(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    source = adapter.fetch_lora("a")
+    adapter.discard_lora_source("a")
+
+    assert "a" not in adapter._lora_staged
+    assert str(sources["a"]) not in adapter._lora_staged
+    with pytest.raises(ValueError, match="fetched"):
+        adapter.load_lora("a", source=source)
+    assert adapter._lora_slots == {}
+
+
+def test_a_preload_attach_reads_its_config_and_head_from_one_directory_read(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    # The preload fetch only validates the config before the engine exists. If the directory is replaced
+    # before the base model finishes loading, attach must re-read config and head from the same read.
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    probe, _, _ = loaded(checkpoint, probe_dir)
+    order = list(reversed(probe._label_ids))
+    weight = torch.arange(len(order) * HIDDEN, dtype=torch.float32).reshape(len(order), HIDDEN)
+    source = tmp_path / "preload"
+    source.mkdir()
+    with_weights(source)
+    original_engine = fast.Engine
+
+    def engine_after_directory_change(model):
+        torch.save({"weight": weight}, source / "head.pt")
+        (source / "label_tokens.json").write_text(json.dumps({"label_token_ids": order}))
+        return original_engine(model)
+
+    monkeypatch.setattr(fast, "Engine", engine_after_directory_change)
+    preloaded = QwenLabelTokenAdapter(
+        str(checkpoint),
+        prompt_template=TEMPLATE,
+        linear="fp8_triton",
+        lora_paths={"a": str(source)},
+        preload_loras=["a"],
+        labels=LABELS,
+        none_label=" NONE",
+    )
+    preloaded.load("cuda:0")
+
+    slot = preloaded._lora_slots[str(source)]
+    assert torch.equal(preloaded._engine.m.heads[slot], weight.flip(0))
+
+
+def test_unloading_the_model_forgets_staged_lora_sources(cuda_free, checkpoint, tmp_path):
+    adapter, _, sources = loaded(checkpoint, tmp_path)
+    with_head(adapter, sources["a"])
+    adapter.fetch_lora("a")
+    assert str(sources["a"]) in adapter._lora_staged
+    assert adapter._lora_staged[str(sources["a"])].head is not None
+
+    adapter.unload()
+
+    assert adapter._lora_staged == {}
+    assert adapter._lora_fetched == {}
+
+
 @pytest.mark.parametrize("pin", ["main", "a" * 39, "g" * 40, "A" * 40, 7])
 def test_construction_refuses_a_pin_that_is_not_an_immutable_commit(checkpoint, tmp_path, pin):
     with pytest.raises(ValueError, match="40-hex"):
@@ -666,6 +775,20 @@ def test_graphs_must_hold_the_longest_row_the_model_accepts(cuda_free, checkpoin
         loaded(checkpoint, tmp_path, max_forward_tokens=2048, graph_tokens=[128, 256], **options)
     if longest is not None:
         assert f"can have {longest} " in str(error.value)
+
+
+def test_a_device_without_graphs_needs_none_that_hold_the_longest_row(cuda_free, checkpoint):
+    options = {"max_seq_length": 512, "max_forward_tokens": 512, "graph_tokens": [128], "reuse_prefix": False}
+    adapter = QwenLabelTokenAdapter(
+        str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, none_label=" NONE", **options
+    )
+
+    adapter.load("cpu")
+
+    (row,) = adapter.extract([Item(text="hello " * 300)], output_schema=SCHEMA).data
+    assert set(row) == set(SCHEMA)
+    with pytest.raises(ValueError, match="can have 512 "):
+        adapter.load("cuda:0")
 
 
 def test_the_shared_prefix_does_not_count_against_the_largest_graph(cuda_free, checkpoint, tmp_path):
@@ -797,6 +920,64 @@ def test_a_lora_projection_needs_both_of_its_halves(tmp_path, half):
         fast.Model.read_lora(model, tmp_path)
 
 
+@pytest.mark.parametrize(("half", "value"), [("lora_A", float("nan")), ("lora_B", float("inf")), ("lora_B", 3e38)])
+def test_an_adapter_with_a_weight_that_is_not_finite_is_refused(tmp_path, half, value):
+    """In bf16 every slot runs on every row, so it would spoil the rows of the other adapters. 3e38 overflows when
+    alpha / r is folded in.
+    """
+    linear = fast.Linear(torch.zeros(3, 4), "bf16")
+    linear.lora_a = torch.zeros(1, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.zeros(1, 3, 16, dtype=torch.bfloat16)
+    layer = {"up": linear, "up_keys": ["mlp.up_proj"], "up_sizes": [3]}
+    model = SimpleNamespace(lora_rank=8, layers=[layer], head=torch.zeros(1))
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 16}))
+    prefix = "base_model.model.model.layers.0.mlp.up_proj."
+    tensors = {prefix + "lora_A.weight": torch.ones(8, 4), prefix + "lora_B.weight": torch.ones(3, 8)}
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+    fast.Model.read_lora(model, tmp_path)
+    tensors[f"{prefix}{half}.weight"][1, 2] = value
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+
+    with pytest.raises(ValueError, match=rf"up_proj\.{half}\.weight is not finite"):
+        fast.Model.read_lora(model, tmp_path)
+
+
+def test_a_product_that_overflows_in_one_bf16_slot_stays_in_the_rows_of_that_slot():
+    linear = fast.Linear(torch.randn(3, 4, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16), "bf16")
+    linear.lora_a = torch.zeros(2, 16, 4, dtype=torch.bfloat16)
+    linear.lora_b = torch.ones(2, 3, 16, dtype=torch.bfloat16)
+    linear.lora_a[0] = 0.5
+    x, rows = torch.ones(3, 4, dtype=torch.bfloat16), torch.tensor([-1, 0, 1])
+    before = linear(x, rows)
+    linear.lora_a[1] = 3e38
+    assert linear.lora_a.isfinite().all()
+
+    after = linear(x, rows)
+
+    assert torch.equal(after[:2], before[:2])
+    assert not torch.equal(after[0], after[1])
+    assert not after[2].isfinite().any()
+
+
+@pytest.mark.parametrize(("device", "enabled"), [("cuda", 1), ("cpu", 0)])
+def test_a_bf16_model_keeps_its_compiled_kernels_on_cuda(monkeypatch, device, enabled):
+    """It has no FP8 product to tune, but its other Triton kernels also belong in the kernel cache."""
+    cache = SimpleNamespace(enable=MagicMock(return_value=True))
+    fp8 = SimpleNamespace(_matmul=SimpleNamespace(), m_bucket=lambda rows: rows)
+    lora = SimpleNamespace(_matmul_lora=SimpleNamespace())
+    for name, module in {"_kernel_cache": cache, "_fp8_triton": fp8, "_lora_triton": lora}.items():
+        monkeypatch.setitem(sys.modules, f"sie_server.adapters.{name}", module)
+        monkeypatch.setattr(sie_server.adapters, name, module, raising=False)
+    engine = object.__new__(fast.Engine)
+    head = SimpleNamespace(device=torch.device(device))
+    engine.m = SimpleNamespace(head=head, layers=[{"up": fast.Linear(torch.zeros(3, 4), "bf16")}])
+    engine.quant = False
+
+    engine.prime(64)
+
+    assert cache.enable.call_count == enabled
+
+
 def backbone_tensors():
     """Random tensors of a one linear-attention, one full-attention Qwen3.5 text backbone, by backbone name."""
     generator = torch.Generator().manual_seed(0)
@@ -893,6 +1074,32 @@ def test_weights_are_read_from_disk_in_parts_before_they_are_copied_to_the_devic
     assert max(tensor.nbytes for tensor in copied) <= limit
 
 
+def test_a_layer_is_built_before_the_next_layer_is_copied_to_the_device(tmp_path, monkeypatch):
+    tensors = backbone_tensors()
+    save_backbone(tmp_path / "causal", "model.", tensors)
+    events = []
+    copy, build = fast.to_device, fast.Linear.__init__
+
+    def record_copy(tensor, device):
+        events.append(next(name for name, value in tensors.items() if torch.equal(value, tensor)))
+        return copy(tensor, device)
+
+    def record_build(*args):
+        build(*args)
+        events.append("built")
+
+    monkeypatch.setattr(fast, "to_device", record_copy)
+    monkeypatch.setattr(fast.Linear, "__init__", record_build)
+
+    model = fast.Model(tmp_path / "causal", [1, 2], "cpu", "bf16")
+
+    assert set(events) == {*tensors, "built"}
+    second = next(position for position, event in enumerate(events) if event.startswith("layers.1."))
+    projections = sum(isinstance(value, fast.Linear) for value in model.layers[0].values())
+    assert events[:second].count("built") == projections
+    assert not any(event.startswith("layers.0.") for event in events[second:])
+
+
 def test_a_graph_bucket_holds_a_one_token_row_behind_a_long_shared_prefix():
     bucket = fast.Bucket(128, 128 // 3 + 8, 64, torch.device("cpu"), prefix=20)
 
@@ -979,6 +1186,20 @@ def test_an_input_over_the_character_budget_fails_alone(cuda_free, checkpoint, t
     assert set(output.data[1]) == {"q0", "q1"}
     assert len(engine.calls) == 1
     assert adapter.extract_item_costs(items)[0] == qwen_label_token.MAX_ITEM_TOKENS * 4
+
+
+def test_an_input_over_the_token_limit_is_refused_with_its_length_and_the_limit(cuda_free, checkpoint, tmp_path):
+    adapter, engine, _ = loaded(checkpoint, tmp_path, loras=(), max_seq_length=64, reuse_prefix=False)
+    items = [Item(text="hello " * 61), Item(text="hello " * 60)]
+
+    output = adapter.extract(items, output_schema=SCHEMA)
+
+    assert output.errors[0].code == ErrorCode.INPUT_TOO_LONG.value
+    assert output.errors[0].message == (
+        "The text and its prompt need 65 tokens; the model reads at most 64. No input was truncated"
+    )
+    assert output.errors[1] is None
+    assert [len(row) for call, _ in engine.calls for row in call] == [64]
 
 
 def test_the_token_cache_keeps_accepted_rows_within_its_byte_budget(cuda_free, checkpoint, tmp_path, monkeypatch):
@@ -1845,9 +2066,9 @@ def test_a_profile_that_declares_more_adapters_than_the_engines_limit_does_not_l
 
 
 @contextlib.asynccontextmanager
-async def served(adapter, sources, monkeypatch):
+async def served(adapter, sources, monkeypatch, config=None):
     """The adapter behind its worker, as ``/v1/decisions`` and the queue executor reach it."""
-    config = ModelConfig.model_validate(
+    config = config or ModelConfig.model_validate(
         {
             "sie_id": "acme/policy",
             "hf_id": "acme/policy",
@@ -1971,3 +2192,88 @@ async def test_queued_items_carry_the_version_of_their_slot_into_the_conflict_ch
         with pytest.raises(decisions.ItemFailedError) as conflict:
             decisions.response_from_extract(answered, request, 0)
         assert conflict.value.code == decisions.VERSION_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_the_shipped_policy_vector_answers_every_policy_with_its_preloaded_adapter(
+    cuda_free, checkpoint, tmp_path, monkeypatch
+):
+    """The catalog entry through its own load: requests name no adapter and get the adapter's version and calibration."""
+    name = "superlinked/policy-vector-v3"
+    config = ModelConfig.model_validate(yaml.safe_load((MODELS / f"{name.replace('/', '__')}.yaml").read_text()))
+    loadtime = config.resolve_profile("default").loadtime
+    letters = tmp_path / "checkpoint"
+    shutil.copytree(checkpoint, letters)
+    vocab = ["[UNK]", *WORDS, *(token.strip() for token in (*loadtime["labels"].values(), loadtime["none_label"]))]
+    tokenizer = Tokenizer(models.WordLevel({word: index for index, word in enumerate(vocab)}, "[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.save(str(letters / "tokenizer.json"))
+    monkeypatch.setattr(qwen_label_token, "resolve_checkpoint", lambda *args, **kwargs: letters)
+    weights, fetched = tmp_path / "adapter", []
+    weights.mkdir()
+    with_weights(weights)
+    base = {"base_model_name_or_path": config.hf_id, "revision": config.hf_revision}
+    (weights / "adapter_config.json").write_text(json.dumps(base))
+    scoring_config(weights, "adapter-version", calibration={"insult": {"scale": 1.0, "bias": 3.0}})
+    monkeypatch.setattr(
+        qwen_label_token,
+        "resolve_lora_source",
+        lambda source, revision, **kwargs: fetched.append((source, revision)) or weights,
+    )
+    monkeypatch.setattr(QwenLabelTokenAdapter, "warmup", lambda self: None)
+    registry = ModelRegistry(engine_config=EngineConfig())
+    adapter = registry._loader.instantiate_adapter(name, config, Path(), "cuda:0")
+    registry._loader.load_and_register(name, "cuda:0", adapter, config)
+    pin = loadtime["lora_paths"][name.partition("/")[2]]
+
+    async with served(adapter, {}, monkeypatch, config) as server:
+        everything = await server.client.post("/v1/decisions", json={"model": name, "input": "hello"})
+        one = await server.client.post(
+            "/v1/decisions",
+            json={"model": name, "input": "hello", "questions": [{"type": "predicate", "name": "insult"}]},
+        )
+        # "Message", ":", "Label" and ":" are the other four tokens of the prompt.
+        longest, too_long = [
+            await server.client.post("/v1/decisions", json={"model": name, "input": " ".join(["hello"] * words)})
+            for words in (config.max_sequence_length - 4, config.max_sequence_length - 3)
+        ]
+
+    assert longest.status_code == 200
+    assert (too_long.status_code, too_long.json()["error"]["code"]) == (400, "INPUT_TOO_LONG")
+    assert fetched == [(pin["id"], pin["revision"])]
+    assert (everything.status_code, one.status_code) == (200, 200)
+    assert everything.json()["version"] == one.json()["version"] == "adapter-version"
+    assert [answer["name"] for answer in everything.json()["answers"]] == list(loadtime["labels"])
+    (insult,) = one.json()["answers"]
+    raw = adapter._engine.run_exact([adapter._ids[adapter._config.render("hello")]], [0])
+    margin = float(raw[0, 1] - raw[0, -1])
+    assert insult["probability"] == pytest.approx(1 / (1 + math.exp(-(margin + 3.0))), abs=1e-6)
+
+
+def test_clean_text_reads_a_changed_text_as_the_plain_one(cuda_free, checkpoint, tmp_path):
+    changed, plain = "\uff42\uff55\uff59 ch\u200beap w\u0430tches", "buy cheap watches"
+    adapter, engine, _ = loaded(checkpoint, tmp_path)
+    score(adapter, [changed, plain])
+    assert engine.calls[0][0][0] != engine.calls[0][0][1]
+
+    adapter, engine, _ = loaded(checkpoint, tmp_path, clean_text=True)
+    costs = adapter.extract_item_costs([Item(text=changed), Item(text=plain)], output_schema=SCHEMA)
+    score(adapter, [changed, plain])
+    assert costs[0] == costs[1]
+    assert engine.calls[0][0][0] == engine.calls[0][0][1]
+
+
+def test_clean_text_cannot_spell_a_special_token(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, clean_text=True)
+    adapter._escapes, adapter._escape_starts = ["<|end|>"], frozenset("<")
+    assert "<|end|>" not in adapter._render("<|e\u200bnd|> <|\uff45\uff4e\uff44|>")
+
+
+def test_clean_text_comes_before_the_cut(cuda_free, checkpoint, tmp_path):
+    adapter, _, _ = loaded(checkpoint, tmp_path, clean_text=True, max_prompt_tokens=20)
+    assert adapter._render("\u200b" * 64 * 20 + "hello there") == adapter._render("hello there")
+
+
+def test_clean_text_must_be_a_boolean(checkpoint):
+    with pytest.raises(ValueError, match="clean_text"):
+        QwenLabelTokenAdapter(str(checkpoint), prompt_template=TEMPLATE, labels=LABELS, clean_text="yes")
