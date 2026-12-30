@@ -8,9 +8,14 @@ can integrate at that boundary later.
 import os
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from sie_sdk import SIEAsyncClient
-from sie_sdk.client._shared import SIE_SERVERLESS_BASE_URL, request_matches_base_url_origin
+from sie_sdk.client._shared import (
+    SIE_SERVERLESS_BASE_URL,
+    base_url_accepts_origin_credentials,
+    request_matches_base_url_origin,
+)
 
 _DEFAULT_BASE_URL = "http://localhost:8080"
 _DEFAULT_MODEL = "docling"
@@ -340,6 +345,13 @@ class MCPConfig:
             reason = str(exc).partition(", got ")[0]
             msg = reason.replace("base_url", "SIE_BASE_URL").replace("api_key", "SIE_API_KEY")
             raise ValueError(msg) from None
+        url = config.sie_base_url
+        # To such a host the SDK sends no User-Agent of ours, so the server could not start.
+        if urlsplit(url).scheme.lower() == "https" and not base_url_accepts_origin_credentials(url):
+            msg = (
+                "SIE_BASE_URL must name a host without spaces or characters such as '<', as in https://sie.example.com"
+            )
+            raise ValueError(msg)
         named_url = (os.getenv("SIE_BASE_URL") or "").strip() or SIE_SERVERLESS_BASE_URL
         if config.sie_api_key is None and request_matches_base_url_origin(SIE_SERVERLESS_BASE_URL, named_url):
             msg = "SIE_API_KEY is not set. Set it to use SIE Serverless, or set SIE_BASE_URL to your own SIE gateway."

@@ -273,6 +273,8 @@ def test_a_request_sent_just_before_the_end_of_stdin_is_answered() -> None:
         ({"SIE_BASE_URL": "", "SIE_API_KEY": _KEY}, "SIE_BASE_URL is set but blank"),
         ({"SIE_BASE_URL": f"{_HOST}:8080", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must be an absolute"),
         ({"SIE_BASE_URL": f"https://user:pw@{_HOST}", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must not carry credentials"),
+        ({"SIE_BASE_URL": f"https://<{_HOST}>", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must name a host"),
+        ({"SIE_BASE_URL": f"https://my {_HOST}", "SIE_API_KEY": _KEY}, "SIE_BASE_URL must name a host"),
         ({"SIE_API_KEY": f"\u201c{_KEY}\u201d"}, "SIE_API_KEY must be ASCII"),
         ({"SIE_API_KEY": f"{_KEY}\x01"}, "SIE_API_KEY contains a control character"),
     ],
