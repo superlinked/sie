@@ -1003,7 +1003,7 @@ class TestEncodeLoraRouting:
         )
 
         assert response.status_code == 400, response.text
-        assert response.json()["detail"]["code"] == "INVALID_INPUT"
+        assert response.json()["detail"]["code"] == "INVALID_REQUEST"
         registry.ensure_lora_loaded_async.assert_not_called()
         adapter.encode.assert_not_called()
 
