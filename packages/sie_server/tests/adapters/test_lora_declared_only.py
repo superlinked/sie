@@ -279,6 +279,22 @@ class TestDirectEncodeRoute:
         assert np.allclose(by_option, by_profile, atol=1e-5)
         assert np.allclose(by_selection, by_profile, atol=1e-5)
 
+    def test_declared_served_name_and_source_produce_the_same_peft_output(
+        self, tmp_path: Path, helpers: ModuleType, serve: Any
+    ) -> None:
+        declared = _save_lora(helpers, tmp_path / "private-lora")
+        with serve({"served": {"lora_paths": {"legal": declared}, "lora": "legal"}}) as server:
+            base = _dense(_encode_when_ready(server.url, "hello"))
+            by_profile = _dense(_encode_when_ready(server.url, "hello", {"profile": "served"}))
+            by_name = _dense(_encode_when_ready(server.url, "hello", {"profile": "served", "lora_adapter": "legal"}))
+            by_source = _dense(_encode_when_ready(server.url, "hello", {"profile": "served", "lora_id": declared}))
+            assert server.loaded_ids() == {declared}
+            assert server.fetches() == [declared]
+
+        assert not np.allclose(by_name, base, atol=1e-3)
+        assert np.allclose(by_name, by_source, atol=1e-5)
+        assert np.allclose(by_profile, by_source, atol=1e-5)
+
     def test_an_undeclared_hub_repo_is_refused_without_a_fetch(
         self, tmp_path: Path, helpers: ModuleType, serve: Any, hub_offline: None
     ) -> None:
@@ -591,12 +607,17 @@ class TestQueuedAndSidecarPaths:
             assert item.error_code == "invalid_request", (options, item.error)
         assert set(executor._registry._loaded[MODEL].loras) == {banking, legal}
 
-    async def test_a_caller_who_names_only_the_profile_is_not_told_its_adapter_source(
-        self, tmp_path: Path, helpers: ModuleType, models_dir: Callable[[dict[str, dict[str, Any]]], Path]
+    @pytest.mark.parametrize("selection", [{}, {"lora_adapter": "legal"}])
+    async def test_a_caller_who_does_not_name_the_source_is_not_told_it(
+        self,
+        tmp_path: Path,
+        helpers: ModuleType,
+        models_dir: Callable[[dict[str, dict[str, Any]]], Path],
+        selection: dict[str, Any],
     ) -> None:
         selected = str(tmp_path / "selected-lora")
-        executor = await self._executor(models_dir({"tenant": {"lora_paths": [selected], "lora": selected}}))
-        options = {"profile": "tenant"}
+        executor = await self._executor(models_dir({"tenant": {"lora_paths": {"legal": selected}, "lora": "legal"}}))
+        options = {"profile": "tenant", **selection}
 
         queued = await executor.process_encode_batch(
             ProcessEncodeBatchRequest(model_id=MODEL, items=[self._encode_item(options)])
@@ -621,12 +642,12 @@ class TestQueuedAndSidecarPaths:
             assert outcome.error is not None
             assert str(tmp_path) not in outcome.error
 
-    async def test_a_served_name_the_adapter_cannot_select_fails_without_naming_loaded_adapters(
+    async def test_a_declared_served_name_reaches_peft_on_queued_and_sidecar_paths(
         self, tmp_path: Path, helpers: ModuleType, models_dir: Callable[[dict[str, dict[str, Any]]], Path]
     ) -> None:
         declared = _save_lora(helpers, tmp_path / "private-lora")
         executor = await self._executor(models_dir({"served": {"lora_paths": {"legal": declared}}}))
-        options = {"profile": "served", "lora": "legal"}
+        options = {"profile": "served", "lora_adapter": "legal"}
 
         queued = await executor.process_encode_batch(
             ProcessEncodeBatchRequest(model_id=MODEL, items=[self._encode_item(options)])
@@ -646,10 +667,10 @@ class TestQueuedAndSidecarPaths:
         )
 
         for outcome in (*queued.outcomes, *extracted.outcomes, *sidecar.outcomes):
-            assert outcome.disposition == "publish_error_and_ack"
-            assert outcome.error_code == "invalid_request", outcome.error
-            assert outcome.error is not None
-            assert "private-lora" not in outcome.error
+            assert outcome.disposition == "publish_and_ack", outcome.error
+            assert outcome.error is None
+        assert set(executor._registry._loaded[MODEL].loras) == {declared}
+        assert executor._registry.get(MODEL).lora_fetches == [declared]
 
     async def test_a_declared_lora_that_is_not_loaded_is_retryable(
         self, tmp_path: Path, helpers: ModuleType, models_dir: Callable[[dict[str, dict[str, Any]]], Path]

@@ -38,7 +38,7 @@ from sie_server.core.oom import is_oom_error
 from sie_server.core.pool_isolation import validate_no_legacy_scalar_lora_id
 from sie_server.core.prepared import AudioPayload, AudioPreparedItem
 from sie_server.core.registry import ModelRegistry
-from sie_server.core.runtime_options import merge_runtime_options, merge_runtime_options_with_profile
+from sie_server.core.runtime_options import merge_runtime_options_with_profile, resolve_peft_lora_options
 from sie_server.core.score_cost import build_score_prepared_items_timed
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker.handlers.extract import ExtractHandler
@@ -1337,6 +1337,7 @@ class QueueExecutor:
             # returns dense over multivector). Resolving it here keeps the
             # queue path identical to the HTTP one.
             options, selected_profile = merge_runtime_options_with_profile(config, request_options)
+            resolve_peft_lora_options(options, selected_profile, request_options, lambda: self._registry.get(model_id))
             adapter_output_types, response_output_types = resolve_encode_output_types(
                 config,
                 output_types,
@@ -1640,7 +1641,8 @@ class QueueExecutor:
 
         for bi in req.items:
             try:
-                options = merge_runtime_options(config, bi.options)
+                options, selected_profile = merge_runtime_options_with_profile(config, bi.options)
+                resolve_peft_lora_options(options, selected_profile, bi.options, lambda: self._registry.get(model_id))
                 query_item = decode_item(bi.query_item, "query")
                 score_items = [decode_item(it, f"items[{index}]") for index, it in enumerate(bi.score_items)]
 
@@ -1748,7 +1750,8 @@ class QueueExecutor:
                     raise InvalidInputError(schema_error)
                 if bi.labels is not None and len(bi.labels) > MAX_EXTRACT_LABELS:
                     raise InvalidInputError(f"Field 'labels' must contain at most {MAX_EXTRACT_LABELS} labels")
-                options = merge_runtime_options(config, bi.options)
+                options, selected_profile = merge_runtime_options_with_profile(config, bi.options)
+                resolve_peft_lora_options(options, selected_profile, bi.options, lambda: self._registry.get(model_id))
                 # Same precedence as the HTTP extract path: the request's own
                 # instruction, else one from the options (profile defaults
                 # included).

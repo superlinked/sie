@@ -14,6 +14,7 @@ from sie_server.core.inference_output import EncodeOutput, ExtractOutput, ScoreO
 from sie_server.core.oom import OomRecoveryConfig, OomRecoveryStats
 from sie_server.core.timing import RequestTiming
 from sie_server.types.inputs import LoraSelectionError
+from sie_server.types.lora import InvalidLoraSelectionError, split_lora_selection
 
 if TYPE_CHECKING:
     from sie_server.config.model import ProfileAdaptiveBatching
@@ -178,14 +179,23 @@ class LoraLoadFailedError(LoraSelectionError):
 
     def describe(self, request_options: dict[str, Any] | None) -> str:
         """The error text for a caller who sent ``request_options``."""
-        return f"{lora_subject(self.lora, request_options)} failed to load on model '{self.model}': {self.reason}"
+        return f"{lora_subject(request_options)} failed to load on model '{self.model}': {self.reason}"
 
 
-def lora_subject(lora: str, request_options: dict[str, Any] | None) -> str:
-    """Name ``lora`` only when the caller's own options carry it, otherwise the profile that selects it."""
+def lora_subject(request_options: dict[str, Any] | None) -> str:
+    """Name the caller's explicit selector, or the profile that selects it.
+
+    Worker and registry errors can carry a canonical source ID rather than
+    the served name. Only caller-provided, consistent selectors are displayable.
+    """
     options = request_options or {}
-    if lora in (options.get("lora_id"), options.get("lora"), options.get("lora_adapter")):
-        return f"LoRA '{lora}'"
+    try:
+        selection, _ = split_lora_selection(options)
+    except InvalidLoraSelectionError:
+        pass
+    else:
+        if selection.value is not None:
+            return f"LoRA '{selection.value}'"
     return f"The LoRA adapter of profile '{options.get('profile') or 'default'}'"
 
 

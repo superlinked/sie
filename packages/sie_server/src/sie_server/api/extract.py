@@ -13,7 +13,7 @@ from sie_server.api.helpers import (
     oom_retry_after_from_registry,
     validated_total,
 )
-from sie_server.api.options import resolve_runtime_options
+from sie_server.api.options import resolve_runtime_options_with_profile
 from sie_server.api.routing import remote_routing, route_request
 from sie_server.api.serialization import MsgPackResponse
 from sie_server.api.validation import validate_machine_profile_header
@@ -23,6 +23,7 @@ from sie_server.core.extract_cost import (
     dispatches_items_alone,
 )
 from sie_server.core.inference_output import ExtractOutput
+from sie_server.core.runtime_options import resolve_peft_lora_options
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import QueueFullError, WorkerResult
 from sie_server.core.worker.handlers.extract import ExtractHandler
@@ -385,7 +386,9 @@ async def extract(
         profile_name = (
             str(params.options.get("profile") or "default") if params is not None and params.options else "default"
         )
-        options = resolve_runtime_options(config, params.options if params else None, span)
+        options, selected_profile = resolve_runtime_options_with_profile(
+            config, params.options if params else None, span
+        )
 
         # Request-level instruction takes precedence; fall back to profile instruction
         if instruction is None:
@@ -404,6 +407,10 @@ async def extract(
             span,
             profile=params.options.get("profile") if params is not None and params.options else None,
             queued_items=len(items),
+        )
+
+        resolve_peft_lora_options(
+            options, selected_profile, params.options if params else None, lambda: registry.get(route.key)
         )
 
         # Extract using worker with batching

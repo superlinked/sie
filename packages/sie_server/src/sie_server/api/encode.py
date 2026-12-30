@@ -22,6 +22,7 @@ from sie_server.api.validation import validate_machine_profile_header
 from sie_server.config.model import ModelConfig
 from sie_server.core.encode_pipeline import EncodePipeline, resolve_encode_output_types
 from sie_server.core.profile_identity import runtime_instance_id
+from sie_server.core.runtime_options import resolve_peft_lora_options
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import QueueFullError
 from sie_server.observability.tracing import tracer
@@ -336,6 +337,7 @@ async def encode(
         )
 
         # Check if LoRA is specified and ensure it's loaded
+        resolve_peft_lora_options(options, selected_profile, request_options, lambda: registry.get(route.key))
         lora = options.get("lora")
         if lora is not None:
             await ModelStateChecker(registry, route.key, span).ensure_lora_loaded(lora, request_options)

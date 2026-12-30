@@ -45,6 +45,7 @@ from sie_server.api.validation import validate_machine_profile_header
 from sie_server.core.encode_pipeline import EncodePipeline, resolve_encode_output_types
 from sie_server.core.model_suggestions import model_not_found_message
 from sie_server.core.oom import is_oom_error
+from sie_server.core.runtime_options import resolve_peft_lora_options
 from sie_server.core.timing import RequestTiming
 from sie_server.core.worker import QueueFullError
 from sie_server.core.worker.types import LoraNotReadyError, WorkerDrainedError
@@ -513,6 +514,7 @@ async def _create_embeddings(
         except HTTPException as error:
             raise _openai_state_error(error) from error
 
+        resolve_peft_lora_options(options, selected_profile, None, lambda: registry.get(route.key))
         lora = options.get("lora")
         if lora is not None:
             await ModelStateChecker(registry, route.key, span).ensure_lora_loaded(lora, None)
