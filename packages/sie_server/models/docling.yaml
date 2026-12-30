@@ -24,6 +24,8 @@ profiles:
         max_num_pages: 100
         max_file_size_bytes: 16777216
         document_timeout_s: 90
+        # The most that a request may ask for with options.document_timeout_s.
+        max_document_timeout_s: 150
       runtime: {}
   ocr:
     max_batch_tokens: 1
