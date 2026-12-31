@@ -6,8 +6,9 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = { text = "Apache-2.0" }
 dependencies = [
-    # 1.29.0 adds the request size setting of FastMCP.
-    "mcp>=1.29.0,<2",
+    # 1.29.0 adds the request size setting of FastMCP. 1.30.0 ends a warning that
+    # pydantic-settings 2.16 prints before the first log line.
+    "mcp>=1.30.0,<2",
     # A dependency of ``mcp``, declared because the stdio transport imports it.
     "anyio>=4.5",
     # 0.10.1 adds the SIE Serverless default and the URL helpers sie_mcp imports.
