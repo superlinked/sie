@@ -40,7 +40,7 @@ ROLE_INFO = [
     ("vision", "Read the scanned signature page", "generate + image"),
     ("reasoning", "Clause-risk specialist (sub-agent)", "generate"),
     ("sql", "Text-to-SQL over the obligations DB", "generate"),
-    ("guard", "Safety / prompt-injection guardrail", "generate"),
+    ("guard", "Safety / prompt-injection guardrail", "chat_completions"),
     ("ocr", "Scanned page → markdown", "extract"),
     ("embed", "Clause search (embeddings)", "encode"),
     ("rerank", "Rerank retrieved clauses", "score"),
