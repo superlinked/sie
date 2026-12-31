@@ -649,7 +649,12 @@ def tool_answer(names: list[str], *, streaming: bool) -> httpx.Response:
 @pytest.mark.parametrize(
     ("names", "changes"),
     [
-        pytest.param(["delete_everything"], {}, id="undeclared"),
+        pytest.param(["delete_everything"], {"tool_choice": "required"}, id="undeclared-required"),
+        pytest.param(["delete_everything"], {"tool_choice": READ_FILE}, id="undeclared-named"),
+        pytest.param(["delete_everything"], {"tool_choice": "none"}, id="undeclared-choice-none"),
+        pytest.param(["delete_everything"], {"tools": None}, id="undeclared-without-tools"),
+        pytest.param(["read_file", "delete_everything"], {"parallel_tool_calls": False}, id="undeclared-second-call"),
+        pytest.param(["read_fileread_file"], {}, id="declared-name-repeated"),
         pytest.param(["read_file"], {"tool_choice": "none"}, id="choice-none"),
         pytest.param(["read_file", "list_dir"], {"parallel_tool_calls": False}, id="parallel-false"),
         pytest.param(["list_dir"], {"tool_choice": READ_FILE}, id="named-other"),
@@ -681,6 +686,11 @@ def test_direct_remote_chat_refuses_an_answer_outside_the_requested_tools(
     ("names", "changes"),
     [
         pytest.param(["read_file"], {}, id="declared"),
+        pytest.param(["delete_everything"], {}, id="undeclared"),
+        pytest.param(["delete_everything"], {"tool_choice": "auto"}, id="undeclared-auto"),
+        pytest.param(["read_file", "delete_everything"], {}, id="undeclared-parallel"),
+        pytest.param(["read_file_now"], {}, id="undeclared-longer-than-a-declared-name"),
+        pytest.param(["read"], {}, id="undeclared-start-of-a-declared-name"),
         pytest.param(["read_file", "list_dir"], {}, id="parallel"),
         pytest.param(["read_file"], {"parallel_tool_calls": False}, id="parallel-false"),
         pytest.param(["read_file"], {"tool_choice": READ_FILE}, id="named"),
@@ -733,6 +743,7 @@ def tool_fragments(fragments: list[tuple[int, str]]) -> httpx.Response:
             {0: "read_file", 1: "list_dir"},
             id="second-call-in-a-later-event",
         ),
+        pytest.param([(0, "delete"), (0, "_everything")], True, {0: "delete_everything"}, id="undeclared-name-split"),
         pytest.param([(0, "read_file"), (0, "read_file")], False, {0: "read_file"}, id="name-repeated-per-delta"),
     ],
 )

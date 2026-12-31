@@ -174,6 +174,22 @@ async def test_local_tool_parser_and_prior_arguments(template) -> None:
 
 
 @pytest.mark.asyncio
+async def test_rendered_chat_serves_a_call_to_an_undeclared_tool(template) -> None:
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+    adapter = RawAdapter(
+        [
+            GenerationChunk(text_delta='</think><tool_call>{"name":"undeclared","arguments":{"x":1}}</tool_call>'),
+            GenerationChunk(text_delta="", done=True, finish_reason="stop", prompt_tokens=12, completion_tokens=3),
+        ]
+    )
+    events = await prepare(adapter, body(tools=[tool]))
+    assert events is not None
+    choice = (await remote_chat_prompt.collect_rendered_chat(events))["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["tool_calls"][0]["function"] == {"name": "undeclared", "arguments": '{"x":1}'}
+
+
+@pytest.mark.asyncio
 async def test_rendered_chat_tool_arguments_follow_the_request_schema(template) -> None:
     tool = {
         "type": "function",
