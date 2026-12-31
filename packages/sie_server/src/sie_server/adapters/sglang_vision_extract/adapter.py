@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from huggingface_hub import snapshot_download
 
-from sie_server.adapters._generation_base import GenerationInputTooLongError, GenerationResult, collect_generation
+from sie_server.adapters._generation_base import (
+    GenerationInputTooLongError,
+    GenerationInvalidRequestError,
+    GenerationResult,
+    collect_generation,
+)
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.adapters._types import ComputePrecision
@@ -327,12 +332,16 @@ class SGLangVisionExtractAdapter(SGLangGenerationAdapter):
             self._extract_async(prompt, images, max_new_tokens=max_new_tokens),
             self._request_loop,
         )
-        # Extract callers only recognise the input-error type: the generation one
+        # Extract callers only recognise the input-error types: the generation ones
         # would be reported as a 500.
         try:
             results = future.result()
         except GenerationInputTooLongError as exc:
             raise SGLangInputTooLongError(str(exc)) from exc
+        except GenerationInvalidRequestError as exc:
+            if exc.param != "images":
+                raise
+            raise InvalidMediaError(str(exc)) from exc
         entities = [
             [
                 Entity(

@@ -1,4 +1,5 @@
 import io
+import struct
 from collections.abc import Callable
 from typing import Any
 
@@ -171,6 +172,27 @@ def test_render_wraps_image_open_failure() -> None:
     # Passes the BMP magic-byte gate but is not a decodable image.
     with pytest.raises(DocsToMarkdownError):
         ocr_routing.render_to_images(b"BMnot-a-real-bitmap")
+
+
+def test_render_wraps_a_picture_above_the_pixel_limit() -> None:
+    data = _image_bytes(Image.new("RGB", (16, 16)), "BMP")
+    data = data[:18] + struct.pack("<ii", 20000, 20000) + data[26:]
+    with pytest.raises(DocsToMarkdownError, match="could not open image"):
+        ocr_routing.render_to_images(data)
+
+
+@pytest.mark.parametrize("picture", ["png_bytes", "tiff_bytes"])
+def test_render_does_not_blame_the_picture_for_a_memory_shortage(
+    picture: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = request.getfixturevalue(picture)
+
+    def no_memory(*_args: object) -> None:
+        raise MemoryError
+
+    monkeypatch.setattr(ocr_routing, "_image_page", no_memory)
+    with pytest.raises(MemoryError):
+        ocr_routing.render_to_images(data)
 
 
 def test_render_pdf_yields_one_rgb_image_per_page(make_pdf: Callable[[int], bytes]) -> None:
