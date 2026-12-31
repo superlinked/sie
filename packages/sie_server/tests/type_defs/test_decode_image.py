@@ -222,6 +222,16 @@ def _photos_with_the_tag_elsewhere() -> dict[str, bytes]:
         buf = io.BytesIO()
         stored.save(buf, image_format, **options)
         photos[name] = buf.getvalue()
+
+    camera = PILImage.Exif()
+    camera[0x010F] = "a camera"
+    buf = io.BytesIO()
+    stored.save(buf, "PNG", exif=camera)
+    data = buf.getvalue()
+    chunk = b"iTXt" + b"XML:com.adobe.xmp" + bytes(5) + _XMP_ORIENTATION_6
+    late = (len(chunk) - 4).to_bytes(4, "big") + chunk + zlib.crc32(chunk).to_bytes(4, "big")
+    end = data.rindex(b"IEND") - 4
+    photos["PNG with XMP after the pixels"] = data[:end] + late + data[end:]
     return photos
 
 

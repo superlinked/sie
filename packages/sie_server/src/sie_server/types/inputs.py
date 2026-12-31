@@ -329,6 +329,8 @@ def upright_image_bytes(data: bytes) -> bytes:
 
     try:
         image = PILImage.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP", "AVIF"))
+        if image.format == "PNG":
+            image.load()  # the tag may stand after the pixels
         upright = _upright(image)
         if upright is image:
             return data
