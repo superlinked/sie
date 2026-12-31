@@ -304,7 +304,7 @@ class TestDirectEncodeRoute:
             _encode_when_ready(server.url, "warm")
             response = _encode(server.url, "hello", {"profile": "declared", "lora_id": "attacker-org/some-lora"})
             assert response.status_code == 400, response.text
-            assert _error_code(response) == "INVALID_INPUT"
+            assert _error_code(response) == "INVALID_REQUEST"
             assert server.loaded_ids() == {declared}
             assert server.fetches() == [declared]
 
@@ -319,7 +319,7 @@ class TestDirectEncodeRoute:
             for _ in range(3):
                 response = _encode(server.url, "hello", {"lora_id": undeclared})
                 assert response.status_code == 400, response.text
-                assert _error_code(response) == "INVALID_INPUT"
+                assert _error_code(response) == "INVALID_REQUEST"
             assert server.loaded_ids() == {declared}
             assert server.fetches() == [declared]
             assert np.allclose(_dense(_encode(server.url, "hello")), base, atol=1e-6)
@@ -338,7 +338,7 @@ class TestDirectEncodeRoute:
             ):
                 response = _encode(server.url, "hello", options)
                 assert response.status_code == 400, (options, response.text)
-                assert _error_code(response) == "INVALID_INPUT"
+                assert _error_code(response) == "INVALID_REQUEST"
 
     def test_an_undeclared_selection_is_refused_instead_of_hanging(
         self, tmp_path: Path, helpers: ModuleType, serve: Any
@@ -349,7 +349,7 @@ class TestDirectEncodeRoute:
             _encode_when_ready(server.url, "warm")
             response = _encode(server.url, "hello", {"profile": "declared", "lora": "attacker/unknown"})
             assert response.status_code == 400, response.text
-            assert _error_code(response) == "INVALID_INPUT"
+            assert _error_code(response) == "INVALID_REQUEST"
 
     @pytest.mark.parametrize("initializer", ["pissa", "olora"])
     def test_a_declared_base_mutating_lora_leaves_the_shared_model_unchanged(
@@ -525,7 +525,7 @@ class TestDirectExtractAndScoreRoutes:
             ):
                 for response in (_extract(server.url, options), _score(server.url, options)):
                     assert response.status_code == 400, (options, response.text)
-                    assert _error_code(response) == "INVALID_INPUT"
+                    assert _error_code(response) == "INVALID_REQUEST"
             assert server.loaded_ids() == {banking, legal}
             assert sorted(server.fetches()) == sorted([banking, legal])
 

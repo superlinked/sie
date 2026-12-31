@@ -183,7 +183,8 @@ def test_a_lora_that_cannot_serve_refuses_every_input_without_naming_one(dispatc
     )
     assert response.status_code == 400, response.text
     error = response.json()["error"]
-    assert (error["type"], error["param"], error["code"]) == ("invalid_request_error", None, "INVALID_INPUT")
+    expected_code = "INVALID_REQUEST" if selection == "undeclared" else "INVALID_INPUT"
+    assert (error["type"], error["param"], error["code"]) == ("invalid_request_error", None, expected_code)
     assert ("failed to load" if selection == "broken" else "declares") in error["message"]
 
 

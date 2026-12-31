@@ -1103,7 +1103,7 @@ def test_real_score_routes_authorize_aliases_isolate_batches_and_evict(
         ):
             response = request(rejected, profile=profile)
             assert response.status_code == 400, response.text
-            assert response.json()["detail"]["code"] == "INVALID_INPUT"
+            assert response.json()["detail"]["code"] == "INVALID_REQUEST"
             assert fetched == []
         a, statuses = ready("a")
         assert statuses[0] == 503
