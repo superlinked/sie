@@ -1112,7 +1112,9 @@ workers:
   #                    this pool. `pytorch` (default) or `candle`. Used by the
   #                    chart for image/label selection, not propagated as a
   #                    worker process env var.
-  #   gpu.count:       int. 0 disables nvidia.com/gpu request on the pod.
+  #   gpu.count:       int. 0 disables nvidia.com/gpu request on the pod and
+  #                    sets SIE_DEVICE to cpu. For a pod that gets its GPU
+  #                    another way, set SIE_DEVICE to cuda in extraEnv.
   #                    Values >1 render one adapter child container per GPU
   #                    plus one sidecar routing across child IPC sockets,
   #                    unless gpu.deviceGroup is set.
