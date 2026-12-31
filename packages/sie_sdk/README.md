@@ -360,9 +360,11 @@ bytes. Bounding boxes refer to the upright photo, which
 sent as it is. PIL keeps the tag on a picture that `rotate` or `transpose`
 turned, so turn a photo with `exif_transpose`, or not at all.
 
-Vectors that an earlier version stored for a photo with this tag describe the
-photo as the sensor saw it. Encode those photos again. Vectors of pictures
-without the tag do not change.
+Vectors that an earlier version stored for a photo with a tag from 2 to 8
+describe the photo as the sensor saw it. Encode those photos again. Vectors of
+TIFF files, and of pictures without the tag or with tag 1, do not change.
+[The upgrade notes](https://github.com/superlinked/sie/blob/main/COMPATIBILITY.md#photos-with-an-orientation-tag-are-turned-upright)
+say how to find the photos.
 
 ## Generation prompts and guard verdicts
 

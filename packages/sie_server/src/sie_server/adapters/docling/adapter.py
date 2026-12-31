@@ -432,10 +432,7 @@ class DoclingAdapter(BaseAdapter):
             format_hint = first_image.get("format") or "png"
         try:
             converter = self._get_converter(ocr_enabled=ocr_enabled)
-            # Docling reads a photo as it is stored and ignores its EXIF orientation tag.
-            return self._convert_bytes(
-                converter, upright_image_bytes(payload), format_hint=format_hint, timeout_s=timeout_s
-            )
+            return self._convert_bytes(converter, payload, format_hint=format_hint, timeout_s=timeout_s)
         except Exception as exc:  # noqa: BLE001 - per-item failure must not poison the batch
             logger.warning("Docling conversion raised error_type=%s", type(exc).__name__)
             return {}, 0, ExtractItemError(code=ErrorCode.INFERENCE_ERROR.value, message=_ERR_CONVERSION_FAILED)
@@ -465,6 +462,13 @@ class DoclingAdapter(BaseAdapter):
 
         from sie_server.adapters.docling.pipeline import document_timeout_s
 
+        max_file_size = self._max_file_size_bytes
+        if len(data) <= max_file_size:
+            # Docling reads a photo as it is stored and ignores its EXIF orientation tag.
+            data = upright_image_bytes(data)
+            # The limit is for the file as it was sent, and a photo that was turned can be larger.
+            max_file_size = max(max_file_size, len(data))
+
         # Docling auto-detects format from bytes; the hint becomes the source name
         # (used for logging + extension-based fallback when sniffing is ambiguous).
         source_name = f"document.{format_hint}" if format_hint else "document"
@@ -474,7 +478,7 @@ class DoclingAdapter(BaseAdapter):
             stream,
             raises_on_error=False,
             max_num_pages=self._max_num_pages,
-            max_file_size=self._max_file_size_bytes,
+            max_file_size=max_file_size,
         )
         pages = _processed_page_count(result)
         if result.status not in (ConversionStatus.SUCCESS, ConversionStatus.PARTIAL_SUCCESS):

@@ -628,6 +628,28 @@ class TestDoclingExtract:
         assert photo.size == (64, 32)
         assert photo.getexif().get(0x0112, 1) == 1
 
+    @pytest.mark.parametrize("over_the_limit", [False, True])
+    def test_the_size_limit_is_for_the_photo_as_it_was_sent(self, over_the_limit: bool) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        stored = io.BytesIO()
+        Image.effect_noise((64, 128), 80).save(stored, "JPEG", exif=exif, quality=20)
+        sent = stored.getvalue()
+        adapter, _ = _make_adapter()
+        adapter._max_file_size_bytes = len(sent) - over_the_limit
+        converter = _stub_converter("default")
+        adapter._make_converter = MagicMock(return_value=converter)  # type: ignore[method-assign]
+
+        adapter.extract([Item(images=[{"data": sent, "format": "jpeg"}])])
+
+        converted = converter.convert.call_args.args[0].stream.getvalue()
+        limit = converter.convert.call_args.kwargs["max_file_size"]
+        if over_the_limit:
+            assert converted == sent
+            assert len(converted) > limit
+        else:
+            assert len(sent) < len(converted) <= limit
+
     def test_image_without_format_defaults_to_png_name(self) -> None:
         adapter, _ = _make_adapter()
 

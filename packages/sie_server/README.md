@@ -1752,13 +1752,15 @@ turn it (the EXIF orientation tag). From 0.16.0 every model gets such a photo
 upright, on every route that takes an image, and bounding boxes refer to the
 upright photo. Before, the tag was ignored. A photo for SGLang generation, a
 remote chat upstream or Docling, which decode the file themselves, is encoded
-again in its own format, at quality 95 unless it is a PNG. A remote `sie` upstream
-gets the photo as it is and turns it itself, from 0.16.0. A picture without the
-tag, or with tag 1, is not changed.
+again in its own format, at quality 95 unless it is a PNG. In encode, score and
+extract, a remote `sie` upstream gets the photo as it is and turns it itself, from
+0.16.0. A picture without the tag, or with tag 1, is not changed.
 
-Vectors that an earlier server stored for a photo with this tag describe the
-photo as the sensor saw it. Encode those photos again; other vectors stay
-valid.
+Vectors that an earlier server stored for a photo with a tag from 2 to 8 describe
+the photo as the sensor saw it. Encode those photos again; other vectors stay
+valid, also those of TIFF files.
+[The upgrade notes](../../COMPATIBILITY.md#photos-with-an-orientation-tag-are-turned-upright)
+say how to find the photos.
 
 ### Memory & OOM resilience
 

@@ -28,10 +28,10 @@ from pathlib import Path
 from PIL import Image
 
 for path in Path("photos").rglob("*"):
-    if path.suffix.lower() in {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".avif"}:
+    if path.is_file():
         try:
             with Image.open(path) as image:
-                if image.getexif().get(274, 1) in range(2, 9):
+                if image.format != "TIFF" and image.getexif().get(274, 1) in range(2, 9):
                     print(path)
         except Exception as error:
             print(f"{path} could not be read: {error}")
@@ -45,8 +45,8 @@ You need the files for this: the stored vectors do not show it.
   framework integration brings the SDK. The SDK sends a path or a PIL image
   without its tag, so only an SDK from 0.16.0 turns it. Only a server from 0.16.0
   turns bytes, which is also what the TypeScript SDK and plain HTTP requests
-  send. If a model runs on a remote `sie` upstream, upgrade that server too: it
-  gets the bytes as they are.
+  send. If a model runs on a remote `sie` upstream, upgrade that server too:
+  except in chat, it gets the bytes as they are.
 - When all workers run 0.16.0, encode the photos that the script prints again.
   Their old vectors describe the photo as the sensor saw it, and match the new
   vectors of the same photo less well. All other vectors stay valid.

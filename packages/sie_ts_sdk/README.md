@@ -144,8 +144,10 @@ MP4/MOV, WebM/Matroska or AVI file as a `Uint8Array`, or `{ data, format }`.
 
 The bytes are sent as they are. A server from 0.16.0 turns a phone photo
 upright by its EXIF orientation tag, so bounding boxes refer to the photo as a
-browser shows it. Vectors that an earlier server stored for such a photo
-describe it as the camera sensor saw it: encode those photos again.
+browser shows it. Vectors that an earlier server stored for a photo with a tag
+from 2 to 8 describe it as the camera sensor saw it: encode those photos again.
+Vectors of TIFF files, and of pictures without the tag or with tag 1, do not
+change.
 
 ## Decisions
 
