@@ -20,28 +20,25 @@ same results as before.
 
 **Are you affected?** Only if you send pictures that have this tag. Photos
 straight from a phone or camera often do, and many apps and websites remove it.
-This script prints the files in a folder that are turned from 0.16.0, and what it
-could not read:
+This script prints the files in a folder that are turned from 0.16.0, and the
+files that it cannot read. It does not follow links to other folders and skips
+folders that you may not read; run it once for each folder.
 
 ```python
-import os
+from pathlib import Path
 
 from PIL import Image
 
-seen = set()
-for folder, subfolders, names in os.walk("photos", onerror=print, followlinks=True):
-    if os.path.realpath(folder) in seen:
-        subfolders.clear()  # a link to a folder that was already read
-        continue
-    seen.add(os.path.realpath(folder))
-    for name in names:
-        path = os.path.join(folder, name)
-        try:
-            with Image.open(path) as image:
-                if image.format != "TIFF" and image.getexif().get(274, 1) in range(2, 9):
-                    print(path)
-        except Exception as error:
-            print(f"{path} could not be read: {error}")
+for path in Path("photos").rglob("*"):
+    try:
+        if path.is_dir():
+            continue
+        with Image.open(path) as image:
+            image.load()
+            if image.format != "TIFF" and image.getexif().get(274, 1) in range(2, 9):
+                print(path)
+    except Exception as error:
+        print(f"{path} could not be read: {error}")
 ```
 
 You need the files for this: the stored vectors do not show it.
