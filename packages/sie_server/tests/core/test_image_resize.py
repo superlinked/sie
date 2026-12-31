@@ -7,15 +7,18 @@ from typing import Any
 
 import numpy as np
 import pytest
+import transformers
 from open_clip.transform import image_transform
 from PIL import Image
 from sie_server.core.image_resize import keep_width_first
 from sie_server.core.model_loader import _run_load_with_markers
-from transformers import SiglipImageProcessor
 
 _BILINEAR = Image.Resampling.BILINEAR
 _BICUBIC = Image.Resampling.BICUBIC
 _LANCZOS = Image.Resampling.LANCZOS
+
+# transformers 5 has two: the plain name resizes with Torchvision, and Pillow has no part in it.
+_PILLOW_PROCESSOR = getattr(transformers, "SiglipImageProcessorPil", transformers.SiglipImageProcessor)
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +81,7 @@ def test_a_loaded_model_gets_the_width_first_from_its_image_library(prepare: str
         def load(self, device: str) -> None:
             photo = _photo(480, 640)
             if prepare == "transformers":
-                processor = SiglipImageProcessor(
+                processor = _PILLOW_PROCESSOR(
                     size={"height": 384, "width": 384}, resample=_BICUBIC, do_rescale=False, do_normalize=False
                 )
                 pixels = processor(images=photo, return_tensors="np")["pixel_values"][0].transpose(1, 2, 0)
