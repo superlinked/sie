@@ -426,6 +426,8 @@ Granite Guardian's shipped risk dimension is `harm`; prose requesting a
 different dimension does not change that setting. Its configured threshold
 produces `Yes` (unsafe) or `No` (safe). A missing or invalid verdict returns
 `invalid_guard_verdict`; never treat an error or an empty response as safe.
+Such a guard refuses a raw prompt of plain text with `400 invalid_request`: send
+messages, or a prompt already rendered with the model's chat template.
 Private reasoning is hidden on both input surfaces. If it consumes the entire
 generation budget, the answer is empty with `finish_reason` `"length"`; raise
 `max_tokens` to leave room for the answer. Chat usage reports how much of the

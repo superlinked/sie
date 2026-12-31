@@ -48,6 +48,7 @@ from sie_server.adapters._generation_base import (
     GenerationError,
     GenerationInputTooLongError,
     GenerationInvalidRequestError,
+    GenerationPreflightResult,
     GenerationResult,
     GenerationUnsupportedFieldError,
     ReasoningFormat,
@@ -102,6 +103,12 @@ _ABORT_REQUEST_TIMEOUT_S = float(os.environ.get("SIE_SGLANG_ABORT_REQUEST_TIMEOU
 # distribution. The first-three-position scan keeps serving aligned with the
 # evaluation convention for locating the verdict.
 _GUARD_VERDICT_SCAN_POSITIONS = 3
+
+_GUARD_NEEDS_CHAT_MESSAGE = (
+    "this guard model judges a conversation, not plain text: send 'messages' to /v1/chat/completions, "
+    "or a prompt already rendered with the model's chat template"
+)
+
 # FlashInfer builds its sampling kernels on the first request that samples, and
 # the engine serves nothing until the build ends. SGLang's startup warmup is
 # greedy, so only a sampled request moves that build ahead of readiness.
@@ -250,6 +257,30 @@ def _reasoning_control_token_ids(
     newline = tokenizer.encode("\n", add_special_tokens=False)
     ids["newline"] = int(newline[0]) if len(newline) == 1 else None
     return ids
+
+
+def _chat_control_tokens(
+    model_name_or_path: str,
+    *,
+    revision: str | None,
+    trust_remote_code: bool,
+) -> tuple[str, ...]:
+    """The tokens the tokenizer adds to its vocabulary, which every rendered chat prompt contains.
+
+    Empty when the tokenizer cannot be read. The engine reads the same files, so
+    it reports a broken model itself.
+    """
+    from transformers import AutoTokenizer
+
+    install_transformers_security_fixes()
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_name_or_path, revision=revision, trust_remote_code=trust_remote_code
+        )
+        return tuple(token for token in tokenizer.get_added_vocab() if token.strip())
+    except Exception:  # noqa: BLE001 - a missing check must not stop the model from loading
+        logger.warning("Raw prompts to %s are not checked: its tokenizer is unavailable", model_name_or_path)
+        return ()
 
 
 def _mamba_strategy_value(extra_launch_args: list[str], flag: str) -> str | None:
@@ -668,6 +699,8 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
         # non-guard model, which makes the verdict rewrite in ``generate`` a
         # no-op for them.
         self._guard = guard or {}
+        # Resolved at load for guard models; empty means raw prompts are not checked.
+        self._chat_control_tokens: tuple[str, ...] = ()
         # Generic speculative-decoding surface accepts
         # ``{enabled, algorithm, num_steps?, eagle_topk?,
         # num_draft_tokens?, draft_model?, draft_model_revision?}``; translated by
@@ -910,6 +943,12 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
                 revision=self._revision,
                 trust_remote_code=self._trust_remote_code,
                 reasoning_format=resolve_reasoning_format(None, self),
+            )
+        if self._guard:
+            self._chat_control_tokens = _chat_control_tokens(
+                self._model_name_or_path,
+                revision=self._revision,
+                trust_remote_code=self._trust_remote_code,
             )
         port = _server.find_free_port()
         self._port = port
@@ -1596,6 +1635,22 @@ class SGLangGenerationAdapter(SGLangLoraMixin, GenerationAdapter):
                     limits=httpx.Limits(max_connections=256, max_keepalive_connections=128),
                 )
             return self._http_client
+
+    def preflight_generate(
+        self,
+        parameters: Mapping[str, Any],
+        *,
+        stream: bool,
+    ) -> GenerationPreflightResult | None:
+        """Refuse plain text to a guard model: it answers ``Yes`` or ``No`` only about a rendered conversation."""
+        prompt = parameters.get("prompt")
+        if (
+            self._chat_control_tokens
+            and isinstance(prompt, str)
+            and not any(token in prompt for token in self._chat_control_tokens)
+        ):
+            raise GenerationInvalidRequestError("prompt", _GUARD_NEEDS_CHAT_MESSAGE)
+        return super().preflight_generate(parameters, stream=stream)
 
     @leased_generation
     async def generate(

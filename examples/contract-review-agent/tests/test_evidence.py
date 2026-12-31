@@ -250,7 +250,7 @@ def _ledger(verdict: str = "no") -> Ledger:
     ledger.record(
         "Safety guardrail (granite-guardian)",
         MODELS["guard"],
-        "generate",
+        "chat_completions",
         got=verdict,
     )
     return ledger

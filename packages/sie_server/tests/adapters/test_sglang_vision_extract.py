@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 import yaml
-from sie_server.adapters._generation_base import GenerationChunk, GenerationResult
+from sie_server.adapters._generation_base import GenerationChunk, GenerationInvalidRequestError, GenerationResult
 from sie_server.adapters.sglang import _memory
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.adapters.sglang_vision_extract.adapter import SGLangVisionExtractAdapter
@@ -393,6 +393,22 @@ def test_page_metering_rejects_non_single_image_arrays(
 
     with pytest.raises(InvalidMediaError, match="exactly one image"):
         instance.extract([Item(images=images)])
+
+
+@pytest.mark.parametrize("modality", ["IMAGE", "VIDEO"])
+def test_extract_reports_only_an_undecodable_image_as_invalid_media(
+    adapter: SGLangVisionExtractAdapter, modality: str
+) -> None:
+    body = {"error": {"message": f"Error while loading {modality} data (UnidentifiedImageError)"}}
+    adapter._http_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(400, json=body)))
+    adapter._start_request_loop()
+    try:
+        with pytest.raises(InvalidMediaError if modality == "IMAGE" else GenerationInvalidRequestError) as error:
+            adapter.extract([Item(images=[_image("damaged")])])
+    finally:
+        adapter.unload()
+
+    assert str(error.value) == f"The generation backend could not decode the {modality.lower()} input"
 
 
 def test_page_metering_replaces_image_units_and_stamps_successes() -> None:
