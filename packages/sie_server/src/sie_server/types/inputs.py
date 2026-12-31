@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, TypeGuard, cas
 
 import msgspec
 
+from sie_server.core.oom import is_oom_error
+
 if TYPE_CHECKING:
     from PIL import Image as PILImage
 
@@ -325,7 +327,8 @@ def decode_image(
 
     Raises:
         InvalidMediaError: If ``media`` violates the bytes contract (see
-            :func:`media_bytes`) or its bytes are not a decodable image.
+            :func:`media_bytes`), or its bytes are not a decodable image or
+            have more pixels than Pillow decodes.
     """
     from PIL import Image as PILImage  # noqa: PLC0415 — deferred: PIL is an optional dependency
 
@@ -336,14 +339,21 @@ def decode_image(
         # valid header would otherwise fail later, inside a processor, as an
         # untyped OSError (-> 500).
         img.load()
-    except (OSError, ValueError, SyntaxError) as exc:
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+    except Exception as exc:
+        if isinstance(exc, MemoryError) or (isinstance(exc, RuntimeError) and is_oom_error(exc)):
+            # The server is short of memory. That says nothing about the picture.
+            raise
+        # Pillow has no common error for damaged data: next to OSError,
+        # ValueError and SyntaxError, a format's decoder can raise a
+        # RuntimeError, NotImplementedError, AttributeError or DecompressionBombError.
         item = "*" if item_index is None else str(item_index)
         image = "*" if image_index is None else str(image_index)
-        raise InvalidMediaError(
-            f"{kind} data is not a decodable image - at `$.items[{item}].images[{image}].data`"
-        ) from exc
-    if img.mode != "RGB":
-        img = img.convert("RGB")
+        problem = (
+            "has too many pixels" if isinstance(exc, PILImage.DecompressionBombError) else "is not a decodable image"
+        )
+        raise InvalidMediaError(f"{kind} data {problem} - at `$.items[{item}].images[{image}].data`") from exc
     return img
 
 

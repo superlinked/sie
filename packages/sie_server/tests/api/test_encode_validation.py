@@ -1,4 +1,6 @@
 import base64
+import io
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -7,6 +9,7 @@ import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 from sie_server.api.encode import router as encode_router
 from sie_server.config.model import (
     EmbeddingDim,
@@ -230,6 +233,14 @@ class TestMachineProfileValidation:
         assert response.status_code == 200
 
 
+def _damaged_avif() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(buf, "AVIF")
+    data = buf.getvalue()
+    pixels = data.index(b"mdat") + 4
+    return data[:pixels] + bytes(len(data) - pixels)
+
+
 class TestUndecodableImageValidation:
     """Undecodable image bytes are a 400 INVALID_INPUT, never a 500.
 
@@ -242,8 +253,16 @@ class TestUndecodableImageValidation:
     style as the corrupt-base64 ingress error.
     """
 
+    @pytest.mark.parametrize(
+        "undecodable",
+        [
+            pytest.param(lambda: b"valid base64, but not an image", id="not-an-image"),
+            # Pillow raises a RuntimeError for it.
+            pytest.param(_damaged_avif, id="damaged-avif"),
+        ],
+    )
     def test_undecodable_image_bytes_return_400_with_json_path(
-        self, client: TestClient, mock_adapter: MagicMock
+        self, client: TestClient, mock_adapter: MagicMock, undecodable: Callable[[], bytes]
     ) -> None:
         from sie_server.types.inputs import decode_image
 
@@ -257,10 +276,9 @@ class TestUndecodableImageValidation:
 
         mock_adapter.encode.side_effect = _decode_like_a_real_adapter
 
-        not_an_image = base64.b64encode(b"valid base64, but not an image").decode()
         response = client.post(
             "/v1/encode/test-model",
-            json={"items": [{"images": [{"data": not_an_image}]}]},
+            json={"items": [{"images": [{"data": base64.b64encode(undecodable()).decode()}]}]},
             headers=JSON_HEADERS,
         )
 
