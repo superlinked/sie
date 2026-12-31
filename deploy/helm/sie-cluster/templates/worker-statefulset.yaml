@@ -82,9 +82,13 @@ fast at render time.
 {{- $workerTargetName := printf "%s-worker-%s-%s" (include "sie-cluster.fullname" $root) $poolName $bundleName -}}
 {{- include "sie-cluster.env.assertNoReserved" (dict "path" (printf "workers.pools.%s.bundles.%s.extraEnv" $poolName $bundleName) "entries" $bundleCfg.extraEnv "reserved" $reservedWorkerEnv) -}}
 {{- $extraEnvSetsWorkerAuth := false -}}
+{{- $extraEnvSetsDevice := false -}}
 {{- range $entry := concat (default (list) $root.Values.workers.common.extraEnv) (default (list) $bundleCfg.extraEnv) -}}
 {{- if and (kindIs "map" $entry) (has (toString (index $entry "name")) $workerAuthEnvNames) -}}
 {{- $extraEnvSetsWorkerAuth = true -}}
+{{- end -}}
+{{- if and (kindIs "map" $entry) (eq (toString (index $entry "name")) "SIE_DEVICE") -}}
+{{- $extraEnvSetsDevice = true -}}
 {{- end -}}
 {{- end -}}
 {{- include "sie-cluster.workerSidecar.refuseLaneGatewayToken" (dict "path" (printf "workers.pools.%s.bundles.%s" $poolName $bundleName) "sidecar" $bundleCfg.workerSidecar) }}
@@ -387,9 +391,12 @@ spec:
             - name: SIE_CANDLE_NORMALIZE
               value: {{ $root.Values.workers.common.rust.candle.normalize | default true | quote }}
             {{- end }}
-            # Device configuration (cpu if no GPU, cuda otherwise)
+            {{- if not $extraEnvSetsDevice }}
+            # Device configuration (cpu if no GPU, cuda otherwise). Left out when an
+            # extraEnv sets it: with two entries, an upgrade can keep this one.
             - name: SIE_DEVICE
               value: {{ if gt $gpuCount 0 }}cuda{{ else }}cpu{{ end }}
+            {{- end }}
             {{- if gt $gpuCount 0 }}
             {{- $devices := list }}
             {{- if $multiWorkerChildren }}

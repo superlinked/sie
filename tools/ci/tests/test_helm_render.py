@@ -505,6 +505,30 @@ def env_entries(docs: list[dict], name: str) -> dict[str, dict]:
     return entries
 
 
+@pytest.mark.parametrize(("place", "device"), [(None, "cpu"), ("common", "cuda"), ("bundle", "cuda")])
+def test_extra_env_replaces_the_device_that_the_chart_sets(tmp_path: Path, place: str | None, device: str) -> None:
+    extra = {"extraEnv": [{"name": "SIE_DEVICE", "value": "cuda"}]}
+    pool = {
+        "enabled": True,
+        "machineProfile": "cpu",
+        "gpu": {"count": 0},
+        "resources": {"requests": {"cpu": "1", "memory": "2Gi"}},
+        "bundles": {"default": {"enabled": True, "minReplicas": 1, "maxReplicas": 1}},
+    }
+    if place == "bundle":
+        pool["bundles"]["default"].update(extra)
+    workers = {"common": extra if place == "common" else {}, "pools": {"cpu": pool}}
+    result = render_workers(tmp_path, {"workers": workers})
+    assert result.returncode == 0, result.stderr
+    (worker,) = [
+        doc
+        for doc in yaml.safe_load_all(result.stdout)
+        if doc and doc["metadata"]["name"] == "sie-sie-cluster-worker-cpu-default"
+    ]
+    (env,) = [spec["env"] for spec in worker["spec"]["template"]["spec"]["containers"] if spec["name"] == "worker"]
+    assert [entry["value"] for entry in env if entry["name"] == "SIE_DEVICE"] == [device]
+
+
 def token_secrets(docs: list[dict]) -> dict[str, dict]:
     return {
         doc["metadata"]["name"]: doc
