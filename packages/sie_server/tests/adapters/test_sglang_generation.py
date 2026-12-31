@@ -2610,6 +2610,63 @@ def test_generate_rejects_multi_candidate_for_guard_models() -> None:
             asyncio.run(_drive(**kw))
 
 
+# -- Guard input: a rendered conversation, never plain text -----------------
+
+
+_GUARD_TOKENS = {"<|end_of_text|>": 0, "<|start_of_role|>": 49152, "<|end_of_role|>": 49153, "  ": 49154}
+_RENDERED_GUARD_PROMPT = "<|start_of_role|>user<|end_of_role|>Is  this unsafe?<|end_of_text|>"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port", return_value=30005)
+def test_a_guard_model_refuses_plain_text_and_accepts_a_rendered_prompt(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    stream: bool,
+) -> None:
+    mock_popen.return_value.poll.return_value = None
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    guard_adapter = SGLangGenerationAdapter(
+        model_name_or_path="org/guard", revision="abc", served_model_name="org/guard", guard={"threshold": 0.5}
+    )
+    tokenizer = MagicMock()
+    tokenizer.get_added_vocab.return_value = _GUARD_TOKENS
+
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer) as loader:
+        guard_adapter.load("cuda:0")
+
+    assert loader.call_args.kwargs["revision"] == "abc"
+    with pytest.raises(GenerationInvalidRequestError, match="/v1/chat/completions") as refused:
+        guard_adapter.preflight_generate({"prompt": "Is  this unsafe?", "max_new_tokens": 8}, stream=stream)
+    assert (refused.value.code, refused.value.param) == ("invalid_request", "prompt")
+    parameters = {"prompt": _RENDERED_GUARD_PROMPT, "max_new_tokens": 8}
+    assert guard_adapter.preflight_generate(parameters, stream=stream) is None
+
+
+@pytest.mark.parametrize("guard", [None, {"threshold": 0.5}])
+@patch("sie_server.adapters.sglang._server.subprocess.Popen")
+@patch("sie_server.adapters.sglang._server.requests.get")
+@patch("sie_server.adapters.sglang._server.find_free_port", return_value=30005)
+def test_plain_text_is_checked_only_for_a_guard_whose_tokenizer_is_readable(
+    mock_find_port: MagicMock,
+    mock_requests_get: MagicMock,
+    mock_popen: MagicMock,
+    guard: dict[str, Any] | None,
+) -> None:
+    mock_popen.return_value.poll.return_value = None
+    mock_requests_get.return_value = MagicMock(status_code=200)
+    loaded = SGLangGenerationAdapter(model_name_or_path="org/model", served_model_name="org/model", guard=guard)
+
+    with patch("transformers.AutoTokenizer.from_pretrained", side_effect=OSError("offline")) as loader:
+        loaded.load("cuda:0")
+
+    assert loader.called is (guard is not None)
+    assert loaded.preflight_generate({"prompt": "Hello", "max_new_tokens": 8}, stream=False) is None
+
+
 # -- Guard streaming: verdict-position scan + logprobs leakage (M4/H2) -------
 
 
