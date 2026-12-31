@@ -268,7 +268,7 @@ def _render_tiff(data: bytes) -> list[Image.Image]:
     """One RGB image per page. Copies and masks of a page are not pages."""
     try:
         return _tiff_pages(data)
-    except DocsToMarkdownError:
+    except (DocsToMarkdownError, MemoryError):
         raise
     except Exception as exc:
         # PIL has no common error for damaged data: a page can also fail with a
@@ -286,8 +286,10 @@ def render_to_images(data: bytes, *, scale: float = _RENDER_SCALE) -> list[Image
     if _is_image(data):
         try:
             return [_image_page(Image.open(io.BytesIO(data)))]
-        except (OSError, ValueError) as exc:
-            # PIL's UnidentifiedImageError/truncated-file errors subclass OSError;
+        except MemoryError:
+            raise
+        except Exception as exc:
+            # As for a TIFF page, PIL has no common error for damaged data;
             # wrap so a magic-byte false positive degrades cleanly in ``auto``.
             msg = f"could not open image for VL-OCR rendering: {exc}"
             raise DocsToMarkdownError(msg) from exc
