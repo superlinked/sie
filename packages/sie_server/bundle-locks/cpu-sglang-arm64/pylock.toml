@@ -769,10 +769,10 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/89/23/3eb4c23c684ebd6
 
 [[packages]]
 name = "pyarrow"
-version = "23.0.1"
+version = "26.0.1"
 marker = "sys_platform == 'linux'"
-sdist = { url = "https://files.pythonhosted.org/packages/88/22/134986a4cc224d593c1afde5494d18ff629393d74cc2eddb176669f234a4/pyarrow-23.0.1.tar.gz", upload-time = 2026-02-16T10:14:12Z, size = 1167336, hashes = { sha256 = "b8c5873e33440b2bc2f4a79d2b47017a89c5a24116c055625e6f2ee50523f019" } }
-wheels = [{ url = "https://files.pythonhosted.org/packages/88/7c/3d841c366620e906d54430817531b877ba646310296df42ef697308c2705/pyarrow-23.0.1-cp312-cp312-manylinux_2_28_aarch64.whl", upload-time = 2026-02-16T10:10:10Z, size = 44470940, hashes = { sha256 = "86ff03fb9f1a320266e0de855dee4b17da6794c595d207f89bba40d16b5c78b9" } }]
+sdist = { url = "https://files.pythonhosted.org/packages/bc/5e/9cb2a56d5e293aab4e2fbecc5b0620d93227d66b8d5a63c554c31e1f80fe/pyarrow-26.0.1.tar.gz", upload-time = 2026-11-03T10:54:17Z, size = 1237985, hashes = { sha256 = "93affcbd8a343e98dc19e9ec8fe17271ebf8fe98102d8b7454175074409f8b72" } }
+wheels = [{ url = "https://files.pythonhosted.org/packages/ab/7e/da9831bfcaaa908ae6d5d049c04c2233a5a7e216d6b961e22861056ef3fd/pyarrow-26.0.1-cp312-cp312-manylinux_2_28_aarch64.whl", upload-time = 2026-11-03T10:49:37Z, size = 51818506, hashes = { sha256 = "6c18167774fb599d42444b7ac558a893d49e750fb14232b538955e6f0d1d51ea" } }]
 
 [[packages]]
 name = "pybase64"
