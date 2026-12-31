@@ -24,9 +24,9 @@
   ],
   "inputs": {
     "requirements_sha256": "f04e7defbefad6ad731c64730dfb72fe491d62706154b5bff33fbb27726df212",
-    "root_versions_sha256": "5a2b1f43172946d982cdddc7c747f9d212c2515dfacc1534921ea923a22db8b3"
+    "root_versions_sha256": "d44bbd512a46cc6df8150ba143301bac5ec81851e3a5dd27dfaa085aa6cde0f1"
   },
-  "lock_sha256": "11112e4971d5e0a8382c990f164bb045b89fd3b8bc1e1bb13506bd6bf79e6d97",
+  "lock_sha256": "c4cf10de89560b532997c3fc1a3f5825001bd1266828bc97eae7238ad1e50e2c",
   "policy_sha256": "aed9d8aae983b7670ae0fc1565299d0ad7fd100ba1bc1fd97ff65b02d7355e6b",
   "root_exclude_newer": "2026-12-22T00:00:00Z",
   "schema_version": 1,

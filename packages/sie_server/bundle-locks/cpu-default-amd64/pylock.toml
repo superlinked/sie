@@ -578,9 +578,9 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/b5/70/5d8df3b09e25bce
 
 [[packages]]
 name = "pyarrow"
-version = "23.0.1"
-sdist = { url = "https://files.pythonhosted.org/packages/88/22/134986a4cc224d593c1afde5494d18ff629393d74cc2eddb176669f234a4/pyarrow-23.0.1.tar.gz", upload-time = 2026-02-16T10:14:12Z, size = 1167336, hashes = { sha256 = "b8c5873e33440b2bc2f4a79d2b47017a89c5a24116c055625e6f2ee50523f019" } }
-wheels = [{ url = "https://files.pythonhosted.org/packages/2c/a5/da83046273d990f256cb79796a190bbf7ec999269705ddc609403f8c6b06/pyarrow-23.0.1-cp312-cp312-manylinux_2_28_x86_64.whl", upload-time = 2026-02-16T10:10:17Z, size = 47586063, hashes = { sha256 = "813d99f31275919c383aab17f0f455a04f5a429c261cc411b1e9a8f5e4aaaa05" } }]
+version = "26.0.1"
+sdist = { url = "https://files.pythonhosted.org/packages/bc/5e/9cb2a56d5e293aab4e2fbecc5b0620d93227d66b8d5a63c554c31e1f80fe/pyarrow-26.0.1.tar.gz", upload-time = 2026-11-03T10:54:17Z, size = 1237985, hashes = { sha256 = "93affcbd8a343e98dc19e9ec8fe17271ebf8fe98102d8b7454175074409f8b72" } }
+wheels = [{ url = "https://files.pythonhosted.org/packages/d3/79/e2fc9b1317b7a21e7bcd57eb035cac3fe72f47af3efe2ec3b4dea9a08a04/pyarrow-26.0.1-cp312-cp312-manylinux_2_28_x86_64.whl", upload-time = 2026-11-03T10:49:45Z, size = 55043763, hashes = { sha256 = "c718bf97a92a6dea97fd1062c3b9f9e2e83cb9cc926e752289fa4ffff41738f9" } }]
 
 [[packages]]
 name = "pyclipper"
