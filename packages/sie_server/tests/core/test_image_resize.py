@@ -12,13 +12,14 @@ from open_clip.transform import image_transform
 from PIL import Image
 from sie_server.core.image_resize import keep_width_first
 from sie_server.core.model_loader import _run_load_with_markers
+from transformers import SiglipImageProcessor
 
 _BILINEAR = Image.Resampling.BILINEAR
 _BICUBIC = Image.Resampling.BICUBIC
 _LANCZOS = Image.Resampling.LANCZOS
 
 # transformers 5 has two: the plain name resizes with Torchvision, and Pillow has no part in it.
-_PILLOW_PROCESSOR = getattr(transformers, "SiglipImageProcessorPil", transformers.SiglipImageProcessor)
+_PILLOW_PROCESSOR = getattr(transformers, "SiglipImageProcessorPil", SiglipImageProcessor)
 
 
 @pytest.fixture(autouse=True)
