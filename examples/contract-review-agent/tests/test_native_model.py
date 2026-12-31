@@ -59,7 +59,7 @@ def test_guardrail_unavailability_is_distinct_from_an_unsafe_verdict() -> None:
     ledger.record(
         "Safety guardrail (granite-guardian)",
         "ibm-granite/granite-guardian-3.0-2b",
-        "generate",
+        "chat_completions",
         got="unavailable: ServerError",
     )
     assert _guardrail_unavailable(ledger) is True
@@ -89,9 +89,26 @@ class FakeSIE:
         return self.responses.pop(0)
 
 
+class GuardSIE:
+    def __init__(self, content: str | None) -> None:
+        self.content = content
+        self.calls: list[dict[str, Any]] = []
+
+    async def chat_completions(
+        self, model: str, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> dict[str, Any]:
+        self.calls.append({"model": model, "messages": messages, "kwargs": kwargs})
+        return {
+            "model": model,
+            "choices": [{"message": {"role": "assistant", "content": self.content}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 1, "total_tokens": 12},
+            "request": {"id": "request-guard"},
+        }
+
+
 class UnavailableSIE:
-    async def generate(
-        self, _model: str, _prompt: str, **_kwargs: Any
+    async def chat_completions(
+        self, _model: str, _messages: list[dict[str, Any]], **_kwargs: Any
     ) -> dict[str, Any]:
         raise TimeoutError("guard unavailable")
 
@@ -109,8 +126,13 @@ def generated(text: str, request_id: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_safety_guardrail_uses_the_native_guard_verdict() -> None:
-    client = FakeSIE([generated("No", "request-guard")])
+@pytest.mark.parametrize(
+    ("verdict", "blocked"), [("No", False), ("Yes", True), (None, True)]
+)
+async def test_safety_guardrail_asks_the_guard_through_its_chat_template(
+    verdict: str | None, blocked: bool
+) -> None:
+    client = GuardSIE(verdict)
     app = AppContext(
         sie=client,  # type: ignore[arg-type]
         cfg={
@@ -129,9 +151,13 @@ async def test_safety_guardrail_uses_the_native_guard_verdict() -> None:
         "Review this contract.",
     )
 
-    assert result.tripwire_triggered is False
-    assert client.calls[0]["kwargs"]["max_new_tokens"] == 3
-    assert "grammar" not in client.calls[0]["kwargs"]
+    assert result.tripwire_triggered is blocked
+    assert client.calls[0]["messages"] == [
+        {"role": "user", "content": "Review this contract."}
+    ]
+    assert client.calls[0]["kwargs"]["max_tokens"] == 3
+    assert app.api_calls[0]["function"] == "chat_completions"
+    assert app.api_calls[0]["request_id"] == "request-guard"
 
 
 @pytest.mark.asyncio
