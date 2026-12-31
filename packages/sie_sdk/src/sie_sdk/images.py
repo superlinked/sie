@@ -1,7 +1,8 @@
 """Image conversion utilities for SIE SDK.
 
-PIL/array/path inputs are serialized as JPEG bytes for transport. Already
-encoded bytes remain byte-identical and carry their detected format.
+PIL/array/path inputs are serialized as JPEG bytes for transport, turned upright
+if they carry an EXIF orientation tag. Already encoded bytes remain
+byte-identical and carry their detected format; the server turns them.
 
 MessagePack primitives carry raw image bytes plus a truthful format token.
 Already encoded JPEG, PNG, GIF, WebP, BMP, and TIFF bytes remain native;
@@ -28,6 +29,7 @@ ImageLike = Union[Image.Image, "NDArray[Any]", bytes, str, Path]
 # Default JPEG quality for image transport.
 DEFAULT_JPEG_QUALITY = 95
 _MAX_IMAGE_FORMAT_LENGTH = 32
+_EXIF_ORIENTATION = 0x0112
 
 
 def _canonical_image_format(value: object) -> str:
@@ -89,10 +91,14 @@ def to_jpeg_bytes(
     """Convert various image formats to JPEG bytes for wire transport.
 
     Supports:
-    - PIL.Image → JPEG bytes
+    - PIL.Image → JPEG bytes, turned upright if it has an EXIF orientation tag
     - np.ndarray (H,W) uint8 or bool, or (H,W,C) uint8 with C in 2-4 → PIL → JPEG bytes
     - bytes (JPEG/PNG) → pass through as-is
-    - str/Path → read file → JPEG bytes
+    - str/Path → read file → JPEG bytes, turned upright if it has an EXIF orientation tag
+
+    PIL keeps the orientation tag on a picture that ``rotate`` or ``transpose``
+    turned. Turn a photo with ``PIL.ImageOps.exif_transpose``, which removes the
+    tag, or leave it to this function.
 
     Args:
         image: Image in any supported format.
@@ -158,8 +164,33 @@ def to_jpeg_bytes(
     raise ValueError(msg)
 
 
+def _upright(image: Image.Image) -> Image.Image:
+    """``image`` turned the way its EXIF orientation tag says, or ``image`` itself without such a tag.
+
+    A phone stores a photo as its sensor sees it, and says in this tag how to
+    turn it for display. Pillow applies the tag itself for TIFF only, when it
+    loads the pixels, so ``image`` must be loaded. ``ImageOps.exif_transpose``
+    is not used: it also rewrites the rest of the EXIF block, and fails if
+    another tag in it is damaged.
+    """
+    try:
+        orientation = image.getexif().get(_EXIF_ORIENTATION, 1)
+    except Exception:  # noqa: BLE001 — Pillow raises many types for a damaged EXIF block, and the picture is still good
+        return image
+    turn = {
+        2: Image.Transpose.FLIP_LEFT_RIGHT,
+        3: Image.Transpose.ROTATE_180,
+        4: Image.Transpose.FLIP_TOP_BOTTOM,
+        5: Image.Transpose.TRANSPOSE,
+        6: Image.Transpose.ROTATE_270,
+        7: Image.Transpose.TRANSVERSE,
+        8: Image.Transpose.ROTATE_90,
+    }.get(orientation)
+    return image if turn is None else image.transpose(turn)
+
+
 def _pil_to_jpeg_bytes(image: Image.Image, *, quality: int = DEFAULT_JPEG_QUALITY) -> bytes:
-    """Convert PIL Image to JPEG bytes.
+    """Convert PIL Image to upright JPEG bytes.
 
     Args:
         image: PIL Image object.
@@ -176,6 +207,9 @@ def _pil_to_jpeg_bytes(image: Image.Image, *, quality: int = DEFAULT_JPEG_QUALIT
             "Scale the pixels to 0-255 and convert with `.astype(np.uint8)`."
         )
         raise ValueError(msg)
+
+    image.load()
+    image = _upright(image)
 
     # Convert to RGB if necessary (JPEG doesn't support alpha)
     if image.mode in ("RGBA", "LA", "P"):

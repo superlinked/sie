@@ -12,7 +12,7 @@ from sie_server.adapters._base_adapter import BaseAdapter
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters._transformers_compat import install_transformers_security_fixes
 from sie_server.core.inference_output import ExtractItemError, ExtractOutput
-from sie_server.types.inputs import InvalidMediaError, is_image_input, media_bytes
+from sie_server.types.inputs import InvalidMediaError, is_image_input, media_bytes, upright_image_bytes
 from sie_server.types.responses import ErrorCode
 
 if TYPE_CHECKING:
@@ -462,6 +462,13 @@ class DoclingAdapter(BaseAdapter):
 
         from sie_server.adapters.docling.pipeline import document_timeout_s
 
+        max_file_size = self._max_file_size_bytes
+        if len(data) <= max_file_size:
+            # Docling reads a photo as it is stored and ignores its EXIF orientation tag.
+            data = upright_image_bytes(data)
+            # The limit is for the file as it was sent, and a photo that was turned can be larger.
+            max_file_size = max(max_file_size, len(data))
+
         # Docling auto-detects format from bytes; the hint becomes the source name
         # (used for logging + extension-based fallback when sniffing is ambiguous).
         source_name = f"document.{format_hint}" if format_hint else "document"
@@ -471,7 +478,7 @@ class DoclingAdapter(BaseAdapter):
             stream,
             raises_on_error=False,
             max_num_pages=self._max_num_pages,
-            max_file_size=self._max_file_size_bytes,
+            max_file_size=max_file_size,
         )
         pages = _processed_page_count(result)
         if result.status not in (ConversionStatus.SUCCESS, ConversionStatus.PARTIAL_SUCCESS):

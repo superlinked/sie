@@ -1745,6 +1745,23 @@ An empty value, or one with only spaces, counts as unset.
 | `SIE_MODEL_FILTER` | unset | Same as `--models`. The start fails for an unknown name, and for a preloaded or pinned model that is not in the list. Ignored, with a notice, when `--bundle` is given. |
 | `SIE_INSTRUMENTATION` | `false` | `true` is the same as `--instrumentation`. The start fails for a value that is neither true nor false. |
 
+### Photos with an orientation tag
+
+A phone stores a photo as its sensor sees it and writes into the file how to
+turn it (the EXIF orientation tag). From 0.16.0 every model gets such a photo
+upright, on every route that takes an image, and bounding boxes refer to the
+upright photo. Before, the tag was ignored. A photo for SGLang generation, a
+remote chat upstream or Docling, which decode the file themselves, is encoded
+again in its own format, at quality 95 unless it is a PNG. In encode, score and
+extract, a remote `sie` upstream gets the photo as it is and turns it itself, from
+0.16.0. A picture without the tag, or with tag 1, is not changed.
+
+Vectors that an earlier server stored for a photo with a tag from 2 to 8 describe
+the photo as the sensor saw it. Encode those photos again; other vectors stay
+valid, also those of TIFF files.
+[The upgrade notes](../../COMPATIBILITY.md#photos-with-an-orientation-tag-are-turned-upright)
+say how to find the photos.
+
 ### Memory & OOM resilience
 
 SGLang generation, embedding and vision-extraction adapters size memory per

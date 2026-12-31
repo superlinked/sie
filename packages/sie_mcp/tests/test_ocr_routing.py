@@ -5,9 +5,11 @@ from typing import Any
 
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 from sie_mcp import ocr_routing
 from sie_mcp.ocr_routing import DocsToMarkdownError
 from sie_sdk import RequestError, SIEError
+from sie_sdk.images import to_jpeg_bytes
 
 
 class _RoutingFakeClient:
@@ -340,6 +342,16 @@ def test_render_puts_a_transparent_image_on_white(mode: str) -> None:
     assert rendered.getpixel((17, 5)) == (255, 255, 255)
 
 
+def test_the_comment_of_a_transparent_image_is_not_sent() -> None:
+    image = Image.new("RGBA", (20, 10), (0, 0, 0, 0))
+    info = PngInfo()
+    info.add_text("comment", "x" * 70_000)
+
+    (rendered,) = ocr_routing.render_to_images(_image_bytes(image, "PNG", pnginfo=info))
+
+    assert b"xxxx" not in to_jpeg_bytes(rendered)
+
+
 def _filled_form_pdf() -> bytes:
     """One 200 x 100 pt page whose text field paints its whole box black."""
     stream = b"0 0 0 rg 0 0 100 20 re f"
@@ -370,6 +382,33 @@ def test_render_pdf_draws_filled_form_fields() -> None:
     assert image.size == (200, 100)
     assert image.getpixel((100, 50)) == (0, 0, 0)
     assert image.getpixel((20, 50)) == (255, 255, 255)
+
+
+@pytest.mark.parametrize(("fmt", "mode"), [("JPEG", "RGB"), ("PNG", "RGBA"), ("PNG", "PA")])
+@pytest.mark.parametrize("max_pixels", [None, 1024])
+def test_a_photo_of_a_page_is_sent_upright(
+    max_pixels: int | None, fmt: str, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if max_pixels is not None:
+        monkeypatch.setattr(ocr_routing, "_MAX_PAGE_PIXELS", max_pixels)
+    page = Image.new("RGB", (64, 32), (0, 0, 255))
+    page.paste((255, 0, 0), (0, 0, 32, 32))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    stored = page.transpose(Image.Transpose.ROTATE_90)
+    if mode == "PA":
+        photo = _image_bytes(stored.convert("P"), fmt, exif=exif, transparency=255)
+    else:
+        photo = _image_bytes(stored.convert(mode), fmt, exif=exif)
+    assert Image.open(io.BytesIO(photo)).has_transparency_data == (mode != "RGB")
+
+    [image] = ocr_routing.render_to_images(photo)
+    sent = Image.open(io.BytesIO(to_jpeg_bytes(image)))
+
+    assert sent.width > sent.height
+    left = sent.getpixel((sent.width // 8, sent.height // 2))
+    assert isinstance(left, tuple)
+    assert left[0] > 200 > left[2]
 
 
 def test_render_rejects_non_renderable_format() -> None:

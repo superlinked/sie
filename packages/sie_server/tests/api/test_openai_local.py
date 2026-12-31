@@ -8,6 +8,7 @@ by ``mise run mac-smoke`` on Apple Silicon.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import select
 import socket
@@ -28,6 +29,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from PIL import Image
 from sie_server.adapters.mlx import generation as mlx_generation
 from sie_server.adapters.mlx.generation import MLXGenerationAdapter
 from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
@@ -3128,6 +3130,56 @@ def test_cuda_chat_sends_an_image_to_a_vision_model(monkeypatch: pytest.MonkeyPa
 
     assert response.status_code == 200, response.text
     assert seen[0]["messages"][0]["content"][1] == {"type": "image_url", "image_url": _PIXEL}
+
+
+def _sideways_photo() -> bytes:
+    """A 64 x 32 picture, red at the left and blue at the right, as a phone held upright stores it."""
+    picture = Image.new("RGB", (64, 32), (0, 0, 255))
+    picture.paste((255, 0, 0), (0, 0, 32, 32))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = io.BytesIO()
+    picture.transpose(Image.Transpose.ROTATE_90).save(buffer, "JPEG", exif=exif)
+    return buffer.getvalue()
+
+
+def _assert_upright(data: bytes) -> None:
+    image = Image.open(io.BytesIO(data))
+    assert image.size == (64, 32)
+    assert image.getexif().get(0x0112, 1) == 1
+    left, right = image.convert("RGB").getpixel((8, 16)), image.convert("RGB").getpixel((56, 16))
+    assert isinstance(left, tuple)
+    assert isinstance(right, tuple)
+    assert left[0] > 200 > right[0]
+    assert right[2] > 200 > left[2]
+
+
+def test_cuda_chat_sends_a_photo_upright(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json=_chat_completion("red and blue"))
+
+    client, _ = _cuda_chat_client(monkeypatch, _handler, image=True)
+    photo = f"data:image/jpeg;base64,{base64.b64encode(_sideways_photo()).decode()}"
+    content = [
+        {"type": "text", "text": "Describe it."},
+        {"type": "image_url", "image_url": {"url": photo, "detail": "low"}},
+        {"type": "image_url", "image_url": photo},
+    ]
+    response = client.post(
+        "/v1/chat/completions", json={"model": "Qwen/Qwen3.5-4B", "messages": [{"role": "user", "content": content}]}
+    )
+
+    assert response.status_code == 200, response.text
+    text, with_detail, plain = seen[0]["messages"][0]["content"]
+    assert text == content[0]
+    assert with_detail["image_url"]["detail"] == "low"
+    for url in (with_detail["image_url"]["url"], plain["image_url"]):
+        header, _, payload = url.partition(",")
+        assert header == "data:image/jpeg;base64"
+        _assert_upright(base64.b64decode(payload))
 
 
 _WINDOW = 64

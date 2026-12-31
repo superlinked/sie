@@ -587,7 +587,7 @@ export interface Entity {
   start?: number;
   /** End offset in the original text, counted in Unicode code points */
   end?: number;
-  /** Bounding box [x, y, width, height] for image-based extraction */
+  /** Bounding box [x, y, width, height] in pixels of the upright image, for image-based extraction */
   bbox?: number[];
 }
 
@@ -623,7 +623,7 @@ export interface DetectedObject {
   label: string;
   /** Confidence score */
   score: number;
-  /** Bounding box [x, y, width, height] */
+  /** Bounding box [x, y, width, height] in pixels of the upright image */
   bbox: number[];
 }
 

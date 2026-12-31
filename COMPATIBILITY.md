@@ -2,6 +2,64 @@
 
 > Last Updated: 2026-03-17
 
+## Upgrading to 0.16.0
+
+Everything on this list changed after 0.15.0. The parts you do not use need no
+action.
+
+### Photos with an orientation tag are turned upright
+
+**What changed.** A phone stores a photo as its sensor sees it, and writes into
+the file how to turn it (the EXIF orientation tag). The server and the Python SDK
+now apply this tag. Before, they ignored it. So such a photo gets other vectors,
+scores, texts and answers than before, and its bounding boxes refer to the
+upright photo. TIFF files, and pictures without the tag or with tag 1, give the
+same results as before.
+
+**Why.** Models saw many phone photos lying on their side or upside down.
+
+**Are you affected?** Only if you send pictures that have this tag. Photos
+straight from a phone or camera often do, and many apps and websites remove it.
+This script prints the files in a folder that are turned from 0.16.0, and the
+files that it cannot read. It does not follow links to other folders and skips
+folders that you may not read; run it once for each folder.
+
+```python
+from pathlib import Path
+
+from PIL import Image
+
+for path in Path("photos").rglob("*"):
+    try:
+        if path.is_dir():
+            continue
+        with Image.open(path) as image:
+            image.load()
+            if image.format != "TIFF" and image.getexif().get(274, 1) in range(2, 9):
+                print(path)
+    except Exception as error:
+        print(f"{path} could not be read: {error}")
+```
+
+You need the files for this: the stored vectors do not show it.
+
+**How to migrate.**
+
+- Upgrade the server and the Python SDK together, also where `sie-mcp` or a
+  framework integration brings the SDK. The SDK sends a path or a PIL image
+  without its tag, so only an SDK from 0.16.0 turns it. Only a server from 0.16.0
+  turns bytes, which is also what the TypeScript SDK and plain HTTP requests
+  send. If a model runs on a remote `sie` upstream, upgrade that server too:
+  except in chat, it gets the bytes as they are.
+- When all workers run 0.16.0, encode the photos that the script prints again.
+  Their old vectors describe the photo as the sensor saw it, and match the new
+  vectors of the same photo less well. All other vectors stay valid.
+- If you draw bounding boxes on such a photo, turn it first, for example with
+  `PIL.ImageOps.exif_transpose`. If you turned the boxes yourself, stop doing so.
+- If you already turn your photos with `exif_transpose`, nothing changes. PIL's
+  `rotate` and `transpose` leave the tag on the picture, so it would be turned a
+  second time: use `exif_transpose` instead.
+
 ## Upgrading to 0.15.0
 
 0.15.0 is a **breaking minor change** for some users of the server, the Helm

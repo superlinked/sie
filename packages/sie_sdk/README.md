@@ -347,6 +347,25 @@ the body, so a call normally ends within about `provision_timeout_s` plus twice
 [Decisions on your own GPU](https://github.com/superlinked/sie/tree/main/examples/decisions-one-gpu)
 runs both stages with published models, from an empty machine.
 
+## Images
+
+An image is a file path, a PIL image, a `uint8` NumPy array, or the bytes of a
+JPEG, PNG, GIF, WebP, BMP or TIFF file.
+
+A phone stores a photo as its sensor sees it and writes into the file how to
+turn it (the EXIF orientation tag). From 0.16.0 a model sees such a photo
+upright: the SDK turns paths and PIL images, and a server from 0.16.0 turns
+bytes. Bounding boxes refer to the upright photo, which
+`PIL.ImageOps.exif_transpose` also gives you. A NumPy array has no tag and is
+sent as it is. PIL keeps the tag on a picture that `rotate` or `transpose`
+turned, so turn a photo with `exif_transpose`, or not at all.
+
+Vectors that an earlier version stored for a photo with a tag from 2 to 8
+describe the photo as the sensor saw it. Encode those photos again. Vectors of
+TIFF files, and of pictures without the tag or with tag 1, do not change.
+[The upgrade notes](https://github.com/superlinked/sie/blob/main/COMPATIBILITY.md#photos-with-an-orientation-tag-are-turned-upright)
+say how to find the photos.
+
 ## Generation prompts and guard verdicts
 
 `generate` and `stream_generate` treat text-only prompts as raw continuation

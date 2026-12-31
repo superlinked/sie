@@ -15,6 +15,7 @@ import yaml
 from docling.datamodel.base_models import Cluster, ConversionStatus, InputFormat, LayoutPrediction, Page
 from docling_core.types.doc import BoundingBox, DocItemLabel, DoclingDocument, TableCell, TableData
 from huggingface_hub.utils import filter_repo_objects
+from PIL import Image
 from sie_sdk.cache import HF_IGNORE_PATTERNS, HF_LEGACY_WEIGHT_PATTERNS
 from sie_server.adapters.docling.adapter import _RAPIDOCR_PP_OCRV4_DETECTOR, _TINY_PDF_BYTES, DoclingAdapter
 from sie_server.adapters.docling.pipeline import NoAutotunePdfPipeline, document_timeout_s
@@ -609,6 +610,45 @@ class TestDoclingExtract:
         # Stream name should reflect the image format hint
         assert out.data[0]["document"] == {"name": "document.png"}
         factory.assert_called_once_with(ocr_enabled=False)
+
+    @pytest.mark.parametrize("field", ["images", "document"])
+    def test_a_photo_reaches_docling_upright(self, field: str) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        stored = io.BytesIO()
+        Image.new("RGB", (32, 64), "white").save(stored, "JPEG", exif=exif)
+        media: dict[str, Any] = {"data": stored.getvalue(), "format": "jpeg"}
+        adapter, _ = _make_adapter()
+        converter = _stub_converter("default")
+        adapter._make_converter = MagicMock(return_value=converter)  # type: ignore[method-assign]
+
+        adapter.extract([Item(images=[media]) if field == "images" else Item(document=media)])  # type: ignore[arg-type]
+
+        photo = Image.open(converter.convert.call_args.args[0].stream)
+        assert photo.size == (64, 32)
+        assert photo.getexif().get(0x0112, 1) == 1
+
+    @pytest.mark.parametrize("over_the_limit", [False, True])
+    def test_the_size_limit_is_for_the_photo_as_it_was_sent(self, over_the_limit: bool) -> None:
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        stored = io.BytesIO()
+        Image.effect_noise((64, 128), 80).save(stored, "JPEG", exif=exif, quality=20)
+        sent = stored.getvalue()
+        adapter, _ = _make_adapter()
+        adapter._max_file_size_bytes = len(sent) - over_the_limit
+        converter = _stub_converter("default")
+        adapter._make_converter = MagicMock(return_value=converter)  # type: ignore[method-assign]
+
+        adapter.extract([Item(images=[{"data": sent, "format": "jpeg"}])])
+
+        converted = converter.convert.call_args.args[0].stream.getvalue()
+        limit = converter.convert.call_args.kwargs["max_file_size"]
+        if over_the_limit:
+            assert converted == sent
+            assert len(converted) > limit
+        else:
+            assert len(sent) < len(converted) <= limit
 
     def test_image_without_format_defaults_to_png_name(self) -> None:
         adapter, _ = _make_adapter()
