@@ -20,15 +20,22 @@ same results as before.
 
 **Are you affected?** Only if you send pictures that have this tag. Photos
 straight from a phone or camera often do, and many apps and websites remove it.
-This script prints the files in a folder that are turned from 0.16.0:
+This script prints the files in a folder that are turned from 0.16.0, and what it
+could not read:
 
 ```python
-from pathlib import Path
+import os
 
 from PIL import Image
 
-for path in Path("photos").rglob("*"):
-    if path.is_file():
+seen = set()
+for folder, subfolders, names in os.walk("photos", onerror=print, followlinks=True):
+    if os.path.realpath(folder) in seen:
+        subfolders.clear()  # a link to a folder that was already read
+        continue
+    seen.add(os.path.realpath(folder))
+    for name in names:
+        path = os.path.join(folder, name)
         try:
             with Image.open(path) as image:
                 if image.format != "TIFF" and image.getexif().get(274, 1) in range(2, 9):
