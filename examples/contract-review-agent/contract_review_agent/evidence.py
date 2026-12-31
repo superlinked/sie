@@ -52,7 +52,7 @@ def _expected_call_sequence(
 ) -> list[dict[str, str]]:
     models = cfg["models"]
     sequence = [
-        ("safety_guardrail", "generate", "guard"),
+        ("safety_guardrail", "chat_completions", "guard"),
         ("classify_document", "generate", "triage"),
         ("ocr_signature_page", "extract", "ocr"),
         ("extract_entities", "extract", "entities"),

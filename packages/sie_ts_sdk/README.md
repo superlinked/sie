@@ -318,6 +318,8 @@ Granite Guardian's shipped risk dimension is `harm`; requesting another
 dimension in prompt text does not change it. Valid thresholded verdicts are
 `Yes` (unsafe) and `No` (safe); missing or invalid verdicts fail with
 `invalid_guard_verdict`. Never interpret an error or empty output as safe.
+Such a guard refuses a raw prompt of plain text with `400 invalid_request`: send
+messages, or a prompt already rendered with the model's chat template.
 Reasoning remains private. A budget exhausted during reasoning returns an empty
 answer whose finish reason is `"length"`, and chat usage reports the reasoning
 share of `completion_tokens` as `completion_tokens_details.reasoning_tokens`

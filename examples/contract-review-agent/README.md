@@ -15,7 +15,7 @@ Every value below is a real model in the [SIE catalog](https://superlinked.com/m
 | Vision: read the scanned signature page | `Qwen/Qwen3.5-4B` | generate + image |
 | Reasoning sub-agent: bounded grounded clause-risk analysis | `Qwen/Qwen3.6-27B` | generate |
 | Text-to-SQL: query the obligations DB | `Qwen/Qwen3.5-4B` (raw-prompt specialists use `sql.mode: prompt`) | generate |
-| Guardrail: safety / prompt-injection | `ibm-granite/granite-guardian-3.0-2b` (alias `guard`) | generate |
+| Guardrail: safety / prompt-injection | `ibm-granite/granite-guardian-3.0-2b` (alias `guard`) | chat completions |
 | OCR: scanned page to markdown | `lightonai/LightOnOCR-2-1B` | extract |
 | Clause search: dense embeddings | `BAAI/bge-m3` | encode |
 | Clause rerank: cross-encoder | `Qwen/Qwen3-Reranker-4B` | score |
@@ -45,8 +45,10 @@ After the required sequence, SIE performs the final unstructured investigator
 turn through its native generation primitive. The example passes the
 investigator's final grounded findings, rather than its raw tool messages, into
 a separate synthesizer turn. Only that synthesizer uses the agent's declared
-Pydantic schema for structured final output. The example never calls an
-OpenAI-compatible endpoint or sends data to `api.openai.com`. The text-to-SQL
+Pydantic schema for structured final output. The safety guard is the one call
+that uses the cluster's `/v1/chat/completions`, because the model's chat
+template holds the question that it answers. The example never sends data to
+`api.openai.com`. The text-to-SQL
 tool may execute model-generated SQL only after enforcing one SELECT statement;
 it never executes generated Python or shell code. The SDK normalizes slash-form
 catalog IDs into wire-safe paths, but the example never substitutes one catalog
@@ -105,9 +107,9 @@ The printed table and `ledger.json` are the user-facing, tool-level
 observability record. `api-calls.json` is the complete native call ledger,
 including repeated search encoding and investigator and synthesizer turns.
 
-`verified-run/` contains the August 10, 2026, prod-US record. Its manifest pins
-the endpoint, run date, input hashes, models, artifact hashes, and diagnostic
-wall time. `api-calls.json` preserves requested and runtime model IDs, request
+`verified-run/` contains the August 10, 2026, prod-US record. That
+run still called the guard through `generate`. Its manifest pins the endpoint,
+run date, input hashes, models, artifact hashes, and diagnostic wall time. `api-calls.json` preserves requested and runtime model IDs, request
 IDs, rate-book versions, execution identities, debited credits, and stable
 workflow stages. `source-evidence.json` records the exact full-contract section excerpt behind each published risk flag, plus its hash. The evaluation requires the ordered tool and agent
 sequence, including each stage's configured model and native primitive, and
