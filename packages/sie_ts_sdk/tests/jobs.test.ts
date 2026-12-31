@@ -417,6 +417,58 @@ describe("client.jobs", () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
+  it("wait does not retry a transient poll failure the server vetoes", async () => {
+    mockFetch
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { code: "BUSY", message: "busy" } }), {
+          status: 503,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "0",
+            "X-Should-Retry": "false",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ id: "job-1", state: "succeeded" }));
+    const client = new SIEClient("http://gw:8080");
+    await expect(client.jobs.wait("job-1", { pollMs: 0 })).rejects.toMatchObject({
+      statusCode: 503,
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("wait bounds a retried poll by its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      mockFetch.mockResolvedValueOnce(
+        jsonResponse({ error: { code: "BUSY", message: "busy" } }, 503),
+      );
+      let capturedInit: RequestInit | undefined;
+      mockFetch.mockImplementationOnce((_url: string, init: RequestInit) => {
+        capturedInit = init;
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      });
+      const client = new SIEClient("http://gw:8080", { timeoutMs: 2_000 });
+      const waiting = client.jobs.wait("job-1", { timeoutMs: 100, pollMs: 1 });
+      waiting.catch(() => {});
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(capturedInit?.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(98);
+      expect(capturedInit?.signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(capturedInit?.signal?.aborted).toBe(true);
+      await expect(waiting).rejects.toMatchObject({ code: "job_wait_timeout" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("wait throws a job_wait_timeout RequestError when the deadline passes", async () => {
     mockFetch.mockResolvedValue(jsonResponse({ id: "job-1", state: "running" }));
     const client = new SIEClient("http://gw:8080");

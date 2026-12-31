@@ -3618,8 +3618,18 @@ export class SIEClient {
     return this.submitJson<JobSubmitResult>("/v1/jobs", buildJobBody(options));
   }
 
-  private async jobGet(jobId: string): Promise<JobStatus> {
-    return this.jsonRequest<JobStatus>(`/v1/jobs/${pathSegment(jobId, "job id")}`, "GET");
+  private async jobGet(
+    jobId: string,
+    timeoutMs?: number,
+    onError?: (response: Response) => Promise<void>,
+  ): Promise<JobStatus> {
+    return this.jsonRequest<JobStatus>(
+      `/v1/jobs/${pathSegment(jobId, "job id")}`,
+      "GET",
+      undefined,
+      timeoutMs,
+      onError,
+    );
   }
 
   private async jobList(): Promise<JobStatus[]> {
@@ -3711,17 +3721,38 @@ export class SIEClient {
     const timeoutMs = options?.timeoutMs ?? DEFAULT_JOB_WAIT_TIMEOUT;
     const pollMs = options?.pollMs ?? DEFAULT_JOB_WAIT_POLL;
     const deadline = Date.now() + timeoutMs;
+    // Set while a failed poll is tried again: that poll must end with the wait.
+    let retryTimeoutMs: number | undefined;
     for (;;) {
+      let retryForbidden = false;
       let job: JobStatus;
       try {
-        job = await this.jobGet(jobId);
+        job = await this.jobGet(jobId, retryTimeoutMs, async (response) => {
+          retryForbidden = mustNotBeRetried(response);
+        });
       } catch (error) {
+        if (retryForbidden) throw error;
+        if (
+          retryTimeoutMs !== undefined &&
+          error instanceof SIEConnectionError &&
+          error.kind === "timeout" &&
+          Date.now() >= deadline
+        ) {
+          throw new RequestError(
+            `job ${jobId} did not finish within ${timeoutMs}ms`,
+            "job_wait_timeout",
+            504,
+          );
+        }
         const delay = jobPollRetryDelay(error, pollMs, deadline - Date.now());
         if (delay === undefined) throw error;
         await sleep(delay);
-        if (Date.now() >= deadline) throw error;
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw error;
+        retryTimeoutMs = Math.min(this.timeout, remainingMs);
         continue;
       }
+      retryTimeoutMs = undefined;
       const state = job.state;
       if (state && TERMINAL_JOB_STATES.has(state)) {
         if (options?.raiseOnFailure && state !== "succeeded") {
