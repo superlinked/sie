@@ -352,6 +352,16 @@ def test_the_comment_of_a_transparent_image_is_not_sent() -> None:
     assert b"xxxx" not in to_jpeg_bytes(rendered)
 
 
+def test_the_comment_of_an_opaque_image_is_not_sent() -> None:
+    image = Image.new("RGB", (20, 10), (255, 255, 255))
+    info = PngInfo()
+    info.add_text("comment", "x" * 70_000)
+
+    (rendered,) = ocr_routing.render_to_images(_image_bytes(image, "PNG", pnginfo=info))
+
+    assert b"xxxx" not in to_jpeg_bytes(rendered)
+
+
 def _filled_form_pdf() -> bytes:
     """One 200 x 100 pt page whose text field paints its whole box black."""
     stream = b"0 0 0 rg 0 0 100 20 re f"
