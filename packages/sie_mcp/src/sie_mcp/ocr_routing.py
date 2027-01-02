@@ -216,6 +216,8 @@ def _render_pdf(data: bytes, *, scale: float) -> list[Image.Image]:
 
 def _image_page(image: Image.Image) -> Image.Image:
     """The current frame of ``image`` as an RGB page, on white where it is transparent."""
+    # Load before snapshotting info: PNG chunks after IDAT (such as eXIf) populate image.info lazily.
+    image.load()
     # The SDK turns the page upright by its EXIF orientation tag. A comment would go into the JPEG.
     info = {key: value for key, value in image.info.items() if key != "comment"}
     if not image.has_transparency_data:
