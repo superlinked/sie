@@ -60,6 +60,28 @@ You need the files for this: the stored vectors do not show it.
   `rotate` and `transpose` leave the tag on the picture, so it would be turned a
   second time: use `exif_transpose` instead.
 
+### Changed answers
+
+- **Pictures that cannot be decoded.** When the server decodes a picture for
+  `encode`, `score` or `extract`, a damaged one gets `400` with the code
+  `INVALID_INPUT` in every format, and so does one with too many pixels. Before,
+  some of them got `500`. The SDKs raise `RequestError` instead of `ServerError`.
+  Docling models still report the error in the item.
+- **Plain text to a guard model.** This concerns a guard with a threshold that
+  SGLang serves, such as `ibm-granite/granite-guardian-3.0-2b`. It judges a
+  conversation, so plain text in `generate` or `/v1/completions` gets `400` with
+  the code `invalid_request`. Before, it usually got `500` with
+  `invalid_guard_verdict`. If the server cannot read the model's tokenizer, it
+  does not check this. Send the text as a message to `/v1/chat/completions`.
+- **Calls to a tool that you did not declare.** This concerns chat models that
+  run on a remote upstream, and requests with tools whose `tool_choice` is
+  `"auto"` or absent. A call to a function that is not among these tools reaches
+  your code. Before, the whole answer failed. Compare the name with your own
+  tools before you run anything.
+- **A LoRA that the profile does not declare.** Without a gateway, the server
+  refuses it with the code `INVALID_REQUEST`, as the gateway does. Before, the
+  code was `INVALID_INPUT`. The status is `400` as before.
+
 ## Upgrading to 0.15.0
 
 0.15.0 is a **breaking minor change** for some users of the server, the Helm
