@@ -352,6 +352,52 @@ def test_the_comment_of_a_transparent_image_is_not_sent() -> None:
     assert b"xxxx" not in to_jpeg_bytes(rendered)
 
 
+def test_the_comment_of_an_opaque_image_is_not_sent() -> None:
+    image = Image.new("RGB", (20, 10), (255, 255, 255))
+    info = PngInfo()
+    info.add_text("comment", "x" * 70_000)
+
+    (rendered,) = ocr_routing.render_to_images(_image_bytes(image, "PNG", pnginfo=info))
+
+    assert b"xxxx" not in to_jpeg_bytes(rendered)
+
+
+def test_late_exif_chunk_after_idat_keeps_png_upright_without_comment() -> None:
+    page = Image.new("RGB", (64, 32), (0, 0, 255))
+    page.paste((255, 0, 0), (0, 0, 32, 32))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    info = PngInfo()
+    info.add_text("comment", "x" * 70_000)
+    raw = _image_bytes(page.transpose(Image.Transpose.ROTATE_90), "PNG", exif=exif, pnginfo=info)
+
+    # Move the eXIf chunk after IDAT so Pillow only populates image.info["exif"] on load().
+    pos = 8
+    chunks: list[tuple[bytes, bytes]] = []
+    while pos < len(raw):
+        (length,) = struct.unpack(">I", raw[pos : pos + 4])
+        ctype = raw[pos + 4 : pos + 8]
+        end = pos + 12 + length
+        chunks.append((ctype, raw[pos:end]))
+        pos = end
+    late_exif = (
+        raw[:8]
+        + b"".join(chunk for ctype, chunk in chunks if ctype not in (b"eXIf", b"IEND"))
+        + b"".join(chunk for ctype, chunk in chunks if ctype == b"eXIf")
+        + b"".join(chunk for ctype, chunk in chunks if ctype == b"IEND")
+    )
+    assert "exif" not in Image.open(io.BytesIO(late_exif)).info
+
+    (rendered,) = ocr_routing.render_to_images(late_exif)
+    jpeg_bytes = to_jpeg_bytes(rendered)
+    assert b"xxxx" not in jpeg_bytes
+    sent = Image.open(io.BytesIO(jpeg_bytes))
+    assert sent.width > sent.height
+    left = sent.getpixel((sent.width // 8, sent.height // 2))
+    assert isinstance(left, tuple)
+    assert left[0] > 200 > left[2]
+
+
 def _filled_form_pdf() -> bytes:
     """One 200 x 100 pt page whose text field paints its whole box black."""
     stream = b"0 0 0 rg 0 0 100 20 re f"
