@@ -14,7 +14,7 @@ from typing import Any
 
 from agents import Agent, GuardrailFunctionOutput, RunContextWrapper, input_guardrail
 
-from .runtime import AppContext, instruct_once
+from .runtime import AppContext, guard_once
 
 
 def _input_text(data: Any) -> str:
@@ -48,10 +48,10 @@ async def safety_guardrail(
     model = app.cfg["models"]["guard"]
     t0 = time.monotonic()
     try:
-        res = await instruct_once(
+        res = await guard_once(
             app,
             model,
-            [{"role": "user", "content": _input_text(data)[:6000]}],
+            _input_text(data)[:6000],
             stage="safety_guardrail",
             max_tokens=3,
             timeout_s=25,
@@ -61,7 +61,7 @@ async def safety_guardrail(
         app.ledger.record(
             "Safety guardrail (granite-guardian)",
             model,
-            "generate",
+            "chat_completions",
             warmup_s=time.monotonic() - t0,
             got=f"unavailable: {type(exc).__name__}",
         )
@@ -72,7 +72,7 @@ async def safety_guardrail(
     app.ledger.record(
         "Safety guardrail (granite-guardian)",
         model,
-        "generate",
+        "chat_completions",
         warmup_s=res.provision_s,
         latency_s=res.gen_s,
         sent=f"{res.prompt_tokens:,} tok" if res.prompt_tokens else "—",

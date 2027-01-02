@@ -248,6 +248,37 @@ async def instruct_once(
     return _generation_result(result, time.monotonic() - started)
 
 
+async def guard_once(
+    app: AppContext,
+    model: str,
+    text: str,
+    *,
+    stage: str,
+    max_tokens: int,
+    timeout_s: float,
+) -> GenResult:
+    """Ask a guard model about one text through chat completions.
+
+    The guard's chat template holds the question that it answers, so the text
+    goes in as a message and not as a raw prompt.
+    """
+    started = time.monotonic()
+    result = await asyncio.wait_for(
+        app.sie.chat_completions(
+            model,
+            [{"role": "user", "content": text}],
+            max_tokens=max_tokens,
+            temperature=0.0,
+            wait_for_capacity=True,
+            provision_timeout_s=timeout_s,
+        ),
+        timeout=timeout_s,
+    )
+    record_api_call(app, "chat_completions", model, result, stage=stage)
+    answer = {**result, "text": result["choices"][0]["message"]["content"]}
+    return _generation_result(answer, time.monotonic() - started)
+
+
 async def prompt_once(
     app: AppContext,
     model: str,

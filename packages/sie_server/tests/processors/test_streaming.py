@@ -38,6 +38,7 @@ from sie_server.adapters._generation_base import (
 )
 from sie_server.adapters._spec import AdapterSpec
 from sie_server.adapters.base import ModelCapabilities, ModelDims
+from sie_server.adapters.sglang.generation import SGLangGenerationAdapter
 from sie_server.config.engine import EngineConfig
 from sie_server.config.model import ModelConfig
 from sie_server.core.loader import expand_profile_variants
@@ -5524,3 +5525,38 @@ async def test_queued_chat_forwards_stop_to_a_model_without_private_reasoning() 
     await proc.process(_make_msg(work_item), "m")
 
     assert adapter.stops == [["5"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True])
+async def test_a_queued_guard_request_needs_the_chat_form(monkeypatch: pytest.MonkeyPatch, chat: bool) -> None:
+    nc = AsyncMock()
+    adapter = SGLangGenerationAdapter(
+        model_name_or_path="org/guard", served_model_name="org/guard", guard={"threshold": 0.5}
+    )
+    adapter._chat_control_tokens = ("<|start_of_role|>",)
+    prompts: list[str] = []
+
+    async def answer(prompt: str, **_parameters: Any) -> AsyncIterator[GenerationChunk]:
+        prompts.append(prompt)
+        yield GenerationChunk(
+            text_delta="No", is_first=True, done=True, finish_reason="stop", prompt_tokens=1, completion_tokens=1
+        )
+
+    monkeypatch.setattr(adapter, "generate", answer)
+    proc = StreamingProcessor(nc=nc, registry=_make_registry_with_chat_config(adapter), worker_id="w1")
+    monkeypatch.setattr(proc, "_check_context_length", AsyncMock(return_value=None))
+    rendered = "<|start_of_role|>user<|end_of_role|>Hello"
+    monkeypatch.setattr(proc, "_render_chat_template", AsyncMock(return_value=rendered))
+    work = _make_work_item(messages=[{"role": "user", "content": "Hello"}] if chat else None)
+
+    await proc.process(_make_msg(work), "test/model")
+
+    terminal = _decode_chunks(nc)[-1]
+    if chat:
+        assert prompts == [rendered]
+        assert terminal["finish_reason"] == "stop"
+    else:
+        assert prompts == []
+        assert (terminal["error"]["code"], terminal["error"]["param"]) == ("invalid_request", "prompt")
+        assert "/v1/chat/completions" in terminal["error"]["message"]
