@@ -1,0 +1,95 @@
+sie_id: ATH-MaaS/OvisOCR3
+license: apache-2.0
+hf_id: ATH-MaaS/OvisOCR3
+hf_revision: 5836ee09721235682afe7229595b688e7ba750bb
+inputs:
+  text: false
+  image: true
+  audio: false
+  video: false
+tasks:
+  encode: null
+  score: null
+  extract: {}
+# Settings follow the ATH-MaaS/OvisOCR3 model card at 5836ee09 (README inference
+# example and prompts/) and document_crosspage.py in the same revision.
+#
+# Architecture: Qwen3_5ForConditionalGeneration (Qwen3.5-0.8B, 852,985,920 bf16
+# parameters), the same architecture and parameter count as
+# lightonai/LightOnOCR-3-0.8B. No auto_map in config, tokenizer or processor
+# files; the chat template is byte-identical to Xiaomi-OCR-0 and
+# LightOnOCR-3-0.8B and ends the generation prompt with an empty think block
+# unless enable_thinking=true.
+#
+# Prompt: prompts/document_markdown.txt is the default (Markdown in reading
+# order, LaTeX formulas, HTML tables, <img src="images/bbox_..."> references for
+# figures). The other single-page parsing modes are selectable with the runtime
+# `task` option: structured, layout, plain_ocr. Cross-page reconstruction needs
+# two images per request, which this adapter does not accept, so it is not
+# offered.
+#
+# Output label: each entity's `label` names its format. markdown returns Markdown;
+# structured and layout return a JSON array as text; plain_ocr returns plain text.
+#
+# Page image: the card processes images between 448x448 (200,704) and
+# 2880x2880 (8,294,400) pixels, at most 8,100 visual tokens (one per 32x32 px).
+# The processor's own range is 65,536-16,777,216 pixels.
+#
+# Sampling: greedy (temperature 0.0, do_sample false), one beam.
+#
+# Output cap: 16,384 new tokens, the card's max_tokens. A full-size page
+# (8,100 visual tokens) plus the prompt (about 130 tokens) and 16,384 output
+# tokens needs about 24,620 tokens, so the context is 32,768.
+#
+# Normalization: the adapter trims leading and trailing whitespace. The card's
+# document_markdown post-processing (drop <img src="images/bbox_..."> blocks,
+# then repeated-tail cleanup for outputs of 8,000+ characters) is not applied;
+# the adapter has no option for it. Structured and layout JSON get no cleanup
+# on the card either.
+#
+# Memory and concurrency: measured on NVIDIA L4 (23,034 MiB) with
+# mem_fraction_static 0.70 and attention_backend flashinfer. With 128 requests
+# sent at once, max_concurrent_requests 32 served 192 pages of 8.3 MP and 128
+# pages of 16.5 MP with 0 errors (peak 18,141 MiB VRAM). At 64 (21 of 128
+# failed) and 128 (83 of 128 failed), the 16.5 MP uploads outran the adapter's
+# 10 s /generate write timeout; at 128, 19 of 192 pages of 8.3 MP failed too.
+# The olmOCR-bench run (1,403 pages at 2048 px longest edge) used 128 and had
+# 0 errors. Separate probes verified the 448x448..2880x2880 pixel bounds.
+max_sequence_length: 32768
+profiles:
+  default:
+    max_batch_tokens: 16384
+    compute_precision: bfloat16
+    adapter_path: sie_server.adapters.sglang_vision_extract.adapter:SGLangVisionExtractAdapter
+    adapter_options:
+      loadtime:
+        # Native SGLang architecture (Qwen3_5ForConditionalGeneration); never
+        # execute repository code.
+        trust_remote_code: false
+        mem_fraction_static: 0.70
+        served_model_name: ATH-MaaS/OvisOCR3
+        max_concurrent_requests: 32
+        attention_backend: flashinfer
+        meter_pages: true
+        max_new_tokens: 16384
+        temperature: 0.0
+        top_p: 1.0
+        chat_template_kwargs:
+          enable_thinking: false
+        default_task: markdown
+        task_prompts:
+          markdown: "Extract all readable content from the image in natural human reading order and output the result as a single Markdown document. For charts or images, represent them using an HTML image tag: <img src=\"images/bbox_{left}_{top}_{right}_{bottom}.jpg\" />, where left, top, right, bottom are bounding box coordinates scaled to [0, 1000). Format formulas as LaTeX. Format tables as HTML: <table>...</table>. Transcribe all other text as standard Markdown. Preserve the original text without translation or paraphrasing."
+          structured: "Analyze the document structure and extract text content. Return a single JSON array in natural reading order.\n\nEach element follows this schema:\n`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\", \"content\": \"string\"}`\n\nRules:\n1. The bbox coordinates are integers scaled to [0, 1000).\n2. The category is exactly one of:\n[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", \"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", \"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", \"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", \"vision_footnote\"].\n3. The content formatting depends on category:\n- For \"footer_image\", \"header_image\", \"image\", or \"chart\": write as an HTML image tag <img src=\"images/bbox_{x_min}_{y_min}_{x_max}_{y_max}.jpg\" />.\n- For \"display_formula\" or \"inline_formula\": write in LaTeX.\n- For \"table\": write as a standard HTML `<table>...</table>`.\n- Otherwise: write in Markdown.\n4. Output must be strictly valid JSON. Properly escape quotes and special characters inside content."
+          layout: "Analyze the document structure and return a single JSON array in natural reading order.\n\nEach element follows this schema:\n`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\"}`\n\nRules:\n1. The bbox coordinates are integers scaled to [0, 1000).\n2. The category is exactly one of:\n[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", \"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", \"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", \"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", \"vision_footnote\"]."
+          plain_ocr: "Read all the text in the image. Directly output the content.\n\nRules:\n1. Preserve the original text exactly without translation, paraphrasing, correction, or completion.\n2. Follow the natural human reading order.\n3. Output plain text only. Use spaces and line breaks only to preserve text separation and reading order.\n4. Do not output Markdown, HTML, JSON, bounding boxes, category labels, explanations, or code fences."
+        task_labels:
+          structured: structured
+          layout: layout
+          plain_ocr: text
+        extra_launch_args:
+          - --disable-radix-cache
+          - --mm-process-config
+          - '{"image":{"min_pixels":200704,"max_pixels":8294400}}'
+      runtime:
+        max_new_tokens: 16384
+        num_beams: 1
